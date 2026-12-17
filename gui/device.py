@@ -1,0 +1,835 @@
+"""The official app's Device tab: locate controls from on-screen text, read state, act, verify.
+
+All positions come from text anchors found by Vision OCR on a fresh capture, because the layout moves (the
+camera panel widens while printing and pushes the control column right). Anchors:
+  "Lamp"              -> control column (temperature targets, lamp, speed)
+  "Control"           -> right edge of the progress panel (pause/resume and stop buttons)
+  "Printing Progress" -> vertical position of the progress row
+  "Unload"/"Load", "A1".."A4" -> AMS controls
+Every action reads the state first and verifies the effect from the printer's own reporting (icons,
+temperatures, readouts), never from a label that only reflects the click.
+"""
+import re
+import time
+
+import Quartz
+
+import bsapp
+import evidence
+import tabs
+import screen_status
+
+
+class Device:
+    def __init__(self):
+        self.pid = bsapp.ensure_running()
+        self.wid = bsapp.check_frame(self.pid)
+        self.dismiss_startup_dialogs()
+        self.close_strays()
+        self.im = None
+        self.words = []
+
+    def close_strays(self):
+        """Close leftover modal dialogs. wx hides some dialogs when the app loses focus, but they stay modal and
+        silently swallow every click on the main window (seen 2026-12-17 with the AMS humidity dialog)."""
+        import ax
+        from ApplicationServices import AXUIElementCreateApplication
+        closed = []
+        for w in ax.attr(AXUIElementCreateApplication(self.pid), "AXWindows") or []:
+            if ax.attr(w, "AXSubrole") == "AXDialog" or ax.attr(w, "AXModal"):
+                title = ax.attr(w, "AXTitle") or ""
+                cb = ax.attr(w, "AXCloseButton")
+                if cb is not None and ax.press(cb):
+                    closed.append(title)
+        if closed:
+            evidence.step("closed leftover dialogs with their close button", titles=closed)
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "closed leftover dialogs:", closed, flush=True)   # bsgui.log
+            time.sleep(0.8)
+        return closed
+
+    # ------------------------------------------------------------- capture and anchors
+    def refresh(self):
+        self.im = bsapp.capture(self.wid)
+        screen_status._CACHE.clear()
+        self.words = screen_status.ocr(self.im)
+        screen_status._CACHE[id(self.im)] = self.words
+        return self.im
+
+    def find(self, pattern, region=None, exact=False):
+        """Centre of the first OCR text matching pattern (regex, or exact text) inside region."""
+        hits = []
+        for t, (x0, y0, x1, y1) in self.words:
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
+                continue
+            if (t.strip() == pattern) if exact else re.search(pattern, t):
+                hits.append((cy, cx, t, (x0, y0, x1, y1)))
+        if not hits:
+            return None
+        hits.sort()
+        cy, cx, t, box = hits[0]
+        return {"x": cx, "y": cy, "text": t, "box": box}
+
+    def need(self, pattern, region=None, exact=False, what=None):
+        a = self.find(pattern, region, exact)
+        if not a:
+            if self.printer_offline():
+                raise bsapp.GuiError("printer offline: the app shows 'Failed to connect to the printer'",
+                                     exit_code=4)
+            p = bsapp.save_shot(self.im, "missing")
+            raise bsapp.GuiError("could not find %s on the Device tab (screenshot %s)" % (what or pattern, p),
+                                 exit_code=3, shot=p)
+        return a
+
+    def text(self, region):
+        return screen_status.text_in(self.im, region)
+
+    # ------------------------------------------------------------- navigation
+    def dismiss_startup_dialogs(self):
+        names = {w["name"]: w for w in self.all_windows()}
+        with_fg = [n for n in ("Configuration update", "Bambu Studio - Restore") if n in names]
+        if not with_fg:
+            return
+        with bsapp.Foreground(self.pid):
+            for n in ("Configuration update", "Bambu Studio - Restore"):   # top one first
+                w = next((x for x in self.all_windows() if x["name"] == n), None)
+                if not w:
+                    continue
+                if n == "Configuration update":     # OK: install Bambu's preset update so it stops asking
+                    bsapp.click(w["w"] - 123, w["h"] - 47, origin=(w["x"], w["y"]))
+                else:                               # Cancel: do not replace the open project
+                    bsapp.click(w["w"] - 62, w["h"] - 22, origin=(w["x"], w["y"]))
+                time.sleep(0.8)
+
+    def all_windows(self):
+        out = []
+        for w in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID):
+            if w.get("kCGWindowOwnerPID") == self.pid:
+                b = w["kCGWindowBounds"]
+                out.append({"id": w["kCGWindowNumber"], "layer": w["kCGWindowLayer"], "name": w.get("kCGWindowName") or "",
+                            "x": int(b["X"]), "y": int(b["Y"]), "w": int(b["Width"]), "h": int(b["Height"])})
+        return out
+
+    def dialog(self, name, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            for w in self.all_windows():
+                if w["name"] == name:
+                    return w
+            time.sleep(0.15)
+        return None
+
+    def popup(self, timeout=3.0, min_layer=100):
+        end = time.time() + timeout
+        while time.time() < end:
+            for w in self.all_windows():
+                if w["layer"] >= min_layer and w["w"] > 100:
+                    return w
+            time.sleep(0.1)
+        return None
+
+    def show_device_tab(self, need_printer=True):
+        """Device tab, Status page, control panel located. Idempotent. Grounds on the tab bar (tabs.ensure), then on
+        the Status page's own section header; a human may have left the app anywhere.
+        need_printer (default): refuse with exit 4 while the app shows the printer offline. With the printer off
+        the whole panel still renders, so without this every action "worked" against nothing (13:31, 2026-12-17:
+        light/temp/unload/load dry runs passed, ams-get returned data, camera saved a stale frame). Only pure
+        observers (the status poller, camera-stop) pass need_printer=False."""
+        tabs.ensure(self, "Device")
+        if not self.control_header():
+            status = self.find(r"^Status$", (0, 100, 220, 300))
+            evidence.expect(status is not None, "the Device tab's left menu shows Status", expected="Status",
+                            observed=status["text"] if status else "not found", im=self.im, box=(0, 100, 220, 300), exit_code=3)
+            with bsapp.Foreground(self.pid):
+                time.sleep(0.2)
+                bsapp.click(status["x"], status["y"])
+            time.sleep(1.5)
+            self.refresh()
+        if self.printer_offline():
+            icon = self.connection_icon() or {}
+            evidence.expect(not need_printer, "printer must be online",
+                            expected="online", observed="offline: 'Failed to connect' banner or connection icon not "
+                            "green (green px %s, orange px %s)"
+                            % (icon.get("green_px"), icon.get("orange_px")), im=self.im,
+                            box=icon.get("box") or (0, 60, 240, 110), exit_code=4)
+            return self
+        hdr = self.control_header()
+        evidence.expect(hdr is not None, "Device > Status shows its Control panel header",
+                        expected="Control", observed="%s at (%d, %d)" % (hdr["text"], hdr["x"], hdr["y"]) if hdr
+                        else "not found", im=self.im, box=self.CONTROL_REGION, exit_code=3,
+                        consts={"Device.CONTROL_REGION": self.CONTROL_REGION})
+        return self
+
+    def on_device_status(self):
+        """Without clicking: is the app already on Device > Status? (for passive polling)"""
+        try:
+            return tabs.read(self.im, self.words)["selected"] == "Device" and self.control_header() is not None
+        except bsapp.GuiError:
+            return False
+
+    # ------------------------------------------------------------- geometry
+    # Anchors, chosen to belong to what they locate (2026-12-17, both themes, ±2 px across captures):
+    #   "Control" header (1351,96)   -> the control column; Lamp label = header + LAMP_FROM_CONTROL
+    #   "Lamp" label itself          -> cross-check when OCR reads it (it often doesn't in light mode)
+    #   "Printing Progress" header   -> the job panel
+    CONTROL_REGION = (1300, 75, 1500, 120)
+    LAMP_FROM_CONTROL = (80, 293)
+    ANCHOR_AGREE_PX = 12
+
+    def control_header(self):
+        return self.find(r"^Control$", self.CONTROL_REGION)
+
+    def lamp_label(self):
+        """The Lamp label's centre: from the Control header, confirmed by the Lamp label when it is read."""
+        ctl = self.control_header()
+        if not ctl:
+            return None
+        x, y = ctl["x"] + self.LAMP_FROM_CONTROL[0], ctl["y"] + self.LAMP_FROM_CONTROL[1]
+        seen = self.find(r"(^|\s)Lamp$", (x - 60, y - 30, x + 60, y + 30))
+        if seen:
+            off = max(abs(seen["x"] - x), abs(seen["y"] - y))
+            evidence.expect(off <= self.ANCHOR_AGREE_PX, "Lamp label sits where the Control header predicts",
+                            expected=(round(x), round(y)), observed=(round(seen["x"]), round(seen["y"])),
+                            im=self.im, box=seen["box"], exit_code=3,
+                            consts={"Device.LAMP_FROM_CONTROL": self.LAMP_FROM_CONTROL})
+            return seen
+        evidence.step("Lamp label not read; placed from the Control header", control=(ctl["x"], ctl["y"]))
+        return {"x": x, "y": y, "text": "Lamp (from Control)", "box": (x - 20, y - 8, x + 20, y + 8)}
+
+    def geom(self):
+        lamp = self.lamp_label()
+        if not lamp:
+            lamp = self.need(r"^Control$", self.CONTROL_REGION, what="the Control panel header")
+        prog = self.need(r"Printing Progress", what="the Printing Progress header")
+        lx, ly = lamp["x"], lamp["y"]
+        bar_y = int(prog["y"] + 99)
+        # Theme-independent (light mode broke "max(p) > 150" at 11:41 on 2026-12-17: the whole light panel is
+        # bright, so the bar "ended" at the panel edge and pause/stop were looked for in empty space).
+        # 1) the red stop square, present whenever a job is shown, identical in both themes;
+        # 2) else the bar's right end by contrast with the panel background just below it.
+        x_lo, x_hi = int(prog["x"]) + 100, min(self.im.width - 1, int(lx) - 60)
+        reds = [x for x in range(x_lo, x_hi) for y in range(bar_y - 10, bar_y + 6, 2)
+                if (lambda q: q[0] > 170 and q[1] < 90 and q[2] < 90)(self.im.getpixel((x, y)))]
+        if reds:
+            stop_x = (min(reds) + max(reds)) / 2
+            bar_end = stop_x - 79
+            evidence.step("progress anchors from the red stop square", stop_x=round(stop_x))
+        else:
+            bg = sum(self.im.getpixel((x_lo, bar_y + 25))[:3]) / 3
+            ends = [x for x in range(x_lo, x_hi) if abs(sum(self.im.getpixel((x, bar_y))[:3]) / 3 - bg) > 12]
+            bar_end = max(ends) if ends else None
+            evidence.step("progress bar end by contrast", background=round(bg), bar_end=bar_end)
+        if bar_end is None:
+            raise bsapp.GuiError("could not find the progress bar", exit_code=3, shot=bsapp.save_shot(self.im, "bar"))
+        g = {
+            "lamp": (lx, ly - 17),
+            "nozzle_target": (lx - 33, ly - 232),
+            "bed_target": (lx - 33, ly - 177),
+            "speed": (lx - 68, ly - 12),
+            "pause": (bar_end + 44, prog["y"] + 97),
+            "stop": (bar_end + 79, prog["y"] + 97),
+            "temps_region": (lx - 110, ly - 260, lx + 60, ly - 150),
+            "nozzle_region": (lx - 110, ly - 250, lx + 60, ly - 215),
+            "bed_region": (lx - 110, ly - 195, lx + 60, ly - 160),
+            "speed_region": (lx - 110, ly - 10, lx - 30, ly + 12),
+            "progress_region": (prog["x"] - 80, prog["y"] + 20, bar_end + 20, prog["y"] + 160),
+        }
+        return g
+
+    # ------------------------------------------------------------- reading
+    def icon_state(self, g=None):
+        """'running' (orange pause icon), 'paused' (green play icon) or 'idle' (no icon)."""
+        g = g or self.geom()
+        x, y = int(g["pause"][0]), int(g["pause"][1])
+        px = [self.im.getpixel((i, j)) for i in range(x - 7, x + 7) for j in range(y - 7, y + 7)]
+        orange = sum(1 for p in px if p[0] > 200 and 60 < p[1] < 160 and p[2] < 80)
+        green = sum(1 for p in px if p[1] > 140 and p[0] < 120 and p[2] < 140)
+        if orange > green and orange > 5:
+            return "running"
+        if green > 5:
+            return "paused"
+        return "idle"
+
+    def lamp_on(self, g=None):
+        g = g or self.geom()
+        x, y = int(g["lamp"][0]), int(g["lamp"][1]) - 8
+        px = [self.im.getpixel((i, j)) for i in range(x - 8, x + 8) for j in range(y - 8, y + 8)]
+        return sum(1 for p in px if p[1] > 150 and p[0] < 140 and p[2] < 140) > 6
+
+    @staticmethod
+    def _pair(s):
+        m = re.search(r"(-?\d+)\s*/\s*(-?\d+)", s)
+        return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+    def printer_offline(self):
+        """True when the app does not have a live printer connection. Two signs, either is enough:
+          - the orange "Failed to connect to the printer" banner above the device list;
+          - the connection icon right of the printer's name is not green (orange when lost).
+        The icon matters because in cloud mode the app flips back to a stale "connected" view of a powered-off
+        printer with no banner (13:33 on 2026-12-17: plug off 3.5 min, panel showed 27 C and Finished)."""
+        if self.find(r"Failed to connect to the printer", (0, 60, 240, 110)) is not None:
+            return True
+        icon = self.connection_icon()
+        return icon is not None and not icon["green"]
+
+    def connection_icon(self):
+        """{"green": bool, "orange": bool, "box"} for the icon right of the printer name in the device list,
+        or None when the name isn't visible. Measured 2026-12-17: connected = 22 (dark) / 46 (light) green
+        pixels, offline = 0 green and ~10 orange."""
+        name = self.find(r"Bambu Lab", (0, 60, 220, 200))
+        if not name:
+            return None
+        x0, y0, x1, y1 = [int(v) for v in name["box"]]
+        y = (y0 + y1) // 2
+        box = (x1 + 5, y - 8, x1 + 45, y + 8)
+        px = [self.im.getpixel((x, yy))[:3] for x in range(box[0], box[2]) for yy in range(box[1], box[3])]
+        g = sum(1 for p in px if p[1] > 140 and p[1] > p[0] + 40 and p[1] > p[2] + 20)
+        o = sum(1 for p in px if p[0] > 180 and p[0] > p[1] + 50 and p[2] < 120)
+        return {"green": g >= 8, "orange": o >= 5, "box": box, "green_px": g, "orange_px": o}
+
+    def read(self):
+        """Full readable state of the Device tab."""
+        if self.printer_offline():
+            return {"state": "OFFLINE", "connected": False, "subtask_name": "", "layer_num": 0, "total_layers": 0,
+                    "progress": 0, "remaining_time": 0, "finish_time": None,
+                    "temperatures": {"nozzle": None, "nozzle_target": None, "bed": None, "bed_target": None},
+                    "speed_pct": None, "chamber_light": None, "ams": None,
+                    "note": "the app shows 'Failed to connect to the printer'"}
+        g = self.geom()
+        noz, noz_t = self._pair(self.text(g["nozzle_region"]))
+        bed, bed_t = self._pair(self.text(g["bed_region"]))
+        prog = self.text(g["progress_region"])
+        layer = re.search(r"Layer:\s*(\d+)\s*/\s*(\d+)", prog)
+        pct = re.search(r"(\d+)\s*%", prog)
+        remain = re.search(r"-\s*(?:(\d+)\s*h)?\s*(\d+)\s*min", prog)
+        finish = re.search(r"Estimated finish time:\s*([\d:]+)", prog)
+        sp = re.search(r"(\d+)\s*%", self.text(g["speed_region"]))
+        x0, y0, x1, y1 = g["progress_region"]
+        job = ""
+        for t, b in sorted(self.words, key=lambda e: (e[1][1], e[1][0])):
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            if x0 <= cx <= x1 and y0 <= cy <= y1 and not re.search(
+                    r"Layer|%|min|Estimated|\d+\.\d+\s*g$|^\d+$|N/A|^Printing$|^Paused|^Prepar", t):
+                job = t
+                break
+        icon = self.icon_state(g)
+        state = {"running": "RUNNING", "paused": "PAUSE"}.get(icon, "IDLE")
+        if icon == "running" and not layer:
+            state = "PREPARE"
+        # The app has no "finished" display: at the end the pause/stop icons vanish, as when idle, but the layer
+        # count stays at N/N (seen 11:55 on 2026-12-17, 28/28). A stopped print shows N/A instead (00:35).
+        if icon == "idle" and layer and int(layer.group(1)) == int(layer.group(2)) > 0:
+            state = "FINISH"
+        return {
+            "source": "official-app-screen", "state": state,
+            "subtask_name": job if icon != "idle" else "",
+            "layer_num": int(layer.group(1)) if layer else 0,
+            "total_layers": int(layer.group(2)) if layer else 0,
+            "progress": int(pct.group(1)) if pct and icon != "idle" else 0,
+            "remaining_time": (int(remain.group(1) or 0) * 60 + int(remain.group(2))) if remain and icon != "idle" else 0,
+            "finish_time": finish.group(1) if finish and icon != "idle" else None,
+            "temperatures": {"nozzle": noz, "nozzle_target": noz_t, "bed": bed, "bed_target": bed_t},
+            "speed_pct": int(sp.group(1)) if sp else None,
+            "chamber_light": self.lamp_on(g),
+            "ams": self.read_ams(),
+        }
+
+    def read_ams(self):
+        slots = []
+        ar = self.find(r"Auto-refill")
+        if not ar:
+            return {"humidity_pct": None, "slots": []}
+        for i, dx in enumerate(self.SLOT_DX):
+            sx, sy = ar["x"] + dx, ar["y"] - 99
+            body = self.text((sx - 28, sy - 15, sx + 28, sy + 15))
+            if not body:
+                # white text on a light/saturated spool (teal A3, 2026-12-17) is missed by the full-window pass;
+                # the same crop at 3x reads it
+                crop = self.im.crop((int(sx) - 30, int(sy) - 20, int(sx) + 30, int(sy) + 20)).resize((180, 120))
+                body = " ".join(t for t, _ in screen_status.ocr(crop))
+            label = body.split(" ")[0] if body else ""
+            col = self.im.getpixel((int(sx), int(sy - 22)))     # spool colour above the label
+            # the feeding slot has a green outline: ~30 green px on its left edge (x = centre-27), others 0
+            edge = [self.im.getpixel((int(sx) - 27, y))[:3] for y in range(int(sy) - 30, int(sy) + 30, 2)]
+            active = sum(1 for p in edge if p[1] > 140 and p[1] > p[0] + 50 and p[1] > p[2] + 40) >= 10
+            slots.append({"id": i, "label": label, "exists": label not in ("Empty", "", "?"),
+                          "colour": "%02X%02X%02X" % col[:3], "xy": (sx, sy), "active": active})
+        hum = re.search(r"(\d+)\s*%", self.text((ar["x"] + 20, ar["y"] - 205, ar["x"] + 150, ar["y"] - 170)))
+        return {"humidity_pct": int(hum.group(1)) if hum else None, "slots": slots}
+
+    SLOT_DX = (-4, 58, 122, 185)
+
+    # ------------------------------------------------------------- actions
+    def _click(self, xy, settle=0.4):
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(xy[0], xy[1])
+            time.sleep(settle)
+
+    def _wait(self, pred, timeout, every=2.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            time.sleep(every)
+            self.refresh()
+            try:
+                v = pred()
+            except bsapp.GuiError:
+                v = None
+            if v:
+                return v
+        return None
+
+    @staticmethod
+    def _around(pt, r=40):
+        return (pt[0] - r, pt[1] - r, pt[0] + r, pt[1] + r)
+
+    def _claim_state(self, text, box=None, **readback):
+        """Success statement for the evidence bundle, with the screen region the reading came from."""
+        if box is not None:
+            evidence.shot("read back: " + text, self.im, boxes=[box])
+        evidence.claim(text, **readback)
+
+    def set_light(self, on, dry_run=False):
+        self.show_device_tab()
+        g = self.geom()
+        lamp_box = self._around(g["lamp"])
+        if self.lamp_on(g) == on:
+            self._claim_state("lamp was already %s" % ("on" if on else "off"), lamp_box, light=on)
+            return {"changed": False, "light": on}
+        if dry_run:
+            evidence.shot("would click lamp", self.im, boxes=[lamp_box], points=[g["lamp"]])
+            return {"dry_run": True, "light_now": not on, "would_click": g["lamp"]}
+        self._click(g["lamp"])
+        evidence.step("clicked lamp", at=g["lamp"])
+        ok = self._wait(lambda: self.lamp_on() == on, 15)
+        evidence.expect(ok, "lamp icon shows the new state within 15 s", expected="on" if on else "off",
+                        observed="on" if self.lamp_on() else "off", im=self.im, box=lamp_box, click=g["lamp"],
+                        consts={"lamp_point": g["lamp"]})
+        self._claim_state("lamp is %s" % ("on" if on else "off"), lamp_box, light=on)
+        return {"changed": True, "light": on}
+
+    def set_temp(self, which, target, dry_run=False):
+        self.show_device_tab()
+        g = self.geom()
+        key = "%s_target" % which
+        if dry_run:
+            return {"dry_run": True, "which": which, "now": self._pair(self.text(g["%s_region" % which])),
+                    "would_type": int(target), "field": g[key]}
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.replace_field(g[key][0], g[key][1], str(int(target)))
+        region = "%s_region" % which
+        evidence.step("typed target", which=which, target=int(target), field=g[key])
+        ok = self._wait(lambda: self._pair(self.text(self.geom()[region]))[1] == int(target), 20)
+        g = self.geom()
+        evidence.expect(ok, "%s readout shows target %d within 20 s" % (which, target), expected=int(target),
+                        observed=self.text(g[region]), im=self.im, box=g[region], click=g[key],
+                        consts={"field": g[key], "region": g[region]})
+        self._claim_state("%s target is %d °C" % (which, target), g[region], which=which, target=int(target),
+                          readout=self.text(g[region]))
+        return {"which": which, "target": int(target)}
+
+    SPEEDS = {"silent": (45, 50), "standard": (135, 100), "sport": (225, 124), "ludicrous": (315, 166)}
+
+    def set_speed(self, level, dry_run=False):
+        level = level.lower()
+        if level not in self.SPEEDS:
+            raise bsapp.GuiError("speed must be one of %s" % ", ".join(self.SPEEDS), exit_code=64)
+        self.show_device_tab()
+        g = self.geom()
+        if self.icon_state(g) == "idle":
+            raise bsapp.GuiError("speed only applies during a print (printer is idle)", exit_code=4)
+        px, pct = self.SPEEDS[level]
+        if dry_run:
+            return {"dry_run": True, "speed_now": self.text(g["speed_region"]), "would_pick": level, "pct": pct}
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(*g["speed"])
+            pop = self.popup()
+            if not pop:
+                raise bsapp.GuiError("speed slider did not open", exit_code=3)
+            bsapp.click(pop["x"] + px, pop["y"] + 40, origin=(0, 0))
+            time.sleep(0.4)
+        evidence.step("picked speed", level=level, popup_x=px)
+        ok = self._wait(lambda: str(pct) in self.text(self.geom()["speed_region"]), 25)
+        g = self.geom()
+        evidence.expect(ok, "speed readout shows %d%% within 25 s" % pct, expected="%d%%" % pct,
+                        observed=self.text(g["speed_region"]), im=self.im, box=g["speed_region"],
+                        consts={"popup_offsets": self.SPEEDS})
+        self._claim_state("print speed is %s (%d%%)" % (level, pct), g["speed_region"], speed=level, pct=pct)
+        return {"speed": level, "pct": pct}
+
+    def pause(self, dry_run=False):
+        return self._toggle("running", "paused", dry_run)
+
+    def resume(self, dry_run=False):
+        return self._toggle("paused", "running", dry_run)
+
+    def _toggle(self, want_before, want_after, dry_run=False):
+        self.show_device_tab()
+        g = self.geom()
+        st = self.icon_state(g)
+        if st == want_after:
+            self._claim_state("print was already %s" % st, self._around(g["pause"], 30), state=st)
+            return {"changed": False, "state": st}
+        if st != want_before:
+            raise bsapp.GuiError("cannot %s: print is %s" % ("pause" if want_after == "paused" else "resume", st),
+                                 exit_code=4)
+        if dry_run:
+            return {"dry_run": True, "state": st, "would_click": g["pause"]}
+        self._click(g["pause"])
+        evidence.step("clicked pause/resume", at=g["pause"], before=st)
+        ok = self._wait(lambda: self.icon_state() == want_after, 30)
+        evidence.expect(ok, "pause/resume icon shows %s within 30 s (orange bars = running, green triangle = "
+                        "paused)" % want_after, expected=want_after, observed=self.icon_state(),
+                        im=self.im, box=self._around(g["pause"], 30), click=g["pause"])
+        self._claim_state("print is %s" % want_after, self._around(g["pause"], 30), state=want_after)
+        return {"changed": True, "state": want_after}
+
+    def stop(self, dry_run=False):
+        self.show_device_tab()
+        g = self.geom()
+        st = self.icon_state(g)
+        if st == "idle":
+            self._claim_state("no print was running", self._around(g["pause"], 30), state="idle")
+            return {"changed": False, "state": "idle"}
+        if dry_run:
+            return {"dry_run": True, "state": st, "would_click": g["stop"], "then": "Cancel print > Yes"}
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(*g["stop"])
+            d = self.dialog("Cancel print")
+            if not d:
+                raise bsapp.GuiError("stop confirmation did not appear", exit_code=3)
+            bsapp.click(d["w"] - 92, d["h"] - 32, origin=(d["x"], d["y"]))     # "Yes"
+            time.sleep(0.5)
+        evidence.step("clicked stop, confirmed Cancel print")
+        ok = self._wait(lambda: self.icon_state() == "idle", 40)
+        evidence.expect(ok, "no pause/resume icon within 40 s (job gone)", expected="idle",
+                        observed=self.icon_state(), im=self.im, box=self._around(g["pause"], 30))
+        self._claim_state("print stopped; no job shown", self._around(g["pause"], 30), state="idle")
+        return {"changed": True, "state": "idle"}
+
+    # ------------------------------------------------------------- filament
+    # Verified 2026-12-17: selecting a slot enables Unload (filament in the hotend) or Load (hotend empty).
+    # A press heats the nozzle (target 250), moves filament, then the target returns to 0. OCR can read the
+    # "Load" label only while that button is enabled, so "Load readable" == "hotend empty".
+    def _select_slot(self, slot):
+        ams = self.read_ams()
+        if not ams["slots"]:
+            raise bsapp.GuiError("AMS slots not visible", exit_code=3, shot=bsapp.save_shot(self.im, "ams"))
+        s = ams["slots"][slot]
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(s["xy"][0], s["xy"][1] - 20)
+            time.sleep(1.0)
+        self.refresh()
+        return s
+
+    def _filament_cycle(self, button, done, timeout):
+        b = self.need(r"^%s$" % button, what="the %s button" % button)
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(b["x"], b["y"])
+            time.sleep(1.0)
+        evidence.step("clicked %s" % button, at=(b["x"], b["y"]))
+        started = self._wait(lambda: (self._pair(self.text(self.geom()["nozzle_region"]))[1] or 0) > 0, 30)
+        nz = self.geom()["nozzle_region"]
+        evidence.expect(started, "%s started: nozzle target rose above 0 within 30 s" % button, expected="> 0",
+                        observed=self.text(nz), im=self.im, box=nz, click=(b["x"], b["y"]))
+        finished = self._wait(lambda: self._pair(self.text(self.geom()["nozzle_region"]))[1] == 0 and done(),
+                              timeout, 5)
+        evidence.expect(finished, "%s finished within %d s: nozzle target back to 0 and the %s button disabled"
+                        % (button, timeout, button), expected="target 0, button disabled",
+                        observed="%s, button %s" % (self.text(nz), "enabled" if self._button_enabled(button)
+                                                     else "disabled"), im=self.im, box=b["box"])
+
+    def unload(self, slot=None, dry_run=False):
+        self.show_device_tab()
+        if self.icon_state() != "idle":
+            raise bsapp.GuiError("cannot unload during a print", exit_code=4)
+        # Unload is enabled only while the selected slot is the one in the hotend: try each slot.
+        slots = [slot] if slot is not None else [0, 1, 2, 3]
+        for sl in slots:
+            if not self.read_ams()["slots"][sl]["exists"]:
+                continue
+            self._select_slot(sl)
+            if self._button_enabled("Unload"):
+                if dry_run:
+                    return {"dry_run": True, "slot": sl, "would_click": "Unload"}
+                self._filament_cycle("Unload", lambda: not self._button_enabled("Unload"), 240)
+                evidence.claim("filament from A%d unloaded (Unload button now disabled)" % (sl + 1), slot=sl)
+                return {"changed": True, "loaded": False, "slot": sl}
+        evidence.claim("nothing to unload: no slot had Unload enabled", slots_tried=slots)
+        return {"changed": False, "loaded": False, "note": "no slot had Unload enabled (hotend empty?)"}
+
+    def _button_enabled(self, label):
+        b = self.find(r"^%s$" % label)
+        if not b:
+            return False
+        # Theme-independent (the app follows macOS light/dark, which switches at sunrise/sunset): an enabled
+        # button's label contrasts strongly with its fill (black on white, white on dark grey, white on green);
+        # a disabled one is grey on grey. Dark-mode-only rule before 2026-12-17 read light-mode Unload as disabled.
+        x0, y0, x1, y1 = [int(v) for v in b["box"]]
+        fill = sum(self.im.getpixel((x0 - 6, (y0 + y1) // 2))[:3]) / 3
+        lum = [sum(self.im.getpixel((x, y))[:3]) / 3 for x in range(x0, x1, 2) for y in range(y0, y1, 2)]
+        contrast = max(abs(v - fill) for v in lum) if lum else 0
+        evidence.step("button state", label=label, fill=round(fill), contrast=round(contrast),
+                      enabled=contrast > 110)
+        return contrast > 110
+
+    def load(self, slot, dry_run=False):
+        self.show_device_tab()
+        if self.icon_state() != "idle":
+            raise bsapp.GuiError("cannot load during a print", exit_code=4)
+        s = self._select_slot(slot)
+        if not s["exists"]:
+            raise bsapp.GuiError("slot A%d is empty" % (slot + 1), exit_code=4)
+        if not self._button_enabled("Load"):
+            raise bsapp.GuiError("Load is not available (filament already in the hotend? unload first)", exit_code=4)
+        if dry_run:
+            return {"dry_run": True, "slot": slot, "would_click": "Load"}
+        self._filament_cycle("Load", lambda: not self._button_enabled("Load"), 300)
+        evidence.claim("A%d loaded (Load button now disabled for it)" % (slot + 1), slot=slot)
+        return {"changed": True, "loaded": True, "slot": slot}
+
+    # ------------------------------------------------------------- AMS slot settings
+    # "Materials Setting" dialog (437x484, opened by the slot's pencil). Positions are dialog-relative.
+    MAT = {"filament_field": (20, 70, 390, 102), "arrow": (403, 86), "hex_label": (100, 155, 300, 185),
+           "plus": (261, 277), "k_field": (100, 380, 416, 410), "confirm": (261, 456), "close": (371, 456)}
+
+    def _open_slot_dialog(self, slot):
+        self.show_device_tab()
+        s = self.read_ams()["slots"][slot]
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(s["xy"][0], s["xy"][1] + 21)
+        w = self.dialog("Materials Setting")
+        if not w:
+            raise bsapp.GuiError("Materials Setting did not open for A%d" % (slot + 1), exit_code=3,
+                                 shot=bsapp.save_shot(bsapp.capture(self.wid), "matdlg"))
+        time.sleep(0.8)
+        return w
+
+    def _read_slot_dialog(self, w):
+        im = bsapp.capture(w["id"])
+        words = screen_status.ocr(im)
+
+        def within(box):
+            return " ".join(t for t, b in sorted(words, key=lambda e: e[1][0])
+                            if box[0] <= (b[0] + b[2]) / 2 <= box[2] and box[1] <= (b[1] + b[3]) / 2 <= box[3])
+        hx = re.search(r"#([0-9A-Fa-f]{6})", within(self.MAT["hex_label"]))
+        k = re.search(r"(\d+\.\d+)", within(self.MAT["k_field"]))
+        return {"filament": within(self.MAT["filament_field"]), "colour": hx.group(1).upper() if hx else None,
+                "k": float(k.group(1)) if k else None}
+
+    def _close_dialog(self, w, button="close"):
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.2)
+            bsapp.click(*self.MAT[button], origin=(w["x"], w["y"]))
+        end = time.time() + 6
+        while time.time() < end and self.dialog("Materials Setting", 0.2):
+            time.sleep(0.3)
+
+    def ams_get(self, slot):
+        w = self._open_slot_dialog(slot)
+        try:
+            r = self._read_slot_dialog(w)
+        finally:
+            self._close_dialog(w)
+        r["slot"] = slot
+        evidence.claim("read slot A%d from its Materials Setting dialog" % (slot + 1), **r)
+        return r
+
+    def _pick_filament(self, w, vendor, preset):
+        import ax
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.2)
+            bsapp.click(*self.MAT["arrow"], origin=(w["x"], w["y"]))
+            pk = self.dialog("Select Filament")
+            if not pk:
+                raise bsapp.GuiError("filament picker did not open", exit_code=3)
+            time.sleep(0.6)
+            ax.raise_window(self.pid, "Select Filament")      # it opens behind Materials Setting
+            time.sleep(0.4)
+            bsapp.click(241, 50, origin=(pk["x"], pk["y"]))     # System presets tab
+            time.sleep(0.8)
+
+            def locate(pattern, x0, x1):
+                im = bsapp.capture(pk["id"])
+                for t, b in screen_status.ocr(im):
+                    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                    if x0 <= cx <= x1 and t.strip().lower() == pattern.lower():
+                        return cx, cy
+                return None
+            v = locate(vendor, 20, 200)
+            if not v:
+                raise bsapp.GuiError("vendor %r not in the filament picker" % vendor, exit_code=4,
+                                     shot=bsapp.save_shot(bsapp.capture(pk["id"]), "picker"))
+            bsapp.click(v[0], v[1], origin=(pk["x"], pk["y"]))
+            time.sleep(0.8)
+            p = None
+            for _ in range(12):
+                p = locate(preset, 200, 480)
+                if p:
+                    break
+                ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, -5)
+                Quartz.CGEventSetLocation(ev, (pk["x"] + 330, pk["y"] + 300))
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+                time.sleep(0.4)
+            if not p:
+                bsapp.click(436, 532, origin=(pk["x"], pk["y"]))
+                raise bsapp.GuiError("preset %r not found under %s" % (preset, vendor), exit_code=4)
+            bsapp.click(p[0], p[1], origin=(pk["x"], pk["y"]))
+            time.sleep(0.4)
+            bsapp.click(326, 532, origin=(pk["x"], pk["y"]))   # Confirm
+            time.sleep(1.0)
+
+    def ams_set(self, slot, colour=None, vendor=None, preset=None, dry_run=False):
+        """Set an AMS slot's filament preset and/or colour (RRGGBB). Verified by re-opening the slot dialog."""
+        import ax
+        if colour:
+            colour = colour.lstrip("#").upper()[:6]
+            if not re.fullmatch(r"[0-9A-F]{6}", colour):
+                raise bsapp.GuiError("colour must be RRGGBB", exit_code=64)
+        if bool(vendor) != bool(preset):
+            raise bsapp.GuiError("give both --vendor and --preset", exit_code=64)
+        w = self._open_slot_dialog(slot)
+        before = self._read_slot_dialog(w)
+        try:
+            if preset:
+                self._pick_filament(w, vendor, preset)
+            if colour:
+                with bsapp.Foreground(self.pid):
+                    time.sleep(0.2)
+                    bsapp.click(*self.MAT["plus"], origin=(w["x"], w["y"]))
+                    ax.set_colour_panel_hex(self.pid, colour)
+            staged = self._read_slot_dialog(w)
+            dlg = bsapp.capture(w["id"])
+            if preset:
+                evidence.expect(staged["filament"].strip().lower() == preset.lower(),
+                                "Materials Setting shows the picked preset before Confirm", expected=preset,
+                                observed=staged["filament"], im=dlg, box=self.MAT["filament_field"],
+                                consts={"MAT": self.MAT})
+            if colour:
+                evidence.expect(staged["colour"] == colour, "Materials Setting hex label shows the new colour",
+                                expected=colour, observed=staged["colour"], im=dlg, box=self.MAT["hex_label"],
+                                consts={"MAT": self.MAT})
+        except Exception:
+            self._close_dialog(w)
+            raise
+        if dry_run:
+            self._close_dialog(w)
+            return {"dry_run": True, "slot": slot, "before": before, "would_set": staged}
+        self._close_dialog(w, "confirm")
+        time.sleep(3)
+        after = self.ams_get(slot)
+        ok = (not colour or after["colour"] == colour) and (not preset or after["filament"].lower() == preset.lower())
+        evidence.expect(ok, "re-opened slot dialog reads back the new settings",
+                        expected={"colour": colour, "filament": preset}, observed=after)
+        evidence.claim("slot A%d set%s%s (re-read after Confirm)" % (slot + 1, " colour " + colour if colour else "",
+                                                                   " preset " + preset if preset else ""),
+                       before=before, after=after)
+        return {"changed": True, "slot": slot, "before": before, "after": after}
+
+    # ------------------------------------------------------------- camera
+    # The Device tab's camera panel streams once played (click the panel; a "Live" badge appears top-left).
+    # Note the P1S camera is effectively single-client: while the app streams, other viewers may be refused.
+    def camera_box(self):
+        cam = self.need(r"^Camera$", what="the Camera header")
+        ctl = self.need(r"^Control$", what="the Control header")
+        pr = self.need(r"Printing Progress", what="the Printing Progress header")
+        return (int(cam["x"]) - 30, int(cam["y"]) + 18, int(ctl["x"]) - 35, int(pr["y"]) - 50)
+
+    def camera_live(self, box=None):
+        """Playing unless the bottom-left toggle shows the green play triangle. (The "Live" badge is not
+        reliable: it was absent from a playing stream at 04:40 on 2026-12-17.)"""
+        box = box or self.camera_box()
+        x, y = int(box[0] + 9), int(box[3])
+        px = [self.im.getpixel((i, j)) for i in range(x - 9, x + 10) for j in range(y - 9, y + 10)]
+        green = sum(1 for p in px if p[1] > 120 and p[1] > p[0] + 40 and p[1] > p[2] + 40)
+        return green < 15
+
+    def camera_frame(self, out_path, timeout=20):
+        self.show_device_tab()
+        box = self.camera_box()
+        if not self.camera_live(box):
+            with bsapp.Foreground(self.pid):
+                time.sleep(0.3)
+                bsapp.click((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+            if not self._wait(lambda: self.camera_live(box), timeout, 1.0):
+                raise bsapp.GuiError("camera did not go live", exit_code=6, shot=bsapp.save_shot(self.im, "camera"))
+            time.sleep(2.0)
+            self.refresh()
+        # While (re)connecting the panel shows a blurred placeholder with "Loading..." / "Video Stopped."
+        # under it — never hand that out as a frame (it happened at 05:39 on 2026-12-17).
+        if self.camera_placeholder(box) and not self._wait(lambda: not self.camera_placeholder(box), 45, 1.5):
+            raise bsapp.GuiError("camera stuck on its placeholder (%s)" % self.camera_note(box), exit_code=6,
+                                 shot=bsapp.save_shot(self.im, "camera"))
+        frame = self.im.crop(box)
+        frame.convert("RGB").save(out_path)
+        evidence.shot("camera frame", self.im, boxes=[box])
+        evidence.claim("camera frame saved from the playing stream (no Loading/Stopped note)", frame=out_path,
+                       note=self.camera_note(box))
+        return {"frame": out_path, "size": frame.size, "live": True}
+
+    def camera_note(self, box):
+        return self.text((box[0], box[3] - 12, box[0] + 400, box[3] + 14))
+
+    def camera_placeholder(self, box=None):
+        box = box or self.camera_box()
+        return bool(re.search(r"Loading|Stopped|connect|fail", self.camera_note(box), re.I))
+
+    def camera_stop(self):
+        self.show_device_tab(need_printer=False)     # stopping our own view needs no printer
+        box = self.camera_box()
+        if not self.camera_live(box):
+            return {"changed": False}
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(box[0] + 6, box[3])             # play/stop toggle at the panel's bottom-left
+        ok = self._wait(lambda: not self.camera_live(box), 10, 1.0)
+        return {"changed": bool(ok)}
+
+    # ------------------------------------------------------------- HMS and AMS drying (read-only)
+    def hms(self):
+        """Lines on the Device > Assistant (HMS) page; an empty list means no active errors."""
+        self.show_device_tab()
+        a = self.need(r"Assistant", (0, 250, 220, 310), what="Assistant (HMS)")
+        st = self.need(r"^Status$", (0, 120, 220, 165), what="Status")
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(a["x"], a["y"])
+            time.sleep(1.5)
+            self.refresh()
+            lines = [t for t, b in sorted(self.words, key=lambda e: (e[1][1], e[1][0]))
+                     if b[0] > 225 and b[1] > 75]
+            bsapp.click(st["x"], st["y"])
+            time.sleep(1.0)
+        return {"hms": lines, "count": len(lines)}
+
+    def dry_status(self):
+        """The AMS humidity dialog (sun/drop icon next to the humidity): drying state, humidity, temperature,
+        remaining time. The official app shows drying for this P1S + AMS 2 Pro but offers no start control."""
+        self.show_device_tab()
+        ar = self.need(r"Auto-refill", what="the AMS panel")
+        hum = self.need(r"\d+\s*%", (ar["x"] + 20, ar["y"] - 205, ar["x"] + 150, ar["y"] - 170), what="AMS humidity")
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.3)
+            bsapp.click(hum["x"] + 38, hum["y"])
+            time.sleep(1.5)
+            dlg = [w for w in self.all_windows() if w["layer"] == 8 and w["w"] < 600]
+            if not dlg:
+                raise bsapp.GuiError("humidity dialog did not open", exit_code=3)
+            words = screen_status.ocr(bsapp.capture(dlg[0]["id"]))
+        self.close_strays()
+        rows = sorted(words, key=lambda e: (round(e[1][1] / 12), e[1][0]))
+        vals = [t for t, b in rows if b[1] > 220]
+        state = next((t for t, b in rows if 150 < b[1] < 190), None)
+        out = {"drying": state, "humidity": None, "temperature_c": None, "remaining": None}
+        if len(vals) >= 3:
+            h = re.search(r"\d+", vals[0])
+            t = re.search(r"-?\d+", vals[1])
+            out.update(humidity=int(h.group()) if h else None, temperature_c=int(t.group()) if t else None,
+                       remaining=vals[2])
+        return out

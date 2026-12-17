@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- bsgui: drives the official Bambu Studio app for agentctl and the printer gateway, on 127.0.0.1:8011.
+     Needs Homebrew Python.app in Privacy & Security -> Device Control and Data Access (macOS 27; older:
+     Accessibility + Screen Recording). The grant is per Python version: re-add after a Homebrew python upgrade.
+     Runs Python.app's own executable (not venv/bin/python): TCC attributes a bare python3.14 to that binary, not
+     to the granted bundle (seen 2026-12-17). Venv packages come in via PYTHONPATH.
+     Install: cp to ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID <that path> -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bambu-printer.bsgui</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@PYTHON_APP_EXECUTABLE@@</string>
+    <string>@@REPO@@/gui/server.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key>
+    <string>@@VENV_SITE_PACKAGES@@</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/Library/Logs/bsgui.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/Library/Logs/bsgui.log</string>
+</dict>
+</plist>

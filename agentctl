@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""agentctl: control the Bambu P1S through the OFFICIAL Bambu Studio app (works with Developer Mode off).
+
+Every action drives the app's own window (Device tab, dialogs) and is verified from what the printer reports
+back on screen. Output is one JSON object; the exit code says what happened.
+
+  agentctl status [--fresh]                        state, job, layer, progress, temps, speed, light, AMS
+  agentctl print-job                               just the job fields of status
+  agentctl light on|off
+  agentctl temp bed|nozzle C
+  agentctl speed silent|standard|sport|ludicrous   (or 1..4; only while printing)
+  agentctl pause | resume | stop
+  agentctl load SLOT | unload [SLOT]              SLOT = A1..A4
+  agentctl ams-get SLOT
+  agentctl ams-set SLOT [--colour RRGGBB] [--vendor V --preset P]
+  agentctl print FILE.gcode.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse]
+  agentctl camera OUT.jpg | camera-stop
+  agentctl hms                                     active HMS messages (empty list = none)
+  agentctl dry-status                              AMS drying state, humidity, temperature
+  agentctl dry | detectors | skip | clear-error    unsupported here (exit 5, with the reason)
+
+  --dry-run (before the command) on any action: do everything up to the final click, report what would
+  happen, change nothing.
+
+Exit codes: 0 done and verified | 3 a control was not found (screenshot path in "shot") | 4 refused
+(precondition, e.g. busy printer) | 5 unsupported | 6 clicked but the outcome was not confirmed | 8 the Mac
+was in continuous use and the app could not be brought forward | 64 usage.
+
+Talks to the bsgui server (127.0.0.1:8011, gui/server.py) when it is up, otherwise runs in-process.
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "gui"))
+PORT = int(os.environ.get("BSGUI_PORT") or 8011)
+
+UNSUPPORTED = {
+    "dry": "the official app shows AMS drying state but has no start control for this P1S + AMS 2 Pro; start a "
+           "dry on the printer's screen (read it with: agentctl dry-status)",
+    "detectors": "the P1S has no AI camera detectors; the app's Print Options offers only 'Auto-recover from step loss'",
+    "skip": "the app's skip-objects control only appears during a multi-object print; not yet mapped (stop instead)",
+    "clear-error": "not yet mapped: no HMS error has been available to learn the dialog; read errors with: agentctl hms",
+}
+SPEED_NAMES = {"1": "silent", "2": "standard", "3": "sport", "4": "ludicrous"}
+
+
+def out(obj, code=None):
+    print(json.dumps(obj, default=str))
+    sys.exit(obj.get("exit_code", 0) if code is None else code)
+
+
+def server(method, path, body=None, timeout=900):
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except ValueError:
+            return {"ok": False, "error": "HTTP %d" % e.code, "exit_code": 6}
+    except (urllib.error.URLError, ConnectionError, OSError):
+        return None
+
+
+def action(cmd, args, dry):
+    r = server("POST", "/action", {"cmd": cmd, "args": args, "dry_run": dry})
+    if r is None:
+        import server as srv
+        code, r = srv.run_action(cmd, args, dry)
+        r["exit_code"] = code
+    out(r)
+
+
+def call(cmd, args, dry):
+    """Like action() but returns the result instead of exiting."""
+    r = server("POST", "/action", {"cmd": cmd, "args": args, "dry_run": dry})
+    if r is None:
+        import server as srv
+        code, r = srv.run_action(cmd, args, dry)
+        r["exit_code"] = code
+    r.setdefault("exit_code", 0 if r.get("ok") else 6)
+    return r
+
+
+TEST_FILE = os.path.expanduser("~/Library/Application Support/printer-gateway/test/bam_test.gcode.3mf")
+
+
+def selftest(plates_file=None, plate=None):
+    """Exercise every action without changing the printer: dry runs, reads, and refusals that are correct for
+    the current state. Run after a Bambu Studio update, and once in each macOS appearance (the app follows
+    light/dark, and several checks read colours)."""
+    import subprocess
+    import time
+    theme = "dark" if subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"], capture_output=True,
+                                     text=True).stdout.strip() == "Dark" else "light"
+    st = status(True)
+    idle = st.get("state") in ("IDLE", "FINISH", "FAILED")
+    busy_refusal = {4} if idle else {0}          # speed / pause / resume refuse while idle
+    idle_refusal = {0} if idle else {4}          # load / unload refuse while printing
+    cases = [
+        ("light (dry)", "light", {"on": not st.get("chamber_light")}, True, {0}),
+        ("temp bed (dry)", "temp", {"which": "bed", "c": 0}, True, {0}),
+        ("temp nozzle (dry)", "temp", {"which": "nozzle", "c": 0}, True, {0}),
+        ("speed (dry)", "speed", {"level": "standard"}, True, busy_refusal),
+        ("pause (dry)", "pause", {}, True, busy_refusal | {0}),
+        ("resume (dry)", "resume", {}, True, busy_refusal | {0}),
+        ("stop (dry)", "stop", {}, True, {0}),
+        ("unload (dry)", "unload", {"slot": None}, True, idle_refusal),
+        ("load (dry)", "load", {"slot": 0}, True, idle_refusal | {4}),     # 4 also when A1 is already loaded
+        ("ams-get A1", "ams-get", {"slot": 0}, False, {0}),
+        ("ams-set A1 same colour (dry)", "ams-set", {"slot": 0, "colour": None}, True, {0}),
+        ("camera", "camera", {"out": "/tmp/agentctl-selftest.jpg"}, False, {0}),
+        ("hms", "hms", {}, False, {0}),
+        ("dry-status", "dry-status", {}, False, {0}),
+    ]
+    if idle and os.path.isfile(TEST_FILE):
+        cases.append(("print test file (dry)", "print", {"file": TEST_FILE, "mapping": ["A1"]}, True, {0}))
+    if plates_file:
+        cases.append(("print plate %d (dry)" % plate, "print", {"file": os.path.abspath(plates_file), "plate": plate},
+                      True, {0}))
+    offline = st.get("state") == "OFFLINE"
+    if offline:
+        # Printer off/unreachable: every command must refuse fast with 4 "printer must be online", never act on a
+        # stale panel (cloud mode shows one; 2026-12-17). Status itself must say OFFLINE, not fail.
+        if os.path.isfile(TEST_FILE):
+            cases.append(("print test file (dry)", "print", {"file": TEST_FILE, "mapping": ["A1"]}, True, {4}))
+        cases = [(n, c, a, d, {4}) for n, c, a, d, _ in cases]
+        results = [{"name": "status (offline)", "exit_code": 0 if st.get("connected") is False else 6,
+                    "expected": [0], "note": "state OFFLINE, connected %s" % st.get("connected")}]
+    else:
+        results = [{"name": "status", "exit_code": 0 if st.get("temperatures", {}).get("nozzle") is not None else 6,
+                    "expected": [0], "note": "state %s, nozzle %s" % (st.get("state"),
+                                                                       st.get("temperatures", {}).get("nozzle"))}]
+    results[0]["pass"] = results[0]["exit_code"] == 0
+    for name, cmd, args, dry, want in cases:
+        t = time.time()
+        if cmd == "ams-set" and not offline:     # re-apply the colour it already has
+            cur = call("ams-get", {"slot": 0}, False)
+            args = dict(args, colour=cur.get("colour"))
+        r = call(cmd, args, dry)
+        results.append({"name": name, "exit_code": r["exit_code"], "expected": sorted(want),
+                        "pass": r["exit_code"] in want, "seconds": round(time.time() - t, 1),
+                        "error": r.get("error"), "evidence": r.get("evidence")})
+        print("%-30s %s  exit %s  %5.1fs  %s" % (name, "PASS" if results[-1]["pass"] else "FAIL", r["exit_code"],
+                                                 results[-1]["seconds"], r.get("error") or ""), file=sys.stderr,
+              flush=True)
+    fails = [x for x in results if not x["pass"]]
+    report = {"ok": not fails, "theme": theme, "printer_state": st.get("state"), "passed": len(results) - len(fails),
+              "failed": len(fails), "results": results}
+    root = os.path.expanduser("~/Library/Application Support/printer-gateway/evidence")
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, "selftest-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), theme))
+    with open(path, "w") as f:
+        json.dump(report, f, indent=1)
+    report["report"] = path
+    out(dict(report, exit_code=0 if not fails else 6))
+
+
+def status(fresh=False):
+    r = server("GET", "/status" + ("?fresh=1" if fresh else ""), timeout=60)
+    if r is None:
+        import device
+        r = device.Device().show_device_tab().read()
+        r["age_s"] = 0
+    return r
+
+
+def slot(s):
+    s = s.upper()
+    if s not in ("A1", "A2", "A3", "A4"):
+        out({"ok": False, "error": "slot must be A1..A4", "exit_code": 64})
+    return int(s[1]) - 1
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agentctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dry-run", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("status"); s.add_argument("--fresh", action="store_true")
+    sub.add_parser("print-job")
+    s = sub.add_parser("light"); s.add_argument("onoff", choices=["on", "off"])
+    s = sub.add_parser("temp"); s.add_argument("which", choices=["bed", "nozzle"]); s.add_argument("c", type=int)
+    s = sub.add_parser("speed"); s.add_argument("level")
+    for n in ("pause", "resume", "stop", "camera-stop", "hms", "dry-status"):
+        sub.add_parser(n)
+    s = sub.add_parser("load"); s.add_argument("slot")
+    s = sub.add_parser("unload"); s.add_argument("slot", nargs="?")
+    s = sub.add_parser("ams-get"); s.add_argument("slot")
+    s = sub.add_parser("ams-set"); s.add_argument("slot"); s.add_argument("--colour", "--color")
+    s.add_argument("--vendor"); s.add_argument("--preset")
+    s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
+    s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
+    s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
+    s = sub.add_parser("camera"); s.add_argument("out")
+    s = sub.add_parser("selftest", help="exercise every action without changing the printer")
+    s.add_argument("--plates-file"); s.add_argument("--plate", type=int, default=2)
+    for n in UNSUPPORTED:
+        x = sub.add_parser(n); x.add_argument("rest", nargs="*")
+    a = p.parse_args()
+    dry = a.dry_run
+
+    if a.cmd in UNSUPPORTED:
+        out({"ok": False, "unsupported": True, "error": UNSUPPORTED[a.cmd], "exit_code": 5})
+    if a.cmd == "status":
+        r = status(a.fresh)
+        if r.get("ok") is False:
+            out(dict(r, exit_code=r.get("exit_code") or 6))
+        out(dict(r, ok=True), 0)
+    if a.cmd == "print-job":
+        r = status()
+        out({"ok": True, **{k: r.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers", "progress",
+                                                  "remaining_time", "finish_time", "age_s")}}, 0)
+    if a.cmd == "light":
+        action("light", {"on": a.onoff == "on"}, dry)
+    if a.cmd == "temp":
+        action("temp", {"which": a.which, "c": a.c}, dry)
+    if a.cmd == "speed":
+        action("speed", {"level": SPEED_NAMES.get(a.level, a.level).lower()}, dry)
+    if a.cmd in ("pause", "resume", "stop", "camera-stop", "hms", "dry-status"):
+        action(a.cmd, {}, dry)
+    if a.cmd == "load":
+        action("load", {"slot": slot(a.slot)}, dry)
+    if a.cmd == "unload":
+        action("unload", {"slot": slot(a.slot) if a.slot else None}, dry)
+    if a.cmd == "ams-get":
+        action("ams-get", {"slot": slot(a.slot)}, False)
+    if a.cmd == "ams-set":
+        action("ams-set", {"slot": slot(a.slot), "colour": a.colour, "vendor": a.vendor, "preset": a.preset}, dry)
+    if a.cmd == "print":
+        mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
+        action("print", {"file": os.path.abspath(a.file), "mapping": mapping, "bed_leveling": not a.no_level,
+                         "timelapse": a.timelapse, "plate": a.plate}, dry)
+    if a.cmd == "camera":
+        action("camera", {"out": os.path.abspath(a.out)}, False)
+    if a.cmd == "selftest":
+        selftest(a.plates_file, a.plate)
+
+
+if __name__ == "__main__":
+    main()
