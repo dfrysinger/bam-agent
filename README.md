@@ -1,4 +1,4 @@
-# bambu-studio-agentctl — an agent-friendly CLI for a Bambu Lab printer, through the official app
+# bam-agent — an agent-friendly CLI for Bambu Lab printers, through the official app
 
 `agentctl` controls a Bambu Lab printer (built and tested on a **P1S with AMS**) by scripting the **official,
 signed Bambu Studio** on macOS. It works with the printer in normal cloud mode and **Developer Mode off**, and it

@@ -9,7 +9,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bambu-printer.bsgui</string>
+  <string>com.bam-agent.bsgui</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@PYTHON_APP_EXECUTABLE@@</string>
