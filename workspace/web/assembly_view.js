@@ -114,10 +114,13 @@ export class AssemblyView {
     this.cb = callbacks;
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
-    this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta }
+    this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
     this.selectedPartId = null;
     this.selectedIds = new Set();
     this.selectionHelpers = new THREE.Group();
+    this._selEdgeMat = new THREE.LineBasicMaterial({
+      color: 0x52b8ff, transparent: true, opacity: 0.95, depthWrite: false,
+    });
     this.explodeAmt = 0;
     this.pinMode = false;
     this.pivotMode = 'cursor';       // 'cursor' (default) | 'selection'
@@ -516,13 +519,16 @@ export class AssemblyView {
   }
 
   _clearModel() {
-    for (const { mesh } of this.partMeshes.values()) {
-      mesh.geometry?.dispose();
-      mesh.material?.dispose();
+    for (const rec of this.partMeshes.values()) {
+      rec.mesh.geometry?.dispose();
+      rec.mesh.material?.dispose();
+      rec.edgesGeo?.dispose();
     }
     this.partMeshes.clear();
     this.modelRoot.clear();
+    this.selectionHelpers.clear();
     this.selectedPartId = null;
+    this.selectedIds.clear();
   }
 
   _makeMaterial(hex, finishName) {
@@ -536,6 +542,10 @@ export class AssemblyView {
       transparent: (p.opacity ?? 1.0) < 0.99,
       opacity: p.opacity ?? 1.0,
       side: THREE.DoubleSide,
+      // Push solid faces 1 depth unit back so CAD edge-outline highlights sit cleanly on top with zero Z-fighting
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
     });
     return mat;
   }
@@ -733,17 +743,20 @@ export class AssemblyView {
   }
 
   _refreshSelectionBoxes() {
-    while (this.selectionHelpers.children.length) {
-      const ch = this.selectionHelpers.children.pop();
-      ch.geometry?.dispose();
-      ch.material?.dispose();
-    }
+    this.selectionHelpers.clear();
     for (const id of this.selectedIds) {
       const rec = this.partMeshes.get(id);
       if (!rec || !rec.mesh.visible) continue;
-      // Crisp bounding-box outline preserves true filament color without tinting the part
-      const helper = new THREE.BoxHelper(rec.mesh, 0x3da5ff);
-      this.selectionHelpers.add(helper);
+      // Crisp CAD feature-edge outline tracing the exact object shape (cached per part)
+      if (!rec.edgesGeo) {
+        rec.edgesGeo = new THREE.EdgesGeometry(rec.mesh.geometry, 28);
+      }
+      const lines = new THREE.LineSegments(rec.edgesGeo, this._selEdgeMat);
+      lines.position.copy(rec.mesh.position);
+      lines.quaternion.copy(rec.mesh.quaternion);
+      lines.scale.copy(rec.mesh.scale);
+      lines.renderOrder = 200;
+      this.selectionHelpers.add(lines);
     }
   }
 
