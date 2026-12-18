@@ -127,39 +127,20 @@
       </div>
     </main>
 
-    <!-- Right panel: Filament & Color Studio (visible in Assembly mode) -->
+    <!-- Right panel: Filament Studio (visible in Assembly mode) -->
     <aside id="right-panel" class="hidden">
       <div class="section">
-        <div class="section-title"><span id="groups-title">Printed Color Groups</span> <span class="muted" style="font-weight:400;text-transform:none">(click to select all)</span></div>
-        <div id="color-groups" class="swatch-grid"></div>
+        <div class="section-title">
+          <span id="groups-title">Printed Filaments</span>
+          <span class="muted" style="font-weight:400;text-transform:none">(click swatch to change or merge)</span>
+        </div>
+        <div id="color-groups" class="filament-group-list"></div>
       </div>
 
-      <div class="section">
-        <div class="section-title">Apply Color To</div>
-        <div class="seg-group" id="apply-scope">
-          <button data-scope="part" class="seg active">Selected</button>
-          <button data-scope="same" class="seg">Same Color</button>
-          <button data-scope="all" class="seg">All Parts</button>
-        </div>
-        <div id="sel-part-info" class="muted">Click any part (Shift-click for multi) or a Color Group above</div>
-        <div class="custom-color-row">
-          <input id="custom-hex" type="color" value="#161616" />
-          <input id="custom-hex-text" type="text" value="#161616" maxlength="7" class="mono" />
-          <select id="finish-select">
-            <option value="matte">Matte PLA</option>
-            <option value="satin" selected>PLA (Normal)</option>
-            <option value="gloss">Gloss / PETG</option>
-            <option value="silk">Silk</option>
-            <option value="metal">Metal</option>
-            <option value="sparkle">Sparkle</option>
-            <option value="wood">Wood</option>
-            <option value="translucent">Translucent</option>
-            <option value="tpu">TPU</option>
-          </select>
-        </div>
-        <div class="btn-row">
-          <button id="btn-save-custom" class="mini" title="Save current hex + finish into My Spools">+ Save to My Spools</button>
-        </div>
+      <div class="section" id="selection-bar">
+        <div class="section-title">Selection</div>
+        <div id="sel-part-info" class="muted">Click any part in 3D or check parts in the list</div>
+        <button id="btn-sel-filament" class="fil-trigger hidden"></button>
       </div>
 
       <div class="section">
@@ -167,21 +148,37 @@
         <div id="ams-swatches" class="swatch-grid"></div>
       </div>
 
-      <div class="section">
-        <div class="section-title">My Spools <span id="myspools-badge" class="badge">0</span></div>
-        <div id="myspools-swatches" class="swatch-grid"></div>
-      </div>
-
-      <div class="section catalog-section">
-        <div class="section-title">Filament Catalog <span id="catalog-badge" class="badge">0</span></div>
-        <div class="filter-row">
-          <input id="cat-search" type="text" placeholder="Search color or filament..." />
+      <div class="section myspools-section">
+        <div class="section-title">
+          My Spools <span id="myspools-badge" class="badge">0</span>
+          <button id="btn-add-filament" class="mini right-auto">+ Add Filament</button>
         </div>
-        <div class="filter-row">
-          <select id="cat-brand"><option value="">All Brands</option></select>
-          <select id="cat-mat"><option value="">All Materials</option></select>
+        <div id="add-fil-form" class="add-fil-form hidden">
+          <div class="custom-color-row">
+            <input id="new-fil-hex" type="color" value="#B15533" />
+            <input id="new-fil-hex-text" type="text" value="#B15533" maxlength="7" class="mono" />
+            <select id="new-fil-finish">
+              <option value="matte">Matte PLA</option>
+              <option value="satin" selected>PLA (Normal)</option>
+              <option value="gloss">Gloss / PETG</option>
+              <option value="silk">Silk</option>
+              <option value="metal">Metal</option>
+              <option value="sparkle">Sparkle</option>
+              <option value="wood">Wood</option>
+              <option value="translucent">Translucent</option>
+              <option value="tpu">TPU</option>
+            </select>
+          </div>
+          <div class="filter-row">
+            <input id="new-fil-brand" type="text" placeholder="Brand (e.g. SUNLU)" />
+            <input id="new-fil-name" type="text" placeholder="Color name (e.g. Terracotta)" />
+          </div>
+          <div class="btn-row">
+            <button id="btn-save-new-fil" class="mini active-btn">Save Spool</button>
+            <button id="btn-cancel-new-fil" class="mini">Cancel</button>
+          </div>
         </div>
-        <div id="catalog-list" class="scroll-list catalog-list"></div>
+        <div id="myspools-swatches" class="scroll-list small-list"></div>
       </div>
 
       <div class="section export-section">
@@ -191,6 +188,25 @@
         </div>
       </div>
     </aside>
+  </div>
+
+  <!-- Universal Filament Picker Popover (opened by clicking any swatch in groups, parts list, or selection) -->
+  <div id="fil-popover" class="fil-popover hidden">
+    <div class="pop-header">
+      <strong id="pop-title">Choose Filament</strong>
+      <button id="pop-close" class="mini">×</button>
+    </div>
+    <div class="pop-search">
+      <input id="pop-search-input" type="text" placeholder="Search filament, color, brand..." />
+      <div class="filter-row">
+        <select id="pop-brand"><option value="">All Brands</option></select>
+        <select id="pop-mat"><option value="">All Materials</option></select>
+      </div>
+    </div>
+    <div id="pop-body" class="pop-body"></div>
+    <div class="pop-footer">
+      <button id="pop-add-custom" class="mini">+ Add Custom Filament to My Spools</button>
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>
