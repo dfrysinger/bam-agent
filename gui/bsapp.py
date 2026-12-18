@@ -229,7 +229,32 @@ def restore_window(pid):
     return "open -a" if good else None
 
 
+def display_asleep():
+    """True when the main display is asleep (screen off, not necessarily locked)."""
+    return bool(Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()))
+
+
+def wake_display(hold_s=15, timeout=5.0):
+    """Wake an asleep display using Apple's built-in `caffeinate -u` assertion (no-op when already awake).
+    Call *after* wait_for_pause(), since user-activity wake resets HID idle time."""
+    if not display_asleep():
+        return False
+    try:
+        subprocess.Popen(["/usr/bin/caffeinate", "-u", "-t", str(int(hold_s))],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    end = time.time() + timeout
+    while time.time() < end:
+        if not display_asleep():
+            time.sleep(0.3)
+            return True
+        time.sleep(0.2)
+    return not display_asleep()
+
+
 def check_frame(pid):
+    wake_display()
     mw = main_window(pid)
     if not mw or _ax_hidden(AXUIElementCreateApplication(pid)):
         restore_window(pid)
@@ -249,6 +274,8 @@ def check_frame(pid):
 
 # ------------------------------------------------------------------ capture and landmarks
 def capture(wid, path=None):
+    if display_asleep():
+        wake_display()
     img = Quartz.CGWindowListCreateImage(Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow, wid,
                                          Quartz.kCGWindowImageBoundsIgnoreFraming)
     if img is None:
@@ -372,9 +399,12 @@ class Foreground:
 
     def __enter__(self):
         wait_for_pause()
+        wake_display()
         self.prev = _front_app()
         self.cursor = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
         if not activate(self.pid):
+            if display_asleep():
+                raise GuiError("could not wake display to bring Bambu Studio forward (Mac screen locked?)")
             raise GuiError("could not bring Bambu Studio forward")
         time.sleep(0.1)
         return self
