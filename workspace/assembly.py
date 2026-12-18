@@ -572,3 +572,116 @@ def _set_xml_meta(elem, key, value):
     m = ET.SubElement(elem, "metadata")
     m.set("key", key)
     m.set("value", value)
+
+
+def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
+    """Write a clean multi-part assembled-in-use .3mf for the Assembly Color Studio.
+
+    `parts` is an iterable of dicts:
+      {
+        "name": str,
+        "vertices": iterable of (x, y, z) floats,
+        "triangles": iterable of (i0, i1, i2) ints,
+        "color_hex": "#RRGGBB",
+        "finish": optional ("matte"|"satin"|"gloss"|"silk"|"metal"|"tpu"|...),
+      }
+    """
+    out_3mf = os.path.abspath(os.path.expanduser(out_3mf))
+    os.makedirs(os.path.dirname(out_3mf) or ".", exist_ok=True)
+
+    unique_fils = []   # list of (hex, finish)
+    fil_map = {}
+
+    def slot_for(hx, fin):
+        hx = normalize_hex(hx)
+        fin = fin or "satin"
+        k = (hx, fin)
+        if k not in fil_map:
+            unique_fils.append(k)
+            fil_map[k] = len(unique_fils)
+        return fil_map[k]
+
+    obj_xmls = []
+    build_items = []
+    ms_objs = []
+    root_objs = []
+
+    for idx, p in enumerate(parts, 1):
+        name = str(p.get("name") or ("part_%d" % idx))
+        verts = p["vertices"]
+        tris = p["triangles"]
+        if len(verts) == 0 or len(tris) == 0:
+            continue
+        ext = slot_for(p.get("color_hex") or DEFAULT_PART_COLORS[(idx - 1) % len(DEFAULT_PART_COLORS)],
+                       p.get("finish"))
+        v_lines = ['<vertex x="%.4f" y="%.4f" z="%.4f"/>' % (float(v[0]), float(v[1]), float(v[2])) for v in verts]
+        t_lines = ['<triangle v1="%d" v2="%d" v3="%d"/>' % (int(t[0]), int(t[1]), int(t[2])) for t in tris]
+        obj_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            '<resources><object id="%d" type="model"><mesh>'
+            '<vertices>%s</vertices><triangles>%s</triangles>'
+            '</mesh></object></resources></model>'
+        ) % (idx, "".join(v_lines), "".join(t_lines))
+        obj_xmls.append(("3D/Objects/object_%d.model" % idx, obj_xml))
+
+        oid = 1000 + idx
+        root_objs.append(
+            '<object id="%d" type="model"><components>'
+            '<component p:path="/3D/Objects/object_%d.model" objectid="%d" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+            '</components></object>' % (oid, idx, idx)
+        )
+        build_items.append('<item objectid="%d" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>' % oid)
+        safe_name = name.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+        ms_objs.append(
+            '<object id="%d"><metadata key="name" value="%s"/><metadata key="extruder" value="%d"/>'
+            '<part id="%d" subtype="normal_part"><metadata key="name" value="%s"/>'
+            '<metadata key="extruder" value="%d"/></part></object>'
+            % (oid, safe_name, ext, idx, safe_name, ext)
+        )
+
+    safe_title = str(title).replace("&", "&amp;").replace("<", "&lt;")
+    root_model = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+        ' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">'
+        '<metadata name="Title">%s</metadata>'
+        '<resources>%s</resources><build>%s</build></model>'
+    ) % (safe_title, "".join(root_objs), "".join(build_items))
+
+    ms_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<config>%s</config>' % "".join(ms_objs)
+    finish_to_id = {
+        "matte": "PLA Matte", "satin": "PLA Basic", "gloss": "PETG HF",
+        "silk": "PLA Silk", "metal": "PLA Metal", "sparkle": "PLA Sparkle",
+        "wood": "PLA Wood", "translucent": "PLA Translucent", "tpu": "TPU 95A",
+    }
+    cfg = {
+        "filament_colour": [hx for hx, _ in unique_fils],
+        "filament_type": ["TPU" if fin == "tpu" else ("PETG" if fin == "gloss" else "PLA") for _, fin in unique_fils],
+        "filament_settings_id": [finish_to_id.get(fin, "PLA Basic") for _, fin in unique_fils],
+    }
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Target="/3D/3dmodel.model" Id="rel-1"'
+        ' Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+        '</Relationships>'
+    )
+
+    with zipfile.ZipFile(out_3mf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("3D/3dmodel.model", root_model)
+        for path_in_zip, xml_str in obj_xmls:
+            z.writestr(path_in_zip, xml_str)
+        z.writestr("Metadata/model_settings.config", ms_xml)
+        z.writestr("Metadata/project_settings.config", json.dumps(cfg, indent=2))
+    return {"ok": True, "out_3mf": out_3mf, "parts": len(obj_xmls), "colors": len(unique_fils)}
+

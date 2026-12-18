@@ -153,6 +153,19 @@ def test_assembly_3mf_stl_and_recolor_export(tmp_path):
     sasm = assembly.load(str(stl_dir))
     assert sasm["format"] == "stl" and len(sasm["parts"]) == 1 and sasm["parts"][0]["name"] == "widget"
 
+    # Generic assembled-in-use 3MF writer roundtrip
+    gen_3mf = str(tmp_path / "assembled.3mf")
+    wres = assembly.write_assembly_3mf([
+        {"name": "Base", "vertices": [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)],
+         "triangles": [(0, 1, 2), (0, 2, 3)], "color_hex": "#161616", "finish": "matte"},
+        {"name": "Accent", "vertices": [(2, 2, 5), (8, 2, 5), (8, 8, 5)],
+         "triangles": [(0, 1, 2)], "color_hex": "#00B1B7", "finish": "silk"},
+    ], gen_3mf, title="Test Assembly")
+    assert wres["ok"] is True and wres["parts"] == 2
+    gasm = assembly.load(gen_3mf)
+    assert [p["name"] for p in gasm["parts"]] == ["Base", "Accent"]
+    assert gasm["parts"][0]["finish"] == "matte" and gasm["parts"][1]["finish"] == "silk"
+
 
 def test_workspace_http_and_sse_live_capture(tmp_path):
     f3mf = _make_cube_3mf(tmp_path / "hybrid.3mf")
