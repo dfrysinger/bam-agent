@@ -13,11 +13,13 @@ let asmMeta = null;
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pinMode = false;
 let partCategory = 'printed'; // 'printed' | 'hardware'
-let lastClickedPartIdx = -1;
+let expandedFamilies = new Set();
+let undoStack = [];
+let redoStack = [];
 let suppressPush = false;
 let pushTimer = null;
 
-// Active popover state: { targetIds: string[], title: string, excludeKey?: string }
+// Active popover state: { anchorKey: string, targetIds: string[], title: string, excludeKey?: string }
 let activePop = null;
 
 const FINISH_LABELS = {
@@ -112,8 +114,50 @@ function activeFilamentGroups() {
   return [...map.values()].sort((a, b) => b.ids.length - a.ids.length);
 }
 
+function updateUndoBtn() {
+  const b = $('btn-undo');
+  if (b) b.disabled = undoStack.length === 0;
+}
+
+function pushUndoSnapshot() {
+  if (!state?.palette) return;
+  undoStack.push(JSON.parse(JSON.stringify(state.palette)));
+  if (undoStack.length > 50) undoStack.shift();
+  redoStack = [];
+  updateUndoBtn();
+}
+
+function doUndo() {
+  if (!undoStack.length || !state) return;
+  redoStack.push(JSON.parse(JSON.stringify(state.palette)));
+  const prev = undoStack.pop();
+  state.palette = prev;
+  asmView.applyPalette(prev);
+  renderColorGroups();
+  renderPartList();
+  renderSelectedPartControls();
+  updateUndoBtn();
+  pushState({ palette: prev });
+  toast('Undid color change', 1500);
+}
+
+function doRedo() {
+  if (!redoStack.length || !state) return;
+  undoStack.push(JSON.parse(JSON.stringify(state.palette)));
+  const next = redoStack.pop();
+  state.palette = next;
+  asmView.applyPalette(next);
+  renderColorGroups();
+  renderPartList();
+  renderSelectedPartControls();
+  updateUndoBtn();
+  pushState({ palette: next });
+  toast('Redid color change', 1500);
+}
+
 function applyFilamentToIds(ids, spec) {
   if (!ids || !ids.length) return;
+  pushUndoSnapshot();
   const hx = (spec.color_hex || spec.hex || '#888888').toUpperCase();
   const fin = spec.finish || 'satin';
   let filName = spec.label || '';
@@ -143,7 +187,6 @@ function applyFilamentToIds(ids, spec) {
 
 function setPartCategory(cat) {
   partCategory = cat === 'hardware' ? 'hardware' : 'printed';
-  lastClickedPartIdx = -1;
   closePopover();
   document.querySelectorAll('#part-cat-tabs .seg').forEach((b) => {
     b.classList.toggle('active', b.dataset.pcat === partCategory);
@@ -218,7 +261,12 @@ async function promptAndAddPin(pin) {
 // --- Universal Filament Picker Popover ---
 
 function openFilamentPopover(anchorOrRect, opts) {
-  activePop = opts; // { targetIds, title, excludeKey }
+  // Toggle closed when clicking the same swatch a second time!
+  if (activePop && opts.anchorKey && activePop.anchorKey === opts.anchorKey) {
+    closePopover();
+    return;
+  }
+  activePop = opts; // { anchorKey, targetIds, title, excludeKey }
   const rect = anchorOrRect.getBoundingClientRect ? anchorOrRect.getBoundingClientRect() : anchorOrRect;
   const pop = $('fil-popover');
   $('pop-title').textContent = opts.title || 'Choose Filament';
@@ -499,12 +547,15 @@ function renderColorGroups() {
     `;
     row.querySelector('.fil-group-swatch').onclick = (e) => {
       e.stopPropagation();
+      const aKey = `group:${g.key}`;
+      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
       const anchorRect = e.currentTarget.getBoundingClientRect();
       asmView.selectParts(g.ids);
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
       openFilamentPopover(anchorRect, {
+        anchorKey: aKey,
         targetIds: g.ids,
         title: `Replace "${g.label}" (${g.ids.length} parts)`,
         excludeKey: g.key,
@@ -519,6 +570,11 @@ function renderColorGroups() {
     };
     box.appendChild(row);
   }
+}
+
+function familyNameFor(partName) {
+  // Group numbered instances ("arm knobs 1..16", "knuckle 1..4") into one clean family row
+  return String(partName || '').replace(/\s+\d+$/, '').trim() || partName;
 }
 
 function renderPartList() {
@@ -538,15 +594,29 @@ function renderPartList() {
     list.innerHTML = '<div class="muted" style="padding:6px">None in this model</div>';
     return;
   }
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
+
+  // Group into families so 61 parts become ~13 scannable rows (base slot borders, knuckles, knobs, etc.)
+  const families = [];
+  const famMap = new Map();
+  for (const p of parts) {
+    const fn = familyNameFor(p.name);
+    if (!famMap.has(fn)) {
+      const f = { name: fn, parts: [] };
+      famMap.set(fn, f);
+      families.push(f);
+    }
+    famMap.get(fn).parts.push(p);
+  }
+
+  const renderSinglePartRow = (p, isSub) => {
     const info = describePartFilament(p.id);
     const isSel = asmView.selectedIds.has(p.id);
     const row = document.createElement('div');
-    row.className = 'part-row';
+    row.className = isSub ? 'part-row sub-part' : 'part-row';
     if (isSel) row.classList.add('selected');
     if (hidden.has(p.id)) row.classList.add('hidden-part');
     row.innerHTML = `
+      ${isSub ? '' : '<span class="part-exp"></span>'}
       <input type="checkbox" class="part-chk" ${isSel ? 'checked' : ''} title="Toggle part selection" />
       <button class="part-swatch-btn" style="background:${info.hex}" title="Change filament (${info.label})"></button>
       <span class="part-name" title="${p.name} — ${info.label}">${p.name}</span>
@@ -556,7 +626,6 @@ function renderPartList() {
       const next = new Set(asmView.selectedIds);
       if (next.has(id)) next.delete(id); else next.add(id);
       asmView.selectParts([...next]);
-      lastClickedPartIdx = i;
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
@@ -565,8 +634,9 @@ function renderPartList() {
     row.querySelector('.part-chk').onclick = (e) => { e.stopPropagation(); toggleId(p.id); };
     row.querySelector('.part-swatch-btn').onclick = (e) => {
       e.stopPropagation();
+      const aKey = `part:${p.id}`;
+      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
       const anchorRect = e.currentTarget.getBoundingClientRect();
-      // If part is part of an active multi-selection, edit all selected parts; otherwise just this part
       const targets = (asmView.selectedIds.has(p.id) && asmView.selectedIds.size > 1)
         ? [...asmView.selectedIds] : [p.id];
       if (!asmView.selectedIds.has(p.id)) {
@@ -576,25 +646,15 @@ function renderPartList() {
         renderSelectedPartControls();
       }
       openFilamentPopover(anchorRect, {
+        anchorKey: aKey,
         targetIds: targets,
         title: targets.length > 1 ? `Filament for ${targets.length} selected parts` : `Filament for ${p.name}`,
       });
     };
     row.onclick = (e) => {
       if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn')) return;
-      if (e.shiftKey && lastClickedPartIdx >= 0) {
-        const lo = Math.min(lastClickedPartIdx, i);
-        const hi = Math.max(lastClickedPartIdx, i);
-        const next = new Set(asmView.selectedIds);
-        for (let k = lo; k <= hi; k++) next.add(parts[k].id);
-        asmView.selectParts([...next]);
-      } else if (e.metaKey || e.ctrlKey) {
-        toggleId(p.id);
-        return;
-      } else {
-        asmView.selectParts([p.id]);
-        lastClickedPartIdx = i;
-      }
+      if (e.metaKey || e.ctrlKey || e.shiftKey) { toggleId(p.id); return; }
+      asmView.selectParts([p.id]);
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
@@ -616,6 +676,101 @@ function renderPartList() {
       pushState({ hidden_parts: state.hidden_parts });
     };
     list.appendChild(row);
+  };
+
+  for (const fam of families) {
+    if (fam.parts.length === 1) {
+      renderSinglePartRow(fam.parts[0], false);
+      continue;
+    }
+    const ids = fam.parts.map((p) => p.id);
+    const infos = ids.map((id) => describePartFilament(id));
+    const allSame = infos.every((inf) => inf.key === infos[0].key);
+    const selCount = ids.filter((id) => asmView.selectedIds.has(id)).length;
+    const allSel = selCount === ids.length;
+    const allHid = ids.every((id) => hidden.has(id));
+    const isExp = expandedFamilies.has(fam.name);
+
+    const row = document.createElement('div');
+    row.className = 'part-row';
+    if (selCount > 0) row.classList.add('selected');
+    if (allHid) row.classList.add('hidden-part');
+    const bg = allSame ? infos[0].hex : 'linear-gradient(135deg,#888,#3da5ff)';
+    row.innerHTML = `
+      <button class="part-exp" title="Expand individual parts">${isExp ? '▾' : '▸'}</button>
+      <input type="checkbox" class="part-chk" ${allSel ? 'checked' : ''} title="Toggle all ${ids.length} ${fam.name}" />
+      <button class="part-swatch-btn" style="background:${bg}" title="Change filament for all ${ids.length} ${fam.name}"></button>
+      <span class="part-name" title="${fam.name} (${ids.length} parts)">${fam.name}</span>
+      <span class="badge">${ids.length}</span>
+      <button class="part-eye" title="Hide / Show group">${allHid ? '○' : '●'}</button>
+    `;
+    const chk = row.querySelector('.part-chk');
+    chk.indeterminate = selCount > 0 && !allSel;
+
+    row.querySelector('.part-exp').onclick = (e) => {
+      e.stopPropagation();
+      if (isExp) expandedFamilies.delete(fam.name); else expandedFamilies.add(fam.name);
+      renderPartList();
+    };
+    chk.onclick = (e) => {
+      e.stopPropagation();
+      const next = new Set(asmView.selectedIds);
+      for (const id of ids) { if (allSel) next.delete(id); else next.add(id); }
+      asmView.selectParts([...next]);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      pushState({ selection: { part_id: asmView.selectedPartId } });
+    };
+    row.querySelector('.part-swatch-btn').onclick = (e) => {
+      e.stopPropagation();
+      const aKey = `fam:${fam.name}`;
+      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
+      const anchorRect = e.currentTarget.getBoundingClientRect();
+      asmView.selectParts(ids);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      openFilamentPopover(anchorRect, {
+        anchorKey: aKey,
+        targetIds: ids,
+        title: `Filament for all ${ids.length} ${fam.name}`,
+        excludeKey: allSame ? infos[0].key : null,
+      });
+    };
+    row.onclick = (e) => {
+      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
+      if (e.metaKey || e.ctrlKey || e.shiftKey) {
+        const next = new Set(asmView.selectedIds);
+        for (const id of ids) { if (allSel) next.delete(id); else next.add(id); }
+        asmView.selectParts([...next]);
+      } else {
+        asmView.selectParts(ids);
+      }
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      pushState({ selection: { part_id: asmView.selectedPartId } });
+    };
+    row.ondblclick = (e) => {
+      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
+      asmView.selectParts(ids);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      asmView.frameSelection(true);
+    };
+    row.querySelector('.part-eye').onclick = () => {
+      for (const id of ids) { if (allHid) hidden.delete(id); else hidden.add(id); }
+      state.hidden_parts = [...hidden];
+      asmView.setHiddenParts(state.hidden_parts);
+      renderPartList();
+      pushState({ hidden_parts: state.hidden_parts });
+    };
+    list.appendChild(row);
+    if (isExp) {
+      for (const p of fam.parts) renderSinglePartRow(p, true);
+    }
   }
 }
 
@@ -640,6 +795,7 @@ function renderSelectedPartControls() {
   `;
   btn.onclick = () => {
     openFilamentPopover(btn, {
+      anchorKey: 'selection',
       targetIds: ids,
       title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
       excludeKey: allSame ? first.key : null,
@@ -861,6 +1017,7 @@ $('btn-open').onclick = async () => {
 };
 $('open-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-open').click(); });
 
+$('btn-undo').onclick = doUndo;
 $('btn-pin-mode').onclick = () => {
   pinMode = !pinMode;
   sliceView.pinMode = pinMode;
@@ -932,7 +1089,6 @@ $('btn-sel-all').onclick = () => {
 };
 $('btn-sel-none').onclick = () => {
   asmView.selectParts([]);
-  lastClickedPartIdx = -1;
   renderColorGroups();
   renderPartList();
   renderSelectedPartControls();
@@ -1047,6 +1203,11 @@ $('btn-export-3mf').onclick = async () => {
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') { closePopover(); return; }
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) doRedo(); else doUndo();
+    return;
+  }
   if (state?.mode === 'assembly' && (e.key === 'f' || e.key === 'F')) {
     e.preventDefault();
     asmView.frameSelection(true);

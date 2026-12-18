@@ -429,8 +429,29 @@ export class AssemblyView {
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);
       if (hits.length > 0) {
-        const hit = hits[0];
-        const pid = hit.object.userData.partId;
+        // Resolve coplanar flush inlays (e.g. inset slot borders flush with base top):
+        // among hits within 0.25 mm of the closest hit, prefer the smaller-bbox part (the inlay),
+        // and if already selected, cycle to the next overlapping hit.
+        const d0 = hits[0].distance;
+        const near = [];
+        const seenPids = new Set();
+        for (const h of hits) {
+          if (h.distance - d0 > 0.25) break;
+          const id = h.object.userData.partId;
+          if (!seenPids.has(id)) {
+            seenPids.add(id);
+            const sz = h.object.geometry?.boundingBox?.getSize(new THREE.Vector3());
+            const vol = sz ? (sz.x * sz.y * sz.z) : 1e9;
+            near.push({ hit: h, pid: id, vol });
+          }
+        }
+        near.sort((a, b) => a.vol - b.vol);
+        let chosen = near[0];
+        if (!this.pinMode && near.length > 1 && this.selectedIds.size === 1 && this.selectedIds.has(chosen.pid)) {
+          chosen = near[1];
+        }
+        const hit = chosen.hit;
+        const pid = chosen.pid;
         if (this.pinMode) {
           const p = hit.point;
           this.cb.onDropPin({

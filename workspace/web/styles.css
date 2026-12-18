@@ -173,6 +173,12 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   box-shadow: inset 0 0 0 1px rgba(0,0,0,0.25);
 }
 .part-swatch-btn:hover { transform: scale(1.12); border-color: var(--accent); }
+.part-exp {
+  background: transparent; border: none; color: var(--muted);
+  padding: 0 2px; width: 14px; font-size: 10px; flex: none;
+}
+.part-row.sub-part { margin-left: 16px; background: #1b2029; }
+.part-row.sub-part:hover { background: var(--card-hover); }
 
 .filament-group-list { display: flex; flex-direction: column; gap: 5px; max-height: 230px; overflow-y: auto; }
 .fil-group-row {
