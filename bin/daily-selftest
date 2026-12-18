@@ -213,6 +213,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         ("test_screens", "tests/test_screens.py"),
         ("test_evidence", "tests/test_evidence.py"),
         ("test_cloud_verify", "tests/test_cloud_verify.py"),
+        ("test_gcode_inspect", "tests/test_gcode_inspect.py"),
     ]:
         r = run_cmd([py, os.path.join(REPO, rel)], timeout=180)
         record(test_name, r["ok"], "%.1fs" % r["seconds"] if r["ok"] else (r["stderr"] or r["stdout"])[:240])

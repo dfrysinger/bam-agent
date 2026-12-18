@@ -228,6 +228,78 @@ TOOLS = [
         "annotations": ACTION_SAFE,
     },
     {
+        "name": "printer_lint",
+        "description": "Deterministically lint a sliced .gcode.3mf or .gcode file before printing. Checks air-prints (layer N vs underlying layers/supports), unclosed loops, overhang speed cliffs, thermal mushrooming, seam keepouts, multicolour inlay order, tiny first-layer islands, plate type, scarf no-ops, flush matrix staleness, slice_info warnings, and optional baseline setting drift.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to .gcode.3mf or .gcode file."},
+                "plate": {"type": "integer", "minimum": 1, "description": "Optional plate number for multi-plate .gcode.3mf."},
+                "expect_plate": {"type": "string", "description": "Optional expected bed plate substring (e.g. 'smooth', 'high temp', 'textured')."},
+                "keepouts": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                    "description": "Optional seam keepout boxes [[x0, y0, x1, y1], ...] in mm.",
+                },
+                "baseline": {"type": "string", "description": "Optional baseline .3mf or .json settings file to check for parameter drift."},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_slice_diff",
+        "description": "Compare two sliced .gcode.3mf or .gcode files (before vs after a CAD or slicer setting edit). Proves whether G-code actually changed on the intended object, ranks most-changed layers, diffs key config settings, and reports resolved vs newly added lint findings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_file": {"type": "string", "description": "Path to older/baseline .gcode.3mf or .gcode."},
+                "new_file": {"type": "string", "description": "Path to newer .gcode.3mf or .gcode."},
+                "plate": {"type": "integer", "minimum": 1},
+                "include_lint": {"type": "boolean", "default": True, "description": "Include resolved/added lint finding diff."},
+            },
+            "required": ["old_file", "new_file"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_layer_view",
+        "description": "Render a headless Bambu-Studio-parity PNG of a layer (or a 2x2 diagnostic contact sheet for a finding ID, or a side-by-side Before|After diff) and return it as an inline PNG image for visual inspection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to .gcode.3mf or .gcode file."},
+                "layer": {"type": "integer", "minimum": 1, "description": "1-based layer number (optional when finding is given)."},
+                "plate": {"type": "integer", "minimum": 1},
+                "mode": {
+                    "type": "string",
+                    "enum": ["feature", "speed", "flow", "filament", "support", "seam"],
+                    "default": "feature",
+                    "description": "Color mode: feature, speed, flow, filament, support (green/yellow/red air-print), or seam.",
+                },
+                "finding": {"type": "string", "description": "Optional finding ID (e.g. 'F001') to render a 2x2 diagnostic contact sheet."},
+                "diff_with": {"type": "string", "description": "Optional older .gcode.3mf/.gcode path to render side-by-side Before|After."},
+                "bbox": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional crop box [x0, y0, x1, y1] in mm.",
+                },
+                "obj": {"type": "string", "description": "Optional object label ID to filter."},
+                "travels": {"type": "boolean", "default": False, "description": "Overlay travel moves."},
+                "ghost_prev": {"type": "boolean", "default": True, "description": "Underlay previous layer in muted grey."},
+                "size": {"type": "integer", "minimum": 320, "maximum": 2400, "default": 900},
+                "out_path": {"type": "string", "description": "Optional path to also keep the saved PNG on disk."},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
         "name": "printer_print",
         "description": "Headlessly CLI-slice (if needed) and send a .3mf, .gcode.3mf, or .stl file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
         "inputSchema": {
@@ -313,10 +385,10 @@ def build_argv(name, args):
         out_path = args.get("out_path")
         if out_path:
             path = os.path.abspath(os.path.expanduser(str(out_path)))
-            return ["camera", path], {"path": path, "temp": False}
+            return ["camera", path], {"path": path, "temp": False, "mime": "image/jpeg", "key": "frame"}
         fd, path = tempfile.mkstemp(prefix="bam-agent-cam-", suffix=".jpg")
         os.close(fd)
-        return ["camera", path], {"path": path, "temp": True}
+        return ["camera", path], {"path": path, "temp": True, "mime": "image/jpeg", "key": "frame"}
     if name == "printer_light":
         if not isinstance(args.get("on"), bool):
             raise ValueError("on must be a boolean")
@@ -383,6 +455,94 @@ def build_argv(name, args):
                 raise ValueError("skip_objects must be a list of positive integers")
             argv += ["--skip-objects", ",".join(str(x) for x in args["skip_objects"])]
         return argv, None
+    if name == "printer_lint":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        argv = ["lint", os.path.abspath(os.path.expanduser(f))]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        if args.get("expect_plate"):
+            argv += ["--expect-plate", str(args["expect_plate"])]
+        if args.get("baseline"):
+            argv += ["--baseline", os.path.abspath(os.path.expanduser(str(args["baseline"])))]
+        if args.get("keepouts"):
+            if not isinstance(args["keepouts"], list):
+                raise ValueError("keepouts must be a list of [x0, y0, x1, y1] boxes")
+            for box in args["keepouts"]:
+                if not isinstance(box, list) or len(box) != 4 or not all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) for v in box
+                ):
+                    raise ValueError("each keepout must be 4 numbers [x0, y0, x1, y1]")
+                argv += ["--keepout", ",".join(str(v) for v in box)]
+        return argv, None
+    if name == "printer_slice_diff":
+        of = args.get("old_file")
+        nf = args.get("new_file")
+        if not of or not isinstance(of, str) or not nf or not isinstance(nf, str):
+            raise ValueError("old_file and new_file paths are required")
+        argv = ["slice-diff", os.path.abspath(os.path.expanduser(of)), os.path.abspath(os.path.expanduser(nf))]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        if args.get("include_lint") is False:
+            argv.append("--no-lint")
+        return argv, None
+    if name == "printer_layer_view":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        argv = ["view", os.path.abspath(os.path.expanduser(f))]
+        if args.get("layer") is not None:
+            ln = args["layer"]
+            if isinstance(ln, bool) or not isinstance(ln, int) or ln < 1:
+                raise ValueError("layer must be a positive integer")
+            argv += ["--layer", str(ln)]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        mode = str(args.get("mode") or "feature").lower()
+        if mode not in ("feature", "speed", "flow", "filament", "support", "seam"):
+            raise ValueError("invalid view mode: %r" % mode)
+        argv += ["--mode", mode]
+        if args.get("finding"):
+            argv += ["--finding", str(args["finding"])]
+        if args.get("diff_with"):
+            argv += ["--diff-with", os.path.abspath(os.path.expanduser(str(args["diff_with"])))]
+        if args.get("bbox"):
+            box = args["bbox"]
+            if not isinstance(box, list) or len(box) != 4 or not all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) for v in box
+            ):
+                raise ValueError("bbox must be 4 numbers [x0, y0, x1, y1]")
+            argv += ["--bbox", ",".join(str(v) for v in box)]
+        if args.get("obj"):
+            argv += ["--obj", str(args["obj"])]
+        if args.get("travels") is True:
+            argv.append("--travels")
+        if args.get("ghost_prev") is False:
+            argv.append("--no-ghost")
+        if args.get("size") is not None:
+            sz = args["size"]
+            if isinstance(sz, bool) or not isinstance(sz, int) or not (320 <= sz <= 2400):
+                raise ValueError("size must be an integer between 320 and 2400")
+            argv += ["--size", str(sz)]
+        out_path = args.get("out_path")
+        if out_path:
+            path = os.path.abspath(os.path.expanduser(str(out_path)))
+            argv += ["--out", path]
+            return argv, {"path": path, "temp": False, "mime": "image/png", "key": "image"}
+        fd, path = tempfile.mkstemp(prefix="bam-agent-view-", suffix=".png")
+        os.close(fd)
+        argv += ["--out", path]
+        return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
     if name == "printer_print":
         f = args.get("file")
         if not f or not isinstance(f, str):
@@ -427,10 +587,10 @@ def call_tool(name, args):
         if cam and code == 0 and os.path.isfile(cam["path"]):
             with open(cam["path"], "rb") as f:
                 b64 = base64.b64encode(f.read()).decode("ascii")
-            content.append({"type": "image", "data": b64, "mimeType": "image/jpeg"})
+            content.append({"type": "image", "data": b64, "mimeType": cam.get("mime", "image/jpeg")})
             if cam["temp"]:
                 data = dict(data)
-                data.pop("frame", None)
+                data.pop(cam.get("key", "frame"), None)
         content.append({"type": "text", "text": json.dumps(data, default=str)})
         return {"content": content, "isError": code != 0}
     finally:

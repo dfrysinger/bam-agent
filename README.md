@@ -32,6 +32,9 @@ agentctl ams-get A1..A4
 agentctl ams-set A1..A4 [--colour RRGGBB] [--vendor V --preset "Preset name"]
 agentctl info FILE                                 headless model/plate/layer info via Bambu Studio CLI
 agentctl slice FILE [--plate N] [--out F] [--timelapse] [--skip-objects IDs]
+agentctl lint FILE [--plate N] [--expect-plate P] [--keepout x0,y0,x1,y1] [--baseline F]
+agentctl slice-diff OLD NEW [--plate N] [--no-lint]
+agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
 agentctl print FILE.3mf [--plate N] [--ams A1,A3] [--no-level] [--timelapse] [--skip-objects IDs]
 agentctl selftest                  every action, harmlessly; pass/fail report
 agentctl camera OUT.jpg            one frame from the printer's own camera (LAN live view)
@@ -92,9 +95,10 @@ works in-process.
 
 ## MCP server
 
-`bam-agent-mcp` exposes every `agentctl` read and action as an [MCP](https://modelcontextprotocol.io) stdio server
-with zero extra dependencies (Python 3 standard library only). `printer_camera` returns an inline JPEG image block
-so multimodal agents can inspect the build plate before starting a print.
+`bam-agent-mcp` exposes every `agentctl` read, slicer inspection (`printer_lint`, `printer_slice_diff`,
+`printer_layer_view`), and printer action as an [MCP](https://modelcontextprotocol.io) stdio server with zero
+extra dependencies (Python 3 standard library only). `printer_camera` and `printer_layer_view` return inline
+image blocks so multimodal agents can inspect the build plate and sliced layers directly.
 
 ```json
 {
@@ -114,6 +118,7 @@ Set `BAM_AGENT_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you 
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
 python tests/test_cloud_verify.py
+python tests/test_gcode_inspect.py
 python -m pytest tests/test_cloud.py tests/test_mcp.py tests/test_daily_selftest.py tests/test_slicer.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)
 bin/daily-selftest               # offline tests + health + token expiry + live selftest (writes repair-prompt.md on failure)
@@ -164,6 +169,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `gui/server.py` — bsgui.
 - `cloud/bambu_cloud.py` — read-only cloud status listener.
 - `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
+- `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
 
 ## License
 

@@ -1,0 +1,260 @@
+"""Unit tests for gcode_inspect (parser, lint, diff, view). No Bambu Studio or network required."""
+import json
+import os
+import sys
+import zipfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from gcode_inspect import diff, lint, parser, view
+
+
+def _write_3mf(path, gcode, cfg=None, model_settings=None, slice_info=None, plate=1):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Metadata/plate_%d.gcode" % plate, gcode)
+        if cfg is not None:
+            z.writestr("Metadata/project_settings.config", json.dumps(cfg))
+        if model_settings is not None:
+            z.writestr("Metadata/model_settings.config", model_settings)
+        if slice_info is not None:
+            z.writestr("Metadata/slice_info.config", slice_info)
+    return str(path)
+
+
+def _square_loop(x0, y0, size, speed_mm_min=6000, feat="Outer wall", close=True, scarf_dz=0.0):
+    pts = [(x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size)]
+    if close:
+        pts.append((x0, y0))
+    lines = ["; FEATURE:%s" % feat, "; LINE_WIDTH:0.42", "G1 X%.3f Y%.3f F12000" % pts[0]]
+    z = 0.2
+    for i, (px, py) in enumerate(pts[1:], 1):
+        if scarf_dz and i == 1:
+            z += scarf_dz
+            lines.append("G1 X%.3f Y%.3f Z%.3f E0.40 F%d" % (px, py, z, speed_mm_min))
+        else:
+            lines.append("G1 X%.3f Y%.3f E0.40 F%d" % (px, py, speed_mm_min))
+    return "\n".join(lines)
+
+
+def test_clean_two_layer_box_and_baseline(tmp_path):
+    g = "\n".join([
+        "; HEADER_BLOCK_START",
+        "; total layer number: 2",
+        "; max_z_height: 0.40",
+        "; model printing time: 1m 0s; total estimated time: 2m 0s",
+        "; total filament weight [g] : 1.5",
+        "; filament: 1",
+        "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER",
+        "; Z_HEIGHT: 0.20",
+        "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 101",
+        _square_loop(50, 50, 10, speed_mm_min=3000),
+        "; stop printing object, unique label id: 101",
+        "; CHANGE_LAYER",
+        "; Z_HEIGHT: 0.40",
+        "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 101",
+        _square_loop(50, 50, 10, speed_mm_min=6000),
+        "; stop printing object, unique label id: 101",
+    ])
+    cfg = {
+        "curr_bed_type": "High Temp Plate",
+        "filament_type": ["PLA"],
+        "filament_colour": ["#161616"],
+        "nozzle_temperature": ["220"],
+        "support_top_z_distance": "0.2",
+    }
+    si = (
+        '<config><plate>'
+        '<metadata key="index" value="1"/>'
+        '<metadata key="outside" value="false"/>'
+        '<metadata key="support_used" value="false"/>'
+        '<metadata key="label_object_enabled" value="true"/>'
+        '</plate></config>'
+    )
+    f3mf = _write_3mf(tmp_path / "clean.gcode.3mf", g, cfg=cfg, slice_info=si)
+    p = parser.parse(f3mf)
+    assert p["layer_nums"] == [1, 2]
+    assert p["objects"] == ["101"]
+    assert p["slice_info"]["label_object_enabled"] is True
+
+    rep = lint.lint(p, expect_plate="high temp")
+    assert rep["ok"] is True
+    assert rep["summary"]["errors"] == 0
+    assert rep["summary"]["warnings"] == 0
+
+    # Baseline drift check
+    base_json = tmp_path / "base.json"
+    base_json.write_text(json.dumps({"curr_bed_type": "Textured PEI Plate", "nozzle_temperature": ["220"]}))
+    rep_b = lint.lint(p, baseline=str(base_json))
+    assert "curr_bed_type" in rep_b["baseline_diffs"]
+    assert any(f["category"] == "BASELINE_DRIFT" for f in rep_b["findings"])
+
+
+def test_air_print_and_support_z_gap(tmp_path):
+    # Layer 1 at x=50..60; Layer 2 has a floating wall at x=90..100 (air print!)
+    # Plus Layer 1 has Support interface at x=120..130, Layer 2 has nothing there (0.2mm Z gap),
+    # and Layer 3 has model wall at x=120..130 (supported across the Z gap -> NOT air print!)
+    g = "\n".join([
+        "; HEADER_BLOCK_START",
+        "; total layer number: 3",
+        "; max_z_height: 0.60",
+        "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        _square_loop(50, 50, 10, speed_mm_min=3000),
+        _square_loop(120, 50, 10, speed_mm_min=3000, feat="Support interface"),
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        _square_loop(50, 50, 10, speed_mm_min=6000),
+        _square_loop(90, 50, 10, speed_mm_min=6000),     # floating in air at 100 mm/s!
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.60", "; LAYER_HEIGHT: 0.20",
+        _square_loop(50, 50, 10, speed_mm_min=6000),
+        _square_loop(120, 50, 10, speed_mm_min=6000),    # supported by L1 Support interface across 0.2mm gap
+    ])
+    cfg = {"support_top_z_distance": "0.2"}
+    p = parser.parse(_write_3mf(tmp_path / "air.gcode.3mf", g, cfg=cfg))
+    rep = lint.lint(p)
+    air = [f for f in rep["findings"] if f["category"] == "AIR_PRINT"]
+    assert len(air) == 1
+    assert air[0]["layer"] == 2
+    assert air[0]["severity"] == "error"
+    assert 89.0 <= air[0]["bbox"][0] <= 91.0
+
+
+def test_config_and_path_lint_rules(tmp_path):
+    # Exercises: PLATE_TYPE_MISMATCH, SCARF_NOOP, MATERIAL_SUPPORT_CONFLICT, FLUSH_MATRIX_STALE,
+    # OUTSIDE_BUILD_PLATE, SLICER_WARNING, UNCLOSED_LOOP, SPEED_JUMP, THERMAL_MUSHROOM,
+    # SEAM_KEEPOUT, MULTICOLOUR_ORDER, FIRST_LAYER_ISLAND
+    lines = [
+        "; HEADER_BLOCK_START",
+        "; total layer number: 5",
+        "; max_z_height: 1.00",
+        "; filament: 1, 2",
+        "; HEADER_BLOCK_END",
+        "M83",
+    ]
+    # Layer 1: surrounding dark filament 0, then enclosed inlay filament 1, plus tiny island, plus unclosed loop
+    lines += [
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "T0",
+        "; start printing object, unique label id: 1",
+        _square_loop(10, 10, 40, speed_mm_min=3000, close=False),    # open 40mm? wait: gap=40 > 15 -> test open 5mm below
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X60 Y10 F12000",
+        "G1 X68 Y10 E0.3 F3000", "G1 X68 Y18 E0.3 F3000", "G1 X60 Y18 E0.3 F3000", "G1 X60 Y14 E0.2 F3000",  # 4mm gap!
+        "; FEATURE:Support interface",
+        "G1 X120 Y10 F12000", "G1 X125 Y10 E0.2 F3000",
+        "T1",
+        _square_loop(20, 20, 8, speed_mm_min=3000),                  # enclosed inlay printed AFTER T0
+        "; stop printing object, unique label id: 1",
+        "; start printing object, unique label id: 2",
+        _square_loop(150, 150, 2, speed_mm_min=6000),                # tiny 2x2mm island without brim
+        "; stop printing object, unique label id: 2",
+    ]
+    # Layers 2..5: tiny pillar printed fast (thermal mushroom) + overhang->outer speed cliff on layer 2
+    for ln in range(2, 6):
+        z = ln * 0.20
+        lines += [
+            "; CHANGE_LAYER", "; Z_HEIGHT: %.2f" % z, "; LAYER_HEIGHT: 0.20",
+            "; start printing object, unique label id: 2",
+            _square_loop(150, 150, 2, speed_mm_min=6000),
+            "; stop printing object, unique label id: 2",
+        ]
+        if ln == 2:
+            lines += [
+                "; start printing object, unique label id: 1",
+                "; FEATURE:Overhang wall", "; LINE_WIDTH:0.42",
+                "G1 X10 Y10 F12000", "G1 X20 Y10 E0.4 F900",         # 15 mm/s
+                "; FEATURE:Outer wall",
+                "G1 X30 Y10 E0.4 F12000",                            # 200 mm/s -> 13.3x speed jump!
+                "; stop printing object, unique label id: 1",
+            ]
+
+    cfg = {
+        "curr_bed_type": "Textured PEI Plate",
+        "seam_slope_type": "contour",
+        "filament_type": ["ASA", "PLA"],
+        "filament_colour": ["#111111", "#FFFFFF"],
+        "flush_volumes_matrix": ["0", "100", "100", "0"],
+        "support_interface_filament": "2",
+        "support_top_z_distance": "0.2",
+    }
+    si = (
+        '<config><plate><metadata key="index" value="1"/><metadata key="outside" value="true"/>'
+        '<warning level="warning" error_code="1001" msg="Floating cantilever"/>'
+        '</plate></config>'
+    )
+    p = parser.parse(_write_3mf(tmp_path / "bad.gcode.3mf", "\n".join(lines), cfg=cfg, slice_info=si))
+    rep = lint.lint(p, expect_plate="smooth", keepouts=[(148, 148, 155, 155)])
+    cats = set(rep["summary"]["by_category"])
+    for want in (
+        "PLATE_TYPE_MISMATCH", "SCARF_NOOP", "MATERIAL_SUPPORT_CONFLICT", "FLUSH_MATRIX_STALE",
+        "OUTSIDE_BUILD_PLATE", "SLICER_WARNING", "UNCLOSED_LOOP", "SPEED_JUMP",
+        "THERMAL_MUSHROOM", "SEAM_KEEPOUT", "MULTICOLOUR_ORDER", "FIRST_LAYER_ISLAND",
+    ):
+        assert want in cats, "missing %s (got %s)" % (want, cats)
+
+
+def test_arc_linearization_diff_and_views(tmp_path):
+    g1 = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 1",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X60 Y50 F12000",
+        "G3 X60 Y50 I-10 J0 E1.5 F3600",   # full 20mm diameter circle arc
+        "; stop printing object, unique label id: 1",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 1",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X60 Y50 F12000",
+        "G3 X60 Y50 I-10 J0 E1.5 F3600",
+        "; stop printing object, unique label id: 1",
+    ])
+    g2 = g1.replace("F3600", "F7200")
+    p1 = parser.parse(_write_3mf(tmp_path / "v1.gcode.3mf", g1, cfg={"filament_colour": ["#00B1B7"]}))
+    p2 = parser.parse(_write_3mf(tmp_path / "v2.gcode.3mf", g2, cfg={"filament_colour": ["#00B1B7"]}))
+    assert len(p1["layers"][1]["segs"]) > 10   # arc linearized into polyline segments
+
+    # Same file -> no_gcode_change True
+    d_same = diff.diff(p1, p1, include_lint=False)
+    assert d_same["no_gcode_change"] is True
+
+    # Speed doubled -> changed object and layers
+    d_chg = diff.diff(p1, p2, include_lint=True)
+    assert d_chg["no_gcode_change"] is False
+    assert d_chg["changed_objects"][0]["wall_speed_delta"] == 60.0
+
+    # Render all 6 modes, finding sheet, diff, and HTML
+    for mode in ("feature", "speed", "flow", "filament", "support", "seam"):
+        im = view.render_layer(p1, 2, mode=mode, size=480, show_travels=True)
+        assert im.width == 480 and im.height >= 320
+
+    fake_finding = {"id": "F001", "severity": "warn", "layer": 2, "z": 0.4, "object": "1",
+                    "bbox": (40.0, 40.0, 60.0, 60.0), "summary": "Test finding"}
+    sh = view.render_finding_sheet(p1, fake_finding, size=640)
+    assert sh.width == 640 and sh.height > 400
+
+    dim = view.render_diff(p1, p2, 2, size=640)
+    assert dim.width == 640
+
+    html_path = tmp_path / "viewer.html"
+    view.export_html(p1, lint.lint(p1), str(html_path))
+    assert html_path.is_file() and "gcode-view" in html_path.read_text()
+
+
+if __name__ == "__main__":
+    import pathlib, tempfile
+    for fn in (
+        test_clean_two_layer_box_and_baseline,
+        test_air_print_and_support_z_gap,
+        test_config_and_path_lint_rules,
+        test_arc_linearization_diff_and_views,
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            fn(pathlib.Path(td))
+            print("PASS", fn.__name__)
+

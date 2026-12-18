@@ -18,6 +18,9 @@ happened.
   agentctl ams-set SLOT [--colour RRGGBB] [--vendor V --preset P]
   agentctl info FILE                               headless model/plate/layer info via Bambu Studio CLI
   agentctl slice FILE [--plate N] [--out F] [--timelapse] [--skip-objects IDs]
+  agentctl lint FILE [--plate N] [--expect-plate smooth|textured] [--keepout x0,y0,x1,y1] [--baseline F]
+  agentctl slice-diff OLD NEW [--plate N] [--no-lint]
+  agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
   agentctl print FILE.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse] [--skip-objects IDs]
   agentctl camera OUT.jpg                          one frame from the printer's camera
   agentctl hms                                     active HMS messages (empty list = none)
@@ -43,6 +46,7 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "gui"))
 sys.path.insert(0, os.path.join(HERE, "cloud"))
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
@@ -314,6 +318,28 @@ def main():
     s.add_argument("--out", help="output .gcode.3mf path (default: <stem>.gcode.3mf next to input)")
     s.add_argument("--timelapse", action="store_true")
     s.add_argument("--skip-objects", help="comma-separated object IDs to omit before slicing")
+    s = sub.add_parser("lint"); s.add_argument("file")
+    s.add_argument("--plate", type=int, help="plate number in a multi-plate .gcode.3mf")
+    s.add_argument("--expect-plate", help="expected bed type substring (e.g. smooth, high temp, textured)")
+    s.add_argument("--keepout", action="append", help="seam keepout box x0,y0,x1,y1 (repeatable)")
+    s.add_argument("--baseline", help="baseline .3mf or .json settings file to check for parameter drift")
+    s = sub.add_parser("slice-diff"); s.add_argument("old_file"); s.add_argument("new_file")
+    s.add_argument("--plate", type=int, help="plate number in multi-plate files")
+    s.add_argument("--no-lint", action="store_true", help="skip before/after lint diff")
+    s = sub.add_parser("view"); s.add_argument("file")
+    s.add_argument("--layer", type=int, help="1-based layer number to render")
+    s.add_argument("--plate", type=int, help="plate number in a multi-plate .gcode.3mf")
+    s.add_argument("--mode", default="feature",
+                   choices=["feature", "speed", "flow", "filament", "support", "seam"])
+    s.add_argument("--finding", help="finding ID (e.g. F001) to render a 2x2 diagnostic contact sheet")
+    s.add_argument("--diff-with", help="older .gcode.3mf/.gcode to render side-by-side Before|After")
+    s.add_argument("--bbox", help="crop box x0,y0,x1,y1 in mm")
+    s.add_argument("--obj", help="filter to a single object label id")
+    s.add_argument("--travels", action="store_true", help="draw travel moves")
+    s.add_argument("--no-ghost", action="store_true", help="omit Layer N-1 ghost underlay")
+    s.add_argument("--size", type=int, default=900, help="output image width in pixels")
+    s.add_argument("--out", help="output PNG path")
+    s.add_argument("--html", help="optional self-contained interactive HTML Canvas viewer path")
     s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
     s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
@@ -378,6 +404,91 @@ def main():
             out(dict(r, ok=True), 0)
         except slicer.SlicerError as e:
             out({"ok": False, "error": str(e), "exit_code": e.exit_code})
+    if a.cmd in ("lint", "slice-diff", "view"):
+        try:
+            from gcode_inspect import diff as gc_diff, lint as gc_lint, parser as gc_parser, view as gc_view
+        except ImportError as e:
+            out({"ok": False, "error": "gcode_inspect requires Pillow (%s); run with the bam-agent venv python" % e,
+                 "exit_code": 6})
+    if a.cmd == "lint":
+        keepouts = []
+        for raw_box in a.keepout or []:
+            try:
+                vals = [float(x) for x in raw_box.split(",")]
+                if len(vals) != 4:
+                    raise ValueError
+                keepouts.append(tuple(vals))
+            except ValueError:
+                out({"ok": False, "error": "keepout must be x0,y0,x1,y1: %r" % raw_box, "exit_code": 64})
+        try:
+            parsed = gc_parser.parse(a.file, plate=a.plate)
+            rep = gc_lint.lint(parsed, expect_plate=a.expect_plate, keepouts=keepouts or None,
+                               baseline=a.baseline)
+            passed = rep["ok"]
+            rep["passed"] = passed
+            rep["ok"] = True
+            out(rep, 0)
+        except (OSError, ValueError) as e:
+            out({"ok": False, "error": str(e), "exit_code": 4})
+    if a.cmd == "slice-diff":
+        try:
+            old_p = gc_parser.parse(a.old_file, plate=a.plate)
+            new_p = gc_parser.parse(a.new_file, plate=a.plate)
+            rep = gc_diff.diff(old_p, new_p, include_lint=not a.no_lint)
+            out(dict(rep, ok=True), 0)
+        except (OSError, ValueError) as e:
+            out({"ok": False, "error": str(e), "exit_code": 4})
+    if a.cmd == "view":
+        bbox = None
+        if a.bbox:
+            try:
+                vals = [float(x) for x in a.bbox.split(",")]
+                if len(vals) != 4:
+                    raise ValueError
+                bbox = tuple(vals)
+            except ValueError:
+                out({"ok": False, "error": "bbox must be x0,y0,x1,y1: %r" % a.bbox, "exit_code": 64})
+        try:
+            parsed = gc_parser.parse(a.file, plate=a.plate)
+            meta = {"ok": True, "file": parsed["file"], "plate": parsed["plate"]}
+            if a.html:
+                rep = gc_lint.lint(parsed)
+                html_out = gc_view.export_html(parsed, rep, os.path.abspath(a.html))
+                meta["html"] = html_out
+                if not a.out and a.layer is None and not a.finding and not a.diff_with:
+                    out(meta, 0)
+            if a.finding:
+                rep = gc_lint.lint(parsed)
+                fid = a.finding.upper()
+                match = [f for f in rep["findings"] if f["id"] == fid]
+                if not match:
+                    out({"ok": False, "error": "finding %s not found (have %d findings)" % (fid, len(rep["findings"])),
+                         "exit_code": 4})
+                im = gc_view.render_finding_sheet(parsed, match[0], size=max(600, a.size))
+                meta["finding"] = match[0]
+                meta["layer"] = match[0]["layer"]
+                meta["mode"] = "finding_sheet"
+            elif a.diff_with:
+                old_p = gc_parser.parse(a.diff_with, plate=a.plate)
+                ln = a.layer or (parsed["layer_nums"][0] if parsed["layer_nums"] else 1)
+                im = gc_view.render_diff(old_p, parsed, ln, bbox=bbox, size=max(600, a.size))
+                meta["layer"] = ln
+                meta["mode"] = "diff"
+            else:
+                ln = a.layer if a.layer is not None else (parsed["layer_nums"][0] if parsed["layer_nums"] else 1)
+                im = gc_view.render_layer(parsed, ln, mode=a.mode, bbox=bbox, obj=a.obj,
+                                          ghost_prev=not a.no_ghost, show_travels=a.travels, size=max(320, a.size))
+                meta["layer"] = ln
+                meta["mode"] = a.mode
+            out_png = os.path.abspath(a.out) if a.out else (os.path.splitext(parsed["file"])[0] + "_L%d.png" % meta["layer"])
+            os.makedirs(os.path.dirname(out_png) or ".", exist_ok=True)
+            im.save(out_png)
+            meta["image"] = out_png
+            meta["width"] = im.width
+            meta["height"] = im.height
+            out(meta, 0)
+        except (OSError, ValueError) as e:
+            out({"ok": False, "error": str(e), "exit_code": 4})
     if a.cmd == "print":
         mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
         skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None

@@ -35,6 +35,7 @@ def test_initialize_ping_and_tools_list():
     assert {
         "printer_status", "printer_job", "printer_hms", "printer_dry_status",
         "printer_ams_get", "printer_camera", "printer_file_info", "printer_slice",
+        "printer_lint", "printer_slice_diff", "printer_layer_view",
         "printer_light", "printer_temp", "printer_speed", "printer_pause",
         "printer_resume", "printer_stop", "printer_load", "printer_unload",
         "printer_ams_set", "printer_print",
@@ -65,6 +66,22 @@ def test_build_argv_and_validation():
     assert mcp.build_argv("printer_slice", {"file": "/tmp/a.3mf", "plate": 2, "timelapse": True, "skip_objects": [3, 5]}) == (
         ["slice", os.path.abspath("/tmp/a.3mf"), "--plate", "2", "--timelapse", "--skip-objects", "3,5"], None
     )
+    assert mcp.build_argv("printer_lint", {
+        "file": "/tmp/a.gcode.3mf", "plate": 1, "expect_plate": "smooth",
+        "keepouts": [[10, 20, 30, 40]], "baseline": "/tmp/base.json",
+    }) == (
+        ["lint", os.path.abspath("/tmp/a.gcode.3mf"), "--plate", "1", "--expect-plate", "smooth",
+         "--baseline", os.path.abspath("/tmp/base.json"), "--keepout", "10,20,30,40"], None
+    )
+    assert mcp.build_argv("printer_slice_diff", {"old_file": "/tmp/a.gcode.3mf", "new_file": "/tmp/b.gcode.3mf", "include_lint": False}) == (
+        ["slice-diff", os.path.abspath("/tmp/a.gcode.3mf"), os.path.abspath("/tmp/b.gcode.3mf"), "--no-lint"], None
+    )
+    v_argv, v_img = mcp.build_argv("printer_layer_view", {
+        "file": "/tmp/a.gcode.3mf", "layer": 2, "mode": "support", "finding": "F001", "out_path": "/tmp/out.png",
+    })
+    assert v_argv == ["view", os.path.abspath("/tmp/a.gcode.3mf"), "--layer", "2", "--mode", "support",
+                      "--finding", "F001", "--out", os.path.abspath("/tmp/out.png")]
+    assert v_img == {"path": os.path.abspath("/tmp/out.png"), "temp": False, "mime": "image/png", "key": "image"}
     argv, cam = mcp.build_argv("printer_print", {
         "file": "/tmp/part.gcode.3mf", "plate": 2, "ams": ["A1", "A3"],
         "bed_leveling": False, "timelapse": True, "skip_objects": [4], "dry_run": True,
@@ -82,6 +99,9 @@ def test_build_argv_and_validation():
         ("printer_ams_set", {"slot": "A1", "vendor": "SUNLU"}),
         ("printer_ams_set", {"slot": "A1"}),
         ("printer_print", {"file": "/tmp/a.3mf", "plate": 0}),
+        ("printer_lint", {"file": "/tmp/a.gcode.3mf", "keepouts": [[1, 2, 3]]}),
+        ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "mode": "bogus"}),
+        ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "size": 50}),
     ]:
         try:
             mcp.build_argv(tool, bad)
@@ -92,6 +112,7 @@ def test_build_argv_and_validation():
 
 def test_serve_roundtrip_with_fake_agentctl(tmp_path):
     fake_jpg = b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9"
+    fake_png = b"\x89PNG\r\n\x1a\nFAKEPNG"
     stub = tmp_path / "fake-agentctl"
     stub.write_text(
         "#!%s\n"
@@ -100,12 +121,16 @@ def test_serve_roundtrip_with_fake_agentctl(tmp_path):
         "if args[0] == 'camera':\n"
         "    open(args[1], 'wb').write(%r)\n"
         "    print(json.dumps({'ok': True, 'frame': args[1], 'bytes': %d, 'exit_code': 0}))\n"
+        "elif args[0] == 'view':\n"
+        "    out_i = args.index('--out') + 1\n"
+        "    open(args[out_i], 'wb').write(%r)\n"
+        "    print(json.dumps({'ok': True, 'image': args[out_i], 'layer': 2, 'exit_code': 0}))\n"
         "elif args[0] == 'pause':\n"
         "    print(json.dumps({'ok': False, 'error': 'not yet, start sequence', 'exit_code': 4}))\n"
         "    sys.exit(4)\n"
         "else:\n"
         "    print(json.dumps({'ok': True, 'argv': args, 'exit_code': 0}))\n"
-        % (sys.executable, fake_jpg, len(fake_jpg))
+        % (sys.executable, fake_jpg, len(fake_jpg), fake_png)
     )
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
 
@@ -122,12 +147,14 @@ def test_serve_roundtrip_with_fake_agentctl(tmp_path):
                         "params": {"name": "printer_camera", "arguments": {}}}),
             json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                         "params": {"name": "printer_camera", "arguments": {"out_path": str(kept)}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                        "params": {"name": "printer_layer_view", "arguments": {"file": "/tmp/a.gcode.3mf", "layer": 2}}}),
             "{bad json",
         ]) + "\n"
         out = io.StringIO()
         mcp.serve(io.StringIO(reqs), out)
         resps = [json.loads(line) for line in out.getvalue().splitlines()]
-        assert len(resps) == 5
+        assert len(resps) == 6
 
         # 1: light dry-run succeeded
         r1 = resps[0]["result"]
@@ -152,7 +179,15 @@ def test_serve_roundtrip_with_fake_agentctl(tmp_path):
         assert r4["isError"] is False and kept.read_bytes() == fake_jpg
         assert json.loads(r4["content"][1]["text"])["frame"] == str(kept)
 
-        # 5: parse error -> -32700
-        assert resps[4]["error"]["code"] == -32700
+        # 5: layer_view temp mode -> inline PNG image block + metadata text block
+        r5 = resps[4]["result"]
+        assert r5["isError"] is False
+        assert r5["content"][0]["type"] == "image"
+        assert r5["content"][0]["mimeType"] == "image/png"
+        assert base64.b64decode(r5["content"][0]["data"]) == fake_png
+        assert "image" not in json.loads(r5["content"][1]["text"])
+
+        # 6: parse error -> -32700
+        assert resps[5]["error"]["code"] == -32700
     finally:
         mcp.AGENTCTL = old
