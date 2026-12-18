@@ -1,0 +1,244 @@
+"""Unit and live-server integration tests for workspace (filaments, assembly, HTTP+SSE bridge)."""
+import json
+import os
+import struct
+import sys
+import threading
+import time
+import urllib.request
+import zipfile
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from workspace import assembly, filaments, server as ws_server
+
+
+def _make_cube_3mf(path):
+    """Build a valid Bambu Production-Extension .3mf with 2 named parts and 2 filament colours."""
+    root_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+        ' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">'
+        '<resources>'
+        '<object id="101" type="model"><components>'
+        '<component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>'
+        '</components></object>'
+        '<object id="102" type="model"><components>'
+        '<component p:path="/3D/Objects/object_2.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 20 0 0"/>'
+        '</components></object>'
+        '</resources>'
+        '<build>'
+        '<item objectid="101" transform="1 0 0 0 1 0 0 0 1 10 10 0"/>'
+        '<item objectid="102" transform="1 0 0 0 1 0 0 0 1 10 10 0"/>'
+        '</build></model>'
+    )
+    obj_xml = (
+        '<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>'
+        '<object id="%d" type="model"><mesh>'
+        '<vertices>'
+        '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="10" y="10" z="0"/><vertex x="0" y="10" z="0"/>'
+        '<vertex x="0" y="0" z="10"/><vertex x="10" y="0" z="10"/><vertex x="10" y="10" z="10"/><vertex x="0" y="10" z="10"/>'
+        '</vertices>'
+        '<triangles>'
+        '<triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="2" v3="3"/>'
+        '<triangle v1="4" v2="6" v3="5"/><triangle v1="4" v2="7" v3="6"/>'
+        '</triangles></mesh></object></resources></model>'
+    )
+    ms_xml = (
+        '<config>'
+        '<object id="101"><metadata key="name" value="Base Body"/><metadata key="extruder" value="1"/>'
+        '<part id="1" subtype="normal_part"><metadata key="name" value="Base Body"/><metadata key="extruder" value="1"/></part>'
+        '</object>'
+        '<object id="102"><metadata key="name" value="Accent Cap"/><metadata key="extruder" value="2"/>'
+        '<part id="2" subtype="normal_part"><metadata key="name" value="Accent Cap"/><metadata key="extruder" value="2"/></part>'
+        '</object>'
+        '</config>'
+    )
+    cfg = {
+        "filament_colour": ["#161616", "#00B1B7"],
+        "filament_type": ["PLA", "PLA"],
+        "filament_settings_id": ["Bambu PLA Matte", "Bambu PLA Silk"],
+    }
+    gcode = (
+        "; HEADER_BLOCK_START\n; total layer number: 2\n; max_z_height: 0.40\n; HEADER_BLOCK_END\n"
+        "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.20\n; LAYER_HEIGHT: 0.20\n"
+        "; FEATURE:Outer wall\n; LINE_WIDTH:0.42\n"
+        "G1 X10 Y10 F12000\nG1 X20 Y10 E0.4 F3000\nG1 X20 Y20 E0.4 F3000\nG1 X10 Y20 E0.4 F3000\nG1 X10 Y10 E0.4 F3000\n"
+        "; CHANGE_LAYER\n; Z_HEIGHT: 0.40\n; LAYER_HEIGHT: 0.20\n"
+        "; FEATURE:Outer wall\n"
+        "G1 X10 Y10 F12000\nG1 X20 Y10 E0.4 F3000\nG1 X20 Y20 E0.4 F3000\nG1 X10 Y20 E0.4 F3000\nG1 X10 Y10 E0.4 F3000\n"
+    )
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("3D/3dmodel.model", root_xml)
+        z.writestr("3D/Objects/object_1.model", obj_xml % 1)
+        z.writestr("3D/Objects/object_2.model", obj_xml % 2)
+        z.writestr("Metadata/model_settings.config", ms_xml)
+        z.writestr("Metadata/project_settings.config", json.dumps(cfg))
+        z.writestr("Metadata/plate_1.gcode", gcode)
+    return str(path)
+
+
+def test_filament_catalog_spools_and_ams(tmp_path):
+    # Shared catalog + manual override priority
+    cat_dir = tmp_path / "catalog"
+    cat_dir.mkdir()
+    (cat_dir / "merged.json").write_text(json.dumps({
+        "records": [
+            {"brand": "SUNLU", "material": "PLA", "filament": "PLA Matte", "color": "Bone White", "color_hex": "#FFFFFF"},
+            {"brand": "SUNLU", "material": "PLA", "filament": "PLA Silk", "color": "Gold", "color_hex": "#D4AF37"},
+        ]
+    }))
+    (cat_dir / "manual_overrides.json").write_text(json.dumps({
+        "records": [
+            {"brand": "SUNLU", "material": "PLA", "color": "Bone White", "color_hex": "#EEE7D4", "priority": 100}
+        ]
+    }))
+    cat = filaments.load_catalog(extra_dirs=[str(cat_dir)])
+    bw = [r for r in cat["records"] if r["brand"] == "SUNLU" and r["material"] == "PLA"
+          and r["filament"] == "PLA Matte" and r["color"] == "Bone White"][0]
+    assert bw["color_hex"] == "#EEE7D4"
+    assert bw["finish"] == "matte"
+    gold = [r for r in cat["records"] if r["brand"] == "SUNLU" and r["material"] == "PLA" and r["filament"] == "PLA Silk" and r["color"] == "Gold"][0]
+    assert gold["finish"] == "silk"
+
+    # Personal spool save/load roundtrip
+    sp_path = str(tmp_path / "my-spools.json")
+    filaments.save_my_spools([{"brand": "SUNLU", "material": "PLA", "filament": "PLA Matte",
+                               "color": "Terracotta", "color_hex": "b15533"}], path=sp_path)
+    loaded = filaments.load_my_spools(path=sp_path)
+    assert len(loaded) == 1 and loaded[0]["color_hex"] == "#B15533" and loaded[0]["finish"] == "matte"
+
+    # Live AMS spool reader
+    cs_path = tmp_path / "cloud-status.json"
+    cs_path.write_text(json.dumps({
+        "connected": True,
+        "print": {"ams": {"ams": [{"id": "0", "tray": [
+            {"id": "0", "tray_type": "PLA", "tray_color": "00B1B7FF", "tray_sub_brands": "PLA Basic", "remain": 80}
+        ]}]}}
+    }))
+    ams = filaments.load_ams_spools(status_path=str(cs_path))
+    assert len(ams) == 1 and ams[0]["ams_slot"] == "A1" and ams[0]["color_hex"] == "#00B1B7"
+
+
+def test_assembly_3mf_stl_and_recolor_export(tmp_path):
+    f3mf = _make_cube_3mf(tmp_path / "demo.3mf")
+    asm = assembly.load(f3mf)
+    assert asm["format"] == "3mf" and len(asm["parts"]) == 2
+    p0, p1 = asm["parts"]
+    assert p0["name"] == "Base Body" and p0["color_hex"] == "#161616" and p0["finish"] == "matte"
+    assert p1["name"] == "Accent Cap" and p1["color_hex"] == "#00B1B7" and p1["finish"] == "silk"
+    # Verify component + build transform applied (p1 translated +20 on X)
+    assert p1["bbox"][0] == 30.0 and p1["bbox"][3] == 40.0
+    # Verify binary buffer header
+    nv, ni = struct.unpack_from("<II", asm["buffers"][p0["id"]], 0)
+    assert nv == 8 and ni == 12
+
+    # Recolor export -> verify new 3MF has updated filament_colour and extruder slots
+    out_3mf = str(tmp_path / "recolored.3mf")
+    res = assembly.export_recolored_3mf(f3mf, {
+        p0["id"]: {"hex": "#B15533"},
+        p1["id"]: {"hex": "#FEC600"},
+    }, out_3mf)
+    assert res["ok"] is True and res["filament_colours"] == ["#B15533", "#FEC600"]
+    reloaded = assembly.load(out_3mf)
+    assert reloaded["parts"][0]["color_hex"] == "#B15533"
+    assert reloaded["parts"][1]["color_hex"] == "#FEC600"
+
+    # Binary STL directory loading
+    stl_dir = tmp_path / "stls"
+    stl_dir.mkdir()
+    bin_stl = b"\x00" * 80 + struct.pack("<I", 1) + struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0)
+    (stl_dir / "widget.stl").write_bytes(bin_stl)
+    sasm = assembly.load(str(stl_dir))
+    assert sasm["format"] == "stl" and len(sasm["parts"]) == 1 and sasm["parts"][0]["name"] == "widget"
+
+
+def test_workspace_http_and_sse_live_capture(tmp_path):
+    f3mf = _make_cube_3mf(tmp_path / "hybrid.3mf")
+    ws_server.HUB = ws_server.WorkspaceHub()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = "http://127.0.0.1:%d" % port
+
+        def post(path, obj):
+            req = urllib.request.Request(base + path, data=json.dumps(obj).encode(),
+                                         method="POST", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read())
+
+        def get_json(path):
+            with urllib.request.urlopen(base + path, timeout=10) as r:
+                return json.loads(r.read())
+
+        # 1. Open hybrid 3MF (has BOTH assembly meshes AND sliced gcode!)
+        opened = post("/api/open", {"file": f3mf, "mode": "slice"})
+        assert opened["ok"] is True
+        assert opened["state"]["has_slice"] is True and opened["state"]["has_assembly"] is True
+
+        # 2. Headless fallback /api/see when no browser connected in slice mode
+        out_png = str(tmp_path / "fallback.png")
+        seen = post("/api/see", {"out_path": out_png})
+        assert seen["ok"] is True and seen["source"] == "headless-fallback"
+        assert os.path.isfile(out_png) and open(out_png, "rb").read(8) == b"\x89PNG\r\n\x1a\n"
+
+        # 3. Simulated browser connected over SSE responds to capture_request!
+        fake_browser_png = b"\x89PNG\r\n\x1a\nLIVEBROWSER"
+        sse_ready = threading.Event()
+
+        def fake_browser():
+            with urllib.request.urlopen(base + "/api/events", timeout=10) as resp:
+                event_name = ""
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line.startswith("event:"):
+                        event_name = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        sse_ready.set()
+                        if event_name == "capture_request":
+                            cid = json.loads(line.split(":", 1)[1])["id"]
+                            req = urllib.request.Request(
+                                base + "/api/snapshot?id=" + cid,
+                                data=fake_browser_png, method="POST",
+                                headers={"Content-Type": "image/png", "X-Capture-Id": cid},
+                            )
+                            urllib.request.urlopen(req, timeout=5).read()
+                            return
+
+        bt = threading.Thread(target=fake_browser, daemon=True)
+        bt.start()
+        assert sse_ready.wait(timeout=4.0)
+        time.sleep(0.05)
+
+        live_png = str(tmp_path / "live.png")
+        live = post("/api/see", {"out_path": live_png, "timeout_s": 4.0})
+        assert live["ok"] is True and live["source"] == "browser-live-canvas"
+        assert open(live_png, "rb").read() == fake_browser_png
+
+        # 4. Pins + palette update + static assets served
+        pin_r = post("/api/pins", {"author": "agent", "layer": 2, "x": 15.0, "y": 15.0, "note": "Check seam"})
+        assert pin_r["pin"]["id"] == "P1"
+        asm_meta = get_json("/api/assembly/meta")
+        pid0 = asm_meta["parts"][0]["id"]
+        st_r = post("/api/state", {"mode": "assembly", "palette": {pid0: {"hex": "#FF6A13", "finish": "gloss"}}})
+        assert st_r["state"]["palette"][pid0]["hex"] == "#FF6A13"
+        html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
+        assert "bam-agent Workspace" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    import pathlib, tempfile
+    for fn in (
+        test_filament_catalog_spools_and_ams,
+        test_assembly_3mf_stl_and_recolor_export,
+        test_workspace_http_and_sse_live_capture,
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            fn(pathlib.Path(td))
+            print("PASS", fn.__name__)

@@ -21,6 +21,7 @@ happened.
   agentctl lint FILE [--plate N] [--expect-plate smooth|textured] [--keepout x0,y0,x1,y1] [--baseline F]
   agentctl slice-diff OLD NEW [--plate N] [--no-lint]
   agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
+  agentctl workspace open FILE | see | point ... | palette ...
   agentctl print FILE.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse] [--skip-objects IDs]
   agentctl camera OUT.jpg                          one frame from the printer's camera
   agentctl hms                                     active HMS messages (empty list = none)
@@ -340,6 +341,35 @@ def main():
     s.add_argument("--size", type=int, default=900, help="output image width in pixels")
     s.add_argument("--out", help="output PNG path")
     s.add_argument("--html", help="optional self-contained interactive HTML Canvas viewer path")
+    ws = sub.add_parser("workspace", help="shared interactive 2D slice & 3D color-studio workspace")
+    wsub = ws.add_subparsers(dest="ws_cmd", required=True)
+    w = wsub.add_parser("open"); w.add_argument("file")
+    w.add_argument("--mode", choices=["slice", "assembly"])
+    w.add_argument("--plate", type=int)
+    w.add_argument("--port", type=int)
+    w.add_argument("--no-browser", action="store_true")
+    w = wsub.add_parser("see")
+    w.add_argument("--out", help="output PNG path")
+    w.add_argument("--timeout", type=float, default=4.0)
+    w.add_argument("--port", type=int)
+    w = wsub.add_parser("point")
+    w.add_argument("--mode", choices=["slice", "assembly"])
+    w.add_argument("--layer", type=int)
+    w.add_argument("--color-mode", choices=["feature", "speed", "flow", "filament", "support", "seam"])
+    w.add_argument("--bbox", help="2D slice zoom box x0,y0,x1,y1")
+    w.add_argument("--part", help="3D part_id to select")
+    w.add_argument("--finding", help="finding ID (e.g. F001) to jump to")
+    w.add_argument("--explode", type=float, help="3D explode amount 0.0..1.0")
+    w.add_argument("--camera-pos", help="3D camera pos x,y,z")
+    w.add_argument("--camera-target", help="3D camera target x,y,z")
+    w.add_argument("--pin", help="drop an agent pin at x,y (slice) or x,y,z (assembly)")
+    w.add_argument("--note", help="short message/pin note shown to the user")
+    w.add_argument("--port", type=int)
+    w = wsub.add_parser("palette")
+    w.add_argument("--apply", help="JSON string or path to palette JSON mapping part_id -> {hex, finish, ...}")
+    w.add_argument("--export-json", help="write current palette to JSON path")
+    w.add_argument("--export-3mf", help="write recolored .3mf copy to path")
+    w.add_argument("--port", type=int)
     s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
     s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
@@ -489,6 +519,113 @@ def main():
             out(meta, 0)
         except (OSError, ValueError) as e:
             out({"ok": False, "error": str(e), "exit_code": 4})
+    if a.cmd == "workspace":
+        from workspace import client as ws_client
+        port = getattr(a, "port", None)
+        if a.ws_cmd == "open":
+            try:
+                url = ws_client.ensure_running(port=port)
+            except RuntimeError as e:
+                out({"ok": False, "error": str(e), "exit_code": 6})
+            code, res = ws_client.req_json("POST", "/api/open",
+                                           {"file": os.path.abspath(os.path.expanduser(a.file)),
+                                            "mode": a.mode, "plate": a.plate}, port=port, timeout=60)
+            if code != 200 or not res or not res.get("ok"):
+                out({"ok": False, "error": (res or {}).get("error") or ("HTTP %s" % code), "exit_code": 4})
+            if not a.no_browser and (res.get("state") or {}).get("clients", 0) == 0:
+                ws_client.open_browser(url)
+            out(dict(res, url=url, exit_code=0), 0)
+        if not ws_client.is_running(port=port):
+            out({"ok": False, "error": "workspace server is not running (call `agentctl workspace open FILE` first)",
+                 "exit_code": 4})
+        if a.ws_cmd == "see":
+            body = {"timeout_s": a.timeout}
+            if a.out:
+                body["out_path"] = os.path.abspath(os.path.expanduser(a.out))
+            code, res = ws_client.req_json("POST", "/api/see", body, port=port, timeout=a.timeout + 10)
+            out(res or {"ok": False, "error": "workspace /api/see failed", "exit_code": 6}, 0 if code == 200 else 4)
+        if a.ws_cmd == "point":
+            patch = {"source": "agent"}
+            if a.mode:
+                patch["mode"] = a.mode
+            if a.layer is not None:
+                patch["layer"] = a.layer
+            if a.color_mode:
+                patch["color_mode"] = a.color_mode
+            if a.bbox:
+                try:
+                    vals = [float(x) for x in a.bbox.split(",")]
+                    if len(vals) != 4:
+                        raise ValueError
+                    patch["viewport_2d"] = {"bbox": vals}
+                except ValueError:
+                    out({"ok": False, "error": "bbox must be x0,y0,x1,y1", "exit_code": 64})
+            if a.part is not None:
+                patch.setdefault("selection", {})["part_id"] = a.part or None
+            if a.finding:
+                # Look up finding bbox & layer from loaded slice meta
+                mc, meta = ws_client.req_json("GET", "/api/slice/meta", port=port)
+                fid = a.finding.upper()
+                match = [f for f in ((meta or {}).get("lint") or {}).get("findings") or [] if f["id"] == fid]
+                if not match:
+                    out({"ok": False, "error": "finding %s not found" % fid, "exit_code": 4})
+                f0 = match[0]
+                b = f0["bbox"]
+                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+                rad = max(5.0, (b[2] - b[0]) * 1.1, (b[3] - b[1]) * 1.1)
+                patch["mode"] = "slice"
+                patch["layer"] = f0["layer"]
+                patch["viewport_2d"] = {"bbox": [round(cx - rad, 2), round(cy - rad, 2),
+                                                 round(cx + rad, 2), round(cy + rad, 2)]}
+                patch.setdefault("selection", {})["finding_id"] = fid
+            if a.explode is not None:
+                patch["explode"] = max(0.0, min(1.0, a.explode))
+            if a.camera_pos or a.camera_target:
+                cam = {}
+                if a.camera_pos:
+                    cam["pos"] = [float(x) for x in a.camera_pos.split(",")]
+                if a.camera_target:
+                    cam["target"] = [float(x) for x in a.camera_target.split(",")]
+                patch["camera_3d"] = cam
+            if a.note is not None:
+                patch["note"] = a.note
+            code, res = ws_client.req_json("POST", "/api/state", patch, port=port)
+            if a.pin:
+                coords = [float(x) for x in a.pin.split(",")]
+                pin_body = {"author": "agent", "note": a.note or "", "x": coords[0], "y": coords[1]}
+                if len(coords) >= 3:
+                    pin_body["z"] = coords[2]
+                if a.layer is not None:
+                    pin_body["layer"] = a.layer
+                if a.part:
+                    pin_body["part_id"] = a.part
+                _, pin_res = ws_client.req_json("POST", "/api/pins", pin_body, port=port)
+                if isinstance(res, dict) and isinstance(pin_res, dict):
+                    res["pin"] = pin_res.get("pin")
+            out(res or {"ok": False, "error": "workspace /api/state failed", "exit_code": 6}, 0 if code == 200 else 4)
+        if a.ws_cmd == "palette":
+            if a.apply:
+                raw_p = a.apply
+                if os.path.isfile(os.path.expanduser(raw_p)):
+                    pal_data = json.loads(open(os.path.expanduser(raw_p), encoding="utf-8").read())
+                else:
+                    pal_data = json.loads(raw_p)
+                if isinstance(pal_data, dict) and "palette" in pal_data and isinstance(pal_data["palette"], dict):
+                    pal_data = pal_data["palette"]
+                code, res = ws_client.req_json("POST", "/api/state", {"palette": pal_data, "source": "agent"}, port=port)
+                if code != 200:
+                    out(res or {"ok": False, "error": "failed to apply palette", "exit_code": 4}, 4)
+            if a.export_json or a.export_3mf:
+                ebody = {}
+                if a.export_json:
+                    ebody["out_json"] = os.path.abspath(os.path.expanduser(a.export_json))
+                if a.export_3mf:
+                    ebody["out_3mf"] = os.path.abspath(os.path.expanduser(a.export_3mf))
+                code, res = ws_client.req_json("POST", "/api/export/palette", ebody, port=port, timeout=30)
+                out(res or {"ok": False, "error": "export failed", "exit_code": 4}, 0 if code == 200 else 4)
+            code, st = ws_client.req_json("GET", "/api/state", port=port)
+            out({"ok": code == 200, "file": (st or {}).get("file"), "palette": (st or {}).get("palette", {}),
+                 "selection": (st or {}).get("selection")}, 0 if code == 200 else 4)
     if a.cmd == "print":
         mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
         skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None

@@ -1,0 +1,574 @@
+"""Universal multi-part 3D assembly loader (.3mf, .stl, .obj, .glb/.gltf, STL folders)
+and .3mf palette exporter (pure Python standard library).
+
+Unpacks Bambu Studio / OrcaSlicer Production-Extension .3mf files (including 3D/Objects/*.model,
+Metadata/model_settings.config part names + extruder slots, and project_settings.config filament
+colours) into normalized part metadata + compact binary Float32/Uint32 mesh buffers for Three.js.
+"""
+import array
+import json
+import math
+import os
+import re
+import struct
+import xml.etree.ElementTree as ET
+import zipfile
+
+from workspace.filaments import infer_finish, normalize_hex
+
+DEFAULT_PART_COLORS = [
+    "#5C7FA3", "#B15533", "#4F8A6E", "#C9A24B", "#7E6BA8",
+    "#3B8EA5", "#C4625A", "#6E7F80", "#D18D47", "#5A6B8C",
+]
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _mat_identity():
+    # Row-major 4x4 matrix stored as 16 floats (standard column-vector multiply M * v)
+    return [1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0]
+
+
+def _parse_3mf_transform(s):
+    """Parse 3MF 12-float affine transform string into 4x4 column-vector matrix.
+
+    3MF spec defines row-vector transform:
+      [x' y' z' 1] = [x y z 1] * [[m00 m01 m02 0], [m10 m11 m12 0], [m20 m21 m22 0], [m30 m31 m32 1]]
+    So x' = m00*x + m10*y + m20*z + m30.
+    """
+    if not s:
+        return _mat_identity()
+    vals = [float(v) for v in s.split()]
+    if len(vals) != 12:
+        return _mat_identity()
+    m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32 = vals
+    return [
+        m00, m10, m20, m30,
+        m01, m11, m21, m31,
+        m02, m12, m22, m32,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _mat_mul(a, b):
+    out = [0.0] * 16
+    for r in range(4):
+        for c in range(4):
+            out[r * 4 + c] = (
+                a[r * 4 + 0] * b[0 * 4 + c]
+                + a[r * 4 + 1] * b[1 * 4 + c]
+                + a[r * 4 + 2] * b[2 * 4 + c]
+                + a[r * 4 + 3] * b[3 * 4 + c]
+            )
+    return out
+
+
+def _apply_mat(m, verts_flat):
+    """Apply 4x4 matrix to flat [x0,y0,z0, ...] float array; returns (new_array, bbox6)."""
+    out = array.array("f", [0.0] * len(verts_flat))
+    m0, m1, m2, m3 = m[0], m[1], m[2], m[3]
+    m4, m5, m6, m7 = m[4], m[5], m[6], m[7]
+    m8, m9, m10, m11 = m[8], m[9], m[10], m[11]
+    minx = miny = minz = float("inf")
+    maxx = maxy = maxz = float("-inf")
+    for i in range(0, len(verts_flat), 3):
+        x, y, z = verts_flat[i], verts_flat[i + 1], verts_flat[i + 2]
+        nx = m0 * x + m1 * y + m2 * z + m3
+        ny = m4 * x + m5 * y + m6 * z + m7
+        nz = m8 * x + m9 * y + m10 * z + m11
+        out[i] = nx
+        out[i + 1] = ny
+        out[i + 2] = nz
+        if nx < minx: minx = nx
+        if ny < miny: miny = ny
+        if nz < minz: minz = nz
+        if nx > maxx: maxx = nx
+        if ny > maxy: maxy = ny
+        if nz > maxz: maxz = nz
+    if minx == float("inf"):
+        return out, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    return out, [round(minx, 3), round(miny, 3), round(minz, 3),
+                 round(maxx, 3), round(maxy, 3), round(maxz, 3)]
+
+
+def _parse_model_xml(xml_bytes):
+    """Parse one 3MF .model XML into objects dict {id: {name, mesh:(verts, indices), components:[...], pid, pindex}}."""
+    root = ET.fromstring(xml_bytes)
+    objects = {}
+    build_items = []
+    base_colors = {}   # (pid, idx) -> #RRGGBB
+
+    for el in root:
+        tag = _local(el.tag)
+        if tag == "resources":
+            for child in el:
+                ctag = _local(child.tag)
+                if ctag == "basematerials":
+                    pid = child.get("id")
+                    for bi, b in enumerate(child):
+                        if _local(b.tag) == "base" and b.get("displaycolor"):
+                            base_colors[(pid, bi)] = normalize_hex(b.get("displaycolor")[:7])
+                elif ctag == "object":
+                    oid = child.get("id")
+                    obj_rec = {
+                        "id": oid,
+                        "name": child.get("name") or "",
+                        "pid": child.get("pid"),
+                        "pindex": child.get("pindex"),
+                        "mesh": None,
+                        "components": [],
+                    }
+                    for sub in child:
+                        stag = _local(sub.tag)
+                        if stag == "mesh":
+                            verts = array.array("f")
+                            idxs = array.array("I")
+                            for mchild in sub:
+                                mtag = _local(mchild.tag)
+                                if mtag == "vertices":
+                                    for v in mchild:
+                                        verts.append(float(v.get("x")))
+                                        verts.append(float(v.get("y")))
+                                        verts.append(float(v.get("z")))
+                                elif mtag == "triangles":
+                                    for t in mchild:
+                                        idxs.append(int(t.get("v1")))
+                                        idxs.append(int(t.get("v2")))
+                                        idxs.append(int(t.get("v3")))
+                            if verts and idxs:
+                                obj_rec["mesh"] = (verts, idxs)
+                        elif stag == "components":
+                            for comp in sub:
+                                if _local(comp.tag) != "component":
+                                    continue
+                                ppath = None
+                                for ak, av in comp.attrib.items():
+                                    if _local(ak) == "path":
+                                        ppath = av.lstrip("/")
+                                obj_rec["components"].append({
+                                    "objectid": comp.get("objectid"),
+                                    "path": ppath,
+                                    "transform": _parse_3mf_transform(comp.get("transform")),
+                                })
+                    objects[oid] = obj_rec
+        elif tag == "build":
+            for item in el:
+                if _local(item.tag) == "item":
+                    build_items.append({
+                        "objectid": item.get("objectid"),
+                        "transform": _parse_3mf_transform(item.get("transform")),
+                    })
+    return objects, build_items, base_colors
+
+
+def _parse_model_settings_parts(xml_bytes):
+    """Extract object and part names + extruder slots from Metadata/model_settings.config."""
+    obj_meta = {}   # object_id -> {name, extruder, parts: {part_id: {name, extruder}}}
+    if not xml_bytes:
+        return obj_meta
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return obj_meta
+    for obj in root.findall("object"):
+        oid = obj.get("id")
+        if not oid:
+            continue
+        md = {m.get("key"): m.get("value") for m in obj.findall("metadata")}
+        parts = {}
+        for pt in obj.findall("part"):
+            pid = pt.get("id")
+            pmd = {m.get("key"): m.get("value") for m in pt.findall("metadata")}
+            if pid:
+                parts[pid] = {
+                    "name": pmd.get("name") or "",
+                    "extruder": int(pmd["extruder"]) if (pmd.get("extruder") or "").isdigit() else None,
+                    "subtype": pt.get("subtype") or "normal_part",
+                }
+        obj_meta[oid] = {
+            "name": md.get("name") or "",
+            "extruder": int(md["extruder"]) if (md.get("extruder") or "").isdigit() else None,
+            "parts": parts,
+        }
+    return obj_meta
+
+
+def _load_3mf(path):
+    """Load a multi-object .3mf into normalized assembly dict + binary mesh buffers."""
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        if "3D/3dmodel.model" not in names:
+            raise ValueError("3D/3dmodel.model not found in %s" % path)
+
+        cfg = {}
+        if "Metadata/project_settings.config" in names:
+            try:
+                cfg = json.loads(z.read("Metadata/project_settings.config"))
+            except ValueError:
+                pass
+        fil_cols = cfg.get("filament_colour") or []
+        fil_types = cfg.get("filament_type") or []
+        fil_ids = cfg.get("filament_settings_id") or []
+
+        ms_meta = _parse_model_settings_parts(
+            z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
+        )
+
+        model_cache = {}
+
+        def get_model(mpath):
+            mpath = mpath.lstrip("/")
+            if mpath not in model_cache:
+                if mpath not in names:
+                    model_cache[mpath] = ({}, [], {})
+                else:
+                    model_cache[mpath] = _parse_model_xml(z.read(mpath))
+            return model_cache[mpath]
+
+        root_objs, build_items, root_base_colors = get_model("3D/3dmodel.model")
+        if not build_items:
+            build_items = [{"objectid": oid, "transform": _mat_identity()} for oid in root_objs]
+
+        parts = []
+        buffers = {}
+
+        def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id):
+            t_verts, bbox = _apply_mat(mat, verts)
+            # Determine initial color & finish
+            hx = default_hex
+            fin = "satin"
+            fil_label = ""
+            if extruder is not None and 1 <= extruder <= len(fil_cols):
+                hx = normalize_hex(fil_cols[extruder - 1], hx)
+                ft = fil_types[extruder - 1] if extruder - 1 < len(fil_types) else "PLA"
+                fid = fil_ids[extruder - 1] if extruder - 1 < len(fil_ids) else ft
+                fin = infer_finish(str(fid), str(ft), "")
+                fil_label = str(fid)
+            cx = round((bbox[0] + bbox[3]) / 2.0, 3)
+            cy = round((bbox[1] + bbox[4]) / 2.0, 3)
+            cz = round((bbox[2] + bbox[5]) / 2.0, 3)
+            parts.append({
+                "id": part_key,
+                "name": name or part_key,
+                "object_id": obj_id,
+                "part_id": sub_part_id,
+                "extruder": extruder,
+                "color_hex": hx,
+                "finish": fin,
+                "filament": fil_label,
+                "bbox": bbox,
+                "center": [cx, cy, cz],
+                "vertex_count": len(t_verts) // 3,
+                "triangle_count": len(idxs) // 3,
+                "indexed": True,
+            })
+            # Pack binary payload: [uint32 n_verts][uint32 n_indices][float32...][uint32...]
+            header = struct.pack("<II", len(t_verts) // 3, len(idxs))
+            buffers[part_key] = header + t_verts.tobytes() + idxs.tobytes()
+
+        counter = 0
+
+        def walk(mpath, oid, mat, top_oid, top_meta, inherited_ext):
+            nonlocal counter
+            objs, _, bcols = get_model(mpath)
+            obj = objs.get(oid)
+            if not obj:
+                return
+            om = ms_meta.get(oid) if mpath == "3D/3dmodel.model" else None
+            if om:
+                top_oid = oid
+                top_meta = om
+                if om.get("extruder") is not None:
+                    inherited_ext = om["extruder"]
+
+            if obj["mesh"] is not None:
+                counter += 1
+                sub_meta = (top_meta.get("parts") or {}).get(oid) if top_meta else None
+                if sub_meta and sub_meta.get("subtype") not in ("normal_part", ""):
+                    # Skip modifier / negative volumes from visual render
+                    if sub_meta.get("subtype") in ("negative_part", "modifier_part", "support_blocker", "support_enforcer"):
+                        return
+                ext = (sub_meta.get("extruder") if sub_meta and sub_meta.get("extruder") is not None else inherited_ext)
+                name = (
+                    (sub_meta.get("name") if sub_meta else "")
+                    or (top_meta.get("name") if top_meta else "")
+                    or obj.get("name")
+                    or ("part_%d" % counter)
+                )
+                def_hex = DEFAULT_PART_COLORS[(counter - 1) % len(DEFAULT_PART_COLORS)]
+                if obj.get("pid") and obj.get("pindex") is not None:
+                    try:
+                        def_hex = bcols.get((obj["pid"], int(obj["pindex"])),
+                                            root_base_colors.get((obj["pid"], int(obj["pindex"])), def_hex))
+                    except ValueError:
+                        pass
+                pkey = "p%d_%s_%s" % (counter, top_oid or oid, oid)
+                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid)
+
+            for comp in obj["components"]:
+                cpath = comp["path"] or mpath
+                cmat = _mat_mul(mat, comp["transform"])
+                walk(cpath, comp["objectid"], cmat, top_oid, top_meta, inherited_ext)
+
+        for item in build_items:
+            walk("3D/3dmodel.model", item["objectid"], item["transform"], item["objectid"],
+                 ms_meta.get(item["objectid"]), (ms_meta.get(item["objectid"]) or {}).get("extruder"))
+
+    if not parts:
+        raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)
+    return _finalize_assembly(path, "3mf", parts, buffers, extra={"filament_colours": fil_cols})
+
+
+def _parse_stl(path):
+    """Parse binary or ASCII STL into flat Float32 vertex array (3 vertices per triangle)."""
+    raw = open(path, "rb").read()
+    verts = array.array("f")
+    # Check binary STL size match first (80 header + 4 count + 50 * n)
+    if len(raw) >= 84:
+        n_tris = struct.unpack_from("<I", raw, 80)[0]
+        if 84 + n_tris * 50 == len(raw) and n_tris > 0:
+            off = 84
+            for _ in range(n_tris):
+                # skip 3 normal floats (12 bytes), read 9 vertex floats (36 bytes), skip 2 attr bytes
+                vals = struct.unpack_from("<9f", raw, off + 12)
+                verts.extend(vals)
+                off += 50
+            return verts
+    # Fallback: ASCII STL
+    text = raw.decode("utf-8", "replace")
+    for m in re.finditer(r"vertex\s+([-+eE0-9.]+)\s+([-+eE0-9.]+)\s+([-+eE0-9.]+)", text):
+        verts.append(float(m.group(1)))
+        verts.append(float(m.group(2)))
+        verts.append(float(m.group(3)))
+    return verts
+
+
+def _rot_xyz_mat(rx_deg, ry_deg, rz_deg, tx=0.0, ty=0.0, tz=0.0):
+    rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    mx = [1, 0, 0, 0,  0, cx, -sx, 0,  0, sx, cx, 0,  0, 0, 0, 1]
+    my = [cy, 0, sy, 0,  0, 1, 0, 0,  -sy, 0, cy, 0,  0, 0, 0, 1]
+    mz = [cz, -sz, 0, 0,  sz, cz, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1]
+    m = _mat_mul(mz, _mat_mul(my, mx))
+    m[3], m[7], m[11] = tx, ty, tz
+    return m
+
+
+def _load_stl_or_dir(path):
+    """Load one STL file or a directory of STLs (+ optional assembly.json)."""
+    specs = []
+    if os.path.isdir(path):
+        manifest_path = os.path.join(path, "assembly.json")
+        if os.path.isfile(manifest_path):
+            mdata = json.loads(open(manifest_path, encoding="utf-8").read())
+            for item in mdata.get("parts") or []:
+                fp = os.path.join(path, item["file"])
+                if os.path.isfile(fp):
+                    specs.append((fp, item))
+        if not specs:
+            for fn in sorted(os.listdir(path)):
+                if fn.lower().endswith(".stl"):
+                    specs.append((os.path.join(path, fn), {}))
+    else:
+        specs.append((path, {}))
+
+    if not specs:
+        raise ValueError("no .stl files found at %s" % path)
+
+    parts = []
+    buffers = {}
+    for idx, (fp, spec) in enumerate(specs, 1):
+        verts = _parse_stl(fp)
+        if not verts:
+            continue
+        pos = spec.get("position") or [0.0, 0.0, 0.0]
+        rot = spec.get("rotation_deg") or [0.0, 0.0, 0.0]
+        mat = _rot_xyz_mat(rot[0], rot[1], rot[2], pos[0], pos[1], pos[2])
+        t_verts, bbox = _apply_mat(mat, verts)
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        pkey = re.sub(r"[^a-zA-Z0-9_-]+", "_", spec.get("id") or ("stl_%d_%s" % (idx, stem)))
+        hx = normalize_hex(spec.get("color_hex"), DEFAULT_PART_COLORS[(idx - 1) % len(DEFAULT_PART_COLORS)])
+        fin = spec.get("finish") or "satin"
+        parts.append({
+            "id": pkey,
+            "name": spec.get("name") or stem,
+            "color_hex": hx,
+            "finish": fin,
+            "filament": spec.get("filament") or "",
+            "bbox": bbox,
+            "center": [round((bbox[0] + bbox[3]) / 2.0, 3),
+                       round((bbox[1] + bbox[4]) / 2.0, 3),
+                       round((bbox[2] + bbox[5]) / 2.0, 3)],
+            "vertex_count": len(t_verts) // 3,
+            "triangle_count": len(t_verts) // 9,
+            "indexed": False,
+        })
+        header = struct.pack("<II", len(t_verts) // 3, 0)
+        buffers[pkey] = header + t_verts.tobytes()
+    return _finalize_assembly(path, "stl", parts, buffers)
+
+
+def _load_obj(path):
+    """Parse a Wavefront .obj split into o/g groups."""
+    all_v = []
+    groups = {}
+    cur = os.path.splitext(os.path.basename(path))[0]
+    for raw in open(path, encoding="utf-8", errors="replace"):
+        line = raw.strip()
+        if not line or line[0] == "#":
+            continue
+        if line.startswith("v "):
+            p = line.split()
+            all_v.append((float(p[1]), float(p[2]), float(p[3])))
+        elif line.startswith(("o ", "g ")):
+            cur = line[2:].strip() or cur
+        elif line.startswith("f "):
+            toks = line.split()[1:]
+            idxs = []
+            for t in toks:
+                vi = int(t.split("/")[0])
+                idxs.append(vi - 1 if vi > 0 else len(all_v) + vi)
+            arr = groups.setdefault(cur, array.array("f"))
+            for k in range(1, len(idxs) - 1):
+                for vi in (idxs[0], idxs[k], idxs[k + 1]):
+                    arr.extend(all_v[vi])
+    parts = []
+    buffers = {}
+    for idx, (name, verts) in enumerate(groups.items(), 1):
+        if not verts:
+            continue
+        t_verts, bbox = _apply_mat(_mat_identity(), verts)
+        pkey = "obj_%d_%s" % (idx, re.sub(r"[^a-zA-Z0-9_-]+", "_", name))
+        parts.append({
+            "id": pkey,
+            "name": name,
+            "color_hex": DEFAULT_PART_COLORS[(idx - 1) % len(DEFAULT_PART_COLORS)],
+            "finish": "satin",
+            "filament": "",
+            "bbox": bbox,
+            "center": [round((bbox[0] + bbox[3]) / 2.0, 3),
+                       round((bbox[1] + bbox[4]) / 2.0, 3),
+                       round((bbox[2] + bbox[5]) / 2.0, 3)],
+            "vertex_count": len(t_verts) // 3,
+            "triangle_count": len(t_verts) // 9,
+            "indexed": False,
+        })
+        buffers[pkey] = struct.pack("<II", len(t_verts) // 3, 0) + t_verts.tobytes()
+    if not parts:
+        raise ValueError("no faces found in %s" % path)
+    return _finalize_assembly(path, "obj", parts, buffers)
+
+
+def _finalize_assembly(path, fmt, parts, buffers, extra=None):
+    minx = min(p["bbox"][0] for p in parts)
+    miny = min(p["bbox"][1] for p in parts)
+    minz = min(p["bbox"][2] for p in parts)
+    maxx = max(p["bbox"][3] for p in parts)
+    maxy = max(p["bbox"][4] for p in parts)
+    maxz = max(p["bbox"][5] for p in parts)
+    bbox = [round(minx, 3), round(miny, 3), round(minz, 3),
+            round(maxx, 3), round(maxy, 3), round(maxz, 3)]
+    out = {
+        "file": os.path.abspath(path),
+        "format": fmt,
+        "bbox": bbox,
+        "center": [round((minx + maxx) / 2.0, 3), round((miny + maxy) / 2.0, 3), round((minz + maxz) / 2.0, 3)],
+        "parts": parts,
+        "buffers": buffers,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def load(path):
+    """Load an assembly (.3mf, .stl, directory of .stl, .obj, or .glb/.gltf)."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    if not os.path.exists(ap):
+        raise FileNotFoundError(ap)
+    if os.path.isdir(ap):
+        return _load_stl_or_dir(ap)
+    low = ap.lower()
+    if low.endswith(".3mf"):
+        return _load_3mf(ap)
+    if low.endswith(".stl"):
+        return _load_stl_or_dir(ap)
+    if low.endswith(".obj"):
+        return _load_obj(ap)
+    if low.endswith((".glb", ".gltf")):
+        return {"file": ap, "format": "gltf", "bbox": None, "center": [0, 0, 0], "parts": [], "buffers": {}}
+    raise ValueError("unsupported assembly format: %s" % ap)
+
+
+def export_recolored_3mf(src_3mf, palette, out_3mf):
+    """Write a copy of a Bambu .3mf with updated filament_colour and per-part extruder assignments.
+
+    `palette` maps part_id (from load(src_3mf)) -> {"hex": "#RRGGBB", ...}.
+    """
+    src_3mf = os.path.abspath(src_3mf)
+    out_3mf = os.path.abspath(out_3mf)
+    asm = load(src_3mf)
+    if asm["format"] != "3mf":
+        raise ValueError("export_recolored_3mf requires a .3mf source")
+
+    # Collect unique chosen hex colors -> 1-based extruder slot index
+    unique_hex = []
+    part_slot = {}   # (object_id, part_id) -> 1-based extruder index
+    for p in asm["parts"]:
+        entry = palette.get(p["id"]) or {}
+        hx = normalize_hex(entry.get("hex") or entry.get("color_hex") or p["color_hex"])
+        if hx not in unique_hex:
+            unique_hex.append(hx)
+        part_slot[(str(p.get("object_id") or ""), str(p.get("part_id") or ""))] = unique_hex.index(hx) + 1
+
+    with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(out_3mf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "Metadata/project_settings.config":
+                try:
+                    cfg = json.loads(data)
+                    old_cols = cfg.get("filament_colour") or []
+                    new_cols = list(unique_hex)
+                    # Preserve remaining array length if existing config had more filaments
+                    while len(new_cols) < len(old_cols):
+                        new_cols.append(old_cols[len(new_cols)])
+                    cfg["filament_colour"] = new_cols
+                    data = json.dumps(cfg, indent=4).encode("utf-8")
+                except ValueError:
+                    pass
+            elif info.filename == "Metadata/model_settings.config":
+                try:
+                    root = ET.fromstring(data)
+                    for obj in root.findall("object"):
+                        oid = str(obj.get("id") or "")
+                        obj_slots = set()
+                        for pt in obj.findall("part"):
+                            pid = str(pt.get("id") or "")
+                            sl = part_slot.get((oid, pid))
+                            if sl is not None:
+                                obj_slots.add(sl)
+                                _set_xml_meta(pt, "extruder", str(sl))
+                        if len(obj_slots) == 1:
+                            _set_xml_meta(obj, "extruder", str(next(iter(obj_slots))))
+                    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                except ET.ParseError:
+                    pass
+            zout.writestr(info, data)
+    return {"ok": True, "out_3mf": out_3mf, "filament_colours": unique_hex, "parts_updated": len(part_slot)}
+
+
+def _set_xml_meta(elem, key, value):
+    for m in elem.findall("metadata"):
+        if m.get("key") == key:
+            m.set("value", value)
+            return
+    m = ET.SubElement(elem, "metadata")
+    m.set("key", key)
+    m.set("value", value)

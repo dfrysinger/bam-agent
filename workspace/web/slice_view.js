@@ -1,0 +1,335 @@
+// 2D Slice Explorer — interactive pan/zoom/scrub Canvas renderer with Bambu feature parity,
+// Layer N-1 ghost underlay, Support Overlap overlay, seam markers, and shared pins.
+
+function heatColor(val, lo, hi) {
+  const t = hi <= lo ? 0 : Math.max(0, Math.min(1, (val - lo) / (hi - lo)));
+  const stops = [[40, 95, 245], [30, 215, 235], [65, 220, 95], [245, 215, 45], [245, 55, 45]];
+  const pos = t * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(pos));
+  const f = pos - i;
+  const a = stops[i], b = stops[i + 1];
+  const r = Math.round(a[0] + (b[0] - a[0]) * f);
+  const g = Math.round(a[1] + (b[1] - a[1]) * f);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * f);
+  return `rgb(${r},${g},${bl})`;
+}
+
+export class SliceView {
+  constructor(canvas, callbacks) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.cb = callbacks;
+    this.meta = null;
+    this.layerCache = new Map(); // key `${ln}_${supp}` -> payload
+    this.currentLayer = 1;
+    this.colorMode = 'feature';
+    this.showGhost = true;
+    this.showSeams = true;
+    this.showTravels = false;
+    this.viewBbox = [0, 0, 256, 256];
+    this.highlightBbox = null;
+    this.pins = [];
+    this.pinMode = false;
+    this._dragging = false;
+    this._dragStart = null;
+    this._dragBbox = null;
+    this._lastTransform = null;
+    this._bindEvents();
+  }
+
+  _bindEvents() {
+    const cv = this.canvas;
+    cv.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (!this._lastTransform) return;
+      const rect = cv.getBoundingClientRect();
+      const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      const factor = e.deltaY < 0 ? 0.82 : 1.22;
+      const [x0, y0, x1, y1] = this.viewBbox;
+      const nw = Math.max(1.5, Math.min(400, (x1 - x0) * factor));
+      const nh = Math.max(1.5, Math.min(400, (y1 - y0) * factor));
+      const rx = (wx - x0) / Math.max(1e-6, x1 - x0);
+      const ry = (wy - y0) / Math.max(1e-6, y1 - y0);
+      this.viewBbox = [wx - rx * nw, wy - ry * nh, wx + (1 - rx) * nw, wy + (1 - ry) * nh];
+      this.draw();
+      this.cb.onViewportChange(this.viewBbox);
+    }, { passive: false });
+
+    cv.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      const rect = cv.getBoundingClientRect();
+      if (this.pinMode) {
+        const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const z = this.meta?.layer_z?.[String(this.currentLayer)] ?? 0;
+        this.cb.onDropPin({ mode: 'slice', layer: this.currentLayer, x: +wx.toFixed(2), y: +wy.toFixed(2), z });
+        return;
+      }
+      this._dragging = true;
+      this._dragStart = [e.clientX, e.clientY];
+      this._dragBbox = [...this.viewBbox];
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      const rect = cv.getBoundingClientRect();
+      if (this._lastTransform && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        this.cb.onHoverCoords(wx, wy);
+      }
+      if (!this._dragging || !this._lastTransform) return;
+      const dxPx = e.clientX - this._dragStart[0];
+      const dyPx = e.clientY - this._dragStart[1];
+      const sc = this._lastTransform.scale;
+      const [x0, y0, x1, y1] = this._dragBbox;
+      this.viewBbox = [x0 - dxPx / sc, y0 + dyPx / sc, x1 - dxPx / sc, y1 + dyPx / sc];
+      this.draw();
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (this._dragging) {
+        this._dragging = false;
+        this.cb.onViewportChange(this.viewBbox);
+      }
+    });
+  }
+
+  setMeta(meta) {
+    this.meta = meta;
+    this.layerCache.clear();
+    this.highlightBbox = null;
+    if (meta?.bbox) this.viewBbox = [...meta.bbox];
+  }
+
+  resetZoom() {
+    if (this.meta?.bbox) {
+      this.viewBbox = [...this.meta.bbox];
+      this.highlightBbox = null;
+      this.draw();
+      this.cb.onViewportChange(this.viewBbox);
+    }
+  }
+
+  zoomToBbox(box, padRatio = 0.6) {
+    if (!box || box.length !== 4) return;
+    const cx = (box[0] + box[2]) / 2;
+    const cy = (box[1] + box[3]) / 2;
+    const rad = Math.max(5, (box[2] - box[0]) * (0.5 + padRatio), (box[3] - box[1]) * (0.5 + padRatio));
+    this.viewBbox = [cx - rad, cy - rad, cx + rad, cy + rad];
+    this.highlightBbox = [...box];
+    this.draw();
+    this.cb.onViewportChange(this.viewBbox);
+  }
+
+  async _fetchLayer(ln, needSupport = false) {
+    const key = `${ln}_${needSupport ? 1 : 0}`;
+    if (this.layerCache.has(key)) return this.layerCache.get(key);
+    const r = await fetch(`/api/slice/layer/${ln}?support=${needSupport ? 1 : 0}`);
+    if (!r.ok) return null;
+    const data = await r.json();
+    this.layerCache.set(key, data);
+    return data;
+  }
+
+  async setLayer(ln, opts = {}) {
+    if (!this.meta) return;
+    this.currentLayer = ln;
+    if (opts.colorMode) this.colorMode = opts.colorMode;
+    if (opts.showGhost !== undefined) this.showGhost = opts.showGhost;
+    if (opts.showSeams !== undefined) this.showSeams = opts.showSeams;
+    if (opts.showTravels !== undefined) this.showTravels = opts.showTravels;
+    if (opts.bbox && opts.bbox.length === 4) this.viewBbox = [...opts.bbox];
+    await this._fetchLayer(ln, this.colorMode === 'support');
+    const idx = this.meta.layers.indexOf(ln);
+    if (this.showGhost && idx > 0) {
+      await this._fetchLayer(this.meta.layers[idx - 1], false);
+    }
+    this.draw();
+  }
+
+  screenToWorld(sx, sy) {
+    const t = this._lastTransform;
+    if (!t) return [0, 0];
+    return [t.x0 + (sx - t.ox) / t.scale, t.y1 - (sy - t.oy) / t.scale];
+  }
+
+  draw() {
+    if (!this.meta) return;
+    const cv = this.canvas;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = cv.clientWidth || 800;
+    const cssH = cv.clientHeight || 600;
+    if (cv.width !== Math.round(cssW * dpr) || cv.height !== Math.round(cssH * dpr)) {
+      cv.width = Math.round(cssW * dpr);
+      cv.height = Math.round(cssH * dpr);
+    }
+    const ctx = this.ctx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#14161a';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const pad = 2.0;
+    const [bx0, by0, bx1, by1] = this.viewBbox;
+    const x0 = bx0 - pad, y0 = by0 - pad, x1 = bx1 + pad, y1 = by1 + pad;
+    const spanX = Math.max(1, x1 - x0), spanY = Math.max(1, y1 - y0);
+    const scale = Math.min((cssW - 32) / spanX, (cssH - 52) / spanY);
+    const ox = 16 + ((cssW - 32) - spanX * scale) / 2;
+    const oy = 14 + ((cssH - 52) - spanY * scale) / 2;
+    this._lastTransform = { x0, y0, x1, y1, scale, ox, oy };
+    const px = (x) => ox + (x - x0) * scale;
+    const py = (y) => oy + (y1 - y) * scale;
+
+    // Layer N-1 ghost underlay
+    const idx = this.meta.layers.indexOf(this.currentLayer);
+    if (this.showGhost && idx > 0) {
+      const prev = this.layerCache.get(`${this.meta.layers[idx - 1]}_0`)
+        || this.layerCache.get(`${this.meta.layers[idx - 1]}_1`);
+      if (prev) {
+        ctx.strokeStyle = '#3b414d';
+        ctx.lineCap = 'round';
+        ctx.lineWidth = Math.max(1, 0.4 * scale);
+        ctx.beginPath();
+        for (const s of prev.segs) {
+          ctx.moveTo(px(s[0]), py(s[1]));
+          ctx.lineTo(px(s[2]), py(s[3]));
+        }
+        ctx.stroke();
+      }
+    }
+
+    const ld = this.layerCache.get(`${this.currentLayer}_${this.colorMode === 'support' ? 1 : 0}`)
+      || this.layerCache.get(`${this.currentLayer}_0`);
+    if (!ld) return;
+
+    // Travels
+    if (this.showTravels && ld.travels) {
+      ctx.strokeStyle = 'rgba(75,130,210,0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const t of ld.travels) {
+        ctx.moveTo(px(t[0]), py(t[1]));
+        ctx.lineTo(px(t[2]), py(t[3]));
+      }
+      ctx.stroke();
+    }
+
+    // Speed/flow bounds
+    let spLo = 1e9, spHi = 0, flLo = 1e9, flHi = 0;
+    if (this.colorMode === 'speed' || this.colorMode === 'flow') {
+      for (const s of ld.segs) {
+        if (s[5] < spLo) spLo = s[5];
+        if (s[5] > spHi) spHi = s[5];
+        if (s[6] > 0 && s[6] < flLo) flLo = s[6];
+        if (s[6] > flHi) flHi = s[6];
+      }
+      if (spLo > spHi) { spLo = 10; spHi = 200; }
+      if (flLo > flHi) { flLo = 1; flHi = 18; }
+    }
+
+    const featCols = this.meta.feat_colors;
+    const filCols = this.meta.filament_colours;
+    ctx.lineCap = 'round';
+
+    for (const s of ld.segs) {
+      // [x0, y0, x1, y1, w, speed, flow, feat_i, fil, scarf, supp]
+      let col = '#bbbbbb';
+      if (this.colorMode === 'feature') {
+        col = featCols[s[7]] || '#bbbbbb';
+      } else if (this.colorMode === 'speed') {
+        col = heatColor(s[5], spLo, spHi);
+      } else if (this.colorMode === 'flow') {
+        col = heatColor(s[6], flLo, flHi);
+      } else if (this.colorMode === 'filament') {
+        col = filCols[s[8]] || '#dcdcdc';
+        if (col.toLowerCase() === '#000000' || col.toLowerCase() === '#161616') col = '#7a808d';
+      } else if (this.colorMode === 'support') {
+        col = s[10] === 2 ? '#37dc5f' : (s[10] === 1 ? '#f5c82d' : (s[10] === 0 ? '#ff3232' : '#637369'));
+      } else if (this.colorMode === 'seam') {
+        col = s[9] ? '#28ebf5' : (s[7] === 0 ? '#f09141' : '#6e737d');
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(1, s[4] * scale);
+      ctx.beginPath();
+      ctx.moveTo(px(s[0]), py(s[1]));
+      ctx.lineTo(px(s[2]), py(s[3]));
+      ctx.stroke();
+    }
+
+    // Seam start/end markers
+    if ((this.showSeams || this.colorMode === 'seam') && ld.seams) {
+      const r = Math.max(3, Math.min(6, scale * 0.35));
+      for (const sm of ld.seams) {
+        const sx = px(sm[0]), sy = py(sm[1]);
+        ctx.fillStyle = sm[4] ? '#28f5ff' : '#32ff6e';
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (sm[5]) {
+          const ex = px(sm[2]), ey = py(sm[3]);
+          ctx.strokeStyle = '#ff4141';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(ex - r, ey - r); ctx.lineTo(ex + r, ey + r);
+          ctx.moveTo(ex - r, ey + r); ctx.lineTo(ex + r, ey - r);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Highlight box
+    if (this.highlightBbox) {
+      const [hx0, hy0, hx1, hy1] = this.highlightBbox;
+      ctx.strokeStyle = '#ff3737';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(px(hx0) - 4, py(hy1) - 4, (hx1 - hx0) * scale + 8, (hy1 - hy0) * scale + 8);
+    }
+
+    // Shared pins on this layer
+    for (const pin of this.pins) {
+      if (pin.mode !== 'slice' || pin.layer !== this.currentLayer || pin.x == null || pin.y == null) continue;
+      const sx = px(pin.x), sy = py(pin.y);
+      ctx.fillStyle = pin.author === 'agent' ? '#38d37b' : '#3da5ff';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e6ebf2';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.fillText(`${pin.id}${pin.note ? ': ' + pin.note : ''}`, sx + 9, sy + 4);
+    }
+
+    // Scale bar & HUD footer
+    const targetMm = (cssW * 0.12) / Math.max(scale, 1e-6);
+    const choices = [0.5, 1, 2, 5, 10, 20, 50, 100];
+    const mm = choices.reduce((best, c) => (Math.abs(c - targetMm) < Math.abs(best - targetMm) ? c : best), 10);
+    const barPx = Math.min(cssW * 0.2, Math.max(28, mm * scale));
+    const yBar = cssH - 16;
+    ctx.strokeStyle = '#e6ebf2';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(16, yBar); ctx.lineTo(16 + barPx, yBar);
+    ctx.moveTo(16, yBar - 4); ctx.lineTo(16, yBar + 4);
+    ctx.moveTo(16 + barPx, yBar - 4); ctx.lineTo(16 + barPx, yBar + 4);
+    ctx.stroke();
+    ctx.fillStyle = '#e6ebf2';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.fillText(`${mm} mm`, 22 + barPx, yBar + 4);
+
+    let legend = 'Orange=Outer  Yellow=Inner  Blue=Overhang  Cyan=Bridge  Red=Top';
+    if (this.colorMode === 'support') legend = 'Green >=70%  Yellow 30-70%  Red <30% (air)  Grey=L(N-1)';
+    else if (this.colorMode === 'speed') legend = `Speed: ${spLo.toFixed(0)} (blue) .. ${spHi.toFixed(0)} mm/s (red)`;
+    else if (this.colorMode === 'flow') legend = `Flow: ${flLo.toFixed(1)} (blue) .. ${flHi.toFixed(1)} mm3/s (red)`;
+    else if (this.colorMode === 'seam') legend = 'Green=start  Cyan=scarf ramp  Red X=open';
+    else if (this.colorMode === 'filament') legend = `Filament order: [${(ld.filaments || []).join(', ')}]`;
+    ctx.fillStyle = '#9aa5b8';
+    ctx.fillText(`L${this.currentLayer} (z=${ld.z}mm)  |  ${legend}`, 92 + barPx, yBar + 4);
+  }
+
+  capturePngBlob() {
+    this.draw();
+    return new Promise((resolve) => this.canvas.toBlob((b) => resolve(b), 'image/png'));
+  }
+}

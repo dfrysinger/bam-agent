@@ -300,6 +300,71 @@ TOOLS = [
         "annotations": READ_ONLY,
     },
     {
+        "name": "workspace_open",
+        "description": "Open a .gcode.3mf, multi-object .3mf, .stl (file or directory), .obj, or .glb/.gltf in the shared interactive browser workspace (Slice Explorer + 3D Assembly Color Studio). Starts the local workspace server on demand.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to .gcode.3mf, .3mf, .stl, STL directory, .obj, or .glb/.gltf."},
+                "mode": {"type": "string", "enum": ["slice", "assembly"], "description": "Optional initial view mode."},
+                "plate": {"type": "integer", "minimum": 1},
+                "open_browser": {"type": "boolean", "default": True, "description": "Open the browser automatically if no tab is connected."},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_see",
+        "description": "Capture and return an inline PNG of exactly what the user is currently seeing in the shared interactive workspace (zoomed 2D slice or rotated 3D colored assembly), along with canonical state JSON (layer, zoom bbox, 3D camera, selected part, shared pins, and chosen color palette).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_path": {"type": "string", "description": "Optional path to also save the captured PNG on disk."},
+                "timeout_s": {"type": "number", "minimum": 0.5, "maximum": 30, "default": 4.0},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "workspace_point",
+        "description": "Navigate the user's open shared workspace to a specific layer, 2D zoom box, lint finding ID, 3D part selection, explode fraction, 3D camera pose, and/or drop an agent pin with a note.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["slice", "assembly"]},
+                "layer": {"type": "integer", "minimum": 1},
+                "color_mode": {"type": "string", "enum": ["feature", "speed", "flow", "filament", "support", "seam"]},
+                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "part": {"type": "string", "description": "Part ID to highlight/select in Assembly Color Studio."},
+                "finding": {"type": "string", "description": "Lint finding ID (e.g. 'F001') to jump and zoom to."},
+                "explode": {"type": "number", "minimum": 0, "maximum": 1},
+                "camera_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "camera_target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "pin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "Drop an agent pin at [x, y] (slice) or [x, y, z] (3D assembly)."},
+                "note": {"type": "string", "description": "Toast/pin note shown in the workspace."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_palette",
+        "description": "Read the user's chosen part colors from Assembly Color Studio, apply a proposed color palette live to the 3D viewport, and/or export palette.json or a recolored .3mf file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "apply": {"type": "object", "description": "Optional mapping of part_id -> {hex, finish?, filament?, ams_slot?} to preview live."},
+                "export_json": {"type": "string", "description": "Optional path to save palette.json."},
+                "export_3mf": {"type": "string", "description": "Optional path to save a recolored copy of the active .3mf."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
         "name": "printer_print",
         "description": "Headlessly CLI-slice (if needed) and send a .3mf, .gcode.3mf, or .stl file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
         "inputSchema": {
@@ -543,6 +608,78 @@ def build_argv(name, args):
         os.close(fd)
         argv += ["--out", path]
         return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
+    if name == "workspace_open":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        argv = ["workspace", "open", os.path.abspath(os.path.expanduser(f))]
+        if args.get("mode"):
+            if args["mode"] not in ("slice", "assembly"):
+                raise ValueError("mode must be 'slice' or 'assembly'")
+            argv += ["--mode", args["mode"]]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        if args.get("open_browser") is False:
+            argv.append("--no-browser")
+        return argv, None
+    if name == "workspace_see":
+        argv = ["workspace", "see"]
+        if args.get("timeout_s") is not None:
+            argv += ["--timeout", str(float(args["timeout_s"]))]
+        out_path = args.get("out_path")
+        if out_path:
+            path = os.path.abspath(os.path.expanduser(str(out_path)))
+            argv += ["--out", path]
+            return argv, {"path": path, "temp": False, "mime": "image/png", "key": "image"}
+        fd, path = tempfile.mkstemp(prefix="bam-agent-ws-", suffix=".png")
+        os.close(fd)
+        argv += ["--out", path]
+        return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
+    if name == "workspace_point":
+        argv = ["workspace", "point"]
+        if args.get("mode"):
+            argv += ["--mode", str(args["mode"])]
+        if args.get("layer") is not None:
+            ln = args["layer"]
+            if isinstance(ln, bool) or not isinstance(ln, int) or ln < 1:
+                raise ValueError("layer must be a positive integer")
+            argv += ["--layer", str(ln)]
+        if args.get("color_mode"):
+            argv += ["--color-mode", str(args["color_mode"])]
+        if args.get("bbox"):
+            box = args["bbox"]
+            if not isinstance(box, list) or len(box) != 4:
+                raise ValueError("bbox must be 4 numbers [x0, y0, x1, y1]")
+            argv += ["--bbox", ",".join(str(v) for v in box)]
+        if args.get("part") is not None:
+            argv += ["--part", str(args["part"])]
+        if args.get("finding"):
+            argv += ["--finding", str(args["finding"])]
+        if args.get("explode") is not None:
+            argv += ["--explode", str(float(args["explode"]))]
+        if args.get("camera_pos"):
+            argv += ["--camera-pos", ",".join(str(v) for v in args["camera_pos"])]
+        if args.get("camera_target"):
+            argv += ["--camera-target", ",".join(str(v) for v in args["camera_target"])]
+        if args.get("pin"):
+            argv += ["--pin", ",".join(str(v) for v in args["pin"])]
+        if args.get("note") is not None:
+            argv += ["--note", str(args["note"])]
+        return argv, None
+    if name == "workspace_palette":
+        argv = ["workspace", "palette"]
+        if args.get("apply") is not None:
+            if not isinstance(args["apply"], dict):
+                raise ValueError("apply must be an object mapping part_id -> color spec")
+            argv += ["--apply", json.dumps(args["apply"])]
+        if args.get("export_json"):
+            argv += ["--export-json", os.path.abspath(os.path.expanduser(str(args["export_json"])))]
+        if args.get("export_3mf"):
+            argv += ["--export-3mf", os.path.abspath(os.path.expanduser(str(args["export_3mf"])))]
+        return argv, None
     if name == "printer_print":
         f = args.get("file")
         if not f or not isinstance(f, str):

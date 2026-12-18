@@ -36,6 +36,7 @@ def test_initialize_ping_and_tools_list():
         "printer_status", "printer_job", "printer_hms", "printer_dry_status",
         "printer_ams_get", "printer_camera", "printer_file_info", "printer_slice",
         "printer_lint", "printer_slice_diff", "printer_layer_view",
+        "workspace_open", "workspace_see", "workspace_point", "workspace_palette",
         "printer_light", "printer_temp", "printer_speed", "printer_pause",
         "printer_resume", "printer_stop", "printer_load", "printer_unload",
         "printer_ams_set", "printer_print",
@@ -82,6 +83,18 @@ def test_build_argv_and_validation():
     assert v_argv == ["view", os.path.abspath("/tmp/a.gcode.3mf"), "--layer", "2", "--mode", "support",
                       "--finding", "F001", "--out", os.path.abspath("/tmp/out.png")]
     assert v_img == {"path": os.path.abspath("/tmp/out.png"), "temp": False, "mime": "image/png", "key": "image"}
+    assert mcp.build_argv("workspace_open", {"file": "/tmp/a.3mf", "mode": "assembly", "open_browser": False}) == (
+        ["workspace", "open", os.path.abspath("/tmp/a.3mf"), "--mode", "assembly", "--no-browser"], None
+    )
+    ws_argv, ws_img = mcp.build_argv("workspace_see", {"out_path": "/tmp/ws.png", "timeout_s": 3})
+    assert ws_argv == ["workspace", "see", "--timeout", "3.0", "--out", os.path.abspath("/tmp/ws.png")]
+    assert ws_img == {"path": os.path.abspath("/tmp/ws.png"), "temp": False, "mime": "image/png", "key": "image"}
+    assert mcp.build_argv("workspace_point", {"layer": 5, "pin": [12.5, 30.0], "note": "Look here"}) == (
+        ["workspace", "point", "--layer", "5", "--pin", "12.5,30.0", "--note", "Look here"], None
+    )
+    assert mcp.build_argv("workspace_palette", {"apply": {"p1": {"hex": "#FF0000"}}}) == (
+        ["workspace", "palette", "--apply", '{"p1": {"hex": "#FF0000"}}'], None
+    )
     argv, cam = mcp.build_argv("printer_print", {
         "file": "/tmp/part.gcode.3mf", "plate": 2, "ams": ["A1", "A3"],
         "bed_leveling": False, "timelapse": True, "skip_objects": [4], "dry_run": True,

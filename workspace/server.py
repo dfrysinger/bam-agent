@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Localhost HTTP + SSE shared workspace bridge for bam-agent.
+
+Connects a browser UI (Slice Explorer + Assembly Color Studio) with CLI/MCP agents via one
+canonical JSON state and on-demand canvas snapshot capture:
+  - Agent -> Human: POST /api/open, /api/state, /api/pins broadcast SSE events so the browser
+    jumps straight to a layer, zoom bbox, 3D camera angle, finding, pin, or proposed color palette.
+  - Human -> Agent: POST /api/see requests a live PNG capture from the connected browser canvas
+    over SSE (<100 ms) and returns both the exact image and the current viewport/selection/pins/palette.
+    When no browser is open in slice mode, falls back cleanly to headless gcode_inspect/view.py.
+"""
+import argparse
+import base64
+import io
+import json
+import mimetypes
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(HERE)
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from gcode_inspect import lint as gc_lint, parser as gc_parser, view as gc_view
+from gcode_inspect.parser import (
+    NON_MODEL_FEATURES,
+    SEG_DZ,
+    SEG_FEAT,
+    SEG_FIL,
+    SEG_FLOW,
+    SEG_OBJ,
+    SEG_SPEED,
+    SEG_W,
+    SEG_X0,
+    SEG_X1,
+    SEG_Y0,
+    SEG_Y1,
+)
+from workspace import assembly, filaments
+
+WEB_DIR = os.path.join(HERE, "web")
+DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
+
+FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
+FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
+FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
+
+
+def _detect_capabilities(path):
+    """Return (has_slice, has_assembly) for a file or STL directory."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    if os.path.isdir(ap):
+        return False, True
+    low = ap.lower()
+    if low.endswith(".gcode"):
+        return True, False
+    if low.endswith((".stl", ".obj", ".glb", ".gltf")):
+        return False, True
+    if low.endswith(".3mf"):
+        has_slice = has_mesh = False
+        with zipfile.ZipFile(ap) as z:
+            for n in z.namelist():
+                if n.startswith("Metadata/plate_") and n.endswith(".gcode"):
+                    has_slice = True
+                if n.startswith("3D/Objects/") and n.endswith(".model"):
+                    has_mesh = True
+            if not has_mesh and "3D/3dmodel.model" in z.namelist():
+                # Check if 3dmodel.model contains inline <mesh>
+                if b"<mesh" in z.read("3D/3dmodel.model"):
+                    has_mesh = True
+        return has_slice, has_mesh
+    return False, False
+
+
+class WorkspaceHub:
+    """Thread-safe shared state, loaded slice/assembly cache, SSE broadcaster, and capture coordinator."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = {
+            "version": 1,
+            "mode": "assembly",
+            "file": None,
+            "has_slice": False,
+            "has_assembly": False,
+            "plate": 1,
+            "layer": 1,
+            "color_mode": "feature",
+            "show_ghost": True,
+            "show_seams": True,
+            "show_travels": False,
+            "viewport_2d": {"bbox": None},
+            "camera_3d": {"pos": None, "target": None, "fov": 38},
+            "explode": 0.0,
+            "hidden_parts": [],
+            "selection": {"part_id": None, "finding_id": None, "point_mm": None},
+            "pins": [],
+            "palette": {},
+            "note": "",
+        }
+        self.parsed_slice = None
+        self.lint_report = None
+        self.layer_cache = {}
+        self.loaded_assembly = None
+        self.clients = set()            # set of queue.Queue
+        self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
+        self.last_png = None
+        self.last_png_at = 0.0
+        self._pin_seq = 0
+        self._catalog_cache = None
+
+    def get_catalog(self, refresh=False):
+        if self._catalog_cache is None or refresh:
+            self._catalog_cache = filaments.load_catalog()
+        return self._catalog_cache
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=64)
+        with self.lock:
+            self.clients.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.clients.discard(q)
+
+    def broadcast(self, event_name, payload):
+        msg = "event: %s\ndata: %s\n\n" % (event_name, json.dumps(payload, separators=(",", ":"), default=str))
+        with self.lock:
+            dead = []
+            for q in self.clients:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self.clients.discard(q)
+
+    def snapshot_state(self):
+        with self.lock:
+            st = json.loads(json.dumps(self.state))
+            st["clients"] = len(self.clients)
+            return st
+
+    def open_file(self, path, mode=None, plate=None):
+        ap = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(ap):
+            raise FileNotFoundError("file not found: %s" % ap)
+        has_slice, has_asm = _detect_capabilities(ap)
+        if not has_slice and not has_asm:
+            raise ValueError("unsupported file or empty 3MF: %s" % ap)
+
+        want_mode = (mode or "").lower()
+        if want_mode not in ("slice", "assembly"):
+            want_mode = "slice" if (has_slice and not has_asm) else ("assembly" if has_asm else "slice")
+        if want_mode == "slice" and not has_slice:
+            want_mode = "assembly"
+        if want_mode == "assembly" and not has_asm:
+            want_mode = "slice"
+
+        parsed = lint_rep = asm = None
+        if has_slice:
+            parsed = gc_parser.parse(ap, plate=plate)
+            lint_rep = gc_lint.lint(parsed)
+        if has_asm:
+            asm = assembly.load(ap)
+
+        with self.lock:
+            self.parsed_slice = parsed
+            self.lint_report = lint_rep
+            self.layer_cache = {}
+            self.loaded_assembly = asm
+            self.state["version"] += 1
+            self.state["file"] = ap
+            self.state["has_slice"] = has_slice
+            self.state["has_assembly"] = has_asm
+            self.state["mode"] = want_mode
+            self.state["pins"] = []
+            self.state["hidden_parts"] = []
+            self.state["explode"] = 0.0
+            self.state["selection"] = {"part_id": None, "finding_id": None, "point_mm": None}
+            if parsed:
+                self.state["plate"] = parsed["plate"]
+                self.state["layer"] = parsed["layer_nums"][0] if parsed["layer_nums"] else 1
+                self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in parsed["bbox"]]}
+            if asm:
+                self.state["camera_3d"] = {"pos": None, "target": asm["center"], "fov": 38}
+                self.state["palette"] = {
+                    p["id"]: {
+                        "name": p["name"],
+                        "hex": p["color_hex"],
+                        "finish": p["finish"],
+                        "filament": p.get("filament") or "",
+                        "ams_slot": None,
+                    }
+                    for p in asm["parts"]
+                }
+            else:
+                self.state["palette"] = {}
+            st = self.snapshot_state()
+        self.broadcast("loaded", st)
+        return st
+
+    def update_state(self, patch, source="agent"):
+        with self.lock:
+            allowed = (
+                "mode", "layer", "color_mode", "show_ghost", "show_seams", "show_travels",
+                "viewport_2d", "camera_3d", "explode", "hidden_parts", "selection", "palette", "note",
+            )
+            changed = False
+            for k in allowed:
+                if k not in patch:
+                    continue
+                if k == "palette" and isinstance(patch[k], dict):
+                    merged = dict(self.state["palette"])
+                    for pid, spec in patch[k].items():
+                        if isinstance(spec, dict):
+                            cur = dict(merged.get(pid) or {})
+                            if "hex" in spec or "color_hex" in spec:
+                                cur["hex"] = filaments.normalize_hex(spec.get("hex") or spec.get("color_hex"))
+                            for sk in ("name", "finish", "filament", "brand", "material", "ams_slot"):
+                                if sk in spec:
+                                    cur[sk] = spec[sk]
+                            merged[pid] = cur
+                    self.state["palette"] = merged
+                    changed = True
+                elif k == "selection" and isinstance(patch[k], dict):
+                    sel = dict(self.state["selection"])
+                    sel.update(patch[k])
+                    self.state["selection"] = sel
+                    changed = True
+                elif k == "viewport_2d" and isinstance(patch[k], dict):
+                    vp = dict(self.state["viewport_2d"])
+                    vp.update(patch[k])
+                    self.state["viewport_2d"] = vp
+                    changed = True
+                elif k == "camera_3d" and isinstance(patch[k], dict):
+                    cam = dict(self.state["camera_3d"])
+                    cam.update(patch[k])
+                    self.state["camera_3d"] = cam
+                    changed = True
+                else:
+                    self.state[k] = patch[k]
+                    changed = True
+            if changed:
+                self.state["version"] += 1
+            st = self.snapshot_state()
+        if changed and source != "browser":
+            self.broadcast("state", st)
+        return st
+
+    def add_pin(self, pin_data):
+        with self.lock:
+            self._pin_seq += 1
+            pin = {
+                "id": "P%d" % self._pin_seq,
+                "author": pin_data.get("author") or "human",
+                "mode": pin_data.get("mode") or self.state["mode"],
+                "layer": pin_data.get("layer", self.state["layer"]),
+                "x": pin_data.get("x"),
+                "y": pin_data.get("y"),
+                "z": pin_data.get("z"),
+                "part_id": pin_data.get("part_id"),
+                "note": str(pin_data.get("note") or ""),
+                "at": time.strftime("%H:%M:%S"),
+            }
+            self.state["pins"].append(pin)
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        return pin
+
+    def delete_pin(self, pin_id):
+        with self.lock:
+            before = len(self.state["pins"])
+            self.state["pins"] = [p for p in self.state["pins"] if p["id"] != pin_id]
+            if len(self.state["pins"]) != before:
+                self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        return st
+
+    def slice_meta(self):
+        with self.lock:
+            p = self.parsed_slice
+            rep = self.lint_report
+            if not p:
+                return None
+            return {
+                "file": p["file"],
+                "plate": p["plate"],
+                "bbox": [round(v, 2) for v in p["bbox"]],
+                "layers": p["layer_nums"],
+                "layer_z": {str(ln): p["layers"][ln]["z"] for ln in p["layer_nums"]},
+                "header": p["header"],
+                "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
+                "feat_names": FEAT_LIST,
+                "feat_colors": FEAT_HEX,
+                "lint": rep,
+            }
+
+    def slice_layer_payload(self, layer_num, include_support=False):
+        with self.lock:
+            p = self.parsed_slice
+            if not p or layer_num not in p["layers"]:
+                return None
+            ck = (layer_num, bool(include_support))
+            if ck in self.layer_cache:
+                return self.layer_cache[ck]
+            ld = p["layers"][layer_num]
+            lnums = p["layer_nums"]
+            idx = lnums.index(layer_num)
+
+            prev_px = None
+            m_x0 = m_y0 = 0.0
+            m_w = m_h = 0
+            if include_support and idx > 0:
+                try:
+                    z_dist = float(p["config"].get("support_top_z_distance") or 0.2)
+                except ValueError:
+                    z_dist = 0.2
+                under = gc_lint._support_window_segs(p, idx, z_dist=z_dist)
+                if under:
+                    pm, m_x0, m_y0, _ = gc_lint._layer_mask(under, p["bbox"], scale=gc_lint.MASK_PX_PER_MM,
+                                                            pad_mm=2.0, include_support=True)
+                    m_w, m_h = pm.size
+                    prev_px = pm.load()
+
+            segs_out = []
+            for s in ld["segs"]:
+                if s[SEG_FEAT] in ("Prime tower", "Wipe tower", "Custom"):
+                    continue
+                supp = -1
+                if prev_px is not None and s[SEG_FEAT] not in NON_MODEL_FEATURES:
+                    ratio = gc_lint._seg_support_ratio(s, prev_px, m_w, m_h, m_x0, m_y0, gc_lint.MASK_PX_PER_MM)
+                    supp = 2 if ratio >= 0.70 else (1 if ratio >= 0.30 else 0)
+                segs_out.append([
+                    round(s[SEG_X0], 2), round(s[SEG_Y0], 2), round(s[SEG_X1], 2), round(s[SEG_Y1], 2),
+                    round(s[SEG_W], 2), round(s[SEG_SPEED], 1), round(s[SEG_FLOW], 1),
+                    FEAT_INDEX.get(s[SEG_FEAT], -1), s[SEG_FIL], 1 if abs(s[SEG_DZ]) > 1e-4 else 0, supp,
+                ])
+            travels_out = [[round(a, 2), round(b, 2), round(c, 2), round(d, 2)] for a, b, c, d in ld["travels"]]
+            # Seam start/end markers
+            seams_out = []
+            for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
+                sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
+                ex, ey = ch[-1][SEG_X1], ch[-1][SEG_Y1]
+                scarf = 1 if any(abs(s[SEG_DZ]) > 1e-4 for s in ch) else 0
+                is_open = 1 if ((ex - sx) ** 2 + (ey - sy) ** 2) > 0.36 else 0
+                seams_out.append([round(sx, 2), round(sy, 2), round(ex, 2), round(ey, 2), scarf, is_open])
+            payload = {
+                "layer": layer_num,
+                "z": ld["z"],
+                "height": ld["height"],
+                "filaments": [f + 1 for f in ld["filaments"]],
+                "segs": segs_out,
+                "travels": travels_out,
+                "seams": seams_out,
+            }
+            self.layer_cache[ck] = payload
+            return payload
+
+    def assembly_meta(self):
+        with self.lock:
+            a = self.loaded_assembly
+            if not a:
+                return None
+            return {
+                "file": a["file"],
+                "format": a["format"],
+                "bbox": a["bbox"],
+                "center": a["center"],
+                "parts": a["parts"],
+                "filament_colours": a.get("filament_colours") or [],
+            }
+
+    def assembly_buffer(self, part_id):
+        with self.lock:
+            a = self.loaded_assembly
+            if not a:
+                return None
+            return a["buffers"].get(part_id)
+
+    def submit_snapshot(self, capture_id, png_bytes):
+        with self.lock:
+            self.last_png = png_bytes
+            self.last_png_at = time.time()
+            slot = self.pending_captures.get(capture_id)
+            if slot is not None:
+                slot["png"] = png_bytes
+                slot["event"].set()
+
+    def request_live_capture(self, timeout_s=4.0):
+        """Ask the connected browser to capture its exact current <canvas> PNG; fallback to headless PNG."""
+        with self.lock:
+            has_clients = len(self.clients) > 0
+            st = self.snapshot_state()
+        if has_clients:
+            cid = uuid.uuid4().hex[:10]
+            ev = threading.Event()
+            with self.lock:
+                self.pending_captures[cid] = {"event": ev, "png": None}
+            self.broadcast("capture_request", {"id": cid})
+            ev.wait(timeout=timeout_s)
+            with self.lock:
+                slot = self.pending_captures.pop(cid, None)
+                st = self.snapshot_state()
+            if slot and slot["png"]:
+                return slot["png"], st, "browser-live-canvas"
+        # Graceful fallback when no browser is connected and a slice is loaded
+        with self.lock:
+            p = self.parsed_slice
+            st = self.snapshot_state()
+        if p and st["mode"] == "slice":
+            bbox = (st.get("viewport_2d") or {}).get("bbox")
+            im = gc_view.render_layer(
+                p, st["layer"], mode=st["color_mode"],
+                bbox=tuple(bbox) if bbox and len(bbox) == 4 else None,
+                ghost_prev=st["show_ghost"], show_seams=st["show_seams"],
+                show_travels=st["show_travels"], size=900,
+            )
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue(), st, "headless-fallback"
+        return None, st, "no-browser-connected"
+
+
+HUB = WorkspaceHub()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+
+    def _send_json(self, code, obj):
+        body = json.dumps(obj, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, code, data, ctype="application/octet-stream"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n > 0 else b""
+
+    def _read_json(self):
+        raw = self._read_body()
+        return json.loads(raw) if raw else {}
+
+    def _serve_static(self, rel_path):
+        rel = rel_path.lstrip("/") or "index.html"
+        target = os.path.realpath(os.path.join(WEB_DIR, rel))
+        if not target.startswith(os.path.realpath(WEB_DIR)) or not os.path.isfile(target):
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        ctype, _ = mimetypes.guess_type(target)
+        if target.endswith(".js"):
+            ctype = "application/javascript; charset=utf-8"
+        elif target.endswith(".css"):
+            ctype = "text/css; charset=utf-8"
+        elif target.endswith(".html"):
+            ctype = "text/html; charset=utf-8"
+        self._send_bytes(200, open(target, "rb").read(), ctype or "application/octet-stream")
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        p = u.path
+        qs = urllib.parse.parse_qs(u.query)
+
+        if p == "/health":
+            st = HUB.snapshot_state()
+            self._send_json(200, {"ok": True, "pid": os.getpid(), "clients": st["clients"],
+                                  "mode": st["mode"], "file": st["file"]})
+            return
+        if p == "/api/state":
+            self._send_json(200, HUB.snapshot_state())
+            return
+        if p == "/api/events":
+            q = HUB.subscribe()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                init = "event: state\ndata: %s\n\n" % json.dumps(HUB.snapshot_state(), separators=(",", ":"))
+                self.wfile.write(init.encode("utf-8"))
+                self.wfile.flush()
+                while True:
+                    try:
+                        msg = q.get(timeout=15)
+                        self.wfile.write(msg.encode("utf-8"))
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                HUB.unsubscribe(q)
+            return
+        if p == "/api/slice/meta":
+            meta = HUB.slice_meta()
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"})
+            return
+        if p.startswith("/api/slice/layer/"):
+            try:
+                ln = int(p.rsplit("/", 1)[-1])
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid layer number"})
+                return
+            inc_supp = (qs.get("support", ["0"])[0] in ("1", "true", "yes"))
+            data = HUB.slice_layer_payload(ln, include_support=inc_supp)
+            self._send_json(200 if data else 404, data or {"ok": False, "error": "layer not found"})
+            return
+        if p == "/api/assembly/meta":
+            meta = HUB.assembly_meta()
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"})
+            return
+        if p.startswith("/api/assembly/mesh/"):
+            pid = urllib.parse.unquote(p[len("/api/assembly/mesh/"):])
+            buf = HUB.assembly_buffer(pid)
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "part buffer not found"})
+            else:
+                self._send_bytes(200, buf, "application/octet-stream")
+            return
+        if p == "/api/assembly/gltf":
+            meta = HUB.assembly_meta()
+            if not meta or meta["format"] != "gltf":
+                self._send_json(404, {"ok": False, "error": "no gltf loaded"})
+                return
+            ctype = "model/gltf-binary" if meta["file"].lower().endswith(".glb") else "model/gltf+json"
+            self._send_bytes(200, open(meta["file"], "rb").read(), ctype)
+            return
+        if p == "/api/filaments":
+            refresh = (qs.get("refresh", ["0"])[0] == "1")
+            cat = HUB.get_catalog(refresh=refresh)
+            self._send_json(200, {
+                "ok": True,
+                "ams": filaments.load_ams_spools(),
+                "my_spools": filaments.load_my_spools(),
+                "catalog": cat,
+            })
+            return
+        self._serve_static(p)
+
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        p = u.path
+        qs = urllib.parse.parse_qs(u.query)
+
+        try:
+            if p == "/api/open":
+                body = self._read_json()
+                st = HUB.open_file(body["file"], mode=body.get("mode"), plate=body.get("plate"))
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/state":
+                body = self._read_json()
+                src = body.pop("source", "agent")
+                st = HUB.update_state(body, source=src)
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/pins":
+                body = self._read_json()
+                pin = HUB.add_pin(body)
+                self._send_json(200, {"ok": True, "pin": pin, "state": HUB.snapshot_state()})
+                return
+            if p == "/api/snapshot":
+                cid = self.headers.get("X-Capture-Id") or (qs.get("id", [""])[0])
+                png = self._read_body()
+                HUB.submit_snapshot(cid, png)
+                self._send_json(200, {"ok": True, "bytes": len(png)})
+                return
+            if p == "/api/see":
+                body = self._read_json()
+                timeout_s = float(body.get("timeout_s") or 4.0)
+                png, st, src = HUB.request_live_capture(timeout_s=timeout_s)
+                if png is None:
+                    self._send_json(409, {"ok": False, "error": "no browser tab connected and no slice loaded for fallback",
+                                          "source": src, "state": st})
+                    return
+                out_path = body.get("out_path")
+                if out_path:
+                    ap = os.path.abspath(os.path.expanduser(out_path))
+                    os.makedirs(os.path.dirname(ap) or ".", exist_ok=True)
+                    with open(ap, "wb") as f:
+                        f.write(png)
+                    self._send_json(200, {"ok": True, "image": ap, "bytes": len(png), "source": src, "state": st})
+                else:
+                    self._send_json(200, {
+                        "ok": True,
+                        "png_b64": base64.b64encode(png).decode("ascii"),
+                        "bytes": len(png),
+                        "source": src,
+                        "state": st,
+                    })
+                return
+            if p == "/api/filaments/spools":
+                body = self._read_json()
+                action = body.get("action") or "toggle"
+                spool = body.get("spool") or {}
+                spools = filaments.load_my_spools()
+                sid = spool.get("id")
+                if action == "remove":
+                    spools = [s for s in spools if s["id"] != sid]
+                elif action == "add":
+                    spools = [s for s in spools if s["id"] != sid] + [spool]
+                else:
+                    if any(s["id"] == sid for s in spools):
+                        spools = [s for s in spools if s["id"] != sid]
+                    else:
+                        spools.append(spool)
+                saved_path = filaments.save_my_spools(spools)
+                self._send_json(200, {"ok": True, "path": saved_path, "my_spools": filaments.load_my_spools()})
+                return
+            if p == "/api/export/palette":
+                body = self._read_json()
+                st = HUB.snapshot_state()
+                pal = st["palette"]
+                res = {"ok": True, "palette": pal}
+                if body.get("out_json"):
+                    jp = os.path.abspath(os.path.expanduser(body["out_json"]))
+                    os.makedirs(os.path.dirname(jp) or ".", exist_ok=True)
+                    with open(jp, "w", encoding="utf-8") as f:
+                        json.dump({"file": st["file"], "palette": pal}, f, indent=2)
+                        f.write("\n")
+                    res["out_json"] = jp
+                if body.get("out_3mf"):
+                    if not st["file"] or not st["file"].lower().endswith(".3mf"):
+                        self._send_json(400, {"ok": False, "error": "active file is not a .3mf"})
+                        return
+                    res["export_3mf"] = assembly.export_recolored_3mf(st["file"], pal, body["out_3mf"])
+                self._send_json(200, res)
+                return
+            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+        except (FileNotFoundError, ValueError, KeyError) as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            self._send_json(500, {"ok": False, "error": str(e)})
+
+    def do_DELETE(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path.startswith("/api/pins/"):
+            pid = u.path.rsplit("/", 1)[-1]
+            st = HUB.delete_pin(pid)
+            self._send_json(200, {"ok": True, "state": st})
+            return
+        self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+
+
+def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None):
+    if initial_file:
+        HUB.open_file(initial_file, mode=initial_mode)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(json.dumps({"ok": True, "url": "http://127.0.0.1:%d" % port, "pid": os.getpid()}), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--file", help="optional initial .3mf/.gcode.3mf/.stl/.glb file or directory to load")
+    ap.add_argument("--mode", choices=["slice", "assembly"], help="initial view mode")
+    a = ap.parse_args()
+    run_server(port=a.port, initial_file=a.file, initial_mode=a.mode)
+
+
+if __name__ == "__main__":
+    main()

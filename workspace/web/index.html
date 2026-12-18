@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bam-agent Workspace</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three.module.min.js",
+      "three/addons/controls/OrbitControls.js": "/vendor/controls/OrbitControls.js",
+      "three/addons/loaders/GLTFLoader.js": "/vendor/loaders/GLTFLoader.js",
+      "three/addons/utils/BufferGeometryUtils.js": "/vendor/utils/BufferGeometryUtils.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <span class="dot" id="sync-dot" title="SSE connection"></span>
+      <strong>bam-agent</strong>
+      <span id="file-label" class="muted">No file loaded</span>
+    </div>
+    <div class="tabs">
+      <button id="tab-slice" class="tab">Slice Explorer</button>
+      <button id="tab-assembly" class="tab">Assembly Color Studio</button>
+    </div>
+    <div class="top-actions">
+      <input id="open-path" type="text" placeholder="Path to .3mf / .gcode.3mf / .stl / .glb ..." />
+      <button id="btn-open">Load</button>
+      <button id="btn-pin-mode" title="Click viewport to drop a pin for the agent">Pin: Off</button>
+      <button id="btn-reset">Reset View</button>
+    </div>
+  </header>
+
+  <div id="layout">
+    <aside id="left-panel">
+      <!-- Slice sidebar -->
+      <div id="slice-sidebar" class="panel-group hidden">
+        <div class="section">
+          <div class="section-title">Lint Findings <span id="finding-badge" class="badge">0</span></div>
+          <div id="finding-list" class="scroll-list"></div>
+        </div>
+      </div>
+
+      <!-- Assembly sidebar -->
+      <div id="assembly-sidebar" class="panel-group hidden">
+        <div class="section">
+          <div class="section-title">
+            Parts <span id="parts-badge" class="badge">0</span>
+            <button id="btn-show-all" class="mini">Show All</button>
+          </div>
+          <div id="part-list" class="scroll-list"></div>
+        </div>
+        <div class="section">
+          <div class="section-title">Assembly Controls</div>
+          <label class="row-ctrl">Explode <input id="explode-slider" type="range" min="0" max="100" value="0" /> <span id="explode-val">0%</span></label>
+          <div class="btn-row">
+            <button data-cam="iso" class="mini">Iso</button>
+            <button data-cam="front" class="mini">Front</button>
+            <button data-cam="top" class="mini">Top</button>
+            <button data-cam="side" class="mini">Side</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Shared Pins -->
+      <div class="section pins-section">
+        <div class="section-title">Shared Pins <span id="pin-badge" class="badge">0</span></div>
+        <div id="pin-list" class="scroll-list small-list"></div>
+      </div>
+    </aside>
+
+    <main id="stage">
+      <!-- Slice toolbar -->
+      <div id="slice-toolbar" class="subbar hidden">
+        <label>Layer <input id="layer-slider" type="range" min="0" max="0" value="0" /></label>
+        <span id="layer-label" class="mono">L1</span>
+        <select id="color-mode">
+          <option value="feature">Feature</option>
+          <option value="support">Support Overlap</option>
+          <option value="speed">Speed</option>
+          <option value="flow">Flow</option>
+          <option value="filament">Filament</option>
+          <option value="seam">Seam</option>
+        </select>
+        <label class="chk"><input id="chk-ghost" type="checkbox" checked /> L(N-1)</label>
+        <label class="chk"><input id="chk-seams" type="checkbox" checked /> Seams</label>
+        <label class="chk"><input id="chk-travels" type="checkbox" /> Travels</label>
+        <span id="slice-coords" class="muted mono right-auto"></span>
+      </div>
+
+      <div id="viewport-wrap">
+        <canvas id="slice-canvas" class="viewport hidden"></canvas>
+        <div id="assembly-host" class="viewport hidden"></div>
+        <div id="empty-state" class="empty-state">
+          <h2>bam-agent Shared Workspace</h2>
+          <p>Paste a path above to a <code>.gcode.3mf</code>, multi-object <code>.3mf</code>, <code>.stl</code> folder, or <code>.glb</code>, or ask your agent to call <code>workspace_open</code>.</p>
+        </div>
+        <div id="toast" class="toast hidden"></div>
+      </div>
+    </main>
+
+    <!-- Right panel: Filament & Color Studio (visible in Assembly mode) -->
+    <aside id="right-panel" class="hidden">
+      <div class="section">
+        <div class="section-title">Selected Part</div>
+        <div id="sel-part-info" class="muted">Click any part in the 3D view or list</div>
+        <div class="custom-color-row">
+          <input id="custom-hex" type="color" value="#161616" />
+          <input id="custom-hex-text" type="text" value="#161616" maxlength="7" class="mono" />
+          <select id="finish-select">
+            <option value="matte">Matte</option>
+            <option value="satin" selected>Satin</option>
+            <option value="gloss">Gloss</option>
+            <option value="silk">Silk</option>
+            <option value="metal">Metal</option>
+            <option value="sparkle">Sparkle</option>
+            <option value="wood">Wood</option>
+            <option value="translucent">Translucent</option>
+            <option value="tpu">TPU</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button id="btn-apply-same" class="mini" title="Apply color to all parts currently sharing this part's color">Apply to Same Color</button>
+          <button id="btn-save-custom" class="mini" title="Save current hex + finish into My Spools">+ Save to My Spools</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Live AMS Spools</div>
+        <div id="ams-swatches" class="swatch-grid"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">My Spools <span id="myspools-badge" class="badge">0</span></div>
+        <div id="myspools-swatches" class="swatch-grid"></div>
+      </div>
+
+      <div class="section catalog-section">
+        <div class="section-title">Filament Catalog <span id="catalog-badge" class="badge">0</span></div>
+        <div class="filter-row">
+          <input id="cat-search" type="text" placeholder="Search color or filament..." />
+        </div>
+        <div class="filter-row">
+          <select id="cat-brand"><option value="">All Brands</option></select>
+          <select id="cat-mat"><option value="">All Materials</option></select>
+        </div>
+        <div id="catalog-list" class="scroll-list catalog-list"></div>
+      </div>
+
+      <div class="section export-section">
+        <div class="btn-row">
+          <button id="btn-export-json">Export palette.json</button>
+          <button id="btn-export-3mf">Save Recolored .3mf</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
