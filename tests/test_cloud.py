@@ -32,3 +32,13 @@ def test_merge_keeps_fields_and_merges_trays_by_id():
     t = st["ams"]["ams"][0]["tray"]
     assert st["layer_num"] == 8 and st["subtask_name"] == "plate"
     assert t[1]["remain"] == 50 and t[1]["tray_color"] == "40A4ADFF" and t[0]["remain"] == 62
+
+
+def test_consume_pushall_trigger(tmp_path):
+    trig = tmp_path / "want-pushall"
+    assert bc.consume_pushall_trigger(100.0, 90.0, str(trig)) is False
+    trig.write_text("100.0")
+    assert bc.consume_pushall_trigger(100.0, 99.0, str(trig), min_gap=2.0) is False
+    assert trig.exists()
+    assert bc.consume_pushall_trigger(102.0, 99.0, str(trig), min_gap=2.0) is True
+    assert not trig.exists()

@@ -16,11 +16,14 @@ import getpass, json, os, socket, ssl, struct, sys, time, urllib.error, urllib.r
 HOME = os.path.expanduser("~")
 TOKEN_FILE = os.environ.get("BAMBU_CLOUD_TOKEN") or os.path.join(HOME, ".config/bambu-printer/cloud-token.json")
 STATUS_FILE = os.path.join(HOME, "Library/Application Support/printer-gateway/cloud-status.json")
+PUSHALL_TRIGGER = os.path.join(os.path.dirname(STATUS_FILE), "want-pushall")
 API = "https://api.bambulab.com"
 MQTT_HOST, MQTT_PORT = "us.mqtt.bambulab.com", 8883
 UA = "bambu-printer-status/1.0 (read-only monitor)"
 PUSHALL_EVERY_S = 300
+PUSHALL_MIN_GAP_S = 2
 KEEPALIVE_S = 60
+URGENT_KEYS = ("gcode_state", "lights_report", "spd_lvl", "nozzle_target_temper", "bed_target_temper", "ams")
 
 
 def log(*a):
@@ -177,6 +180,18 @@ def merge(base, delta):
     return base
 
 
+def consume_pushall_trigger(now, last_push, trigger_file=None, min_gap=PUSHALL_MIN_GAP_S):
+    """Return True and clear trigger_file when a client asked for an immediate full report."""
+    path = trigger_file or PUSHALL_TRIGGER
+    if now - last_push < min_gap or not os.path.exists(path):
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return True
+
+
 def write_status(state):
     os.makedirs(os.path.dirname(STATUS_FILE), exist_ok=True)
     tmp = STATUS_FILE + ".tmp"
@@ -217,15 +232,20 @@ def watch():
             state["connected"], backoff = True, 5
             last_push = last_ping = time.time()
             last_write = 0
-            sock.settimeout(10)
+            dirty = False
+            sock.settimeout(1.0)
             while True:
                 now = time.time()
-                if now - last_push > PUSHALL_EVERY_S:
+                if now - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now, last_push):
                     sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
                     last_push = now
                 if now - last_ping > KEEPALIVE_S / 2:
                     sock.sendall(PINGREQ)
                     last_ping = now
+                if dirty and now - last_write >= 1.0:
+                    write_status(state)
+                    last_write = now
+                    dirty = False
                 try:
                     typ, flags, body = read_packet(sock)
                 except socket.timeout:
@@ -238,12 +258,14 @@ def watch():
                 except ValueError:
                     continue
                 if isinstance(msg.get("print"), dict):
-                    merge(state["print"], msg["print"])
+                    p = msg["print"]
+                    merge(state["print"], p)
                     state["at"] = time.time()
-                    if state["at"] - last_write > 1 or msg["print"].get("command") == "push_status" and \
-                            "gcode_state" in msg["print"]:
+                    dirty = True
+                    if state["at"] - last_write >= 1.0 or any(k in p for k in URGENT_KEYS):
                         write_status(state)
                         last_write = state["at"]
+                        dirty = False
         except (OSError, ConnectionError, ssl.SSLError) as e:
             write_status({"connected": False, "error": str(e)[:200], "at": time.time()})
             log("connection lost:", e, "; retrying in %ds" % backoff)

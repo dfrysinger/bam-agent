@@ -15,6 +15,7 @@ import time
 import zipfile
 
 import bsapp
+import cloud
 import device
 import screen_status
 import evidence
@@ -172,10 +173,20 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     evidence.expect(not still_open, "the send dialog closes after Send", expected="closed",
                     observed=("still open after %ds" % timeout) if still_open else "closed", exit_code=6)
     r = None
+    c = cloud.read()
+    use_cloud = c is not None
     while time.time() < end:
         d.show_device_tab()
         r = d.read()
-        if r["state"] in ("RUNNING", "PREPARE") and _job_matches(r["subtask_name"], stem, plate_name):
+        c = cloud.read()
+        s_ready = r["state"] in ("RUNNING", "PREPARE") and _job_matches(r["subtask_name"], stem, plate_name)
+        c_ready = (not use_cloud) or (
+            c is not None
+            and c["state"] in ("RUNNING", "PREPARE")
+            and _job_matches(c["subtask_name"], stem, plate_name)
+            and (not layers or c["total_layers"] == layers)
+        )
+        if s_ready and c_ready:
             break
         time.sleep(3)
     r = r or {}
@@ -194,11 +205,27 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     evidence.expect(r.get("state") == "PREPARE" or (r.get("layer_num") or 0) <= 1,
                     "it is a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
                     observed=r.get("layer_num"), im=d.im, box=box, exit_code=6)
+    if use_cloud:
+        evidence.expect(c is not None and c.get("state") in ("RUNNING", "PREPARE"),
+                        "cloud report confirms the printer started a job after Send",
+                        expected="RUNNING/PREPARE", observed=c.get("state") if c else None, exit_code=6)
+        evidence.expect(c is not None and _job_matches(c.get("subtask_name"), stem, plate_name),
+                        "cloud report names the file and plate just sent", expected="%s_%s" % (stem, plate_name),
+                        observed=c.get("subtask_name") if c else None, exit_code=6)
+        if layers:
+            evidence.expect(c is not None and c.get("total_layers") == layers,
+                            "cloud report layer total matches the sliced plate", expected=layers,
+                            observed=c.get("total_layers") if c else None, exit_code=6)
+        evidence.expect(c is not None and (c.get("state") == "PREPARE" or (c.get("layer_num") or 0) <= 1),
+                        "cloud report confirms a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
+                        observed=c.get("layer_num") if c else None, exit_code=6)
+    else:
+        evidence.step("cloud report unavailable; print start verified on screen only")
     evidence.shot("job started", d.im, boxes=[box] if box else ())
     evidence.claim("printer started %s (%s, layer %s/%s)" % (r.get("subtask_name"), r.get("state"),
                    r.get("layer_num"), r.get("total_layers")),
-                   job=r.get("subtask_name"), sliced_layers=layers, before=before)
-    return r
+                   job=r.get("subtask_name"), sliced_layers=layers, before=before, cloud_verified=use_cloud)
+    return dict(r, cloud_verified=use_cloud)
 
 
 def _strip(im):
@@ -343,8 +370,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     out = {"file": os.path.abspath(path)}
     d.show_device_tab()          # exit 4 when offline — dry runs too: offline, Print plate never enables (13:36)
     if not dry_run:
-        if d.icon_state() != "idle":
-            raise bsapp.GuiError("printer is busy (%s)" % d.icon_state(), exit_code=4)
+        c = cloud.read()
+        if d.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
+            raise bsapp.GuiError("printer is busy (%s)" % (c["state"] if c and c["state"] in cloud.BUSY_STATES
+                                                           else d.icon_state()), exit_code=4)
         before = d.read()
         out["before"] = {k: before.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
     out.update(open_file(d, path))
@@ -418,5 +447,6 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         bsapp.click(*SEND["send"], origin=(w["x"], w["y"]))
     pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
     r = confirm_sent(d, w, path, plate, pname, out.get("before"))
-    out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers")})
+    out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers"),
+                "cloud_verified": r.get("cloud_verified")})
     return out

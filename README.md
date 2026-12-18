@@ -2,11 +2,13 @@
 
 `agentctl` controls a Bambu Lab printer (built and tested on a **P1S with AMS**) by scripting the **official,
 signed Bambu Studio** on macOS. It works with the printer in normal cloud mode and **Developer Mode off**, and it
-never modifies, patches or impersonates Bambu software: it clicks the same controls a person would, then checks
-what the printer reports back on screen before claiming success.
+never modifies, patches or impersonates Bambu software: it clicks the same controls a person would, then verifies
+the outcome against both what Studio shows on screen and Bambu's cloud report before claiming success.
 
-`cloud/bambu_cloud.py` is an optional, separate **read-only status listener**: it signs in with *your own* Bambu
-account and subscribes to your printer's report on Bambu's cloud MQTT. It never sends the printer a command.
+**Reads never use the screen.** `cloud/bambu_cloud.py` is a separate **read-only status listener** that signs in
+with *your own* Bambu account and subscribes to your printer's report on Bambu's cloud MQTT (it never sends the
+printer a command). `cloud/p1_camera.py` reads the printer's own LAN live view on port 6000 on demand. There is
+no screen-reading fallback: when the cloud report is missing or stale the printer is reported `connected: false`.
 
 > Not affiliated with or endorsed by Bambu Lab. Use at your own risk: these commands move a real printer.
 
@@ -19,27 +21,27 @@ it — the official app — so an agent or script can still print, pause, change
 ## Commands
 
 ```
-agentctl status [--fresh]          state, job, layer, progress, temps, speed, light, AMS slots + humidity
+agentctl status                    state, job, layer, progress, temps, speed, light, AMS slots + humidity
 agentctl print-job                 job fields only
 agentctl light on|off
 agentctl temp bed|nozzle C
-agentctl speed silent|standard|sport|ludicrous     (only while printing)
+agentctl speed silent|standard|sport|ludicrous     (only while printing, from layer 1)
 agentctl pause | resume | stop
 agentctl load A1..A4 | unload [A1..A4]
 agentctl ams-get A1..A4
 agentctl ams-set A1..A4 [--colour RRGGBB] [--vendor V --preset "Preset name"]
 agentctl print FILE.gcode.3mf [--plate N] [--ams A1,A3] [--no-level] [--timelapse]
 agentctl selftest                  every action, harmlessly; pass/fail report
-agentctl camera OUT.jpg | camera-stop
+agentctl camera OUT.jpg            one frame from the printer's own camera (LAN live view)
 agentctl hms                       active HMS messages ([] = none)
 agentctl dry-status                AMS drying state / humidity / temperature
 agentctl --dry-run <action> ...    do everything up to the final click; change nothing
 ```
 
 Output is one JSON object with an `evidence` path. Exit codes: `0` done and verified · `3` a control was not
-found · `4` refused (precondition: printer offline, busy/idle, empty slot) · `5` unsupported (with the reason) ·
-`6` clicked but the outcome was not confirmed · `8` the Mac was in continuous use, so the app was not brought
-forward · `64` usage.
+found · `4` refused (precondition: printer offline, busy/idle, empty slot, or `pause`/`speed` during layer 0
+start sequence) · `5` unsupported (with the reason) · `6` clicked but the outcome was not confirmed · `8` the Mac
+was in continuous use, so the app was not brought forward · `64` usage.
 
 Unsupported on P1S + AMS 2 Pro (exit 5): starting a dry (the app has no control for it), `detectors`, `skip`,
 `clear-error` (not mapped yet).
@@ -82,14 +84,16 @@ the executable that actually runs, so for a background service point launchd at 
 executable with your venv on `PYTHONPATH` (see `launchd/bsgui.plist.in`; fill the `@@…@@` placeholders) and grant
 that Python.app. After a Python upgrade the grant has to be added again.
 
-`gui/server.py` (**bsgui**, 127.0.0.1:8011) is the single owner of the window: it serialises actions and polls
-status every 10 s. `agentctl` uses it when it is running, otherwise works in-process.
+`gui/server.py` (**bsgui**, 127.0.0.1:8011) is the single owner of the window: it serialises actions and cleans up
+stuck popovers (it does not poll status or capture the camera). `agentctl` uses it when it is running, otherwise
+works in-process.
 
 ## Tests
 
 ```
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
+python tests/test_cloud_verify.py
 python -m pytest tests/test_cloud.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)
 ```
@@ -97,20 +101,18 @@ agentctl selftest                # against the live app; with the printer off ev
 Selftest also dry-runs a print when `~/Library/Application Support/printer-gateway/test/bam_test.gcode.3mf` exists
 (any small sliced single-plate file); otherwise that case is skipped.
 
-```
-```
-
-## Cloud status listener (optional)
+## Cloud status & camera
 
 ```
 python3 cloud/bambu_cloud.py login    # you type email, password and the emailed code; saves only a token (0600)
 python3 cloud/bambu_cloud.py watch    # subscribe, merge the report deltas, write cloud-status.json
 python3 cloud/bambu_cloud.py check
+python3 cloud/p1_camera.py snap out.jpg   # LAN live view (port 6000, "LAN Only Liveview" on in printer settings)
 ```
 
 Standard library only (a minimal MQTT 3.1.1 client over TLS). It publishes one message: the documented
-full-status request ("pushall"), on connect and every 5 minutes. The token lasts about three months. No keys are
-taken from any Bambu app.
+full-status request ("pushall"), on connect, every 5 minutes, and on demand when an action touches `want-pushall`.
+The token lasts about three months. No keys are taken from any Bambu app.
 
 ## Safety
 
@@ -123,15 +125,17 @@ taken from any Bambu app.
 ## Layout
 
 - `gui/bsapp.py` — window pinning, capture, activation, the click guard, quitting.
+- `gui/cloud.py` — read-only `cloud-status.json` reader and `want-pushall` trigger for action verification.
 - `gui/tabs.py` — top tab bar reading and switching.
-- `gui/device.py` — the Device tab: anchors, state reading, every action with verification and `dry_run`, AMS
-  dialogs, camera, HMS, drying.
+- `gui/device.py` — the Device tab: anchors, controls, every action with screen + cloud verification, popover
+  cleanup and `dry_run`, AMS dialogs.
 - `gui/printjob.py` — open, slice, Print plate, the Send dialog, send confirmation.
 - `gui/ax.py`, `gui/menu.py` — Accessibility for the native parts (menus, Colors panel, stray dialogs).
 - `gui/screen_status.py` — macOS Vision OCR.
 - `gui/evidence.py` — evidence bundles.
 - `gui/server.py` — bsgui.
-- `cloud/bambu_cloud.py` — read-only cloud status.
+- `cloud/bambu_cloud.py` — read-only cloud status listener.
+- `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
 
 ## License
 

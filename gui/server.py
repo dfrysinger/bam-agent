@@ -2,13 +2,12 @@
 """bsgui: the one process that drives the official Bambu Studio window.
 
 Why a server: GUI scripting needs macOS Accessibility + Screen Recording permission, which belongs to whichever
-app launched the process (your terminal app; a launchd job has neither until the owner grants them to this Python).
+app launched the process (a launchd job has neither until you grant them to this Python).
 It also serialises every action behind one lock — two scripts clicking the same window at once would corrupt
-both — and keeps a cached status from a background poll so readers never trigger OCR themselves.
+both. It only acts: printer status comes from Bambu's cloud report and the camera from the printer itself
+(cloud/bambu_cloud.py, cloud/p1_camera.py).
 
   GET  /health                      {"ok": true, "pid": ..., "app_pid": ...}
-  GET  /status                      cached Device-tab state (age_s says how old)
-  GET  /camera.jpg                  the latest camera frame (starts the app's stream if needed)
   POST /action {"cmd": ..., "args": {...}, "dry_run": bool}
 
 Listens on 127.0.0.1 only. Never returns serials, IPs or access codes (none are on screen anyway).
@@ -29,86 +28,13 @@ import printjob   # noqa: E402
 import evidence   # noqa: E402
 
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
-POLL_S = float(os.environ.get("BSGUI_POLL_S") or 10)
-CAM_PATH = os.path.join(bsapp.STATE_DIR, "camera-latest.jpg")
 
 lock = threading.RLock()                      # held for every GUI touch, reads included
-state = {"status": None, "at": 0.0, "error": None, "busy": None, "camera_at": 0.0}
+state = {"busy": None}
 
 
 def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
-
-
-def read_status():
-    with lock:
-        d = device.Device()
-        d.refresh()
-        if not d.on_device_status():
-            if state["busy"]:
-                return None
-            d.show_device_tab(need_printer=False)   # the poller reports OFFLINE, it does not refuse
-        r = d.read()
-    state.update(status=r, at=time.time(), error=None)
-    return r
-
-
-def poller():
-    while True:
-        try:
-            if not state["busy"]:
-                read_status()
-        except Exception as e:      # keep polling; report the error on /status
-            state.update(error=str(e)[:300])
-            log("poll error:", e)
-        time.sleep(POLL_S)
-
-
-GW_CAMERA_DIR = os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/camera")
-CAM_S = float(os.environ.get("BSGUI_CAMERA_S") or 5)
-
-
-def camera_loop():
-    """While a print runs, or someone asked for a frame in the last 2 minutes (the gateway touches camera/want),
-    copy the app's camera panel to the gateway's latest.jpg every CAM_S seconds. Starting the stream needs one
-    click; after that each frame is a window capture with no clicks and no focus change."""
-    box, box_at, skipped_log = None, 0, 0
-    while True:
-        time.sleep(CAM_S)
-        try:
-            st = state["status"] or {}
-            try:
-                wanted = time.time() - os.path.getmtime(os.path.join(GW_CAMERA_DIR, "want")) < 120
-            except OSError:
-                wanted = False
-            if not (wanted or st.get("state") in ("RUNNING", "PAUSE", "PREPARE")) or state["busy"]:
-                continue
-            with lock:
-                d = device.Device()
-                if box is None or time.time() - box_at > 60:
-                    d.refresh()
-                    if not d.on_device_status():
-                        if time.time() - skipped_log > 60:     # never skip silently: 11:41-11:55 on 2026-12-17
-                            log("camera loop: Device tab controls not found; no frame (shot %s)"
-                                % bsapp.save_shot(d.im, "camera-skip"))
-                            skipped_log = time.time()
-                        continue
-                    box, box_at = d.camera_box(), time.time()
-                    if not d.camera_live(box):
-                        d.camera_frame(os.path.join(GW_CAMERA_DIR, "latest.jpg"))
-                        continue
-                d.refresh()                     # one OCR pass: skip the "Loading..." placeholder
-                if d.camera_placeholder(box):
-                    continue
-                im = d.im.crop(box).convert("RGB")
-            os.makedirs(GW_CAMERA_DIR, exist_ok=True)
-            tmp = os.path.join(GW_CAMERA_DIR, "latest.jpg.tmp")
-            im.save(tmp, "JPEG", quality=85)
-            os.replace(tmp, os.path.join(GW_CAMERA_DIR, "latest.jpg"))
-        except Exception as e:
-            box = None
-            log("camera loop:", e)
 
 
 ACTIONS = {
@@ -120,17 +46,31 @@ ACTIONS = {
     "stop": lambda d, a, dry: d.stop(dry_run=dry),
     "load": lambda d, a, dry: d.load(a["slot"], dry_run=dry),
     "unload": lambda d, a, dry: d.unload(a.get("slot"), dry_run=dry),
-    "ams-get": lambda d, a, dry: d.ams_get(a["slot"]),
     "ams-set": lambda d, a, dry: d.ams_set(a["slot"], colour=a.get("colour"), vendor=a.get("vendor"),
                                            preset=a.get("preset"), dry_run=dry),
-    "camera": lambda d, a, dry: d.camera_frame(a.get("out") or CAM_PATH),
-    "camera-stop": lambda d, a, dry: d.camera_stop(),
-    "hms": lambda d, a, dry: d.hms(),
-    "dry-status": lambda d, a, dry: d.dry_status(),
 }
 
 
 def run_action(cmd, args, dry):
+    code, r = _run_action(cmd, args, dry)
+    # A popover left open when the app loses focus becomes a zombie that only a restart clears (2026-12-17,
+    # the speed slider). Speed opens one; a failed action may have left one. Check those, not every action
+    # (the check brings the app forward).
+    if not dry and (cmd == "speed" or code != 0):
+        with lock:
+            try:
+                d = device.Device.__new__(device.Device)
+                d.pid = bsapp.app_pid()
+                if d.pid:
+                    did = d.close_popovers(opener="speed" if cmd == "speed" else None)
+                    if did:
+                        r["popover_cleanup"] = did
+            except Exception as e:      # noqa: BLE001 -- cleanup must not mask the action's result
+                log("popover cleanup failed:", e)
+    return code, r
+
+
+def _run_action(cmd, args, dry):
     """Every action runs inside an evidence bundle (gui/evidence.py); its path is returned as "evidence"."""
     with lock:
         state["busy"] = cmd
@@ -175,29 +115,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.send_json(200, {"ok": True, "pid": os.getpid(), "app_pid": bsapp.app_pid(), "busy": state["busy"]})
-        if self.path.startswith("/status"):
-            if "fresh=1" in self.path or state["status"] is None:
-                try:
-                    read_status()
-                except Exception as e:
-                    return self.send_json(503, {"ok": False, "error": str(e)[:300]})
-            out = dict(state["status"] or {})
-            out.update(age_s=round(time.time() - state["at"], 1), poll_error=state["error"], busy=state["busy"])
-            return self.send_json(200, out)
-        if self.path.startswith("/camera.jpg"):
-            if time.time() - state["camera_at"] > 5:
-                code, r = run_action("camera", {"out": CAM_PATH}, False)
-                if code:
-                    return self.send_json(503, r)
-                state["camera_at"] = time.time()
-            with open(CAM_PATH, "rb") as f:
-                b = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
-            return
         self.send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -211,8 +128,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         log("action", cmd, json.dumps(body.get("args") or {}), "dry" if body.get("dry_run") else "")
         code, r = run_action(cmd, body.get("args") or {}, bool(body.get("dry_run")))
         log("  ->", code, json.dumps(r, default=str)[:300])
-        if code == 0:
-            state["at"] = 0
         r["exit_code"] = code
         self.send_json(200, r)
 
@@ -224,8 +139,6 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def main():
     bsapp.ensure_running()
-    threading.Thread(target=poller, daemon=True).start()
-    threading.Thread(target=camera_loop, daemon=True).start()
     log("bsgui listening on 127.0.0.1:%d" % PORT)
     Server(("127.0.0.1", PORT), Handler).serve_forever()
 
