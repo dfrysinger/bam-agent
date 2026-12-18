@@ -41,9 +41,12 @@ def open_file(d, path, timeout=90):
         time.sleep(1.0)
         save = d.dialog("Bambu Studio - Save", 0.1)
         if save:
+            no_xy = d._find_in_window(save, r"^No$", (524, 138),
+                                      region=(0, save["h"] * 0.5, save["w"], save["h"]),
+                                      what="Save dialog No")
             with bsapp.Foreground(d.pid):
                 time.sleep(0.3)
-                bsapp.click(524, 138, origin=(save["x"], save["y"]))    # "No": don't save the scratch project
+                bsapp.click(*no_xy, origin=(save["x"], save["y"]))    # "No": don't save the scratch project
             continue
         names = [w["name"] for w in d.all_windows()]
         if "Loading..." in names:
@@ -63,13 +66,29 @@ def _print_plate_enabled(d):
     return px[1] > 130 and px[0] < 120
 
 
-def _toggle_state(im, opt):
+def _toggle_coords(words, opt):
+    """Locate On/Off toggle centres relative to OCR'd option label, falling back to SEND[opt]."""
+    pat = r"Timelapse" if opt == "timelapse" else r"Bed\s+Level"
+    lbl = next((b for t, b in words if re.search(pat, t, re.I)), None)
+    if lbl:
+        cy = (lbl[1] + lbl[3]) / 2
+        ons = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for t, b in words
+                     if re.fullmatch(r"On", t.strip(), re.I) and abs((b[1] + b[3]) / 2 - cy) < 25 and b[0] > lbl[2] - 10)
+        offs = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for t, b in words
+                      if re.fullmatch(r"Off", t.strip(), re.I) and abs((b[1] + b[3]) / 2 - cy) < 25 and b[0] > lbl[2] - 10)
+        if ons and offs:
+            return {"on": ons[0], "off": offs[0]}
+    return SEND[opt]
+
+
+def _toggle_state(im, coords):
     """Which half of an On/Off toggle carries the green selection border."""
     def green(xy):
-        x, y = xy
-        px = [im.getpixel((i, j)) for i in range(x - 22, x + 22) for j in range(y - 13, y + 14)]
+        x, y = int(xy[0]), int(xy[1])
+        px = [im.getpixel((i, j)) for i in range(max(0, x - 22), min(im.width, x + 22))
+              for j in range(max(0, y - 13), min(im.height, y + 14))]
         return sum(1 for p in px if p[1] > 100 and p[1] > p[0] + 40 and p[1] > p[2] + 40)
-    return "on" if green(SEND[opt]["on"]) > green(SEND[opt]["off"]) else "off"
+    return "on" if green(coords["on"]) > green(coords["off"]) else "off"
 
 
 def read_send_dialog(w):
@@ -79,13 +98,18 @@ def read_send_dialog(w):
     for t, b in words:
         m = re.match(r"\s*(A[1-4]|Ext)", t)
         if m and 395 < (b[1] + b[3]) / 2 < 430:
-            chips.append((b[0], m.group(1)))
-    chips = [c for _, c in sorted(chips)]
+            chips.append((b[0], m.group(1), ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)))
+    chips.sort()
+    tl_xy = _toggle_coords(words, "timelapse")
+    bl_xy = _toggle_coords(words, "bed_leveling")
     job = next((t for t, b in words if 95 < b[1] < 125 and b[0] > 200), None)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
-            "printer": "Bambu Labs P1S" if "P1S" in text else None, "mapping": chips,
-            "timelapse": _toggle_state(im, "timelapse"), "bed_leveling": _toggle_state(im, "bed_leveling")}
+            "printer": "Bambu Labs P1S" if "P1S" in text else None,
+            "mapping": [c[1] for c in chips],
+            "chip_xy": [c[2] for c in chips],
+            "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
+            "timelapse": _toggle_state(im, tl_xy), "bed_leveling": _toggle_state(im, bl_xy)}
 
 
 def sliced_layers(path, plate=None):
@@ -267,24 +291,27 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError("Send print job did not open", exit_code=3,
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
             time.sleep(2.5)                     # it fetches printer state before the controls settle
+            state = read_send_dialog(w)
             for i, slot in enumerate(mapping or []):
                 if slot not in MAP_POPUP:
                     raise bsapp.GuiError("mapping entries must be A1..A4 or Ext", exit_code=64)
-                bsapp.click(SEND["chip0"][0] + 75 * i, SEND["chip0"][1], origin=(w["x"], w["y"]))
+                chip_xy = state["chip_xy"][i] if i < len(state["chip_xy"]) else (SEND["chip0"][0] + 75 * i, SEND["chip0"][1])
+                bsapp.click(*chip_xy, origin=(w["x"], w["y"]))
                 time.sleep(1.0)
                 pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
                 if not pop:
                     raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
-                bsapp.click(*MAP_POPUP[slot], origin=(pop[0]["x"], pop[0]["y"]))
+                slot_xy = d._find_in_window(pop[0], r"^%s$" % slot, MAP_POPUP[slot], what="AMS map %s" % slot)
+                bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
                 time.sleep(0.8)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
             state = read_send_dialog(w)
             for opt, v in want.items():
                 if state[opt] != v:
-                    bsapp.click(*SEND[opt][v], origin=(w["x"], w["y"]))
+                    bsapp.click(*state["toggle_xy"][opt][v], origin=(w["x"], w["y"]))
                     time.sleep(0.5)
             state = read_send_dialog(w)
-            out["dialog"] = state
+            out["dialog"] = {k: v for k, v in state.items() if k not in ("chip_xy", "toggle_xy")}
             bad = [o for o, v in want.items() if state[o] != v]
             eff_plate = cli_info["plate"] if cli_info else plate
             want_name = names.get(eff_plate or 1) if names else None

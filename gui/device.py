@@ -146,9 +146,15 @@ class Device:
                 if not w:
                     continue
                 if n == "Configuration update":     # OK: install Bambu's preset update so it stops asking
-                    bsapp.click(w["w"] - 123, w["h"] - 47, origin=(w["x"], w["y"]))
+                    xy = self._find_in_window(w, r"^OK$", (w["w"] - 123, w["h"] - 47),
+                                              region=(0, w["h"] * 0.6, w["w"], w["h"]),
+                                              what="Configuration update OK")
+                    bsapp.click(*xy, origin=(w["x"], w["y"]))
                 else:                               # Cancel: do not replace the open project
-                    bsapp.click(w["w"] - 62, w["h"] - 22, origin=(w["x"], w["y"]))
+                    xy = self._find_in_window(w, r"^Cancel$", (w["w"] - 62, w["h"] - 22),
+                                              region=(0, w["h"] * 0.6, w["w"], w["h"]),
+                                              what="Restore Cancel")
+                    bsapp.click(*xy, origin=(w["x"], w["y"]))
                 time.sleep(0.8)
 
     def all_windows(self):
@@ -396,8 +402,13 @@ class Device:
         ar = self.find(r"Auto-refill")
         if not ar:
             return {"humidity_pct": None, "slots": []}
+        badge_region = (ar["x"] - 60, ar["y"] - 200, ar["x"] + 260, ar["y"] - 100)
         for i, dx in enumerate(self.SLOT_DX):
-            sx, sy = ar["x"] + dx, ar["y"] - 99
+            badge = self.find(r"A%d\b" % (i + 1), badge_region)
+            if badge:
+                sx, sy = badge["x"], badge["y"] + 62
+            else:
+                sx, sy = ar["x"] + dx, ar["y"] - 99
             body = self.text((sx - 28, sy - 15, sx + 28, sy + 15))
             if not body:
                 # white text on a light/saturated spool (teal A3, 2026-12-17) is missed by the full-window pass;
@@ -576,7 +587,9 @@ class Device:
             pop = self.popup()
             if not pop:
                 raise bsapp.GuiError("speed slider did not open", exit_code=3)
-            bsapp.click(pop["x"] + px, pop["y"] + 40, origin=(0, 0))
+            sp_xy = self._find_in_window(pop, r"(^|\b)(%s|%d%%)(\b|$)" % (level, pct), (px, 40),
+                                         what="speed %s" % level)
+            bsapp.click(*sp_xy, origin=(pop["x"], pop["y"]))
             time.sleep(0.4)
             if self.stuck_popovers():          # close it before focus leaves, or it becomes a zombie
                 self.dismiss_popover()

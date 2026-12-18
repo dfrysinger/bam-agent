@@ -158,7 +158,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
   cleanup and `dry_run`, AMS dialogs.
 - `gui/slicer.py` — headless Bambu Studio CLI wrapper (`--info`, `--slice --min-save --export-3mf`, `--skip-objects`).
 - `gui/printjob.py` — headless CLI slice (`--min-save`) → open directly on Preview → Send print job dialog → cloud-verified send confirmation.
-- `gui/ax.py`, `gui/menu.py` — Accessibility for the native parts (menus, Colors panel, stray dialogs).
+- `gui/ax.py` — Accessibility for the native parts (Colors panel, window raise, stray dialogs).
 - `gui/screen_status.py` — macOS Vision OCR.
 - `gui/evidence.py` — evidence bundles.
 - `gui/server.py` — bsgui.
