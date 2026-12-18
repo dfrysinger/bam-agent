@@ -97,6 +97,7 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .part-row.selected { border-color: var(--accent); background: #1c2c3f; }
 .part-row.hidden-part { opacity: 0.45; }
 .part-swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.22); flex: none; }
+.part-chk { margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
 .part-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .part-eye { background: transparent; border: none; padding: 1px 4px; color: var(--muted); font-size: 12px; }
 
@@ -159,3 +160,9 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .cat-sub { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .star-btn { background: transparent; border: none; color: var(--muted); padding: 2px 4px; font-size: 13px; }
 .star-btn.starred { color: var(--warn); }
+
+.seg-group { display: flex; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+.seg { flex: 1; background: transparent; border: none; border-radius: 4px; padding: 4px 6px; font-size: 11px; color: var(--muted); }
+.seg.active { background: #1e4268; color: #fff; font-weight: 600; }
+.group-pill.active-group { border-color: var(--accent); background: #1c2c3f; }
+

@@ -20,17 +20,17 @@ CLOUD_STATUS_PATH = os.environ.get("BAMBU_CLOUD_STATUS") or os.path.expanduser(
     "~/Library/Application Support/printer-gateway/cloud-status.json"
 )
 
-# PBR material presets used by the 3D Assembly Color Studio
+# PBR material presets used by the 3D Assembly Color Studio (tuned for realistic FDM layer roughness)
 FINISH_PRESETS = {
-    "matte":       {"roughness": 0.82, "metalness": 0.02, "clearcoat": 0.00, "opacity": 1.0},
-    "satin":       {"roughness": 0.48, "metalness": 0.04, "clearcoat": 0.12, "opacity": 1.0},
-    "gloss":       {"roughness": 0.24, "metalness": 0.05, "clearcoat": 0.45, "opacity": 1.0},
-    "silk":        {"roughness": 0.26, "metalness": 0.45, "clearcoat": 0.55, "opacity": 1.0},
-    "metal":       {"roughness": 0.34, "metalness": 0.65, "clearcoat": 0.25, "opacity": 1.0},
-    "sparkle":     {"roughness": 0.38, "metalness": 0.32, "clearcoat": 0.30, "opacity": 1.0},
-    "wood":        {"roughness": 0.86, "metalness": 0.00, "clearcoat": 0.00, "opacity": 1.0},
-    "translucent": {"roughness": 0.22, "metalness": 0.02, "clearcoat": 0.35, "opacity": 0.68},
-    "tpu":         {"roughness": 0.62, "metalness": 0.02, "clearcoat": 0.08, "opacity": 1.0},
+    "matte":       {"roughness": 0.90, "metalness": 0.00, "clearcoat": 0.00, "opacity": 1.0},
+    "satin":       {"roughness": 0.66, "metalness": 0.00, "clearcoat": 0.00, "opacity": 1.0},
+    "gloss":       {"roughness": 0.34, "metalness": 0.02, "clearcoat": 0.30, "opacity": 1.0},
+    "silk":        {"roughness": 0.28, "metalness": 0.42, "clearcoat": 0.45, "opacity": 1.0},
+    "metal":       {"roughness": 0.36, "metalness": 0.62, "clearcoat": 0.20, "opacity": 1.0},
+    "sparkle":     {"roughness": 0.44, "metalness": 0.28, "clearcoat": 0.20, "opacity": 1.0},
+    "wood":        {"roughness": 0.92, "metalness": 0.00, "clearcoat": 0.00, "opacity": 1.0},
+    "translucent": {"roughness": 0.26, "metalness": 0.00, "clearcoat": 0.25, "opacity": 0.68},
+    "tpu":         {"roughness": 0.72, "metalness": 0.00, "clearcoat": 0.04, "opacity": 1.0},
 }
 
 # Built-in curated starter palette (Bambu Lab popular PLA/PETG/ASA colors)

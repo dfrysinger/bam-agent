@@ -7,15 +7,21 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 const DEFAULT_FINISHES = {
-  matte:       { roughness: 0.82, metalness: 0.02, clearcoat: 0.00, opacity: 1.0 },
-  satin:       { roughness: 0.48, metalness: 0.04, clearcoat: 0.12, opacity: 1.0 },
-  gloss:       { roughness: 0.24, metalness: 0.05, clearcoat: 0.45, opacity: 1.0 },
-  silk:        { roughness: 0.26, metalness: 0.45, clearcoat: 0.55, opacity: 1.0 },
-  metal:       { roughness: 0.34, metalness: 0.65, clearcoat: 0.25, opacity: 1.0 },
-  sparkle:     { roughness: 0.38, metalness: 0.32, clearcoat: 0.30, opacity: 1.0 },
-  wood:        { roughness: 0.86, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
-  translucent: { roughness: 0.22, metalness: 0.02, clearcoat: 0.35, opacity: 0.68 },
-  tpu:         { roughness: 0.62, metalness: 0.02, clearcoat: 0.08, opacity: 1.0 },
+  matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
+  satin:       { roughness: 0.66, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
+  gloss:       { roughness: 0.34, metalness: 0.02, clearcoat: 0.30, opacity: 1.0 },
+  silk:        { roughness: 0.28, metalness: 0.42, clearcoat: 0.45, opacity: 1.0 },
+  metal:       { roughness: 0.36, metalness: 0.62, clearcoat: 0.20, opacity: 1.0 },
+  sparkle:     { roughness: 0.44, metalness: 0.28, clearcoat: 0.20, opacity: 1.0 },
+  wood:        { roughness: 0.92, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
+  translucent: { roughness: 0.26, metalness: 0.00, clearcoat: 0.25, opacity: 0.68 },
+  tpu:         { roughness: 0.72, metalness: 0.00, clearcoat: 0.04, opacity: 1.0 },
+};
+
+const BACKDROPS = {
+  studio: { bg: 0x343a46, gridA: 0x525c6e, gridB: 0x414957, shadowOp: 0.30 },
+  light:  { bg: 0xd8dde6, gridA: 0xa4aebc, gridB: 0xc0c8d4, shadowOp: 0.22 },
+  dark:   { bg: 0x161920, gridA: 0x394252, gridB: 0x252b36, shadowOp: 0.38 },
 };
 
 // CAD & 3MF use Z-up; Three.js uses Y-up -> map (x, y, z)_cad -> (x, z, -y)_three
@@ -29,11 +35,17 @@ export class AssemblyView {
     this.meta = null;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta }
     this.selectedPartId = null;
+    this.selectedIds = new Set();
+    this.selectionHelpers = new THREE.Group();
     this.explodeAmt = 0;
     this.pinMode = false;
+    this.pivotMode = 'selection';    // 'selection' | 'cursor'
     this.pinGroup = new THREE.Group();
     this._raycaster = new THREE.Raycaster();
     this._pointerDown = null;
+    this._orbitDrag = null;
+    this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
+    this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
@@ -46,20 +58,24 @@ export class AssemblyView {
 
     // Scene & Camera
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x161920);
+    this.scene.background = new THREE.Color(BACKDROPS.studio.bg);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.2, 5000);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
+    this.controls.enableDamping = false;
+    this.controls.enableRotate = false;        // custom zero-jump pivot orbit (Selection or Cursor)
+    this.controls.enableZoom = false;          // custom raycast zoom-to-cursor
+    this.controls.enablePan = true;
+    this.controls.screenSpacePanning = true;
+    this.controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
     this.controls.addEventListener('end', () => {
       this.cb.onCameraChange(this.getCameraState());
     });
 
-    // Studio 3-point lighting + subtle hemisphere ambient
-    const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x262b34, 0.72);
+    // Studio 3-point lighting + soft ambient so dark PLA details stay legible without harsh glare
+    const hemi = new THREE.HemisphereLight(0xf6f8fc, 0x3b424f, 1.05);
     this.scene.add(hemi);
 
-    const key = new THREE.DirectionalLight(0xfff5e8, 1.55);
+    const key = new THREE.DirectionalLight(0xfff7ec, 1.25);
     key.position.set(140, 220, 160);
     key.castShadow = true;
     key.shadow.mapSize.set(2048, 2048);
@@ -72,50 +88,215 @@ export class AssemblyView {
     this.scene.add(key);
     this.keyLight = key;
 
-    const fill = new THREE.DirectionalLight(0xdcebff, 0.65);
-    fill.position.set(-180, 110, -80);
+    const fill = new THREE.DirectionalLight(0xe4f0ff, 0.72);
+    fill.position.set(-180, 130, -80);
     this.scene.add(fill);
 
-    const rim = new THREE.DirectionalLight(0xffffff, 0.7);
+    const rim = new THREE.DirectionalLight(0xffffff, 0.52);
     rim.position.set(0, 120, -220);
     this.scene.add(rim);
 
     // Ground plane + build-plate reference grid
     const groundGeo = new THREE.PlaneGeometry(800, 800);
-    const groundMat = new THREE.ShadowMaterial({ opacity: 0.34 });
+    const groundMat = new THREE.ShadowMaterial({ opacity: BACKDROPS.studio.shadowOp });
     this.ground = new THREE.Mesh(groundGeo, groundMat);
     this.ground.rotation.x = -Math.PI / 2;
     this.ground.receiveShadow = true;
     this.scene.add(this.ground);
 
-    this.grid = new THREE.GridHelper(256, 16, 0x394252, 0x252b36);
+    this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
     this.grid.position.y = 0.02;
     this.scene.add(this.grid);
 
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
+    this.scene.add(this.selectionHelpers);
     this.scene.add(this.pinGroup);
+
+    // Subtle Fusion-360-style visual pivot dot (shown only while orbiting/zooming)
+    const pGeo = new THREE.SphereGeometry(1, 16, 16);
+    const pMat = new THREE.MeshBasicMaterial({
+      color: 0x45d68a, transparent: true, opacity: 0.9, depthTest: false,
+    });
+    this.pivotDot = new THREE.Mesh(pGeo, pMat);
+    this.pivotDot.renderOrder = 999;
+    this.pivotDot.visible = false;
+    this.scene.add(this.pivotDot);
 
     this._bindEvents();
     this._animate();
   }
 
+  _ndcFromEvent(e) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return new THREE.Vector2(
+      ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      -((e.clientY - rect.top) / rect.height) * 2 + 1
+    );
+  }
+
+  _raycastPoint(e, fallbackPlanePoint = null) {
+    this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
+    const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
+    const hits = this._raycaster.intersectObjects(meshes, false);
+    if (hits.length > 0) return { point: hits[0].point.clone(), mesh: hits[0].object };
+    // Fall back to horizontal plane at ground / target height so zooming over empty space stays predictable
+    const refY = fallbackPlanePoint ? fallbackPlanePoint.y : 0;
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -refY);
+    const out = new THREE.Vector3();
+    if (this._raycaster.ray.intersectPlane(plane, out)) {
+      if (out.distanceTo(this.controls.target) < 1200) return { point: out, mesh: null };
+    }
+    return { point: this.controls.target.clone(), mesh: null };
+  }
+
+  _selectionOrModelCenter() {
+    const box = new THREE.Box3();
+    if (this.selectedIds.size > 0) {
+      for (const id of this.selectedIds) {
+        const rec = this.partMeshes.get(id);
+        if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
+      }
+    }
+    if (box.isEmpty()) box.setFromObject(this.modelRoot);
+    if (box.isEmpty()) return new THREE.Vector3(0, 0, 0);
+    return box.getCenter(new THREE.Vector3());
+  }
+
+  _showPivotDot(pt, autoHideMs = 450) {
+    this.pivotDot.position.copy(pt);
+    const dist = Math.max(10, this.camera.position.distanceTo(pt));
+    this.pivotDot.scale.setScalar(dist * 0.0085);
+    this.pivotDot.visible = true;
+    clearTimeout(this._pivotHideTimer);
+    if (autoHideMs > 0) {
+      this._pivotHideTimer = setTimeout(() => { this.pivotDot.visible = false; }, autoHideMs);
+    }
+  }
+
+  _hidePivotDot() {
+    clearTimeout(this._pivotHideTimer);
+    this.pivotDot.visible = false;
+  }
+
+  _orbitAround(pivot, dxPx, dyPx) {
+    const dom = this.renderer.domElement;
+    const scale = (2 * Math.PI) / Math.max(300, dom.clientHeight);
+    const yaw = -dxPx * scale;
+    const pitch = -dyPx * scale;
+
+    const up = new THREE.Vector3(0, 1, 0);
+    const qYaw = new THREE.Quaternion().setFromAxisAngle(up, yaw);
+
+    // Offset camera and look target rigidly around `pivot` (zero snap!)
+    const camOff = this.camera.position.clone().sub(pivot).applyQuaternion(qYaw);
+    const tgtOff = this.controls.target.clone().sub(pivot).applyQuaternion(qYaw);
+
+    // Clamp pitch so we never flip upside down over the poles
+    const right = new THREE.Vector3().crossVectors(
+      this.controls.target.clone().sub(this.camera.position).applyQuaternion(qYaw), up
+    );
+    if (right.lengthSq() > 1e-6) {
+      right.normalize();
+      const curDir = camOff.clone().normalize();
+      const curPolar = Math.acos(THREE.MathUtils.clamp(curDir.y, -1, 1));
+      const nextPolar = THREE.MathUtils.clamp(curPolar + pitch, 0.05, Math.PI * 0.94);
+      const actualPitch = nextPolar - curPolar;
+      const qPitch = new THREE.Quaternion().setFromAxisAngle(right, actualPitch);
+      camOff.applyQuaternion(qPitch);
+      tgtOff.applyQuaternion(qPitch);
+    }
+
+    this.camera.position.copy(pivot).add(camOff);
+    this.controls.target.copy(pivot).add(tgtOff);
+    this.camera.lookAt(this.controls.target);
+    this._showPivotDot(pivot, 0);
+  }
+
+  _panScreen(dxPx, dyPx) {
+    const dom = this.renderer.domElement;
+    const dist = Math.max(1, this.camera.position.distanceTo(this.controls.target));
+    const vFov = THREE.MathUtils.degToRad(this.camera.fov);
+    const worldPerPx = (2 * Math.tan(vFov / 2) * dist) / Math.max(1, dom.clientHeight);
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 1);
+    const move = new THREE.Vector3()
+      .addScaledVector(right, -dxPx * worldPerPx)
+      .addScaledVector(up, dyPx * worldPerPx);
+    this.camera.position.add(move);
+    this.controls.target.add(move);
+  }
+
   _bindEvents() {
     const dom = this.renderer.domElement;
+
+    // Raycast Zoom-to-Cursor: keeps the 3D point under the mouse locked at the exact same pixel
+    dom.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this._anim = null;
+      const hit = this._raycastPoint(e, this._selectionOrModelCenter());
+      const pt = hit.point;
+      const delta = Math.max(-160, Math.min(160, e.deltaY));
+      const k = Math.pow(1.0018, delta);
+      const curDist = this.camera.position.distanceTo(pt);
+      const nextDist = THREE.MathUtils.clamp(curDist * k, 6, 2200);
+      const ratio = nextDist / Math.max(1e-4, curDist);
+
+      // P' = H + (P - H) * ratio, T' = H + (T - H) * ratio -> preserves gaze direction & screen pixel of H!
+      this.camera.position.copy(pt).addScaledVector(this.camera.position.clone().sub(pt), ratio);
+      this.controls.target.copy(pt).addScaledVector(this.controls.target.clone().sub(pt), ratio);
+      this.camera.lookAt(this.controls.target);
+      this._showPivotDot(pt, 450);
+      this.cb.onCameraChange(this.getCameraState());
+    }, { passive: false });
+
     dom.addEventListener('pointerdown', (e) => {
-      if (e.button === 0) this._pointerDown = [e.clientX, e.clientY];
+      if (e.button !== 0) return;
+      this._anim = null;
+      this._pointerDown = [e.clientX, e.clientY];
+      if (e.shiftKey && !this.pinMode) {
+        // Shift + Left-Drag pans smoothly (great for macOS trackpads)
+        this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY };
+        dom.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (!this.pinMode) {
+        let pivot = this._selectionOrModelCenter();
+        if (this.pivotMode === 'cursor') {
+          const hit = this._raycastPoint(e, pivot);
+          if (hit.mesh) pivot = hit.point;
+        }
+        this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
+        dom.setPointerCapture(e.pointerId);
+      }
     });
+
+    dom.addEventListener('pointermove', (e) => {
+      if (!this._orbitDrag) return;
+      const dx = e.clientX - this._orbitDrag.x;
+      const dy = e.clientY - this._orbitDrag.y;
+      if (!this._orbitDrag.moved && Math.hypot(dx, dy) < 3) return;
+      this._orbitDrag.moved = true;
+      this._orbitDrag.x = e.clientX;
+      this._orbitDrag.y = e.clientY;
+      if (this._orbitDrag.kind === 'pan') this._panScreen(dx, dy);
+      else this._orbitAround(this._orbitDrag.pivot, dx, dy);
+    });
+
     dom.addEventListener('pointerup', (e) => {
       if (e.button !== 0 || !this._pointerDown) return;
+      const drag = this._orbitDrag;
+      this._orbitDrag = null;
+      this._hidePivotDot();
+      try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
       const dist = Math.hypot(e.clientX - this._pointerDown[0], e.clientY - this._pointerDown[1]);
       this._pointerDown = null;
-      if (dist > 5) return; // dragged to orbit
-      const rect = dom.getBoundingClientRect();
-      const ndc = new THREE.Vector2(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1
-      );
-      this._raycaster.setFromCamera(ndc, this.camera);
+      if (drag && drag.moved) {
+        this.cb.onCameraChange(this.getCameraState());
+        return;
+      }
+      if (dist > 5) return;
+      this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);
       if (hits.length > 0) {
@@ -128,12 +309,25 @@ export class AssemblyView {
             x: +p.x.toFixed(2), y: +(-p.z).toFixed(2), z: +p.y.toFixed(2),
           });
         } else {
-          this.selectPart(pid);
-          this.cb.onSelectPart(pid);
+          this.cb.onSelectPart(pid, e.shiftKey || e.metaKey || e.ctrlKey);
         }
       } else if (!this.pinMode) {
-        this.selectPart(null);
-        this.cb.onSelectPart(null);
+        this.cb.onSelectPart(null, false);
+      }
+    });
+
+    // Double-click any part to smoothly frame it (or empty space to frame whole assembly)
+    dom.addEventListener('dblclick', (e) => {
+      if (this.pinMode) return;
+      this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
+      const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
+      const hits = this._raycaster.intersectObjects(meshes, false);
+      if (hits.length > 0) {
+        const pid = hits[0].object.userData.partId;
+        if (!this.selectedIds.has(pid)) this.cb.onSelectPart(pid, false);
+        this.frameSelection();
+      } else {
+        this.fitCamera('iso', true);
       }
     });
   }
@@ -142,7 +336,20 @@ export class AssemblyView {
     requestAnimationFrame(() => this._animate());
     if (this.host.classList.contains('hidden')) return;
     this.resize();
-    this.controls.update();
+    if (this._anim) {
+      const a = this._anim;
+      const t = Math.min(1, (performance.now() - a.t0) / a.dur);
+      const ease = 1 - Math.pow(1 - t, 3);
+      this.camera.position.lerpVectors(a.p0, a.p1, ease);
+      this.controls.target.lerpVectors(a.c0, a.c1, ease);
+      this.camera.lookAt(this.controls.target);
+      if (t >= 1) {
+        this._anim = null;
+        this.cb.onCameraChange(this.getCameraState());
+      }
+    } else {
+      this.controls.update();
+    }
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -279,7 +486,63 @@ export class AssemblyView {
     this.fitCamera('iso');
   }
 
-  fitCamera(preset = 'iso') {
+  setBackdrop(name) {
+    const b = BACKDROPS[name] || BACKDROPS.studio;
+    this.scene.background = new THREE.Color(b.bg);
+    this.ground.material.opacity = b.shadowOp;
+    this.scene.remove(this.grid);
+    this.grid.geometry.dispose();
+    this.grid = new THREE.GridHelper(256, 16, b.gridA, b.gridB);
+    this.grid.position.y = 0.02;
+    this.scene.add(this.grid);
+  }
+
+  setPivotMode(mode) {
+    this.pivotMode = mode === 'cursor' ? 'cursor' : 'selection';
+  }
+
+  _animateTo(pos, target, animate = true) {
+    if (!animate) {
+      this._anim = null;
+      this.camera.position.copy(pos);
+      this.controls.target.copy(target);
+      this.camera.lookAt(this.controls.target);
+      this.controls.update();
+      this.cb.onCameraChange(this.getCameraState());
+      return;
+    }
+    this._anim = {
+      t0: performance.now(), dur: 220,
+      p0: this.camera.position.clone(), p1: pos.clone(),
+      c0: this.controls.target.clone(), c1: target.clone(),
+    };
+  }
+
+  frameSelection(animate = true) {
+    this.resize();
+    const box = new THREE.Box3();
+    if (this.selectedIds.size > 0) {
+      for (const id of this.selectedIds) {
+        const rec = this.partMeshes.get(id);
+        if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
+      }
+    }
+    if (box.isEmpty()) box.setFromObject(this.modelRoot);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(8, size.length() * 0.5);
+    const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.25;
+    // Keep current camera viewing angle when framing a selection!
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-4) dir.set(0.75, 0.58, 0.85);
+    dir.normalize().multiplyScalar(dist);
+    this._animateTo(center.clone().add(dir), center, animate);
+    this._showPivotDot(center, 600);
+  }
+
+  fitCamera(preset = 'iso', animate = false) {
+    this.resize();
     const box = new THREE.Box3().setFromObject(this.modelRoot);
     if (box.isEmpty()) return;
     const size = new THREE.Vector3();
@@ -295,13 +558,10 @@ export class AssemblyView {
     else if (preset === 'side') offset = new THREE.Vector3(1, 0.18, 0);
     offset.normalize().multiplyScalar(dist);
 
-    this.camera.position.copy(center).add(offset);
-    this.controls.target.copy(center);
     this.camera.near = Math.max(0.1, dist / 400);
     this.camera.far = Math.max(2000, dist * 12);
     this.camera.updateProjectionMatrix();
-    this.controls.update();
-    this.cb.onCameraChange(this.getCameraState());
+    this._animateTo(center.clone().add(offset), center, animate);
   }
 
   getCameraState() {
@@ -327,11 +587,29 @@ export class AssemblyView {
     this.controls.update();
   }
 
-  selectPart(pid) {
-    this.selectedPartId = pid;
-    for (const [id, rec] of this.partMeshes.entries()) {
-      rec.mesh.material.emissive.setHex(id === pid ? 0x1e3c5c : 0x000000);
+  _refreshSelectionBoxes() {
+    while (this.selectionHelpers.children.length) {
+      const ch = this.selectionHelpers.children.pop();
+      ch.geometry?.dispose();
+      ch.material?.dispose();
     }
+    for (const id of this.selectedIds) {
+      const rec = this.partMeshes.get(id);
+      if (!rec || !rec.mesh.visible) continue;
+      // Crisp bounding-box outline preserves true filament color without tinting the part
+      const helper = new THREE.BoxHelper(rec.mesh, 0x3da5ff);
+      this.selectionHelpers.add(helper);
+    }
+  }
+
+  selectParts(ids) {
+    this.selectedIds = new Set((ids || []).filter((id) => this.partMeshes.has(id)));
+    this.selectedPartId = this.selectedIds.size ? [...this.selectedIds][0] : null;
+    this._refreshSelectionBoxes();
+  }
+
+  selectPart(pid) {
+    this.selectParts(pid ? [pid] : []);
   }
 
   applyPalette(palette) {
@@ -358,6 +636,7 @@ export class AssemblyView {
     for (const rec of this.partMeshes.values()) {
       rec.mesh.position.copy(rec.basePos).addScaledVector(rec.dir, fraction * span);
     }
+    this._refreshSelectionBoxes();
   }
 
   setHiddenParts(hiddenList) {

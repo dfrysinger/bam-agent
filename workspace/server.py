@@ -192,7 +192,7 @@ class WorkspaceHub:
                 self.state["layer"] = parsed["layer_nums"][0] if parsed["layer_nums"] else 1
                 self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in parsed["bbox"]]}
             if asm:
-                self.state["camera_3d"] = {"pos": None, "target": asm["center"], "fov": 38}
+                self.state["camera_3d"] = {"pos": None, "target": None, "fov": 38}
                 self.state["palette"] = {
                     p["id"]: {
                         "name": p["name"],
