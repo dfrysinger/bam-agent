@@ -113,12 +113,18 @@ export class AssemblyView {
     this.scene.add(this.selectionHelpers);
     this.scene.add(this.pinGroup);
 
-    // Subtle Fusion-360-style visual pivot dot (shown only while orbiting/zooming)
-    const pGeo = new THREE.SphereGeometry(1, 16, 16);
-    const pMat = new THREE.MeshBasicMaterial({
-      color: 0x45d68a, transparent: true, opacity: 0.9, depthTest: false,
+    // Subtle light-gray 3D crosshair shown briefly at the active pivot/zoom point
+    const chVerts = new Float32Array([
+      -1, 0, 0,  1, 0, 0,
+       0,-1, 0,  0, 1, 0,
+       0, 0,-1,  0, 0, 1,
+    ]);
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute('position', new THREE.BufferAttribute(chVerts, 3));
+    const pMat = new THREE.LineBasicMaterial({
+      color: 0xc2cbd6, transparent: true, opacity: 0.72, depthTest: false,
     });
-    this.pivotDot = new THREE.Mesh(pGeo, pMat);
+    this.pivotDot = new THREE.LineSegments(pGeo, pMat);
     this.pivotDot.renderOrder = 999;
     this.pivotDot.visible = false;
     this.scene.add(this.pivotDot);
@@ -135,19 +141,54 @@ export class AssemblyView {
     );
   }
 
-  _raycastPoint(e, fallbackPlanePoint = null) {
+  _closestPointOnModelToRay(ray) {
+    // Find the point on visible geometry closest to the cursor ray (never pivots way off in empty space!)
+    let bestPt = null;
+    let bestDistSq = Infinity;
+    const tmp = new THREE.Vector3();
+    const closestOnRay = new THREE.Vector3();
+    const box = new THREE.Box3();
+    const clamped = new THREE.Vector3();
+
+    for (const rec of this.partMeshes.values()) {
+      if (!rec.mesh.visible) continue;
+      // Fast coarse check against part bounding box
+      box.setFromObject(rec.mesh);
+      box.getCenter(tmp);
+      ray.closestPointToPoint(tmp, closestOnRay);
+      box.clampPoint(closestOnRay, clamped);
+      const dSq = clamped.distanceToSquared(closestOnRay);
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestPt = clamped.clone();
+      }
+      // Refine on sampled vertices of nearby parts so pivot lands directly on the surface
+      const posAttr = rec.mesh.geometry?.attributes?.position;
+      if (posAttr && dSq < bestDistSq * 2.5 + 400) {
+        const step = Math.max(1, Math.floor(posAttr.count / 400));
+        const mat = rec.mesh.matrixWorld;
+        for (let i = 0; i < posAttr.count; i += step) {
+          tmp.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
+          const vDistSq = ray.distanceSqToPoint(tmp);
+          if (vDistSq < bestDistSq) {
+            bestDistSq = vDistSq;
+            bestPt = tmp.clone();
+          }
+        }
+      }
+    }
+    return bestPt;
+  }
+
+  _raycastPoint(e, fallbackPoint = null) {
     this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
     const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
     const hits = this._raycaster.intersectObjects(meshes, false);
     if (hits.length > 0) return { point: hits[0].point.clone(), mesh: hits[0].object };
-    // Fall back to horizontal plane at ground / target height so zooming over empty space stays predictable
-    const refY = fallbackPlanePoint ? fallbackPlanePoint.y : 0;
-    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -refY);
-    const out = new THREE.Vector3();
-    if (this._raycaster.ray.intersectPlane(plane, out)) {
-      if (out.distanceTo(this.controls.target) < 1200) return { point: out, mesh: null };
-    }
-    return { point: this.controls.target.clone(), mesh: null };
+    // Cursor over empty space: snap to the point on the model closest to the cursor ray!
+    const nearest = this._closestPointOnModelToRay(this._raycaster.ray);
+    if (nearest) return { point: nearest, mesh: null };
+    return { point: (fallbackPoint || this.controls.target).clone(), mesh: null };
   }
 
   _selectionOrModelCenter() {
@@ -166,7 +207,7 @@ export class AssemblyView {
   _showPivotDot(pt, autoHideMs = 450) {
     this.pivotDot.position.copy(pt);
     const dist = Math.max(10, this.camera.position.distanceTo(pt));
-    this.pivotDot.scale.setScalar(dist * 0.0085);
+    this.pivotDot.scale.setScalar(dist * 0.014);
     this.pivotDot.visible = true;
     clearTimeout(this._pivotHideTimer);
     if (autoHideMs > 0) {
@@ -269,7 +310,7 @@ export class AssemblyView {
         let pivot = this._selectionOrModelCenter();
         if (this.pivotMode === 'cursor') {
           const hit = this._raycastPoint(e, pivot);
-          if (hit.mesh) pivot = hit.point;
+          pivot = hit.point;
         }
         this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
         dom.setPointerCapture(e.pointerId);
@@ -361,9 +402,10 @@ export class AssemblyView {
   resize() {
     const w = this.host.clientWidth || 800;
     const h = this.host.clientHeight || 600;
-    if (this.renderer.domElement.width !== Math.round(w * this.renderer.getPixelRatio())
-        || this.renderer.domElement.height !== Math.round(h * this.renderer.getPixelRatio())) {
-      this.renderer.setSize(w, h, false);
+    const pr = this.renderer.getPixelRatio();
+    if (this.renderer.domElement.width !== Math.round(w * pr)
+        || this.renderer.domElement.height !== Math.round(h * pr)) {
+      this.renderer.setSize(w, h, true);
       this.camera.aspect = w / Math.max(1, h);
       this.camera.updateProjectionMatrix();
     }
