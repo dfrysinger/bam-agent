@@ -243,8 +243,13 @@ export class AssemblyView {
       const ratio = nextDist / Math.max(1e-4, curDist);
 
       // P' = H + (P - H) * ratio, T' = H + (T - H) * ratio -> preserves gaze direction & screen pixel of H!
-      this.camera.position.copy(pt).addScaledVector(this.camera.position.clone().sub(pt), ratio);
-      this.controls.target.copy(pt).addScaledVector(this.controls.target.clone().sub(pt), ratio);
+      const camVec = this.camera.position.clone().sub(pt);
+      const tgtVec = this.controls.target.clone().sub(pt);
+      this.camera.position.copy(pt).addScaledVector(camVec, ratio);
+      this.controls.target.copy(pt).addScaledVector(tgtVec, ratio);
+      if (this.camera.position.distanceTo(this.controls.target) < 4) {
+        this.controls.target.copy(pt);
+      }
       this.camera.lookAt(this.controls.target);
       this._showPivotDot(pt, 450);
       this.cb.onCameraChange(this.getCameraState());
