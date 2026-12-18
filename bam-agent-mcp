@@ -196,12 +196,44 @@ TOOLS = [
         "annotations": ACTION_SAFE,
     },
     {
-        "name": "printer_print",
-        "description": "Open, slice, and send a .3mf or .gcode.3mf file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
+        "name": "printer_file_info",
+        "description": "Inspect a .3mf / .gcode.3mf / .stl headlessly via Bambu Studio CLI (plates, names, embedded layers, model bounding box, facets, manifold). Never touches the GUI.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"file": {"type": "string", "description": "Path to .3mf, .gcode.3mf, or .stl file."}},
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_slice",
+        "description": "Slice one plate of a .3mf or .stl headlessly via Bambu Studio CLI (--slice --min-save --export-3mf). Never touches the GUI. Returns estimated print time, filament grams, object IDs/names, layers, and output .gcode.3mf path.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": {"type": "string", "description": "Path to .3mf or .gcode.3mf file."},
+                "file": {"type": "string", "description": "Path to input .3mf or .stl file."},
+                "plate": {"type": "integer", "minimum": 1, "description": "Plate number (required for multi-plate files)."},
+                "out": {"type": "string", "description": "Optional output .gcode.3mf path."},
+                "timelapse": {"type": "boolean", "default": False},
+                "skip_objects": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "description": "Optional object IDs to exclude before slicing.",
+                },
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_print",
+        "description": "Headlessly CLI-slice (if needed) and send a .3mf, .gcode.3mf, or .stl file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to .3mf, .gcode.3mf, or .stl file."},
                 "plate": {"type": "integer", "minimum": 1, "description": "Plate number (required for multi-plate files)."},
                 "ams": {
                     "type": "array",
@@ -210,6 +242,11 @@ TOOLS = [
                 },
                 "bed_leveling": {"type": "boolean", "default": True, "description": "Run auto bed leveling before printing."},
                 "timelapse": {"type": "boolean", "default": False, "description": "Record a timelapse video."},
+                "skip_objects": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "description": "Optional object IDs to exclude when CLI slicing.",
+                },
                 "dry_run": {"type": "boolean", "default": False, "description": "Slice and fill Send dialog, read back, and close without sending."},
             },
             "required": ["file"],
@@ -320,6 +357,32 @@ def build_argv(name, args):
         if vendor and preset:
             argv += ["--vendor", str(vendor), "--preset", str(preset)]
         return argv, None
+    if name == "printer_file_info":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        return ["info", os.path.abspath(os.path.expanduser(f))], None
+    if name == "printer_slice":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        argv = ["slice", os.path.abspath(os.path.expanduser(f))]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        if args.get("out"):
+            argv += ["--out", os.path.abspath(os.path.expanduser(str(args["out"])))]
+        if args.get("timelapse") is True:
+            argv.append("--timelapse")
+        if args.get("skip_objects"):
+            if not isinstance(args["skip_objects"], list) or not all(
+                not isinstance(x, bool) and isinstance(x, int) and x >= 1 for x in args["skip_objects"]
+            ):
+                raise ValueError("skip_objects must be a list of positive integers")
+            argv += ["--skip-objects", ",".join(str(x) for x in args["skip_objects"])]
+        return argv, None
     if name == "printer_print":
         f = args.get("file")
         if not f or not isinstance(f, str):
@@ -338,6 +401,12 @@ def build_argv(name, args):
             argv.append("--no-level")
         if args.get("timelapse") is True:
             argv.append("--timelapse")
+        if args.get("skip_objects"):
+            if not isinstance(args["skip_objects"], list) or not all(
+                not isinstance(x, bool) and isinstance(x, int) and x >= 1 for x in args["skip_objects"]
+            ):
+                raise ValueError("skip_objects must be a list of positive integers")
+            argv += ["--skip-objects", ",".join(str(x) for x in args["skip_objects"])]
         return argv, None
     raise KeyError("unknown tool: %s" % name)
 

@@ -16,7 +16,9 @@ happened.
   agentctl load SLOT | unload [SLOT]              SLOT = A1..A4
   agentctl ams-get SLOT
   agentctl ams-set SLOT [--colour RRGGBB] [--vendor V --preset P]
-  agentctl print FILE.gcode.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse]
+  agentctl info FILE                               headless model/plate/layer info via Bambu Studio CLI
+  agentctl slice FILE [--plate N] [--out F] [--timelapse] [--skip-objects IDs]
+  agentctl print FILE.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse] [--skip-objects IDs]
   agentctl camera OUT.jpg                          one frame from the printer's camera
   agentctl hms                                     active HMS messages (empty list = none)
   agentctl dry-status                              AMS drying state, humidity, temperature
@@ -306,9 +308,16 @@ def main():
     s = sub.add_parser("ams-get"); s.add_argument("slot")
     s = sub.add_parser("ams-set"); s.add_argument("slot"); s.add_argument("--colour", "--color")
     s.add_argument("--vendor"); s.add_argument("--preset")
+    s = sub.add_parser("info"); s.add_argument("file")
+    s = sub.add_parser("slice"); s.add_argument("file")
+    s.add_argument("--plate", type=int, help="plate number in a multi-plate file")
+    s.add_argument("--out", help="output .gcode.3mf path (default: <stem>.gcode.3mf next to input)")
+    s.add_argument("--timelapse", action="store_true")
+    s.add_argument("--skip-objects", help="comma-separated object IDs to omit before slicing")
     s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
     s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
+    s.add_argument("--skip-objects", help="comma-separated object IDs to omit when CLI slicing")
     s = sub.add_parser("camera"); s.add_argument("out")
     s = sub.add_parser("selftest", help="exercise every action without changing the printer")
     s.add_argument("--plates-file"); s.add_argument("--plate", type=int, default=2)
@@ -351,10 +360,29 @@ def main():
         action("unload", {"slot": slot(a.slot) if a.slot else None}, dry)
     if a.cmd == "ams-set":
         action("ams-set", {"slot": slot(a.slot), "colour": a.colour, "vendor": a.vendor, "preset": a.preset}, dry)
+    if a.cmd == "info":
+        import slicer
+        try:
+            out(dict(slicer.info(a.file), ok=True), 0)
+        except slicer.SlicerError as e:
+            out({"ok": False, "error": str(e), "exit_code": e.exit_code})
+    if a.cmd == "slice":
+        import slicer
+        src = os.path.abspath(a.file)
+        out_path = a.out or (os.path.splitext(src)[0] + ".sliced.gcode.3mf")
+        skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None
+        try:
+            r = slicer.slice_file(src, plate=a.plate, out_path=out_path, timelapse=a.timelapse,
+                                  min_save=True, skip_objects=skips)
+            r.pop("temp_dir", None)
+            out(dict(r, ok=True), 0)
+        except slicer.SlicerError as e:
+            out({"ok": False, "error": str(e), "exit_code": e.exit_code})
     if a.cmd == "print":
         mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
+        skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None
         action("print", {"file": os.path.abspath(a.file), "mapping": mapping, "bed_leveling": not a.no_level,
-                         "timelapse": a.timelapse, "plate": a.plate}, dry)
+                         "timelapse": a.timelapse, "plate": a.plate, "skip_objects": skips}, dry)
     if a.cmd == "camera":
         if not status().get("connected"):
             out({"ok": False, "error": "printer offline (no live cloud report); no camera", "exit_code": 4})

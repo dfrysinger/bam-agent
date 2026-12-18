@@ -80,7 +80,7 @@ def _run_action(cmd, args, dry):
                 if cmd == "print":
                     r = printjob.send(args["file"], timelapse=args.get("timelapse", False),
                                       bed_leveling=args.get("bed_leveling", True), mapping=args.get("mapping"),
-                                      dry_run=dry, plate=args.get("plate"))
+                                      dry_run=dry, plate=args.get("plate"), skip_objects=args.get("skip_objects"))
                 elif cmd in ACTIONS:
                     r = ACTIONS[cmd](device.Device(), args, dry)
                 else:

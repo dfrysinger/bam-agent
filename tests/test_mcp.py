@@ -34,9 +34,10 @@ def test_initialize_ping_and_tools_list():
     names = {t["name"] for t in tools}
     assert {
         "printer_status", "printer_job", "printer_hms", "printer_dry_status",
-        "printer_ams_get", "printer_camera", "printer_light", "printer_temp",
-        "printer_speed", "printer_pause", "printer_resume", "printer_stop",
-        "printer_load", "printer_unload", "printer_ams_set", "printer_print",
+        "printer_ams_get", "printer_camera", "printer_file_info", "printer_slice",
+        "printer_light", "printer_temp", "printer_speed", "printer_pause",
+        "printer_resume", "printer_stop", "printer_load", "printer_unload",
+        "printer_ams_set", "printer_print",
     } <= names
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and "annotations" in t
@@ -58,13 +59,19 @@ def test_build_argv_and_validation():
     assert mcp.build_argv("printer_ams_set", {"slot": "A3", "colour": "00B1B7", "vendor": "Bambu", "preset": "PLA"}) == (
         ["ams-set", "A3", "--colour", "00B1B7", "--vendor", "Bambu", "--preset", "PLA"], None
     )
+    assert mcp.build_argv("printer_file_info", {"file": "/tmp/a.3mf"}) == (
+        ["info", os.path.abspath("/tmp/a.3mf")], None
+    )
+    assert mcp.build_argv("printer_slice", {"file": "/tmp/a.3mf", "plate": 2, "timelapse": True, "skip_objects": [3, 5]}) == (
+        ["slice", os.path.abspath("/tmp/a.3mf"), "--plate", "2", "--timelapse", "--skip-objects", "3,5"], None
+    )
     argv, cam = mcp.build_argv("printer_print", {
         "file": "/tmp/part.gcode.3mf", "plate": 2, "ams": ["A1", "A3"],
-        "bed_leveling": False, "timelapse": True, "dry_run": True,
+        "bed_leveling": False, "timelapse": True, "skip_objects": [4], "dry_run": True,
     })
     assert cam is None
     assert argv == ["--dry-run", "print", os.path.abspath("/tmp/part.gcode.3mf"),
-                    "--plate", "2", "--ams", "A1,A3", "--no-level", "--timelapse"]
+                    "--plate", "2", "--ams", "A1,A3", "--no-level", "--timelapse", "--skip-objects", "4"]
 
     for tool, bad in [
         ("printer_ams_get", {"slot": "A9"}),

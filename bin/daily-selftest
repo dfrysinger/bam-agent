@@ -218,8 +218,10 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         record(test_name, r["ok"], "%.1fs" % r["seconds"] if r["ok"] else (r["stderr"] or r["stdout"])[:240])
 
     r_mcp = run_cmd(["/usr/bin/python3", "-m", "pytest", "-q", "--rootdir=" + REPO,
-                     "-o", "norecursedirs=.git", os.path.join(REPO, "tests/test_mcp.py")], timeout=60)
-    record("test_mcp", r_mcp["ok"], "%.1fs" % r_mcp["seconds"] if r_mcp["ok"] else (r_mcp["stdout"] or r_mcp["stderr"])[:240])
+                     "-o", "norecursedirs=.git",
+                     os.path.join(REPO, "tests/test_mcp.py"),
+                     os.path.join(REPO, "tests/test_slicer.py")], timeout=60)
+    record("test_mcp_and_slicer", r_mcp["ok"], "%.1fs" % r_mcp["seconds"] if r_mcp["ok"] else (r_mcp["stdout"] or r_mcp["stderr"])[:240])
 
     code, bsg = http_json(BSGUI + "/health")
     record("bsgui_health", code == 200 and bsg.get("ok") is True,

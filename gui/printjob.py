@@ -10,6 +10,7 @@ Learned 2026-12-17 (official 2.09.02.65, window pinned to the full visible scree
 """
 import os
 import re
+import shutil
 import subprocess
 import time
 import zipfile
@@ -18,6 +19,7 @@ import bsapp
 import cloud
 import device
 import screen_status
+import slicer
 import evidence
 import tabs
 
@@ -374,11 +376,16 @@ def select_plate(d, n, timeout_steps=20):
                          shot=bsapp.save_shot(bsapp.capture(d.wid), "plate"))
 
 
-def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None):
-    """Print `path` (a sliced .gcode.3mf or a project). mapping: list like ["A1"] for the file's filaments in order.
-    dry_run stops with the dialog filled in, reads it back, and closes it without sending."""
+def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None):
+    """Print `path` (a .3mf, .gcode.3mf, or .stl). mapping: list like ["A1"] for the file's filaments in order.
+    Slices headlessly via Bambu Studio's CLI (`--slice N --min-save --export-3mf`) so Studio opens directly
+    on Preview with "Print plate" enabled (no GUI slicing or thumbnail-strip plate selection).
+    dry_run stops with the Send dialog filled in, reads it back, and closes it without sending."""
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        raise bsapp.GuiError("no such file: %s" % path, exit_code=64)
     d = device.Device()
-    out = {"file": os.path.abspath(path)}
+    out = {"file": path}
     d.show_device_tab()          # exit 4 when offline — dry runs too: offline, Print plate never enables (13:36)
     if not dry_run:
         c = cloud.read()
@@ -387,86 +394,120 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                                            else d.icon_state()), exit_code=4)
         before = d.read()
         out["before"] = {k: before.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
-    out.update(open_file(d, path))
+
     names = plate_names(path)
     if plate is not None and len(names) == 1:
-        # single-plate export keeps its source plate number (e.g. plate_9 in a one-plate file): nothing to choose
         evidence.step("single-plate file: plate number ignored", asked=plate, file_plate=sorted(names)[0])
         plate = None
     if plate is not None:
         if names and plate not in names:
             raise bsapp.GuiError("the file has plates %s, not %d" % (sorted(names), plate), exit_code=64)
-        out.update(select_plate(d, plate))
     elif len(names) > 1:
         raise bsapp.GuiError("the file has %d plates; say which (--plate N)" % len(names), exit_code=64)
-    if plate is None and _print_plate_enabled(d):
-        p_btn = d.find(r"^Print plate$")
-        total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
-        evidence.step("Print plate already enabled on open; skipping re-slice")
-        s = {"sliced": False, "total_time": total.group(1).strip() if total else None, "print_plate": p_btn}
-    else:
-        s = slice_plate(d)
-    out["total_time"] = s["total_time"]
-    with bsapp.Foreground(d.pid):
-        time.sleep(0.3)
-        bsapp.click(1100, 700)
-        time.sleep(0.3)
-        bsapp.click(s["print_plate"]["x"], s["print_plate"]["y"])
-        w = d.dialog("Send print job", 10)
-        if not w:
-            raise bsapp.GuiError("Send print job did not open", exit_code=3, shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
-        time.sleep(2.5)                     # it fetches printer state before the controls settle
-        for i, slot in enumerate(mapping or []):
-            if slot not in MAP_POPUP:
-                raise bsapp.GuiError("mapping entries must be A1..A4 or Ext", exit_code=64)
-            bsapp.click(SEND["chip0"][0] + 75 * i, SEND["chip0"][1], origin=(w["x"], w["y"]))
-            time.sleep(1.0)
-            pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
-            if not pop:
-                raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
-            bsapp.click(*MAP_POPUP[slot], origin=(pop[0]["x"], pop[0]["y"]))
-            time.sleep(0.8)
-        want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
-        state = read_send_dialog(w)
-        for opt, v in want.items():
-            if state[opt] != v:
-                bsapp.click(*SEND[opt][v], origin=(w["x"], w["y"]))
-                time.sleep(0.5)
-        state = read_send_dialog(w)
-        out["dialog"] = state
-        bad = [o for o, v in want.items() if state[o] != v]
-        want_name = names.get(plate or 1) if names else None
-        if plate is not None and want_name:
-            dlg_im = bsapp.capture(w["id"])
-            if not evidence.expect(want_name in (state["job"] or ""),
-                                   "send dialog title names plate %d (OCR may append the pencil icon as junk)" % plate,
-                                   expected=want_name, observed=state["job"], im=dlg_im, box=(200, 95, 520, 125),
-                                   soft=True):
-                bad.append("plate")
-        evidence.shot("send dialog", bsapp.capture(w["id"]))
-        if mapping and state["mapping"][:len(mapping)] != list(mapping):
-            bad.append("mapping")
-        if bad:
-            shot = bsapp.save_shot(bsapp.capture(w["id"]), "senddlg")
-            bsapp.key("escape")
-            raise bsapp.GuiError("send dialog did not take %s (screenshot %s)" % (bad, shot), exit_code=6, shot=shot)
-        evidence.claim(("send dialog filled and read back" if dry_run else "send dialog filled, read back and sent")
-                       + (" for plate %d (%s)" % (plate, names.get(plate)) if plate else ""),
-                       dialog_job=state["job"], timelapse=state["timelapse"], bed_leveling=state["bed_leveling"],
-                       mapping=state["mapping"], print_time=state["time"])
-        if dry_run:
-            bsapp.key("escape")
-            time.sleep(0.8)
-            if d.dialog("Send print job", 1):
-                raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
-            out["dry_run"] = True
-            return out
-        send_xy = d._find_in_window(w, r"^Send$", SEND["send"],
-                                    region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
-                                    what="Send print job Send")
-        bsapp.click(*send_xy, origin=(w["x"], w["y"]))
-    pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
-    r = confirm_sent(d, w, path, plate, pname, out.get("before"))
-    out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers"),
-                "cloud_verified": r.get("cloud_verified")})
-    return out
+
+    temp_dir = None
+    cli_info = None
+    open_path = path
+    already_ready = (
+        slicer.is_min_save(path)
+        and not timelapse
+        and not skip_objects
+        and (plate is None or plate in slicer.sliced_plates(path))
+    )
+    try:
+        if already_ready:
+            evidence.step("input is already a --min-save gcode.3mf; skipping CLI slice")
+        else:
+            try:
+                cli_info = slicer.slice_file(path, plate=plate, timelapse=timelapse, min_save=True,
+                                             skip_objects=skip_objects)
+            except slicer.SlicerError as e:
+                raise bsapp.GuiError(str(e), exit_code=e.exit_code)
+            temp_dir = cli_info.get("temp_dir")
+            open_path = cli_info["file"]
+            out["cli_slice"] = {k: cli_info.get(k) for k in ("plate", "plate_name", "layers", "estimated_time",
+                                                             "filaments", "warnings")}
+            evidence.step("sliced headlessly via BambuStudio CLI", plate=cli_info["plate"],
+                          estimated_time=cli_info["estimated_time"], layers=cli_info["layers"])
+
+        out.update(open_file(d, open_path))
+        if _print_plate_enabled(d):
+            p_btn = d.find(r"^Print plate$")
+            total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
+            est = (cli_info or {}).get("estimated_time") or (total.group(1).strip() if total else None)
+            evidence.step("Print plate already enabled on open; skipping GUI slice and plate strip")
+            s = {"sliced": False, "total_time": est, "print_plate": p_btn}
+        else:
+            if plate is not None:
+                out.update(select_plate(d, plate))
+            s = slice_plate(d)
+        out["total_time"] = s["total_time"]
+        with bsapp.Foreground(d.pid):
+            time.sleep(0.3)
+            bsapp.click(1100, 700)
+            time.sleep(0.3)
+            bsapp.click(s["print_plate"]["x"], s["print_plate"]["y"])
+            w = d.dialog("Send print job", 10)
+            if not w:
+                raise bsapp.GuiError("Send print job did not open", exit_code=3,
+                                     shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
+            time.sleep(2.5)                     # it fetches printer state before the controls settle
+            for i, slot in enumerate(mapping or []):
+                if slot not in MAP_POPUP:
+                    raise bsapp.GuiError("mapping entries must be A1..A4 or Ext", exit_code=64)
+                bsapp.click(SEND["chip0"][0] + 75 * i, SEND["chip0"][1], origin=(w["x"], w["y"]))
+                time.sleep(1.0)
+                pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
+                if not pop:
+                    raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
+                bsapp.click(*MAP_POPUP[slot], origin=(pop[0]["x"], pop[0]["y"]))
+                time.sleep(0.8)
+            want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
+            state = read_send_dialog(w)
+            for opt, v in want.items():
+                if state[opt] != v:
+                    bsapp.click(*SEND[opt][v], origin=(w["x"], w["y"]))
+                    time.sleep(0.5)
+            state = read_send_dialog(w)
+            out["dialog"] = state
+            bad = [o for o, v in want.items() if state[o] != v]
+            eff_plate = cli_info["plate"] if cli_info else plate
+            want_name = names.get(eff_plate or 1) if names else None
+            if plate is not None and want_name:
+                dlg_im = bsapp.capture(w["id"])
+                if not evidence.expect(want_name in (state["job"] or ""),
+                                       "send dialog title names plate %d (OCR may append the pencil icon as junk)" % plate,
+                                       expected=want_name, observed=state["job"], im=dlg_im, box=(200, 95, 520, 125),
+                                       soft=True):
+                    bad.append("plate")
+            evidence.shot("send dialog", bsapp.capture(w["id"]))
+            if mapping and state["mapping"][:len(mapping)] != list(mapping):
+                bad.append("mapping")
+            if bad:
+                shot = bsapp.save_shot(bsapp.capture(w["id"]), "senddlg")
+                bsapp.key("escape")
+                raise bsapp.GuiError("send dialog did not take %s (screenshot %s)" % (bad, shot), exit_code=6, shot=shot)
+            evidence.claim(("send dialog filled and read back" if dry_run else "send dialog filled, read back and sent")
+                           + (" for plate %d (%s)" % (plate, names.get(plate)) if plate else ""),
+                           dialog_job=state["job"], timelapse=state["timelapse"], bed_leveling=state["bed_leveling"],
+                           mapping=state["mapping"], print_time=state["time"],
+                           sliced_via="bambustudio-cli" if cli_info else "pre-sliced-min-save")
+            if dry_run:
+                bsapp.key("escape")
+                time.sleep(0.8)
+                if d.dialog("Send print job", 1):
+                    raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
+                out["dry_run"] = True
+                return out
+            send_xy = d._find_in_window(w, r"^Send$", SEND["send"],
+                                        region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
+                                        what="Send print job Send")
+            bsapp.click(*send_xy, origin=(w["x"], w["y"]))
+        pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
+        r = confirm_sent(d, w, open_path, cli_info["plate"] if cli_info else plate, pname, out.get("before"))
+        out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers"),
+                    "cloud_verified": r.get("cloud_verified")})
+        return out
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)

@@ -30,7 +30,9 @@ agentctl pause | resume | stop
 agentctl load A1..A4 | unload [A1..A4]
 agentctl ams-get A1..A4
 agentctl ams-set A1..A4 [--colour RRGGBB] [--vendor V --preset "Preset name"]
-agentctl print FILE.gcode.3mf [--plate N] [--ams A1,A3] [--no-level] [--timelapse]
+agentctl info FILE                                 headless model/plate/layer info via Bambu Studio CLI
+agentctl slice FILE [--plate N] [--out F] [--timelapse] [--skip-objects IDs]
+agentctl print FILE.3mf [--plate N] [--ams A1,A3] [--no-level] [--timelapse] [--skip-objects IDs]
 agentctl selftest                  every action, harmlessly; pass/fail report
 agentctl camera OUT.jpg            one frame from the printer's own camera (LAN live view)
 agentctl hms                       active HMS messages ([] = none)
@@ -112,7 +114,7 @@ Set `BAM_AGENT_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you 
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
 python tests/test_cloud_verify.py
-python -m pytest tests/test_cloud.py tests/test_mcp.py tests/test_daily_selftest.py
+python -m pytest tests/test_cloud.py tests/test_mcp.py tests/test_daily_selftest.py tests/test_slicer.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)
 bin/daily-selftest               # offline tests + health + token expiry + live selftest (writes repair-prompt.md on failure)
 ```
@@ -154,7 +156,8 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `gui/tabs.py` — top tab bar reading and switching.
 - `gui/device.py` — the Device tab: anchors, controls, every action with screen + cloud verification, popover
   cleanup and `dry_run`, AMS dialogs.
-- `gui/printjob.py` — open, slice, Print plate, the Send dialog, send confirmation.
+- `gui/slicer.py` — headless Bambu Studio CLI wrapper (`--info`, `--slice --min-save --export-3mf`, `--skip-objects`).
+- `gui/printjob.py` — headless CLI slice (`--min-save`) → open directly on Preview → Send print job dialog → cloud-verified send confirmation.
 - `gui/ax.py`, `gui/menu.py` — Accessibility for the native parts (menus, Colors panel, stray dialogs).
 - `gui/screen_status.py` — macOS Vision OCR.
 - `gui/evidence.py` — evidence bundles.
