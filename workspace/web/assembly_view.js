@@ -178,16 +178,17 @@ export class AssemblyView {
     rim.position.set(0, 120, -220);
     this.scene.add(rim);
 
-    // Ground plane + build-plate reference grid
+    // Ground plane + build-plate reference grid (slightly below y=0 so bottom chamfers never Z-fight)
     const groundGeo = new THREE.PlaneGeometry(800, 800);
     const groundMat = new THREE.ShadowMaterial({ opacity: BACKDROPS.studio.shadowOp });
     this.ground = new THREE.Mesh(groundGeo, groundMat);
     this.ground.rotation.x = -Math.PI / 2;
+    this.ground.position.y = -0.15;
     this.ground.receiveShadow = true;
     this.scene.add(this.ground);
 
     this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
-    this.grid.position.y = 0.02;
+    this.grid.position.y = -0.12;
     this.scene.add(this.grid);
 
     this.modelRoot = new THREE.Group();
@@ -616,7 +617,7 @@ export class AssemblyView {
     this.scene.remove(this.grid);
     this.grid.geometry.dispose();
     this.grid = new THREE.GridHelper(256, 16, b.gridA, b.gridB);
-    this.grid.position.y = 0.02;
+    this.grid.position.y = -0.12;
     this.scene.add(this.grid);
   }
 
