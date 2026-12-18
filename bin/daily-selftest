@@ -266,7 +266,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
             gui_skipped_reason = "Mac in use (idle %.0fs < %ds)" % (idle_s, min_idle)
         else:
             gui_ran = True
-            r_st = run_cmd([agentctl, "selftest"], timeout=300)
+            r_st = run_cmd([py, agentctl, "selftest"], timeout=300)
             try:
                 st_json = json.loads((r_st["stdout"] or "").strip().splitlines()[-1])
             except Exception:   # noqa: BLE001
@@ -290,7 +290,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                 fd, cam_path = tempfile.mkstemp(prefix="daily-selftest-cam-", suffix=".jpg")
                 os.close(fd)
                 try:
-                    r_cam = run_cmd([agentctl, "camera", cam_path], timeout=45)
+                    r_cam = run_cmd([py, agentctl, "camera", cam_path], timeout=45)
                     sz = os.path.getsize(cam_path) if os.path.isfile(cam_path) else 0
                     record("agentctl_camera", r_cam["ok"] and sz > 1000,
                            "%d bytes (%.1fs)" % (sz, r_cam["seconds"]) if r_cam["ok"] else (r_cam["stdout"] or r_cam["stderr"])[:200])
