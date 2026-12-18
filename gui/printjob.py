@@ -1,19 +1,15 @@
-"""Send a sliced file to the printer through the official app: open -> slice -> Print plate -> Send print job.
+"""Send a print through the official app: headless CLI slice (--min-save) -> open on Preview -> Send print job.
 
-Learned 2026-12-17 (official 2.09.02.65, window pinned to the full visible screen):
-- `open -g -a BambuStudio FILE` opens in the running instance (needs single_instance=true). A modified project
-  first asks "Bambu Studio - Save" (Yes / No / Cancel); we answer No — the open project is always a scratch copy.
-- Clicking "Slice plate" after a file load was swallowed (window not key); Cmd+R after a click on the canvas
-  slices reliably and switches to Preview with "Print plate" enabled.
-- "Send print job" (700x692) holds: job name, time, weight, printer, one chip per filament (click -> popup of
-  AMS slots A1..A4 + Ext), Timelapse On/Off, Auto Bed Leveling On/Off, Send.
+Slicing and plate selection run headlessly through Bambu Studio's official CLI (`gui/slicer.py`), producing a
+pure gcode `.gcode.3mf` (`--min-save`) that Studio opens directly on the Preview tab with "Print plate"
+already green. Studio's GUI is only used to open the Send print job dialog, apply AMS mapping/options, and
+click Send; start confirmation is verified against the cloud report.
 """
 import os
 import re
 import shutil
 import subprocess
 import time
-import zipfile
 
 import bsapp
 import cloud
@@ -21,7 +17,6 @@ import device
 import screen_status
 import slicer
 import evidence
-import tabs
 
 SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
         "bed_leveling": {"on": (615, 564), "off": (658, 564)},
@@ -55,30 +50,17 @@ def open_file(d, path, timeout=90):
             continue
         d.refresh()
         main = [n for n in names if n.lstrip("* ").startswith(stem)]
-        if main and (d.find(r"^Slice plate$") or d.find(r"^Print plate$")):
+        if main and d.find(r"^Print plate$"):
             return {"opened": path}
     raise bsapp.GuiError("file did not finish loading", exit_code=6, shot=bsapp.save_shot(bsapp.capture(d.wid), "open"))
 
 
-def slice_plate(d, timeout=300):
-    d.refresh()
-    with bsapp.Foreground(d.pid):
-        time.sleep(0.3)
-        bsapp.click(1100, 700)                 # canvas: makes the main window key
-        time.sleep(0.3)
-        bsapp.key(15, cmd=True)               # Cmd+R  "Slice plate"
-        time.sleep(0.5)
-    end = time.time() + timeout
-    while time.time() < end:
-        time.sleep(2)
-        d.refresh()
-        p = d.find(r"^Print plate$")
-        if p:
-            px = d.im.getpixel((int(p["x"]) - 40, int(p["y"])))
-            if px[1] > 130 and px[0] < 120:
-                total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
-                return {"sliced": True, "total_time": total.group(1).strip() if total else None, "print_plate": p}
-    raise bsapp.GuiError("slicing did not finish in %ds" % timeout, exit_code=6, shot=bsapp.save_shot(d.im, "slice"))
+def _print_plate_enabled(d):
+    p = d.find(r"^Print plate$")
+    if not p:
+        return False
+    px = d.im.getpixel((int(p["x"]) - 40, int(p["y"])))
+    return px[1] > 130 and px[0] < 120
 
 
 def _toggle_state(im, opt):
@@ -106,42 +88,12 @@ def read_send_dialog(w):
             "timelapse": _toggle_state(im, "timelapse"), "bed_leveling": _toggle_state(im, "bed_leveling")}
 
 
-# ------------------------------------------------------------------ plate choice (Preview tab thumbnail strip)
-# Learned 2026-12-17 on a 12-plate project: Preview shows a vertical strip at x 437..547 — an "all plates" item
-# (no model drawn in it), then plates 1..N, ~114 px apart; thumbnail numbers are too small to OCR. Clicking a
-# thumbnail selects that plate (blue outline) and slices it. Scrolling is accelerated and uneven, so positions
-# are never tracked across a scroll: we anchor on the top item or on the blue-outlined (selected) thumbnail.
-STRIP_X, STRIP_CX = 447, 492
-
-
-def plate_names(path):
-    """{plate number: name} from the 3MF's model_settings.config (names may be empty)."""
-    try:
-        cfg = zipfile.ZipFile(path).read("Metadata/model_settings.config").decode("utf-8", "replace")
-    except (KeyError, zipfile.BadZipFile, OSError):
-        return {}
-    out = {}
-    for blk in re.findall(r"<plate>(.*?)</plate>", cfg, re.S):
-        n = re.search(r'key="plater_id" value="(\d+)"', blk)
-        nm = re.search(r'key="plater_name" value="([^"]*)"', blk)
-        if n:
-            out[int(n.group(1))] = (nm.group(1).strip() if nm else "")
-    return out
-
-
 def sliced_layers(path, plate=None):
-    """Total layer count sliced into the file for this plate (gcode header), or None for an unsliced project."""
-    try:
-        z = zipfile.ZipFile(path)
-        names = [n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n)]
-        want = "Metadata/plate_%d.gcode" % plate if plate else (names[0] if len(names) == 1 else None)
-        if want not in names:
-            return None
-        with z.open(want) as f:
-            m = re.search(rb"; total layer number: (\d+)", f.read(8192))
-        return int(m.group(1)) if m else None
-    except (zipfile.BadZipFile, OSError):
-        return None
+    """Total layer count embedded for `plate` (or the sole sliced plate), or None."""
+    sp = slicer.sliced_plates(path)
+    if plate is not None:
+        return sp.get(plate)
+    return next(iter(sp.values())) if len(sp) == 1 else None
 
 
 def _job_matches(job, stem, plate_name):
@@ -241,141 +193,6 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     return dict(state_out, cloud_verified=use_cloud)
 
 
-def _strip(im):
-    """Visible thumbnails top to bottom: (y0, y1, has_model, selected)."""
-    # Relative to the strip's own background (sampled right of the thumbnails, x 551), not fixed greys: the app
-    # follows macOS light/dark. Light mode measured 2026-12-17: background 220, thumbnails 211 / 151.
-    col = sorted(sum(im.getpixel((551, y))[:3]) / 3 for y in range(85, 845, 5))
-    bg = col[len(col) // 2]
-    evidence.step("plate strip background", luminance=round(bg))
-    runs, start = [], None
-    for y in range(85, 845):
-        r, g, b = im.getpixel((STRIP_X, y))[:3]
-        inside = abs((r + g + b) / 3 - bg) > 4 or b > r + 40
-        if inside and start is None:
-            start = y
-        if (not inside or y == 844) and start is not None:
-            if y - start > 50:
-                runs.append((start, y))
-            start = None
-    out = []
-    for y0, y1 in runs:
-        dark = sum(1 for y in range(y0 + 5, y1 - 5, 2) for x in range(452, 535, 3)
-                   if max(im.getpixel((x, y))[:3]) < 60)
-        blue = sum(1 for y in range(y0, y1, 3) for x in (438, 439, 440, 544, 545, 546)
-                   if (lambda q: q[2] > q[0] + 60)(im.getpixel((x, y))[:3]))
-        out.append((y0, y1, dark > 20, blue > 10))
-    return out
-
-
-def _scroll_strip(d, px):
-    with bsapp.Foreground(d.pid):
-        time.sleep(0.2)
-        bsapp.move(STRIP_CX, 500)
-        time.sleep(0.2)
-        bsapp.scroll(px)
-        time.sleep(0.8)
-
-
-def _dbg(what, *a):
-    evidence.step("plate strip: %s" % what, detail=" ".join(str(x) for x in a)[:400])
-
-
-def _print_plate_enabled(d):
-    p = d.find(r"^Print plate$")
-    if not p:
-        return False
-    px = d.im.getpixel((int(p["x"]) - 40, int(p["y"])))
-    return px[1] > 130 and px[0] < 120
-
-
-def _wait_slicing_done(d, timeout=180):
-    """Preview slices a plate whenever it becomes current; while that runs the strip ignores scrolls and the
-    first clicks (2026-12-17). Done = "Print plate" enabled on two reads in a row (the "Slicing plate" toast
-    text was not a reliable signal)."""
-    time.sleep(1.0)
-    end, ok = time.time() + timeout, 0
-    while time.time() < end:
-        d.refresh()
-        ok = ok + 1 if _print_plate_enabled(d) else 0
-        if ok >= 2:
-            return True
-        time.sleep(1.0)
-    return False
-
-
-def select_plate(d, n, timeout_steps=20):
-    """Make plate n current (Preview tab). Returns {"plate": n}. Raises if it cannot be confirmed."""
-    tabs.ensure(d, "Preview", settle=2.0)
-    _wait_slicing_done(d)
-    for _ in range(16):                                   # to the top: first item has no model drawn
-        st = _strip(bsapp.capture(d.wid).convert("RGB"))
-        _dbg("seeking top", st[:2])
-        if st and not st[0][2] and st[0][0] < 115:
-            break
-        _scroll_strip(d, 300)
-    else:
-        raise bsapp.GuiError("could not find the top of the plate strip", exit_code=3,
-                             shot=bsapp.save_shot(bsapp.capture(d.wid), "plate"))
-    index = {i: box for i, box in enumerate(st)}          # 0 = all-plates item, then plate 1..
-    index_moved = False
-    evidence.shot("plate strip at top", bsapp.capture(d.wid), crop=(425, 70, 900, 860))
-    _dbg("top", index)
-    for _ in range(timeout_steps):
-        full = {i: b for i, b in index.items() if b[0] > 88 and b[1] < 840 and i > 0}   # not cut off
-        target = full.get(n)
-        hop = target or (full[max(full)] if full else None)
-        if hop is None:
-            break
-        hop_i = n if target else max(full)
-        took = False
-        for attempt in range(3):                          # the first click after a load can be ignored
-            with bsapp.Foreground(d.pid):
-                time.sleep(0.2)
-                bsapp.click(STRIP_CX, (hop[0] + hop[1]) / 2)
-            time.sleep(1.5 + attempt)
-            _wait_slicing_done(d)
-            st = _strip(bsapp.capture(d.wid).convert("RGB"))
-            sel = [k for k, b in enumerate(st) if b[3]]
-            _dbg("clicked plate", hop_i, "at", hop, "-> strip", st)
-            cy = (hop[0] + hop[1]) / 2
-            im = bsapp.capture(d.wid)
-            if evidence.expect(bool(sel) and st[sel[0]][0] - 6 <= cy <= st[sel[0]][1] + 6,
-                               "blue outline moved to the thumbnail just clicked (plate %d, attempt %d)"
-                               % (hop_i, attempt + 1),
-                               expected="outline around y %d..%d" % hop[:2],
-                               observed=("outline at y %d..%d" % st[sel[0]][:2]) if sel else "no outline",
-                               im=im, box=(437, hop[0], 547, hop[1]), click=(STRIP_CX, cy), soft=True):
-                took = True
-                break
-        if not took:
-            break
-        if target:
-            evidence.claim("plate %d is the current plate" % n, outlined_thumbnail_y=st[sel[0]][:2],
-                           index_basis="counted from the all-plates item at the top" if hop_i <= 5 and not index_moved
-                           else "re-anchored on the outlined plate after each scroll")
-            return {"plate": n}
-        before = st[sel[0]][0]
-        moved = False
-        for attempt in range(3):                          # a scroll right after a slice can be ignored
-            _scroll_strip(d, -300)                        # downwards, then re-anchor on the selected plate
-            time.sleep(attempt)
-            st = _strip(bsapp.capture(d.wid).convert("RGB"))
-            sel = [k for k, b in enumerate(st) if b[3]]
-            _dbg("scrolled", attempt, "->", st)
-            if sel and abs(st[sel[0]][0] - before) > 3:
-                moved = True
-                break
-        if not sel:
-            break
-        index = {hop_i + (k - sel[0]): b for k, b in enumerate(st)}
-        index_moved = True
-        if not moved and n not in index:
-            break
-    raise bsapp.GuiError("could not select plate %d" % n, exit_code=6,
-                         shot=bsapp.save_shot(bsapp.capture(d.wid), "plate"))
-
-
 def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None):
     """Print `path` (a .3mf, .gcode.3mf, or .stl). mapping: list like ["A1"] for the file's filaments in order.
     Slices headlessly via Bambu Studio's CLI (`--slice N --min-save --export-3mf`) so Studio opens directly
@@ -395,7 +212,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         before = d.read()
         out["before"] = {k: before.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
 
-    names = plate_names(path)
+    names = slicer.plate_names(path)
     if plate is not None and len(names) == 1:
         evidence.step("single-plate file: plate number ignored", asked=plate, file_plate=sorted(names)[0])
         plate = None
@@ -431,16 +248,14 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                           estimated_time=cli_info["estimated_time"], layers=cli_info["layers"])
 
         out.update(open_file(d, open_path))
-        if _print_plate_enabled(d):
-            p_btn = d.find(r"^Print plate$")
-            total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
-            est = (cli_info or {}).get("estimated_time") or (total.group(1).strip() if total else None)
-            evidence.step("Print plate already enabled on open; skipping GUI slice and plate strip")
-            s = {"sliced": False, "total_time": est, "print_plate": p_btn}
-        else:
-            if plate is not None:
-                out.update(select_plate(d, plate))
-            s = slice_plate(d)
+        p_btn = d.find(r"^Print plate$")
+        evidence.expect(p_btn is not None and _print_plate_enabled(d),
+                        "Print plate is enabled on open after CLI --min-save slice",
+                        expected="Print plate green/enabled", observed="enabled" if _print_plate_enabled(d) else "disabled",
+                        im=d.im, box=p_btn["box"] if p_btn else None, exit_code=6)
+        total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
+        est = (cli_info or {}).get("estimated_time") or (total.group(1).strip() if total else None)
+        s = {"sliced": False, "total_time": est, "print_plate": p_btn}
         out["total_time"] = s["total_time"]
         with bsapp.Foreground(d.pid):
             time.sleep(0.3)
