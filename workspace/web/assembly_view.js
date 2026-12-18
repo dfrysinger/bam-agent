@@ -27,6 +27,87 @@ const BACKDROPS = {
 // CAD & 3MF use Z-up; Three.js uses Y-up -> map (x, y, z)_cad -> (x, z, -y)_three
 const Z_UP_TO_Y_UP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
 
+// Compute smooth normals on curves while keeping CAD edges sharper than `creaseDeg` razor-sharp
+// (eliminates dark triangular shading streaks across flat faces around bolt holes).
+function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35) {
+  const cosThresh = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
+  const nTris = idxArr ? (idxArr.length / 3) : (posArr.length / 9);
+  const fNormals = new Float32Array(nTris * 3);
+
+  // Compute unit face normal for each triangle
+  for (let t = 0; t < nTris; t++) {
+    const i0 = idxArr ? idxArr[t * 3] * 3 : t * 9;
+    const i1 = idxArr ? idxArr[t * 3 + 1] * 3 : t * 9 + 3;
+    const i2 = idxArr ? idxArr[t * 3 + 2] * 3 : t * 9 + 6;
+    const ax = posArr[i1] - posArr[i0], ay = posArr[i1 + 1] - posArr[i0 + 1], az = posArr[i1 + 2] - posArr[i0 + 2];
+    const bx = posArr[i2] - posArr[i0], by = posArr[i2 + 1] - posArr[i0 + 1], bz = posArr[i2 + 2] - posArr[i0 + 2];
+    let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-10) { nx /= len; ny /= len; nz /= len; }
+    else { nx = 0; ny = 1; nz = 0; }
+    fNormals[t * 3] = nx; fNormals[t * 3 + 1] = ny; fNormals[t * 3 + 2] = nz;
+  }
+
+  const outPos = new Float32Array(nTris * 9);
+  const outNorm = new Float32Array(nTris * 9);
+
+  if (idxArr) {
+    // Build vertex -> incident triangle list using compact CSR arrays (fast even for 100k+ tris)
+    const nVerts = posArr.length / 3;
+    const counts = new Uint32Array(nVerts);
+    for (let k = 0; k < idxArr.length; k++) counts[idxArr[k]]++;
+    const offsets = new Uint32Array(nVerts + 1);
+    for (let v = 0; v < nVerts; v++) offsets[v + 1] = offsets[v] + counts[v];
+    const adj = new Uint32Array(idxArr.length);
+    const cur = new Uint32Array(offsets);
+    for (let t = 0; t < nTris; t++) {
+      adj[cur[idxArr[t * 3]]++] = t;
+      adj[cur[idxArr[t * 3 + 1]]++] = t;
+      adj[cur[idxArr[t * 3 + 2]]++] = t;
+    }
+
+    for (let t = 0; t < nTris; t++) {
+      const fnx = fNormals[t * 3], fny = fNormals[t * 3 + 1], fnz = fNormals[t * 3 + 2];
+      for (let c = 0; c < 3; c++) {
+        const vi = idxArr[t * 3 + c];
+        const o = (t * 3 + c) * 3;
+        outPos[o] = posArr[vi * 3];
+        outPos[o + 1] = posArr[vi * 3 + 1];
+        outPos[o + 2] = posArr[vi * 3 + 2];
+
+        let sx = 0, sy = 0, sz = 0;
+        const start = offsets[vi], end = offsets[vi + 1];
+        for (let j = start; j < end; j++) {
+          const nt = adj[j];
+          const nx = fNormals[nt * 3], ny = fNormals[nt * 3 + 1], nz = fNormals[nt * 3 + 2];
+          if (fnx * nx + fny * ny + fnz * nz >= cosThresh) {
+            sx += nx; sy += ny; sz += nz;
+          }
+        }
+        const sl = Math.hypot(sx, sy, sz);
+        if (sl > 1e-10) { outNorm[o] = sx / sl; outNorm[o + 1] = sy / sl; outNorm[o + 2] = sz / sl; }
+        else { outNorm[o] = fnx; outNorm[o + 1] = fny; outNorm[o + 2] = fnz; }
+      }
+    }
+  } else {
+    // Non-indexed STL/OBJ: flat face normals keep CAD edges crisp
+    outPos.set(posArr);
+    for (let t = 0; t < nTris; t++) {
+      const fnx = fNormals[t * 3], fny = fNormals[t * 3 + 1], fnz = fNormals[t * 3 + 2];
+      for (let c = 0; c < 3; c++) {
+        const o = (t * 3 + c) * 3;
+        outNorm[o] = fnx; outNorm[o + 1] = fny; outNorm[o + 2] = fnz;
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  geo.computeBoundingBox();
+  return geo;
+}
+
 export class AssemblyView {
   constructor(host, callbacks) {
     this.host = host;
@@ -39,7 +120,7 @@ export class AssemblyView {
     this.selectionHelpers = new THREE.Group();
     this.explodeAmt = 0;
     this.pinMode = false;
-    this.pivotMode = 'selection';    // 'selection' | 'cursor'
+    this.pivotMode = 'cursor';       // 'cursor' (default) | 'selection'
     this.pinGroup = new THREE.Group();
     this._raycaster = new THREE.Raycaster();
     this._pointerDown = null;
@@ -79,7 +160,8 @@ export class AssemblyView {
     key.position.set(140, 220, 160);
     key.castShadow = true;
     key.shadow.mapSize.set(2048, 2048);
-    key.shadow.bias = -0.0005;
+    key.shadow.bias = -0.0002;
+    key.shadow.normalBias = 0.35;
     key.shadow.camera.near = 10;
     key.shadow.camera.far = 900;
     const d = 220;
@@ -466,14 +548,8 @@ export class AssemblyView {
         centered[i + 1] = posArr[i + 2] - cz;
         centered[i + 2] = -(posArr[i + 1] - cy);
       }
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(centered, 3));
-      if (nIdxs > 0) {
-        const idxArr = new Uint32Array(ab, 8 + nVerts * 12, nIdxs);
-        geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
-      }
-      geo.computeVertexNormals();
-      geo.computeBoundingBox();
+      const idxArr = nIdxs > 0 ? new Uint32Array(ab, 8 + nVerts * 12, nIdxs) : null;
+      const geo = buildCreaseGeometry(centered, idxArr, 35);
 
       const pal = palette?.[p.id] || {};
       const mat = this._makeMaterial(pal.hex || p.color_hex, pal.finish || p.finish);
