@@ -88,13 +88,31 @@ that Python.app. After a Python upgrade the grant has to be added again.
 stuck popovers (it does not poll status or capture the camera). `agentctl` uses it when it is running, otherwise
 works in-process.
 
+## MCP server
+
+`bam-agent-mcp` exposes every `agentctl` read and action as an [MCP](https://modelcontextprotocol.io) stdio server
+with zero extra dependencies (Python 3 standard library only). `printer_camera` returns an inline JPEG image block
+so multimodal agents can inspect the build plate before starting a print.
+
+```json
+{
+  "mcpServers": {
+    "bam-agent": {
+      "command": "/path/to/bam-agent/bam-agent-mcp"
+    }
+  }
+}
+```
+
+Set `BAM_AGENT_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you run a local gateway.
+
 ## Tests
 
 ```
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
 python tests/test_cloud_verify.py
-python -m pytest tests/test_cloud.py
+python -m pytest tests/test_cloud.py tests/test_mcp.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)
 ```
 
@@ -124,6 +142,8 @@ The token lasts about three months. No keys are taken from any Bambu app.
 
 ## Layout
 
+- `agentctl` — CLI entrypoint.
+- `bam-agent-mcp` — stdio MCP server wrapping `agentctl` (zero extra dependencies).
 - `gui/bsapp.py` — window pinning, capture, activation, the click guard, quitting.
 - `gui/cloud.py` — read-only `cloud-status.json` reader and `want-pushall` trigger for action verification.
 - `gui/tabs.py` — top tab bar reading and switching.

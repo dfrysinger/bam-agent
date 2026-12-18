@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""bam-agent-mcp: Model Context Protocol (MCP) stdio server wrapping agentctl.
+
+Zero external dependencies (Python 3 standard library only). Speaks JSON-RPC 2.0
+over newline-delimited stdio (MCP 2024-11-05 / 2025-03-26 / 2025-06-18).
+
+Reads (printer_status, printer_job, printer_hms, printer_dry_status,
+printer_ams_get, printer_camera) never touch Bambu Studio's screen.
+printer_camera returns an inline JPEG image block so multimodal agents can
+inspect the build plate before starting a print.
+
+Actions invoke sibling `agentctl` (override with BAM_AGENT_CTL), serialised
+through bsgui and verified against both Studio's screen and the cloud report.
+Every action accepts `dry_run: true`.
+"""
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+AGENTCTL = os.environ.get("BAM_AGENT_CTL") or os.path.join(HERE, "agentctl")
+SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SLOTS = ("A1", "A2", "A3", "A4")
+SPEEDS = ("silent", "standard", "sport", "ludicrous")
+
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+
+TOOLS = [
+    {
+        "name": "printer_status",
+        "description": "Read full printer status from Bambu's cloud report (screen-free): state, active job, layer, progress, temperatures, speed, chamber light, AMS slots/humidity, and HMS.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_job",
+        "description": "Read current/last print job fields (connected, state, subtask_name, layer_num, total_layers, progress, remaining_time, status_age_s) without touching the screen.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_hms",
+        "description": "Read active HMS (Health Management System) error/warning messages from the cloud report. Empty list means no active errors.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_dry_status",
+        "description": "Read AMS drying state, humidity, and temperature from the cloud report.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_ams_get",
+        "description": "Read one AMS filament slot (A1..A4): exists, type, colour hex, remaining %, brand, filament ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"slot": {"type": "string", "enum": list(SLOTS), "description": "AMS slot (A1..A4)."}},
+            "required": ["slot"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_camera",
+        "description": "Capture one live JPEG frame from the printer's chamber camera (LAN live view) and return it as an inline image. Use before printer_print to verify the build plate is clear.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_path": {"type": "string", "description": "Optional path to also keep the saved JPEG on disk."}
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "printer_light",
+        "description": "Turn the printer's chamber light on or off (verified on screen and cloud report).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "on": {"type": "boolean", "description": "True to turn on, False to turn off."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Do everything up to the final click without changing the printer."},
+            },
+            "required": ["on"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_temp",
+        "description": "Set target temperature (°C) for the bed or nozzle (0 turns the heater off).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "which": {"type": "string", "enum": ["bed", "nozzle"], "description": "Heater to set."},
+                "target_c": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Target temperature in °C."},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["which", "target_c"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_speed",
+        "description": "Set print speed (silent=50%, standard=100%, sport=124%, ludicrous=166%). Only valid while printing from layer 1 (refuses during layer-0 start sequence).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "level": {"type": "string", "enum": list(SPEEDS), "description": "Speed profile."},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["level"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_pause",
+        "description": "Pause an active print (works from layer 1; refuses during layer-0 start sequence — use printer_stop to cancel).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dry_run": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_resume",
+        "description": "Resume a paused print.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dry_run": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_stop",
+        "description": "Cancel and stop the active print. Destructive: cancels the current job on the build plate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dry_run": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_DESTRUCTIVE,
+    },
+    {
+        "name": "printer_load",
+        "description": "Load filament from an AMS slot (A1..A4) into the hotend (heats nozzle to ~250 °C; printer must be idle).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "enum": list(SLOTS)},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["slot"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_unload",
+        "description": "Unload filament from the hotend back to its AMS slot (heats nozzle to ~250 °C; printer must be idle).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "enum": list(SLOTS), "description": "Optional AMS slot; if omitted, tries populated slots."},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_ams_set",
+        "description": "Configure an AMS slot's colour (RRGGBB hex) and/or filament preset (requires both vendor and preset).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "string", "enum": list(SLOTS)},
+                "colour": {"type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$", "description": "6-digit hex colour (RRGGBB)."},
+                "vendor": {"type": "string", "description": "Filament vendor name as shown in Bambu Studio."},
+                "preset": {"type": "string", "description": "Filament preset name under vendor."},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["slot"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "printer_print",
+        "description": "Open, slice, and send a .3mf or .gcode.3mf file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to .3mf or .gcode.3mf file."},
+                "plate": {"type": "integer", "minimum": 1, "description": "Plate number (required for multi-plate files)."},
+                "ams": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["A1", "A2", "A3", "A4", "Ext"]},
+                    "description": "AMS slot mapping in filament order, e.g. ['A1', 'A3'].",
+                },
+                "bed_leveling": {"type": "boolean", "default": True, "description": "Run auto bed leveling before printing."},
+                "timelapse": {"type": "boolean", "default": False, "description": "Record a timelapse video."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Slice and fill Send dialog, read back, and close without sending."},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_DESTRUCTIVE,
+    },
+]
+
+
+def _agentctl_cmd(argv):
+    """Build subprocess argv for AGENTCTL. Uses sys.executable when agentctl's shebang is env python3."""
+    try:
+        with open(AGENTCTL, "rb") as f:
+            first = f.readline(200)
+        if first.startswith(b"#!/usr/bin/env python"):
+            return [sys.executable, AGENTCTL] + argv
+    except OSError:
+        pass
+    return [AGENTCTL] + argv
+
+
+def run_agentctl(argv, timeout=900):
+    """Run agentctl and return (exit_code, parsed_dict)."""
+    try:
+        p = subprocess.run(_agentctl_cmd(argv), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 6, {"ok": False, "error": "agentctl timed out after %ds" % timeout, "exit_code": 6}
+    except OSError as e:
+        return 6, {"ok": False, "error": "could not run agentctl (%s): %s" % (AGENTCTL, e), "exit_code": 6}
+    out = (p.stdout or "").strip()
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        data = {"ok": False, "error": (p.stderr or out or "non-JSON output from agentctl")[:500]}
+    data.setdefault("exit_code", p.returncode)
+    return p.returncode, data
+
+
+def _require_slot(args):
+    s = str(args.get("slot") or "").upper()
+    if s not in SLOTS:
+        raise ValueError("slot must be one of %s" % ", ".join(SLOTS))
+    return s
+
+
+def build_argv(name, args):
+    """Translate an MCP tool call into (agentctl_argv, camera_info_or_None). Raises ValueError on bad input."""
+    args = args or {}
+    dry = bool(args.get("dry_run"))
+    pre = ["--dry-run"] if dry else []
+
+    if name == "printer_status":
+        return ["status"], None
+    if name == "printer_job":
+        return ["print-job"], None
+    if name == "printer_hms":
+        return ["hms"], None
+    if name == "printer_dry_status":
+        return ["dry-status"], None
+    if name == "printer_ams_get":
+        return ["ams-get", _require_slot(args)], None
+    if name == "printer_camera":
+        out_path = args.get("out_path")
+        if out_path:
+            path = os.path.abspath(os.path.expanduser(str(out_path)))
+            return ["camera", path], {"path": path, "temp": False}
+        fd, path = tempfile.mkstemp(prefix="bam-agent-cam-", suffix=".jpg")
+        os.close(fd)
+        return ["camera", path], {"path": path, "temp": True}
+    if name == "printer_light":
+        if not isinstance(args.get("on"), bool):
+            raise ValueError("on must be a boolean")
+        return pre + ["light", "on" if args["on"] else "off"], None
+    if name == "printer_temp":
+        which = args.get("which")
+        if which not in ("bed", "nozzle"):
+            raise ValueError("which must be 'bed' or 'nozzle'")
+        tc = args.get("target_c")
+        if isinstance(tc, bool) or not isinstance(tc, int) or not (0 <= tc <= 300):
+            raise ValueError("target_c must be an integer between 0 and 300")
+        return pre + ["temp", which, str(tc)], None
+    if name == "printer_speed":
+        lvl = str(args.get("level") or "").lower()
+        if lvl not in SPEEDS:
+            raise ValueError("level must be one of %s" % ", ".join(SPEEDS))
+        return pre + ["speed", lvl], None
+    if name in ("printer_pause", "printer_resume", "printer_stop"):
+        return pre + [name.split("_", 1)[1]], None
+    if name == "printer_load":
+        return pre + ["load", _require_slot(args)], None
+    if name == "printer_unload":
+        argv = pre + ["unload"]
+        if args.get("slot") is not None:
+            argv.append(_require_slot(args))
+        return argv, None
+    if name == "printer_ams_set":
+        argv = pre + ["ams-set", _require_slot(args)]
+        colour = args.get("colour")
+        vendor = args.get("vendor")
+        preset = args.get("preset")
+        if bool(vendor) != bool(preset):
+            raise ValueError("provide both vendor and preset together")
+        if not colour and not preset:
+            raise ValueError("provide colour and/or vendor+preset")
+        if colour:
+            argv += ["--colour", str(colour)]
+        if vendor and preset:
+            argv += ["--vendor", str(vendor), "--preset", str(preset)]
+        return argv, None
+    if name == "printer_print":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        argv = pre + ["print", os.path.abspath(os.path.expanduser(f))]
+        if args.get("plate") is not None:
+            pl = args["plate"]
+            if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
+                raise ValueError("plate must be a positive integer")
+            argv += ["--plate", str(pl)]
+        if args.get("ams"):
+            if not isinstance(args["ams"], list) or not all(str(x) in ("A1", "A2", "A3", "A4", "Ext") for x in args["ams"]):
+                raise ValueError("ams must be a list of A1..A4 or Ext")
+            argv += ["--ams", ",".join(str(x) for x in args["ams"])]
+        if args.get("bed_leveling") is False:
+            argv.append("--no-level")
+        if args.get("timelapse") is True:
+            argv.append("--timelapse")
+        return argv, None
+    raise KeyError("unknown tool: %s" % name)
+
+
+def call_tool(name, args):
+    """Execute an MCP tools/call request and return the MCP result object."""
+    try:
+        argv, cam = build_argv(name, args)
+    except KeyError as e:
+        return {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(e)})}], "isError": True}
+    except ValueError as e:
+        return {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(e), "exit_code": 64})}],
+                "isError": True}
+
+    try:
+        code, data = run_agentctl(argv)
+        content = []
+        if cam and code == 0 and os.path.isfile(cam["path"]):
+            with open(cam["path"], "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            content.append({"type": "image", "data": b64, "mimeType": "image/jpeg"})
+            if cam["temp"]:
+                data = dict(data)
+                data.pop("frame", None)
+        content.append({"type": "text", "text": json.dumps(data, default=str)})
+        return {"content": content, "isError": code != 0}
+    finally:
+        if cam and cam["temp"]:
+            try:
+                os.unlink(cam["path"])
+            except OSError:
+                pass
+
+
+def handle_message(msg):
+    """Handle one parsed JSON-RPC 2.0 message. Returns response dict, or None for notifications."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32600, "message": "Invalid Request"}}
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+
+    # Notifications (no id): never send a JSON-RPC response
+    if mid is None:
+        return None
+
+    if method == "initialize":
+        req_v = params.get("protocolVersion") if isinstance(params, dict) else None
+        ver = req_v if req_v in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[-1]
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": ver,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "bam-agent", "version": "1.0.0"},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        if not isinstance(params, dict) or not params.get("name"):
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Missing tool name"}}
+        return {"jsonrpc": "2.0", "id": mid, "result": call_tool(params["name"], params.get("arguments") or {})}
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found: %s" % method}}
+
+
+def serve(stdin=None, stdout=None):
+    inp = stdin or sys.stdin
+    out = stdout or sys.stdout
+    for raw in inp:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError as e:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: %s" % e}}
+        else:
+            resp = handle_message(msg)
+        if resp is not None:
+            out.write(json.dumps(resp, separators=(",", ":")) + "\n")
+            out.flush()
+
+
+if __name__ == "__main__":
+    serve()

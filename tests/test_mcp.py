@@ -1,0 +1,151 @@
+"""Unit tests for bam-agent-mcp (MCP stdio server). No app or network required."""
+import base64
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import stat
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MCP_PATH = os.path.join(HERE, "..", "bam-agent-mcp")
+
+_loader = importlib.machinery.SourceFileLoader("bam_agent_mcp", MCP_PATH)
+_spec = importlib.util.spec_from_loader("bam_agent_mcp", _loader)
+mcp = importlib.util.module_from_spec(_spec)
+_loader.exec_module(mcp)
+
+
+def test_initialize_ping_and_tools_list():
+    r = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-03-26"}})
+    assert r["result"]["protocolVersion"] == "2025-03-26"
+    assert r["result"]["serverInfo"]["name"] == "bam-agent"
+
+    # Notification produces no response
+    assert mcp.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+    # Ping
+    assert mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
+
+    # Tools list
+    tools = mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]
+    names = {t["name"] for t in tools}
+    assert {
+        "printer_status", "printer_job", "printer_hms", "printer_dry_status",
+        "printer_ams_get", "printer_camera", "printer_light", "printer_temp",
+        "printer_speed", "printer_pause", "printer_resume", "printer_stop",
+        "printer_load", "printer_unload", "printer_ams_set", "printer_print",
+    } <= names
+    for t in tools:
+        assert t["inputSchema"]["type"] == "object" and "annotations" in t
+
+    # Unknown method -> -32601
+    err = mcp.handle_message({"jsonrpc": "2.0", "id": 4, "method": "nope/method"})
+    assert err["error"]["code"] == -32601
+
+
+def test_build_argv_and_validation():
+    assert mcp.build_argv("printer_status", {}) == (["status"], None)
+    assert mcp.build_argv("printer_ams_get", {"slot": "a2"}) == (["ams-get", "A2"], None)
+    assert mcp.build_argv("printer_light", {"on": True, "dry_run": True}) == (["--dry-run", "light", "on"], None)
+    assert mcp.build_argv("printer_temp", {"which": "bed", "target_c": 60}) == (["temp", "bed", "60"], None)
+    assert mcp.build_argv("printer_speed", {"level": "sport"}) == (["speed", "sport"], None)
+    assert mcp.build_argv("printer_pause", {}) == (["pause"], None)
+    assert mcp.build_argv("printer_unload", {}) == (["unload"], None)
+    assert mcp.build_argv("printer_unload", {"slot": "A1"}) == (["unload", "A1"], None)
+    assert mcp.build_argv("printer_ams_set", {"slot": "A3", "colour": "00B1B7", "vendor": "Bambu", "preset": "PLA"}) == (
+        ["ams-set", "A3", "--colour", "00B1B7", "--vendor", "Bambu", "--preset", "PLA"], None
+    )
+    argv, cam = mcp.build_argv("printer_print", {
+        "file": "/tmp/part.gcode.3mf", "plate": 2, "ams": ["A1", "A3"],
+        "bed_leveling": False, "timelapse": True, "dry_run": True,
+    })
+    assert cam is None
+    assert argv == ["--dry-run", "print", os.path.abspath("/tmp/part.gcode.3mf"),
+                    "--plate", "2", "--ams", "A1,A3", "--no-level", "--timelapse"]
+
+    for tool, bad in [
+        ("printer_ams_get", {"slot": "A9"}),
+        ("printer_light", {"on": "yes"}),
+        ("printer_temp", {"which": "bed", "target_c": True}),
+        ("printer_temp", {"which": "bed", "target_c": 500}),
+        ("printer_speed", {"level": "warp"}),
+        ("printer_ams_set", {"slot": "A1", "vendor": "SUNLU"}),
+        ("printer_ams_set", {"slot": "A1"}),
+        ("printer_print", {"file": "/tmp/a.3mf", "plate": 0}),
+    ]:
+        try:
+            mcp.build_argv(tool, bad)
+            raise AssertionError("expected ValueError for %s %r" % (tool, bad))
+        except ValueError:
+            pass
+
+
+def test_serve_roundtrip_with_fake_agentctl(tmp_path):
+    fake_jpg = b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9"
+    stub = tmp_path / "fake-agentctl"
+    stub.write_text(
+        "#!%s\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[0] == 'camera':\n"
+        "    open(args[1], 'wb').write(%r)\n"
+        "    print(json.dumps({'ok': True, 'frame': args[1], 'bytes': %d, 'exit_code': 0}))\n"
+        "elif args[0] == 'pause':\n"
+        "    print(json.dumps({'ok': False, 'error': 'not yet, start sequence', 'exit_code': 4}))\n"
+        "    sys.exit(4)\n"
+        "else:\n"
+        "    print(json.dumps({'ok': True, 'argv': args, 'exit_code': 0}))\n"
+        % (sys.executable, fake_jpg, len(fake_jpg))
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+    old = mcp.AGENTCTL
+    mcp.AGENTCTL = str(stub)
+    try:
+        kept = tmp_path / "kept.jpg"
+        reqs = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "printer_light", "arguments": {"on": False, "dry_run": True}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "printer_pause", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {"name": "printer_camera", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                        "params": {"name": "printer_camera", "arguments": {"out_path": str(kept)}}}),
+            "{bad json",
+        ]) + "\n"
+        out = io.StringIO()
+        mcp.serve(io.StringIO(reqs), out)
+        resps = [json.loads(line) for line in out.getvalue().splitlines()]
+        assert len(resps) == 5
+
+        # 1: light dry-run succeeded
+        r1 = resps[0]["result"]
+        assert r1["isError"] is False
+        assert json.loads(r1["content"][0]["text"])["argv"] == ["--dry-run", "light", "off"]
+
+        # 2: pause exit 4 -> isError True with error payload
+        r2 = resps[1]["result"]
+        assert r2["isError"] is True
+        assert json.loads(r2["content"][0]["text"])["exit_code"] == 4
+
+        # 3: camera temp mode -> image block + text block, frame path omitted
+        r3 = resps[2]["result"]
+        assert r3["isError"] is False
+        assert r3["content"][0]["type"] == "image"
+        assert r3["content"][0]["mimeType"] == "image/jpeg"
+        assert base64.b64decode(r3["content"][0]["data"]) == fake_jpg
+        assert "frame" not in json.loads(r3["content"][1]["text"])
+
+        # 4: camera with out_path -> saved on disk AND returned inline
+        r4 = resps[3]["result"]
+        assert r4["isError"] is False and kept.read_bytes() == fake_jpg
+        assert json.loads(r4["content"][1]["text"])["frame"] == str(kept)
+
+        # 5: parse error -> -32700
+        assert resps[4]["error"]["code"] == -32700
+    finally:
+        mcp.AGENTCTL = old
