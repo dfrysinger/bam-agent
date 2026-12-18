@@ -12,6 +12,7 @@ let asmMeta = null;
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pinMode = false;
 let applyScope = 'part';     // 'part' | 'same' | 'all'
+let partCategory = 'printed'; // 'printed' | 'hardware'
 let lastClickedPartIdx = -1;
 let suppressPush = false;
 let pushTimer = null;
@@ -47,19 +48,54 @@ const sliceView = new SliceView($('slice-canvas'), {
   onDropPin: (pin) => promptAndAddPin(pin),
 });
 
+function isPartPrinted(p) {
+  return p && p.printed !== false;
+}
+
+function partsInActiveCategory() {
+  const parts = asmMeta?.parts || [];
+  return parts.filter((p) => (partCategory === 'printed' ? isPartPrinted(p) : !isPartPrinted(p)));
+}
+
+function setPartCategory(cat) {
+  partCategory = cat === 'hardware' ? 'hardware' : 'printed';
+  lastClickedPartIdx = -1;
+  document.querySelectorAll('#part-cat-tabs .seg').forEach((b) => {
+    b.classList.toggle('active', b.dataset.pcat === partCategory);
+  });
+  $('parts-list-title').textContent = partCategory === 'printed' ? 'Printed Parts' : 'Non-Printed / Hardware';
+  $('groups-title').textContent = partCategory === 'printed' ? 'Printed Color Groups' : 'Hardware Color Groups';
+  // Keep only selections belonging to the active category so printed & hardware never mix accidentally
+  const allowed = new Set(partsInActiveCategory().map((p) => p.id));
+  asmView.selectParts([...asmView.selectedIds].filter((id) => allowed.has(id)));
+  renderColorGroups();
+  renderPartList();
+  renderSelectedPartControls();
+}
+
 const asmView = new AssemblyView($('assembly-host'), {
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam }, 200),
   onSelectPart: (pid, additive = false) => {
     if (!pid) {
       asmView.selectParts([]);
-    } else if (additive) {
-      const next = new Set(asmView.selectedIds);
-      if (next.has(pid)) next.delete(pid); else next.add(pid);
-      asmView.selectParts([...next]);
-    } else if (applyScope === 'same') {
-      asmView.selectParts(partIdsSharingColor(pid));
     } else {
-      asmView.selectParts([pid]);
+      const part = (asmMeta?.parts || []).find((p) => p.id === pid);
+      if (part && partCategory === 'printed' && !isPartPrinted(part)) {
+        toast(`"${part.name}" is non-printed hardware — switch to the Hardware tab to edit it`, 2600);
+        return;
+      }
+      if (part && partCategory === 'hardware' && isPartPrinted(part)) {
+        setPartCategory('printed');
+      }
+      if (additive) {
+        const next = new Set(asmView.selectedIds);
+        if (next.has(pid)) next.delete(pid); else next.add(pid);
+        asmView.selectParts([...next]);
+      } else if (applyScope === 'same') {
+        asmView.selectParts(partIdsSharingColor(pid));
+      } else {
+        asmView.selectParts([pid]);
+      }
     }
     renderColorGroups();
     renderPartList();
@@ -88,12 +124,12 @@ function currentHexOf(pid) {
 
 function partIdsSharingColor(pid) {
   const hx = currentHexOf(pid);
-  return (asmMeta?.parts || []).filter((p) => currentHexOf(p.id) === hx).map((p) => p.id);
+  return partsInActiveCategory().filter((p) => currentHexOf(p.id) === hx).map((p) => p.id);
 }
 
 function targetPartIds() {
-  const all = (asmMeta?.parts || []).map((p) => p.id);
-  if (applyScope === 'all') return all;
+  const catParts = partsInActiveCategory().map((p) => p.id);
+  if (applyScope === 'all') return catParts;
   if (asmView.selectedIds.size === 0) return [];
   if (applyScope === 'same') {
     const out = new Set();
@@ -108,7 +144,7 @@ function targetPartIds() {
 function renderColorGroups() {
   const box = $('color-groups');
   if (!box) return;
-  const parts = asmMeta?.parts || [];
+  const parts = partsInActiveCategory();
   const groups = new Map();   // hex -> [part_id, ...]
   for (const p of parts) {
     const hx = currentHexOf(p.id);
@@ -116,6 +152,10 @@ function renderColorGroups() {
     groups.get(hx).push(p.id);
   }
   box.innerHTML = '';
+  if (!groups.size) {
+    box.innerHTML = '<span class="muted">No parts in this tab</span>';
+    return;
+  }
   for (const [hx, ids] of groups.entries()) {
     const el = document.createElement('button');
     el.className = 'swatch-pill group-pill';
@@ -143,7 +183,7 @@ function setApplyScope(scope) {
   if (scope === 'same' && asmView.selectedPartId) {
     asmView.selectParts(partIdsSharingColor(asmView.selectedPartId));
   } else if (scope === 'all' && asmMeta?.parts) {
-    asmView.selectParts(asmMeta.parts.map((p) => p.id));
+    asmView.selectParts(partsInActiveCategory().map((p) => p.id));
   }
   renderColorGroups();
   renderPartList();
@@ -329,10 +369,21 @@ function renderFindingList() {
 
 function renderPartList() {
   const list = $('part-list');
-  const parts = asmMeta?.parts || [];
-  $('parts-badge').textContent = String(parts.length);
+  const allParts = asmMeta?.parts || [];
+  const printedParts = allParts.filter(isPartPrinted);
+  const hwParts = allParts.filter((p) => !isPartPrinted(p));
+  $('printed-count').textContent = String(printedParts.length);
+  $('hardware-count').textContent = String(hwParts.length);
+  const parts = partCategory === 'printed' ? printedParts : hwParts;
   const hidden = new Set(state?.hidden_parts || []);
+  const allHwHidden = hwParts.length > 0 && hwParts.every((p) => hidden.has(p.id));
+  $('btn-toggle-hw').textContent = allHwHidden ? 'Show HW' : 'Hide HW';
+  $('btn-toggle-hw').classList.toggle('hidden', hwParts.length === 0);
   list.innerHTML = '';
+  if (!parts.length) {
+    list.innerHTML = '<div class="muted" style="padding:6px">None in this model</div>';
+    return;
+  }
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
     const pal = state?.palette?.[p.id] || {};
@@ -674,9 +725,12 @@ $('backdrop-select').onchange = () => asmView.setBackdrop($('backdrop-select').v
 document.querySelectorAll('#apply-scope .seg').forEach((btn) => {
   btn.onclick = () => setApplyScope(btn.dataset.scope);
 });
+document.querySelectorAll('#part-cat-tabs .seg').forEach((btn) => {
+  btn.onclick = () => setPartCategory(btn.dataset.pcat);
+});
 $('btn-sel-all').onclick = () => {
   if (!asmMeta?.parts) return;
-  asmView.selectParts(asmMeta.parts.map((p) => p.id));
+  asmView.selectParts(partsInActiveCategory().map((p) => p.id));
   renderColorGroups();
   renderPartList();
   renderSelectedPartControls();
@@ -689,6 +743,19 @@ $('btn-sel-none').onclick = () => {
   renderPartList();
   renderSelectedPartControls();
   pushState({ selection: { part_id: null } });
+};
+$('btn-toggle-hw').onclick = () => {
+  if (!state || !asmMeta?.parts) return;
+  const hwIds = asmMeta.parts.filter((p) => !isPartPrinted(p)).map((p) => p.id);
+  const hidden = new Set(state.hidden_parts || []);
+  const allHidden = hwIds.every((id) => hidden.has(id));
+  for (const id of hwIds) {
+    if (allHidden) hidden.delete(id); else hidden.add(id);
+  }
+  state.hidden_parts = [...hidden];
+  asmView.setHiddenParts(state.hidden_parts);
+  renderPartList();
+  pushState({ hidden_parts: state.hidden_parts });
 };
 $('btn-show-all').onclick = () => {
   if (!state) return;

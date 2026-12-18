@@ -22,6 +22,26 @@ DEFAULT_PART_COLORS = [
 ]
 
 
+PRINTED_HINT_RE = re.compile(
+    r"\b(holder|lid|lids|knob|knobs|clamp|base|link|links|knuckle|insert|body|ring|rings|"
+    r"border|borders|housing|case|bracket|mount|cover|arm|post|frame|shell|cap|tray|stand)\b",
+    re.I,
+)
+NON_PRINTED_RE = re.compile(
+    r"\b(steel|bolt|bolts|screw|screws|nut|nuts|washer|bearing|magnet|pcb|board|"
+    r"gold|brass|copper|aluminum|aluminium|jumper|jumpers|wire|wires|cable|connector|dupont|"
+    r"header|test\s+pads?|pogo|led|resistor|capacitor|qfp|hardware)\b",
+    re.I,
+)
+
+
+def infer_printed(name="", explicit=None):
+    if explicit is not None:
+        return bool(explicit)
+    s = str(name or "")
+    if PRINTED_HINT_RE.search(s):
+        return True
+    return not bool(NON_PRINTED_RE.search(s))
 def _local(tag):
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
@@ -185,14 +205,18 @@ def _parse_model_settings_parts(xml_bytes):
             pid = pt.get("id")
             pmd = {m.get("key"): m.get("value") for m in pt.findall("metadata")}
             if pid:
+                pr_val = pmd.get("printed")
                 parts[pid] = {
                     "name": pmd.get("name") or "",
                     "extruder": int(pmd["extruder"]) if (pmd.get("extruder") or "").isdigit() else None,
                     "subtype": pt.get("subtype") or "normal_part",
+                    "printed": None if pr_val is None else (pr_val.lower() not in ("0", "false", "no")),
                 }
+        opr = md.get("printed")
         obj_meta[oid] = {
             "name": md.get("name") or "",
             "extruder": int(md["extruder"]) if (md.get("extruder") or "").isdigit() else None,
+            "printed": None if opr is None else (opr.lower() not in ("0", "false", "no")),
             "parts": parts,
         }
     return obj_meta
@@ -237,7 +261,7 @@ def _load_3mf(path):
         parts = []
         buffers = {}
 
-        def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id):
+        def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None):
             t_verts, bbox = _apply_mat(mat, verts)
             # Determine initial color & finish
             hx = default_hex
@@ -258,6 +282,7 @@ def _load_3mf(path):
                 "object_id": obj_id,
                 "part_id": sub_part_id,
                 "extruder": extruder,
+                "printed": infer_printed(name or part_key, printed),
                 "color_hex": hx,
                 "finish": fin,
                 "filament": fil_label,
@@ -308,7 +333,10 @@ def _load_3mf(path):
                     except ValueError:
                         pass
                 pkey = "p%d_%s_%s" % (counter, top_oid or oid, oid)
-                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid)
+                pr_flag = sub_meta.get("printed") if sub_meta and sub_meta.get("printed") is not None else (
+                    top_meta.get("printed") if top_meta else None
+                )
+                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid, printed=pr_flag)
 
             for comp in obj["components"]:
                 cpath = comp["path"] or mpath
@@ -399,6 +427,7 @@ def _load_stl_or_dir(path):
         parts.append({
             "id": pkey,
             "name": spec.get("name") or stem,
+            "printed": infer_printed(spec.get("name") or stem, spec.get("printed")),
             "color_hex": hx,
             "finish": fin,
             "filament": spec.get("filament") or "",
@@ -449,6 +478,7 @@ def _load_obj(path):
         parts.append({
             "id": pkey,
             "name": name,
+            "printed": infer_printed(name),
             "color_hex": DEFAULT_PART_COLORS[(idx - 1) % len(DEFAULT_PART_COLORS)],
             "finish": "satin",
             "filament": "",
@@ -633,11 +663,13 @@ def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
         )
         build_items.append('<item objectid="%d" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>' % oid)
         safe_name = name.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+        is_pr = infer_printed(name, p.get("printed"))
+        pr_xml = "" if is_pr else '<metadata key="printed" value="false"/>'
         ms_objs.append(
-            '<object id="%d"><metadata key="name" value="%s"/><metadata key="extruder" value="%d"/>'
+            '<object id="%d"><metadata key="name" value="%s"/><metadata key="extruder" value="%d"/>%s'
             '<part id="%d" subtype="normal_part"><metadata key="name" value="%s"/>'
-            '<metadata key="extruder" value="%d"/></part></object>'
-            % (oid, safe_name, ext, idx, safe_name, ext)
+            '<metadata key="extruder" value="%d"/>%s</part></object>'
+            % (oid, safe_name, ext, pr_xml, idx, safe_name, ext, pr_xml)
         )
 
     safe_title = str(title).replace("&", "&amp;").replace("<", "&lt;")

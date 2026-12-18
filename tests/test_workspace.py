@@ -160,10 +160,13 @@ def test_assembly_3mf_stl_and_recolor_export(tmp_path):
          "triangles": [(0, 1, 2), (0, 2, 3)], "color_hex": "#161616", "finish": "matte"},
         {"name": "Accent", "vertices": [(2, 2, 5), (8, 2, 5), (8, 8, 5)],
          "triangles": [(0, 1, 2)], "color_hex": "#00B1B7", "finish": "silk"},
+        {"name": "M3 Bolt", "vertices": [(0, 0, 1), (1, 0, 1), (1, 1, 1)],
+         "triangles": [(0, 1, 2)], "color_hex": "#C9CCD2", "finish": "metal", "printed": False},
     ], gen_3mf, title="Test Assembly")
-    assert wres["ok"] is True and wres["parts"] == 2
+    assert wres["ok"] is True and wres["parts"] == 3
     gasm = assembly.load(gen_3mf)
-    assert [p["name"] for p in gasm["parts"]] == ["Base", "Accent"]
+    assert [p["name"] for p in gasm["parts"]] == ["Base", "Accent", "M3 Bolt"]
+    assert [p["printed"] for p in gasm["parts"]] == [True, True, False]
     assert gasm["parts"][0]["finish"] == "matte" and gasm["parts"][1]["finish"] == "silk"
 
 

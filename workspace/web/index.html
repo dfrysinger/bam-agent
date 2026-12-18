@@ -48,12 +48,17 @@
       <!-- Assembly sidebar -->
       <div id="assembly-sidebar" class="panel-group hidden">
         <div class="section">
+          <div class="seg-group" id="part-cat-tabs">
+            <button data-pcat="printed" class="seg active">Printed <span id="printed-count" class="badge">0</span></button>
+            <button data-pcat="hardware" class="seg">Hardware <span id="hardware-count" class="badge">0</span></button>
+          </div>
           <div class="section-title">
-            Parts <span id="parts-badge" class="badge">0</span>
+            <span id="parts-list-title">Printed Parts</span>
             <span class="right-auto btn-row">
-              <button id="btn-sel-all" class="mini" title="Select all parts">All</button>
+              <button id="btn-sel-all" class="mini" title="Select all parts in this tab">All</button>
               <button id="btn-sel-none" class="mini" title="Clear selection">None</button>
-              <button id="btn-show-all" class="mini" title="Unhide all parts">Show</button>
+              <button id="btn-toggle-hw" class="mini" title="Hide or show non-printed hardware/reference parts">Hide HW</button>
+              <button id="btn-show-all" class="mini" title="Unhide all parts">Show All</button>
             </span>
           </div>
           <div id="part-list" class="scroll-list"></div>
@@ -125,7 +130,7 @@
     <!-- Right panel: Filament & Color Studio (visible in Assembly mode) -->
     <aside id="right-panel" class="hidden">
       <div class="section">
-        <div class="section-title">Color Groups <span class="muted" style="font-weight:400;text-transform:none">(click to select all)</span></div>
+        <div class="section-title"><span id="groups-title">Printed Color Groups</span> <span class="muted" style="font-weight:400;text-transform:none">(click to select all)</span></div>
         <div id="color-groups" class="swatch-grid"></div>
       </div>
 
