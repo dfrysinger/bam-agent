@@ -217,8 +217,9 @@ async function promptAndAddPin(pin) {
 
 // --- Universal Filament Picker Popover ---
 
-function openFilamentPopover(anchorEl, opts) {
+function openFilamentPopover(anchorOrRect, opts) {
   activePop = opts; // { targetIds, title, excludeKey }
+  const rect = anchorOrRect.getBoundingClientRect ? anchorOrRect.getBoundingClientRect() : anchorOrRect;
   const pop = $('fil-popover');
   $('pop-title').textContent = opts.title || 'Choose Filament';
   $('pop-search-input').value = '';
@@ -226,12 +227,15 @@ function openFilamentPopover(anchorEl, opts) {
   $('pop-mat').value = '';
   pop.classList.remove('hidden');
 
-  const rect = anchorEl.getBoundingClientRect();
-  const popW = 320, popH = 500;
-  let left = rect.left - popW - 10;
-  if (left < 12) left = Math.min(window.innerWidth - popW - 12, rect.right + 10);
-  if (left < 12) left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
-  let top = Math.min(window.innerHeight - popH - 12, Math.max(50, rect.top - 10));
+  const popW = 320;
+  const popH = Math.min(500, window.innerHeight - 64);
+  pop.style.maxHeight = `${popH}px`;
+  let left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
+  let top = rect.bottom + 6;
+  if (top + popH > window.innerHeight - 12) {
+    // Flip above or clamp cleanly inside viewport
+    top = Math.max(50, Math.min(window.innerHeight - popH - 12, rect.top - popH - 6));
+  }
   pop.style.left = `${Math.round(left)}px`;
   pop.style.top = `${Math.round(top)}px`;
 
@@ -495,11 +499,12 @@ function renderColorGroups() {
     `;
     row.querySelector('.fil-group-swatch').onclick = (e) => {
       e.stopPropagation();
+      const anchorRect = e.currentTarget.getBoundingClientRect();
       asmView.selectParts(g.ids);
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
-      openFilamentPopover(e.currentTarget, {
+      openFilamentPopover(anchorRect, {
         targetIds: g.ids,
         title: `Replace "${g.label}" (${g.ids.length} parts)`,
         excludeKey: g.key,
@@ -560,6 +565,7 @@ function renderPartList() {
     row.querySelector('.part-chk').onclick = (e) => { e.stopPropagation(); toggleId(p.id); };
     row.querySelector('.part-swatch-btn').onclick = (e) => {
       e.stopPropagation();
+      const anchorRect = e.currentTarget.getBoundingClientRect();
       // If part is part of an active multi-selection, edit all selected parts; otherwise just this part
       const targets = (asmView.selectedIds.has(p.id) && asmView.selectedIds.size > 1)
         ? [...asmView.selectedIds] : [p.id];
@@ -569,7 +575,7 @@ function renderPartList() {
         renderPartList();
         renderSelectedPartControls();
       }
-      openFilamentPopover(e.currentTarget, {
+      openFilamentPopover(anchorRect, {
         targetIds: targets,
         title: targets.length > 1 ? `Filament for ${targets.length} selected parts` : `Filament for ${p.name}`,
       });
