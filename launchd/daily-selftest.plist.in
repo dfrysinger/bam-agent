@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Daily validation + Bambu Studio update watcher (notify-only mode).
+     Runs at 09:00 (light theme) and 21:00 (dark theme), and immediately whenever Bambu Studio updates
+     (WatchPaths on Info.plist). Writes ~/printer-data/selftest-latest.json and, on failure, a ready-to-paste
+     repair brief at ~/printer-data/repair-prompt.md (plus optional Home Assistant notification).
+     Install: fill @@...@@ placeholders, cp to ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID <path> -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bam-agent.daily-selftest</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@VENV_PYTHON@@</string>
+    <string>@@REPO@@/bin/daily-selftest</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>9</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>21</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>
+  </array>
+  <key>WatchPaths</key>
+  <array>
+    <string>/Applications/BambuStudio.app/Contents/Info.plist</string>
+  </array>
+  <key>ThrottleInterval</key>
+  <integer>300</integer>
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/Library/Logs/bam-agent-selftest.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/Library/Logs/bam-agent-selftest.log</string>
+</dict>
+</plist>

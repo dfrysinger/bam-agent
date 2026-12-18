@@ -53,7 +53,7 @@ def open_file(d, path, timeout=90):
             continue
         d.refresh()
         main = [n for n in names if n.lstrip("* ").startswith(stem)]
-        if main and d.find(r"^Slice plate$"):
+        if main and (d.find(r"^Slice plate$") or d.find(r"^Print plate$")):
             return {"opened": path}
     raise bsapp.GuiError("file did not finish loading", exit_code=6, shot=bsapp.save_shot(bsapp.capture(d.wid), "open"))
 
@@ -176,35 +176,44 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     c = cloud.read()
     use_cloud = c is not None
     while time.time() < end:
-        d.show_device_tab()
-        r = d.read()
         c = cloud.read()
-        s_ready = r["state"] in ("RUNNING", "PREPARE") and _job_matches(r["subtask_name"], stem, plate_name)
         c_ready = (not use_cloud) or (
             c is not None
             and c["state"] in ("RUNNING", "PREPARE")
             and _job_matches(c["subtask_name"], stem, plate_name)
             and (not layers or c["total_layers"] == layers)
         )
-        if s_ready and c_ready:
+        if use_cloud and c_ready:
+            d.show_device_tab()
+            r = d.read()
             break
-        time.sleep(3)
+        if not use_cloud:
+            d.show_device_tab()
+            r = d.read()
+            if r["state"] in ("RUNNING", "PREPARE") and _job_matches(r["subtask_name"], stem, plate_name):
+                break
+        time.sleep(2)
+    if r is None:
+        d.show_device_tab()
+        r = d.read()
     r = r or {}
     g = d.geom() if d.control_header() else None
     box = g["progress_region"] if g else None
     evidence.expect(r.get("state") in ("RUNNING", "PREPARE"), "the printer starts a job after Send",
-                    expected="RUNNING/PREPARE", observed=r.get("state"), im=d.im, box=box, exit_code=6)
+                    expected="RUNNING/PREPARE", observed=r.get("state"), im=d.im, box=box, exit_code=6,
+                    soft=use_cloud)
     evidence.expect(_job_matches(r.get("subtask_name"), stem, plate_name),
                     "Printing Progress names the file and plate just sent", expected="%s_%s" % (stem, plate_name),
-                    observed=r.get("subtask_name"), im=d.im, box=box, exit_code=6)
+                    observed=r.get("subtask_name"), im=d.im, box=box, exit_code=6, soft=use_cloud)
     if layers:
         evidence.expect(r.get("total_layers") == layers, "the job's layer total matches the sliced plate",
-                        expected=layers, observed=r.get("total_layers"), im=d.im, box=box, exit_code=6)
+                        expected=layers, observed=r.get("total_layers"), im=d.im, box=box, exit_code=6,
+                        soft=use_cloud)
     else:
         evidence.step("layer total not checked: file is not pre-sliced", observed=r.get("total_layers"))
     evidence.expect(r.get("state") == "PREPARE" or (r.get("layer_num") or 0) <= 1,
                     "it is a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
-                    observed=r.get("layer_num"), im=d.im, box=box, exit_code=6)
+                    observed=r.get("layer_num"), im=d.im, box=box, exit_code=6, soft=use_cloud)
     if use_cloud:
         evidence.expect(c is not None and c.get("state") in ("RUNNING", "PREPARE"),
                         "cloud report confirms the printer started a job after Send",
@@ -219,13 +228,15 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
         evidence.expect(c is not None and (c.get("state") == "PREPARE" or (c.get("layer_num") or 0) <= 1),
                         "cloud report confirms a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
                         observed=c.get("layer_num") if c else None, exit_code=6)
+        state_out = c
     else:
         evidence.step("cloud report unavailable; print start verified on screen only")
+        state_out = r
     evidence.shot("job started", d.im, boxes=[box] if box else ())
-    evidence.claim("printer started %s (%s, layer %s/%s)" % (r.get("subtask_name"), r.get("state"),
-                   r.get("layer_num"), r.get("total_layers")),
-                   job=r.get("subtask_name"), sliced_layers=layers, before=before, cloud_verified=use_cloud)
-    return dict(r, cloud_verified=use_cloud)
+    evidence.claim("printer started %s (%s, layer %s/%s)" % (state_out.get("subtask_name"), state_out.get("state"),
+                   state_out.get("layer_num"), state_out.get("total_layers")),
+                   job=state_out.get("subtask_name"), sliced_layers=layers, before=before, cloud_verified=use_cloud)
+    return dict(state_out, cloud_verified=use_cloud)
 
 
 def _strip(im):
@@ -388,7 +399,13 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         out.update(select_plate(d, plate))
     elif len(names) > 1:
         raise bsapp.GuiError("the file has %d plates; say which (--plate N)" % len(names), exit_code=64)
-    s = slice_plate(d)
+    if plate is None and _print_plate_enabled(d):
+        p_btn = d.find(r"^Print plate$")
+        total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
+        evidence.step("Print plate already enabled on open; skipping re-slice")
+        s = {"sliced": False, "total_time": total.group(1).strip() if total else None, "print_plate": p_btn}
+    else:
+        s = slice_plate(d)
     out["total_time"] = s["total_time"]
     with bsapp.Foreground(d.pid):
         time.sleep(0.3)
@@ -444,7 +461,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
             out["dry_run"] = True
             return out
-        bsapp.click(*SEND["send"], origin=(w["x"], w["y"]))
+        send_xy = d._find_in_window(w, r"^Send$", SEND["send"],
+                                    region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
+                                    what="Send print job Send")
+        bsapp.click(*send_xy, origin=(w["x"], w["y"]))
     pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
     r = confirm_sent(d, w, path, plate, pname, out.get("before"))
     out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers"),

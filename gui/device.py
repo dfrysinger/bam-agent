@@ -196,6 +196,13 @@ class Device:
             time.sleep(1.5)
             self.refresh()
         if self.printer_offline():
+            c_live = cloud.read()
+            if need_printer and c_live is not None and c_live["age_s"] < 30:
+                evidence.step("app showed offline while cloud report is fresh; re-checking once",
+                              cloud_age_s=c_live["age_s"])
+                time.sleep(3.0)
+                self.refresh()
+        if self.printer_offline():
             icon = self.connection_icon() or {}
             evidence.expect(not need_printer, "printer must be online",
                             expected="online", observed="offline: 'Failed to connect' banner or connection icon not "
@@ -430,8 +437,9 @@ class Device:
         return None
 
     def _wait_both(self, screen_pred, cloud_pred, timeout, every=1.5, use_cloud=None):
-        """Wait until screen_pred() is truthy AND (when a cloud report is live) cloud_pred(c) is truthy.
-        Returns (screen_ok, cloud_ok, last_cloud)."""
+        """Wait for verification: when a cloud report is live, cloud_pred(c) is authoritative (and we refresh
+        the screen once it confirms to record a soft diagnostic check); without a cloud feed, screen_pred() is
+        authoritative. Returns (screen_ok, cloud_ok, last_cloud)."""
         if use_cloud is None:
             use_cloud = cloud.read() is not None
         end = time.time() + timeout
@@ -442,15 +450,28 @@ class Device:
                 cloud.request_refresh()
                 last_req = time.time()
             time.sleep(every)
-            self.refresh()
-            try:
-                s_ok = bool(screen_pred())
-            except bsapp.GuiError:
-                s_ok = False
             c_last = cloud.read()
             c_ok = (c_last is not None and bool(cloud_pred(c_last))) if use_cloud else True
-            if s_ok and c_ok:
-                return True, True, c_last
+            if use_cloud and c_ok:
+                self.refresh()
+                try:
+                    s_ok = bool(screen_pred())
+                except bsapp.GuiError:
+                    s_ok = False
+                return s_ok, True, c_last
+            if not use_cloud:
+                self.refresh()
+                try:
+                    s_ok = bool(screen_pred())
+                except bsapp.GuiError:
+                    s_ok = False
+                if s_ok:
+                    return True, True, c_last
+        self.refresh()
+        try:
+            s_ok = bool(screen_pred())
+        except bsapp.GuiError:
+            s_ok = False
         return s_ok, c_ok, c_last
 
     def _expect_cloud(self, use_cloud, c_ok, assumption, expected, observed):
@@ -482,7 +503,8 @@ class Device:
         c = cloud.read()
         use_cloud = c is not None
         lamp_box = self._around(g["lamp"])
-        if self.lamp_on(g) == on and (not use_cloud or c["chamber_light"] is on):
+        already = (c["chamber_light"] is on) if (use_cloud and c["chamber_light"] is not None) else (self.lamp_on(g) == on)
+        if already:
             self._claim_state("lamp was already %s" % ("on" if on else "off"), lamp_box, light=on,
                               cloud_verified=use_cloud)
             return {"changed": False, "light": on, "cloud_verified": use_cloud}
@@ -495,7 +517,7 @@ class Device:
                                               15, use_cloud=use_cloud)
         evidence.expect(s_ok, "lamp icon shows the new state within 15 s", expected="on" if on else "off",
                         observed="on" if self.lamp_on() else "off", im=self.im, box=lamp_box, click=g["lamp"],
-                        consts={"lamp_point": g["lamp"]})
+                        consts={"lamp_point": g["lamp"]}, soft=use_cloud)
         self._expect_cloud(use_cloud, c_ok, "cloud report confirms chamber light is %s within 15 s"
                            % ("on" if on else "off"), expected=on,
                            observed=c_after.get("chamber_light") if c_after else None)
@@ -522,7 +544,7 @@ class Device:
         g = self.geom()
         evidence.expect(s_ok, "%s readout shows target %d within 20 s" % (which, target), expected=target,
                         observed=self.text(g[region]), im=self.im, box=g[region], click=g[key],
-                        consts={"field": g[key], "region": g[region]})
+                        consts={"field": g[key], "region": g[region]}, soft=use_cloud)
         self._expect_cloud(use_cloud, c_ok, "cloud report confirms %s target is %d within 20 s" % (which, target),
                            expected=target, observed=c_after.get(key) if c_after else None)
         self._claim_state("%s target is %d °C" % (which, target), g[region], which=which, target=target,
@@ -542,7 +564,7 @@ class Device:
         use_cloud = c is not None
         if self._in_start_sequence(c):
             raise bsapp.GuiError("not yet, start sequence (layer 0; speed changes work from layer 1)", exit_code=4)
-        if self.icon_state(g) == "idle" or (use_cloud and c["state"] in cloud.IDLE_STATES):
+        if (use_cloud and c["state"] in cloud.IDLE_STATES) or (not use_cloud and self.icon_state(g) == "idle"):
             raise bsapp.GuiError("speed only applies during a print (printer is idle)", exit_code=4)
         px, pct = self.SPEEDS[level]
         lvl = self.SPEED_LEVELS[level]
@@ -567,7 +589,7 @@ class Device:
         g = self.geom()
         evidence.expect(s_ok, "speed readout shows %d%% within 25 s" % pct, expected="%d%%" % pct,
                         observed=self.text(g["speed_region"]), im=self.im, box=g["speed_region"],
-                        consts={"popup_offsets": self.SPEEDS})
+                        consts={"popup_offsets": self.SPEEDS}, soft=use_cloud)
         self._expect_cloud(
             use_cloud, c_ok, "cloud report confirms speed %s (level %d, %d%%) within 25 s" % (level, lvl, pct),
             expected={"speed_level": lvl, "speed_pct": pct},
@@ -590,16 +612,18 @@ class Device:
         c = cloud.read()
         use_cloud = c is not None
         want_cloud = "PAUSE" if want_after == "paused" else "RUNNING"
+        want_before_cloud = "RUNNING" if want_before == "running" else "PAUSE"
         st = self.icon_state(g)
-        if st == want_after and (not use_cloud or c["state"] == want_cloud):
-            self._claim_state("print was already %s" % st, self._around(g["pause"], 30), state=st,
+        if (use_cloud and c["state"] == want_cloud) or (not use_cloud and st == want_after):
+            self._claim_state("print was already %s" % want_after, self._around(g["pause"], 30), state=want_after,
                               cloud_verified=use_cloud)
-            return {"changed": False, "state": st, "cloud_verified": use_cloud}
+            return {"changed": False, "state": want_after, "cloud_verified": use_cloud}
         if want_after == "paused" and self._in_start_sequence(c):
             raise bsapp.GuiError("not yet, start sequence (layer 0; pause works from layer 1; use stop to cancel)",
                                  exit_code=4)
-        if st != want_before:
-            raise bsapp.GuiError("cannot %s: print is %s" % ("pause" if want_after == "paused" else "resume", st),
+        if (use_cloud and c["state"] != want_before_cloud) or (not use_cloud and st != want_before):
+            cur = c["state"] if use_cloud else st
+            raise bsapp.GuiError("cannot %s: print is %s" % ("pause" if want_after == "paused" else "resume", cur),
                                  exit_code=4)
         if dry_run:
             return {"dry_run": True, "state": st, "would_click": g["pause"]}
@@ -609,7 +633,7 @@ class Device:
                                               lambda r: r["state"] == want_cloud, 30, use_cloud=use_cloud)
         evidence.expect(s_ok, "pause/resume icon shows %s within 30 s (orange bars = running, green triangle = "
                         "paused)" % want_after, expected=want_after, observed=self.icon_state(),
-                        im=self.im, box=self._around(g["pause"], 30), click=g["pause"])
+                        im=self.im, box=self._around(g["pause"], 30), click=g["pause"], soft=use_cloud)
         self._expect_cloud(use_cloud, c_ok, "cloud report confirms gcode_state is %s within 30 s" % want_cloud,
                            expected=want_cloud, observed=c_after.get("state") if c_after else None)
         self._claim_state("print is %s" % want_after, self._around(g["pause"], 30), state=want_after,
@@ -622,7 +646,7 @@ class Device:
         c = cloud.read()
         use_cloud = c is not None
         st = self.icon_state(g)
-        if st == "idle" and (not use_cloud or c["state"] in cloud.IDLE_STATES):
+        if (use_cloud and c["state"] in cloud.IDLE_STATES) or (not use_cloud and st == "idle"):
             self._claim_state("no print was running", self._around(g["pause"], 30), state="idle",
                               cloud_verified=use_cloud)
             return {"changed": False, "state": "idle", "cloud_verified": use_cloud}
@@ -634,13 +658,14 @@ class Device:
             d = self.dialog("Cancel print")
             if not d:
                 raise bsapp.GuiError("stop confirmation did not appear", exit_code=3)
-            bsapp.click(d["w"] - 92, d["h"] - 32, origin=(d["x"], d["y"]))     # "Yes"
+            yes_xy = self._find_in_window(d, r"^Yes$", (d["w"] - 92, d["h"] - 32), what="Cancel print Yes")
+            bsapp.click(*yes_xy, origin=(d["x"], d["y"]))
             time.sleep(0.5)
         evidence.step("clicked stop, confirmed Cancel print")
         s_ok, c_ok, c_after = self._wait_both(lambda: self.icon_state() == "idle",
                                               lambda r: r["state"] in cloud.IDLE_STATES, 40, use_cloud=use_cloud)
         evidence.expect(s_ok, "no pause/resume icon within 40 s (job gone)", expected="idle",
-                        observed=self.icon_state(), im=self.im, box=self._around(g["pause"], 30))
+                        observed=self.icon_state(), im=self.im, box=self._around(g["pause"], 30), soft=use_cloud)
         self._expect_cloud(use_cloud, c_ok, "cloud report confirms print stopped within 40 s",
                            expected=list(cloud.IDLE_STATES), observed=c_after.get("state") if c_after else None)
         self._claim_state("print stopped; no job shown", self._around(g["pause"], 30), state="idle",
@@ -677,7 +702,7 @@ class Device:
         )
         nz = self.geom()["nozzle_region"]
         evidence.expect(s_ok, "%s started: nozzle target rose above 0 within 30 s" % button, expected="> 0",
-                        observed=self.text(nz), im=self.im, box=nz, click=(b["x"], b["y"]))
+                        observed=self.text(nz), im=self.im, box=nz, click=(b["x"], b["y"]), soft=use_cloud)
         self._expect_cloud(use_cloud, c_ok, "cloud report confirms %s started (nozzle target > 0) within 30 s" % button,
                            expected="> 0", observed=c_after.get("nozzle_target") if c_after else None)
         s_ok, c_ok, c_after = self._wait_both(
@@ -688,7 +713,7 @@ class Device:
         evidence.expect(s_ok, "%s finished within %d s: nozzle target back to 0 and the %s button disabled"
                         % (button, timeout, button), expected="target 0, button disabled",
                         observed="%s, button %s" % (self.text(nz), "enabled" if self._button_enabled(button)
-                                                     else "disabled"), im=self.im, box=b["box"])
+                                                     else "disabled"), im=self.im, box=b["box"], soft=use_cloud)
         self._expect_cloud(
             use_cloud, c_ok, "cloud report confirms %s finished (%s) within %d s"
             % (button, cloud_desc or "nozzle target 0", timeout),
@@ -701,10 +726,20 @@ class Device:
     def unload(self, slot=None, dry_run=False):
         self.show_device_tab()
         c = cloud.read()
-        if self.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
+        use_cloud = c is not None
+        if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot unload during a print", exit_code=4)
-        # Unload is enabled only while the selected slot is the one in the hotend: try each slot.
-        slots = [slot] if slot is not None else [0, 1, 2, 3]
+        # Cloud-first: when no slot was specified, cloud tray_now already tells us which slot (if any) is loaded.
+        if slot is None and use_cloud:
+            tn = c.get("tray_now")
+            if tn is None:
+                evidence.claim("nothing to unload: cloud report shows no AMS slot in the hotend",
+                               tray_now=None, cloud_verified=True)
+                return {"changed": False, "loaded": False, "note": "hotend empty (cloud tray_now is unloaded)",
+                        "cloud_verified": True}
+            slots = [tn] + [i for i in (0, 1, 2, 3) if i != tn]
+        else:
+            slots = [slot] if slot is not None else [0, 1, 2, 3]
         for sl in slots:
             if not self.read_ams()["slots"][sl]["exists"]:
                 continue
@@ -739,7 +774,8 @@ class Device:
     def load(self, slot, dry_run=False):
         self.show_device_tab()
         c = cloud.read()
-        if self.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
+        use_cloud = c is not None
+        if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot load during a print", exit_code=4)
         s = self._select_slot(slot)
         if not s["exists"]:
@@ -784,10 +820,35 @@ class Device:
         return {"filament": within(self.MAT["filament_field"]), "colour": hx.group(1).upper() if hx else None,
                 "k": float(k.group(1)) if k else None}
 
+    def _find_in_window(self, w, pattern, fallback, region=None, what=None):
+        """Find a button/label inside a dialog window by OCR; fall back to measured dialog-relative coords."""
+        try:
+            im = bsapp.capture(w["id"])
+            if im is not None:
+                hits = []
+                for t, (x0, y0, x1, y1) in screen_status.ocr(im):
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
+                        continue
+                    if re.search(pattern, t.strip(), re.I):
+                        hits.append((cy, cx, t))
+                if hits:
+                    hits.sort(reverse=True)     # prefer bottom-most button row in dialogs
+                    cy, cx, t = hits[0]
+                    evidence.step("dialog button by OCR", button=what or pattern, text=t, at=(round(cx), round(cy)))
+                    return (cx, cy)
+        except Exception:                       # noqa: BLE001
+            pass
+        evidence.step("dialog button by fallback coords", button=what or pattern, at=fallback)
+        return fallback
+
     def _close_dialog(self, w, button="close"):
+        pat = r"^Confirm$" if button == "confirm" else r"^Close$"
+        xy = self._find_in_window(w, pat, self.MAT[button], region=(0, w["h"] * 0.75, w["w"], w["h"]),
+                                  what="Materials Setting %s" % button)
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
-            bsapp.click(*self.MAT[button], origin=(w["x"], w["y"]))
+            bsapp.click(*xy, origin=(w["x"], w["y"]))
         end = time.time() + 6
         while time.time() < end and self.dialog("Materials Setting", 0.2):
             time.sleep(0.3)
@@ -839,11 +900,17 @@ class Device:
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
                 time.sleep(0.4)
             if not p:
-                bsapp.click(436, 532, origin=(pk["x"], pk["y"]))
+                cancel_xy = self._find_in_window(pk, r"^Cancel$", (436, 532),
+                                                 region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
+                                                 what="Select Filament Cancel")
+                bsapp.click(*cancel_xy, origin=(pk["x"], pk["y"]))
                 raise bsapp.GuiError("preset %r not found under %s" % (preset, vendor), exit_code=4)
             bsapp.click(p[0], p[1], origin=(pk["x"], pk["y"]))
             time.sleep(0.4)
-            bsapp.click(326, 532, origin=(pk["x"], pk["y"]))   # Confirm
+            ok_xy = self._find_in_window(pk, r"^Confirm$", (326, 532),
+                                         region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
+                                         what="Select Filament Confirm")
+            bsapp.click(*ok_xy, origin=(pk["x"], pk["y"]))
             time.sleep(1.0)
 
     def ams_set(self, slot, colour=None, vendor=None, preset=None, dry_run=False):

@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Daily health check + Bambu Studio version watcher for agentctl / bsgui (notify-only mode).
+
+Runs offline regression tests, service health checks, cloud token-expiry checks, and (when the printer is
+idle/offline and the Mac is idle) `agentctl selftest` + a camera frame check. On failure (or token expiry
+< 14 days), writes a ready-to-paste repair brief to ~/printer-data/repair-prompt.md and notifies Home Assistant.
+Never sends live prints, never modifies the printer, and never prints tokens or secrets.
+"""
+import argparse
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(REPO, "gui"))
+
+APP_PLIST = os.environ.get("BSGUI_APP_PLIST") or "/Applications/BambuStudio.app/Contents/Info.plist"
+DATA_DIR = os.path.expanduser(os.environ.get("DAILY_SELFTEST_DATA_DIR") or "~/printer-data")
+HA_URL = os.environ.get("PRINTER_GATEWAY_HA_URL") or "http://127.0.0.1:8123"
+HA_CREDS = os.path.expanduser(os.environ.get("PRINTER_GATEWAY_HA_CREDS") or "~/.config/bambu-printer/ha-creds.json")
+GATEWAY = os.environ.get("PRINTER_GATEWAY") or ""
+BSGUI = os.environ.get("PRINTER_GATEWAY_BSGUI") or "http://127.0.0.1:8011"
+TOKEN_WARN_DAYS = 14
+NOTIF_ID = "bam_agent_selftest"
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def atomic_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def studio_version(plist_path=APP_PLIST):
+    try:
+        with open(plist_path, "rb") as f:
+            d = plistlib.load(f)
+        return d.get("CFBundleShortVersionString") or d.get("CFBundleVersion") or "unknown"
+    except Exception:       # noqa: BLE001
+        return "missing"
+
+
+def mac_theme():
+    try:
+        r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                           capture_output=True, text=True, timeout=5)
+        return "dark" if r.stdout.strip() == "Dark" else "light"
+    except Exception:       # noqa: BLE001
+        return "unknown"
+
+
+def hid_idle_seconds():
+    """Seconds since last keyboard/mouse event (via ioreg, no GUI framework needed)."""
+    try:
+        r = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"],
+                           capture_output=True, text=True, timeout=5)
+        m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', r.stdout)
+        return int(m.group(1)) / 1e9 if m else None
+    except Exception:       # noqa: BLE001
+        return None
+
+
+def http_json(url, timeout=8):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except Exception as e:  # noqa: BLE001
+        return None, {"error": str(e)[:200]}
+
+
+def ha_call(service_path, payload, ha_url=HA_URL, creds_path=HA_CREDS):
+    """POST to a Home Assistant service endpoint; returns (ok, detail). Never logs the token."""
+    try:
+        with open(creds_path) as f:
+            creds = json.load(f)
+        tok = creds.get("ha_token") or creds.get("token")
+        if not tok:
+            return False, "no ha_token in creds file"
+        req = urllib.request.Request(
+            ha_url.rstrip("/") + "/api/services/" + service_path.lstrip("/"),
+            data=json.dumps(payload).encode(),
+            method="POST",
+            headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return 200 <= r.status < 300, "HTTP %d" % r.status
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:200]
+
+
+def run_cmd(argv, timeout=180):
+    t0 = time.time()
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return {
+            "ok": p.returncode == 0,
+            "exit_code": p.returncode,
+            "seconds": round(time.time() - t0, 1),
+            "stdout": p.stdout or "",
+            "stderr": (p.stderr or "")[-2000:],
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "exit_code": 124, "seconds": round(time.time() - t0, 1),
+                "stdout": "", "stderr": "timed out after %ds" % timeout}
+    except OSError as e:
+        return {"ok": False, "exit_code": 127, "seconds": round(time.time() - t0, 1),
+                "stdout": "", "stderr": str(e)}
+
+
+def build_repair_prompt(report):
+    """Generate a concise, self-contained repair prompt for an agent when daily validation fails."""
+    lines = [
+        "# bam-agent / agentctl repair brief",
+        "",
+        "Daily validation failed on **%s**." % report["timestamp"],
+        "",
+        "- **Bambu Studio version:** `%s` (previous: `%s`, changed: `%s`)"
+        % (report["studio_version"], report.get("previous_studio_version"), report.get("version_changed")),
+        "- **macOS appearance:** `%s`" % report["theme"],
+        "- **Cloud token days left:** `%s`" % report.get("token_days_left"),
+        "- **Report JSON:** `%s`" % os.path.join(DATA_DIR, "selftest-latest.json"),
+        "",
+        "## Failing checks",
+    ]
+    for f in report.get("failures") or []:
+        lines.append("- **%s**: %s" % (f["name"], f.get("detail") or "failed"))
+        if f.get("evidence"):
+            lines.append("  - Evidence summary: `%s/SUMMARY.md`" % f["evidence"])
+        if f.get("report"):
+            lines.append("  - Selftest report: `%s`" % f["report"])
+    lines += [
+        "",
+        "## Instructions for the repair agent",
+        "1. Read each failing evidence bundle's `SUMMARY.md` and inspect its annotated PNG screenshots "
+        "(red box = search region, green cross = click point).",
+        "2. If Bambu Studio changed its layout, colours, or button labels, save the new capture into "
+        "`%s/tests/screens/` and add its expected reading to `tests/test_screens.py`." % REPO,
+        "3. Fix the anchor/OCR/colour rule in `%s/gui/`." % REPO,
+        "4. Prove the fix with `test_screens.py`, `test_evidence.py`, `test_cloud_verify.py`, `test_mcp.py`, "
+        "and `agentctl selftest` (dry-run only — do not send a print or push without owner approval).",
+        "5. Summarize the root cause and diff for the owner to review before restarting `bsgui`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def notify_failure(report, repair_path, notify_service=None):
+    names = ", ".join(f["name"] for f in report["failures"][:5])
+    ver_note = (
+        " (Studio updated %s -> %s)" % (report.get("previous_studio_version"), report["studio_version"])
+        if report.get("version_changed") else " (Studio %s)" % report["studio_version"]
+    )
+    title = "Printer automation check failed" + ver_note
+    msg = "Failed: %s. Theme: %s. Repair brief written to %s" % (names, report["theme"], repair_path)
+    results = {}
+    results["persistent_notification"] = ha_call(
+        "persistent_notification/create",
+        {"notification_id": NOTIF_ID, "title": title, "message": msg},
+    )
+    if notify_service:
+        svc = notify_service if "/" in notify_service else "notify/" + notify_service
+        results[svc] = ha_call(svc, {"title": title, "message": msg})
+    return results
+
+
+def notify_clear():
+    return ha_call("persistent_notification/dismiss", {"notification_id": NOTIF_ID})
+
+
+def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, no_notify=False):
+    import cloud
+
+    state_path = os.path.join(DATA_DIR, "selftest-state.json")
+    latest_path = os.path.join(DATA_DIR, "selftest-latest.json")
+    repair_path = os.path.join(DATA_DIR, "repair-prompt.md")
+    try:
+        prev = json.load(open(state_path))
+    except (OSError, ValueError):
+        prev = {}
+
+    ver = studio_version()
+    prev_ver = prev.get("last_studio_version")
+    ver_changed = bool(prev_ver and ver != prev_ver)
+    theme = mac_theme()
+    py = sys.executable
+    agentctl = os.path.join(REPO, "agentctl")
+
+    checks = []
+    failures = []
+
+    def record(name, ok, detail="", **extra):
+        rec = {"name": name, "ok": bool(ok), "detail": detail, **extra}
+        checks.append(rec)
+        if not ok:
+            failures.append(rec)
+        log("%-26s %s  %s" % (name, "PASS" if ok else "FAIL", detail))
+
+    # --- Layer 1: zero-GUI offline tests & service health ---
+    for test_name, rel in [
+        ("test_screens", "tests/test_screens.py"),
+        ("test_evidence", "tests/test_evidence.py"),
+        ("test_cloud_verify", "tests/test_cloud_verify.py"),
+    ]:
+        r = run_cmd([py, os.path.join(REPO, rel)], timeout=180)
+        record(test_name, r["ok"], "%.1fs" % r["seconds"] if r["ok"] else (r["stderr"] or r["stdout"])[:240])
+
+    r_mcp = run_cmd(["/usr/bin/python3", "-m", "pytest", "-q", "--rootdir=" + REPO,
+                     "-o", "norecursedirs=.git", os.path.join(REPO, "tests/test_mcp.py")], timeout=60)
+    record("test_mcp", r_mcp["ok"], "%.1fs" % r_mcp["seconds"] if r_mcp["ok"] else (r_mcp["stdout"] or r_mcp["stderr"])[:240])
+
+    code, bsg = http_json(BSGUI + "/health")
+    record("bsgui_health", code == 200 and bsg.get("ok") is True,
+           "pid=%s app_pid=%s" % (bsg.get("pid"), bsg.get("app_pid")) if code == 200 else str(bsg.get("error")))
+
+    if GATEWAY:
+        code, gw = http_json(GATEWAY + "/health")
+        record("gateway_health", code == 200 and gw.get("agent_up") is True,
+               "connected=%s" % gw.get("printer_connected") if code == 200 else str(gw.get("error")))
+
+    c = cloud.read()
+    token_days = c.get("token_days_left") if c else None
+    if c is None:
+        # Printer may simply be powered off; check if cloud-status.json exists and has an auth error
+        try:
+            raw_c = json.load(open(cloud.STATUS_FILE))
+            err = raw_c.get("error") or ""
+            exp = raw_c.get("token_expires_at")
+            if isinstance(exp, (int, float)):
+                token_days = round((exp - time.time()) / 86400.0, 1)
+        except (OSError, ValueError):
+            err = "cloud-status.json missing"
+        if "expired" in err.lower() or "refused" in err.lower() or "no token" in err.lower():
+            record("cloud_auth", False, err)
+        else:
+            record("cloud_status", True, "printer offline or idle (%s)" % (err or "stale"))
+    else:
+        record("cloud_status", True, "state=%s age=%.1fs" % (c["state"], c["age_s"]))
+
+    if token_days is not None:
+        record("cloud_token_expiry", token_days >= TOKEN_WARN_DAYS,
+               "%.1f days remaining (warn < %d)" % (token_days, TOKEN_WARN_DAYS))
+
+    # --- Layer 2: safe live GUI dry-run selftest ---
+    gui_ran = False
+    gui_skipped_reason = None
+    if skip_gui:
+        gui_skipped_reason = "--skip-gui"
+    elif c is not None and c["state"] in cloud.BUSY_STATES:
+        gui_skipped_reason = "printer busy (%s)" % c["state"]
+    else:
+        idle_s = hid_idle_seconds()
+        if not force_gui and idle_s is not None and idle_s < min_idle:
+            gui_skipped_reason = "Mac in use (idle %.0fs < %ds)" % (idle_s, min_idle)
+        else:
+            gui_ran = True
+            r_st = run_cmd([agentctl, "selftest"], timeout=300)
+            try:
+                st_json = json.loads((r_st["stdout"] or "").strip().splitlines()[-1])
+            except Exception:   # noqa: BLE001
+                st_json = {}
+            if r_st["ok"] and st_json.get("ok"):
+                record("agentctl_selftest", True, "%d/%d passed (%s, %.1fs)" % (
+                    st_json.get("passed", 0), st_json.get("passed", 0) + st_json.get("failed", 0),
+                    st_json.get("theme", theme), r_st["seconds"]), report=st_json.get("report"))
+            else:
+                bad = [x for x in st_json.get("results") or [] if not x.get("pass")]
+                if bad:
+                    for b in bad:
+                        record("selftest:" + b["name"], False,
+                               "exit %s (expected %s): %s" % (b.get("exit_code"), b.get("expected"), b.get("error")),
+                               evidence=b.get("evidence"), report=st_json.get("report"))
+                else:
+                    record("agentctl_selftest", False, (r_st["stderr"] or r_st["stdout"])[:240])
+
+            # Camera snapshot check when printer is online
+            if c is not None:
+                fd, cam_path = tempfile.mkstemp(prefix="daily-selftest-cam-", suffix=".jpg")
+                os.close(fd)
+                try:
+                    r_cam = run_cmd([agentctl, "camera", cam_path], timeout=45)
+                    sz = os.path.getsize(cam_path) if os.path.isfile(cam_path) else 0
+                    record("agentctl_camera", r_cam["ok"] and sz > 1000,
+                           "%d bytes (%.1fs)" % (sz, r_cam["seconds"]) if r_cam["ok"] else (r_cam["stdout"] or r_cam["stderr"])[:200])
+                finally:
+                    try:
+                        os.unlink(cam_path)
+                    except OSError:
+                        pass
+
+    report = {
+        "ok": not failures,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "studio_version": ver,
+        "previous_studio_version": prev_ver,
+        "version_changed": ver_changed,
+        "theme": theme,
+        "token_days_left": token_days,
+        "gui_ran": gui_ran,
+        "gui_skipped_reason": gui_skipped_reason,
+        "checks": checks,
+        "failures": failures,
+        "repair_prompt": repair_path if failures else None,
+    }
+    atomic_write(latest_path, json.dumps(report, indent=2) + "\n")
+    new_state = {
+        "last_studio_version": ver,
+        "last_run": report["timestamp"],
+        "last_ok_version": ver if report["ok"] else prev.get("last_ok_version"),
+    }
+    atomic_write(state_path, json.dumps(new_state, indent=2) + "\n")
+
+    if failures:
+        atomic_write(repair_path, build_repair_prompt(report))
+        if not no_notify:
+            report["notifications"] = notify_failure(report, repair_path, notify_service=notify_service)
+    elif not no_notify:
+        notify_clear()
+
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--skip-gui", action="store_true", help="run offline/health checks only")
+    ap.add_argument("--force-gui", action="store_true", help="ignore Mac HID idle gate for selftest")
+    ap.add_argument("--min-idle", type=int, default=30, help="minimum Mac idle seconds before GUI selftest")
+    ap.add_argument("--notify-service", default=os.environ.get("DAILY_SELFTEST_NOTIFY"),
+                    help="optional HA notify service (e.g. mobile_app_...)")
+    ap.add_argument("--no-notify", action="store_true", help="do not call Home Assistant notify services")
+    a = ap.parse_args()
+    sys.exit(run_all(skip_gui=a.skip_gui, force_gui=a.force_gui, min_idle=a.min_idle,
+                     notify_service=a.notify_service, no_notify=a.no_notify))
+
+
+if __name__ == "__main__":
+    main()

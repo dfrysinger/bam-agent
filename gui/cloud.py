@@ -56,9 +56,11 @@ def read(now=None):
                     "brand": tr.get("tray_sub_brands") or "",
                     "info_idx": tr.get("tray_info_idx") or "",
                 }
+    exp = c.get("token_expires_at")
     return {
         "at": at,
         "age_s": round(t - at, 1),
+        "token_days_left": round((exp - t) / 86400.0, 1) if isinstance(exp, (int, float)) else None,
         "state": p.get("gcode_state"),
         "subtask_name": p.get("subtask_name") or "",
         "layer_num": _num(p.get("layer_num")) or 0,

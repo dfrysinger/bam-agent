@@ -36,8 +36,10 @@ bsapp.replace_field = lambda *a, **kw: None
 bsapp.save_shot = lambda im, tag="shot": os.path.join(_TMPDIR, tag + ".png")
 
 
-def write_cloud(print_data, connected=True, age_s=0.5):
+def write_cloud(print_data, connected=True, age_s=0.5, token_expires_at=None):
     doc = {"connected": connected, "at": time.time() - age_s, "print": print_data}
+    if token_expires_at is not None:
+        doc["token_expires_at"] = token_expires_at
     with open(cloud.STATUS_FILE, "w") as f:
         json.dump(doc, f)
 
@@ -83,6 +85,7 @@ def fake_device(icon="idle", light=False, nozzle_t=0, bed_t=0, speed_txt="100%",
     d.popup = lambda timeout=3.0: {"x": 100, "y": 100, "w": 360, "h": 80}
     d.stuck_popovers = lambda: []
     d.dialog = lambda name, timeout=5.0: {"x": 100, "y": 100, "w": 300, "h": 150, "id": 2} if name == "Cancel print" else None
+    d._find_in_window = lambda w, pat, fallback, region=None, what=None: fallback
     d.need = lambda pat, what=None: {"x": 50, "y": 50, "box": (40, 40, 60, 60), "text": pat}
     d._button_enabled = lambda lbl: st["load_en"] if lbl == "Load" else st["unload_en"]
     d.read_ams = lambda: {"slots": [{"id": i, "exists": i == 0, "xy": (50, 50)} for i in range(4)]}
@@ -114,6 +117,10 @@ def test_cloud_read_and_freshness():
     assert c["chamber_light"] is True and c["speed_level"] == 3 and c["speed_pct"] == 124
     assert c["tray_now"] == 0 and c["ams_trays"][0]["colour"] == "898989"
 
+    write_cloud({"gcode_state": "IDLE"}, token_expires_at=time.time() + 30 * 86400)
+    c = cloud.read()
+    assert 29.5 <= c["token_days_left"] <= 30.5
+
     write_cloud({"gcode_state": "IDLE"}, age_s=cloud.FRESH_S + 10)
     assert cloud.read() is None
 
@@ -136,6 +143,18 @@ def test_light_verified_by_screen_and_cloud():
         r = d.set_light(True)
     assert r["changed"] is True and r["cloud_verified"] is True
     data = json.load(open(os.path.join(ev.dir, "evidence.json")))
+    assert any("cloud report confirms chamber light is on" in c["assumption"] and c["pass"] for c in data["checks"])
+
+    # Cloud confirms even when screen icon lags -> succeeds with soft screen check recorded
+    write_cloud({"gcode_state": "IDLE", "lights_report": [{"node": "chamber_light", "mode": "off"}]})
+    def flip_cloud_only(st):
+        write_cloud({"gcode_state": "IDLE", "lights_report": [{"node": "chamber_light", "mode": "on"}]})
+    d = fake_device(light=False, on_click=flip_cloud_only)
+    with evidence.run("light", {"on": True}, False) as ev:
+        r = d.set_light(True)
+    assert r["changed"] is True and r["cloud_verified"] is True
+    data = json.load(open(os.path.join(ev.dir, "evidence.json")))
+    assert any("lamp icon shows" in c["assumption"] and not c["pass"] for c in data["checks"])
     assert any("cloud report confirms chamber light is on" in c["assumption"] and c["pass"] for c in data["checks"])
 
     # Screen flips, cloud stays off -> must fail exit 6
@@ -295,6 +314,27 @@ def test_unload_and_load_cloud_verification():
     d._wait_both = fake_wait_load
     r = d.load(slot=0)
     assert r["changed"] is True and r["loaded"] is True and r["cloud_verified"] is True
+
+    # Unload with slot=None when cloud tray_now is None -> returns immediately without selecting any slot
+    write_cloud({"gcode_state": "IDLE", "ams": {"tray_now": "255"}})
+    d = fake_device(icon="idle")
+    selected = []
+    d._select_slot = lambda sl: selected.append(sl) or {"id": sl, "exists": True, "xy": (50, 50)}
+    r = d.unload(slot=None)
+    assert r["changed"] is False and r["cloud_verified"] is True and selected == []
+
+
+def test_find_in_window_ocr_and_fallback():
+    d = device.Device.__new__(device.Device)
+    w = {"id": 99, "x": 0, "y": 0, "w": 400, "h": 500}
+    old_cap, old_ocr = bsapp.capture, device.screen_status.ocr
+    try:
+        bsapp.capture = lambda wid: Image.new("RGB", (400, 500))
+        device.screen_status.ocr = lambda im: [("Title", (10, 10, 80, 30)), ("Confirm", (240, 440, 300, 470))]
+        assert d._find_in_window(w, r"^Confirm$", (261, 456), region=(0, 375, 400, 500)) == (270.0, 455.0)
+        assert d._find_in_window(w, r"^Missing$", (261, 456)) == (261, 456)
+    finally:
+        bsapp.capture, device.screen_status.ocr = old_cap, old_ocr
 
 
 def test_confirm_sent_checks_cloud():

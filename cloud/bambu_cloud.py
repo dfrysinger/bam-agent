@@ -210,7 +210,7 @@ def watch():
             log("no token at %s; run: bambu_cloud.py login" % TOKEN_FILE)
             time.sleep(300)
             continue
-        state = {"connected": False, "print": {}, "at": time.time()}
+        state = {"connected": False, "print": {}, "at": time.time(), "token_expires_at": t.get("expires_at")}
         try:
             sock = socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=30)
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=MQTT_HOST)

@@ -112,9 +112,13 @@ Set `BAM_AGENT_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you 
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
 python tests/test_cloud_verify.py
-python -m pytest tests/test_cloud.py tests/test_mcp.py
+python -m pytest tests/test_cloud.py tests/test_mcp.py tests/test_daily_selftest.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)
+bin/daily-selftest               # offline tests + health + token expiry + live selftest (writes repair-prompt.md on failure)
 ```
+
+To validate automatically twice a day (light + dark theme) and whenever Bambu Studio updates, install
+`launchd/daily-selftest.plist.in` (uses `WatchPaths` on `/Applications/BambuStudio.app/Contents/Info.plist`).
 
 Selftest also dry-runs a print when `~/Library/Application Support/printer-gateway/test/bam_test.gcode.3mf` exists
 (any small sliced single-plate file); otherwise that case is skipped.
@@ -144,6 +148,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
 
 - `agentctl` — CLI entrypoint.
 - `bam-agent-mcp` — stdio MCP server wrapping `agentctl` (zero extra dependencies).
+- `bin/daily-selftest` — daily validation, Bambu Studio version watcher, token-expiry check, and repair brief generator.
 - `gui/bsapp.py` — window pinning, capture, activation, the click guard, quitting.
 - `gui/cloud.py` — read-only `cloud-status.json` reader and `want-pushall` trigger for action verification.
 - `gui/tabs.py` — top tab bar reading and switching.
