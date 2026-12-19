@@ -130,7 +130,7 @@
         <button id="world-pip" class="world-pip hidden" title="Click to switch between Assembly and Print Plates">
           <div class="pip-square">
             <img id="world-pip-img" alt="" class="hidden" />
-            <div id="world-pip-placeholder" class="pip-placeholder">3D</div>
+            <div id="world-pip-placeholder" class="pip-placeholder">Assembly</div>
           </div>
           <div class="pip-drawer">
             <strong id="world-pip-title">Print Plates</strong>
@@ -265,6 +265,15 @@
           </div>
         </div>
         <input id="file-picker-input" type="file" accept=".3mf,.stl,.obj,.glb,.gltf,.gcode" class="hidden" />
+        <div id="sel-float-chip" class="sel-float-chip hidden">
+          <button id="btn-chip-filament" class="chip-fil-btn" title="Change filament color">
+            <span id="chip-swatch" class="swatch-chip"></span>
+            <span id="chip-name" class="chip-name">Part</span>
+          </button>
+          <span class="v3d-sep"></span>
+          <button id="btn-chip-frame" class="chip-act-btn" title="Zoom to fit selected part (F)">Frame</button>
+          <button id="btn-chip-hide" class="chip-act-btn" title="Hide selected part (H)">Hide</button>
+        </div>
         <div id="gesture-pill" class="gesture-pill hidden"></div>
         <div id="toast" class="toast hidden"></div>
       </div>

@@ -680,6 +680,22 @@ export class AssemblyView {
     this.controls.target.add(move);
   }
 
+  panByScreenPixelsAnimated(dxPx, dyPx, dur = 240) {
+    const dom = this.renderer.domElement;
+    const dist = Math.max(1, this.camera.position.distanceTo(this.controls.target));
+    const vFov = THREE.MathUtils.degToRad(this.camera.fov);
+    const worldPerPx = (2 * Math.tan(vFov / 2) * dist) / Math.max(1, dom.clientHeight);
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 1);
+    const move = new THREE.Vector3()
+      .addScaledVector(right, -dxPx * worldPerPx)
+      .addScaledVector(up, dyPx * worldPerPx);
+    const p1 = this.camera.position.clone().add(move);
+    const c1 = this.controls.target.clone().add(move);
+    this._animateTo(p1, c1, dur > 0);
+    if (this._anim) this._anim.dur = dur;
+  }
+
   _zoomAboutPoint(pt, k) {
     const curDist = this.camera.position.distanceTo(pt);
     const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
@@ -2385,17 +2401,34 @@ export class AssemblyView {
     }
   }
 
-  captureThumbDataUrl() {
-    if (this.host.classList.contains('hidden')) return null;
+  captureThumbDataUrl(allowHidden = true) {
+    const wasHidden = this.host.classList.contains('hidden');
+    if (wasHidden && !allowHidden) return null;
     try {
+      const sz = 192;
+      if (wasHidden) {
+        const prevAspect = this.camera.aspect;
+        this.renderer.setSize(sz, sz, false);
+        this.camera.aspect = 1.0;
+        this.camera.updateProjectionMatrix();
+        this.controls.update();
+        this.renderer.render(this.scene, this.camera);
+        const url = this.renderer.domElement.toDataURL('image/png');
+        this.camera.aspect = prevAspect || 1.0;
+        this.camera.updateProjectionMatrix();
+        return url;
+      }
       this.resize();
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
       const src = this.renderer.domElement;
+      const side = Math.min(src.width, src.height);
+      const sx = Math.floor((src.width - side) * 0.5);
+      const sy = Math.floor((src.height - side) * 0.5);
       const c = document.createElement('canvas');
-      c.width = 160; c.height = 120;
+      c.width = sz; c.height = sz;
       const ctx = c.getContext('2d');
-      ctx.drawImage(src, 0, 0, c.width, c.height);
+      ctx.drawImage(src, sx, sy, side, side, 0, 0, sz, sz);
       return c.toDataURL('image/png');
     } catch (_) {
       return null;

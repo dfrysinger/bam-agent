@@ -437,10 +437,34 @@ body.hud-hidden .world-pip,
 body.hud-hidden .slice-v-rail,
 body.hud-hidden .slice-prog-bar,
 body.hud-hidden .slice-legend,
+body.hud-hidden .sel-float-chip,
 body.hud-hidden .canvas-hud {
   opacity: 0 !important;
   pointer-events: none !important;
 }
+
+/* Floating Contextual Selection Chip (Assembly mode: quick Filament + Frame + Hide!) */
+.sel-float-chip {
+  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 20;
+  display: inline-flex; align-items: center; gap: 3px; padding: 3px 5px;
+  max-width: calc(100% - 140px);
+  background: rgba(20, 24, 32, 0.90); backdrop-filter: blur(12px);
+  border: 1px solid rgba(61, 165, 255, 0.42); border-radius: 11px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48); user-select: none;
+  transition: opacity 0.18s ease;
+}
+.chip-fil-btn {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+  border: none; background: transparent; color: var(--text);
+  padding: 5px 8px; border-radius: 7px; font-size: 12px; font-weight: 600;
+}
+.chip-fil-btn:hover { background: rgba(255, 255, 255, 0.08); }
+.chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+.chip-act-btn {
+  border: none; background: transparent; color: #b8d8ff;
+  padding: 5px 10px; border-radius: 7px; font-size: 12px; font-weight: 600; flex: none;
+}
+.chip-act-btn:hover { background: #1e4268; color: #fff; }
 
 /* Subtle active 1-handed gesture badge (Zoom / Pan) */
 .gesture-pill {
@@ -520,7 +544,7 @@ body.hud-hidden .canvas-hud {
 }
 .world-pip:hover { background: transparent; }
 .pip-square {
-  width: 84px; height: 84px; border-radius: 10px; overflow: hidden; flex: none;
+  width: 96px; height: 96px; border-radius: 12px; overflow: hidden; flex: none;
   background: #141821; border: 1.5px solid rgba(255, 255, 255, 0.22);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
   display: grid; place-items: center;
@@ -532,7 +556,7 @@ body.hud-hidden .canvas-hud {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(61, 165, 255, 0.35);
 }
 .pip-square img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.pip-placeholder { font-size: 16px; font-weight: 700; color: var(--accent); }
+.pip-placeholder { font-size: 11px; font-weight: 700; color: var(--muted); letter-spacing: 0.02em; text-align: center; padding: 4px; }
 .pip-drawer {
   margin-top: 6px; min-width: 156px; max-width: 220px;
   background: rgba(20, 24, 32, 0.94); backdrop-filter: blur(12px);
@@ -739,16 +763,31 @@ body.hud-hidden .canvas-hud {
 .gc-line.kind-extrude .gc-txt { color: #dce4f2; }
 .gc-line.kind-cmd .gc-txt { color: #d6b66f; }
 
-/* Inline Pin Comment Popover */
+/* Inline Pin Comment Popover (grows smoothly upward out of the dropped/clicked pin tip!) */
+@keyframes pinPopGrow {
+  0%   { opacity: 0; transform: scale(0.32, 0.18); }
+  100% { opacity: 1; transform: scale(1, 1); }
+}
 .pin-popover {
   position: fixed; z-index: 120; width: 310px;
-  background: #1a1f28; border: 1px solid #3c4658; border-radius: 9px;
+  background: #1a1f28; border: 1px solid #3c4658; border-radius: 10px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
-  display: flex; flex-direction: column; overflow: hidden;
+  display: flex; flex-direction: column; overflow: visible;
+  transform-origin: var(--pop-tail-x, 50%) 100%;
+}
+.pin-popover.pop-grow {
+  animation: pinPopGrow 0.21s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.pin-popover::after {
+  content: ""; position: absolute; bottom: -7px; left: var(--pop-tail-x, 50%);
+  width: 12px; height: 12px; transform: translateX(-50%) rotate(45deg);
+  background: var(--panel); border-right: 1px solid #3c4658; border-bottom: 1px solid #3c4658;
+  pointer-events: none;
 }
 .pin-pop-header {
   display: flex; align-items: center; gap: 6px; padding: 7px 8px;
   background: var(--panel); border-bottom: 1px solid var(--border);
+  border-radius: 9px 9px 0 0;
 }
 .pin-pop-dot {
   width: 9px; height: 9px; border-radius: 50%; flex: none;
@@ -776,13 +815,14 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 .pin-pop-footer {
   display: flex; align-items: center; gap: 6px; padding: 7px 8px;
   background: var(--panel); border-top: 1px solid var(--border);
+  border-radius: 0 0 9px 9px;
 }
 #pin-coords { flex: 1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Jaunty Mapping-Style Pin Drop: clean hairline crosshair + floating tilted pin + spring drop */
+/* Zero-lag GPU-composited Pin Drag + Clean Spring-Drop Animation (no drag animation!) */
 .pin-drop-crosshair {
-  position: fixed; z-index: 140; pointer-events: none;
-  width: 14px; height: 14px; transform: translate(-50%, -50%);
+  position: fixed; top: 0; left: 0; z-index: 140; pointer-events: none;
+  width: 14px; height: 14px; will-change: transform;
 }
 .pin-drop-crosshair::before,
 .pin-drop-crosshair::after {
@@ -792,30 +832,30 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 .pin-drop-crosshair::before { left: 50%; top: 0; bottom: 0; width: 1.5px; transform: translateX(-50%); }
 .pin-drop-crosshair::after  { top: 50%; left: 0; right: 0; height: 1.5px; transform: translateY(-50%); }
 
-@keyframes pinJauntyFloat {
-  0%, 100% { transform: translate(-50%, calc(-100% - 12px)) rotate(-11deg); }
-  50%      { transform: translate(-50%, calc(-100% - 17px)) rotate(-7deg); }
-}
-@keyframes pinSpringDrop {
-  0%   { transform: translate(-50%, calc(-100% - 14px)) rotate(-10deg) scale(1.06); }
-  55%  { transform: translate(-50%, -100%) rotate(2deg) scale(0.95); }
-  80%  { transform: translate(-50%, calc(-100% - 3px)) rotate(-1deg) scale(1.02); }
-  100% { transform: translate(-50%, -100%) rotate(0deg) scale(1); }
+@keyframes pinSpringLand {
+  0%   { transform: translate(-50%, calc(-100% - 14px)) scale(1.06); }
+  58%  { transform: translate(-50%, -100%) scale(0.95); }
+  82%  { transform: translate(-50%, calc(-100% - 3px)) scale(1.02); }
+  100% { transform: translate(-50%, -100%) scale(1); }
 }
 .pin-drop-marker {
-  position: fixed; z-index: 141; pointer-events: none;
-  transform-origin: 50% 100%;
-  filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.55));
+  position: fixed; top: 0; left: 0; z-index: 141; pointer-events: none;
+  will-change: transform;
 }
-.pin-drop-marker.floating {
-  animation: pinJauntyFloat 0.95s ease-in-out infinite;
+.pin-drop-marker svg {
+  display: block;
+  transform: translate(-50%, calc(-100% - 14px));
+  transform-origin: 50% 100%;
 }
 .pin-drop-marker.dropping {
-  animation: pinSpringDrop 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.pin-drop-marker.dropping svg {
+  animation: pinSpringLand 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 .pin-drag-ghost {
-  position: fixed; z-index: 142; pointer-events: none;
-  transform: translate(-50%, -100%);
+  position: fixed; top: 0; left: 0; z-index: 142; pointer-events: none;
+  will-change: transform;
   padding: 4px 10px; border-radius: 999px;
   background: rgba(18, 23, 34, 0.92); border: 1px solid rgba(255, 255, 255, 0.22);
   color: #fff; font-size: 12px; font-weight: 600;
@@ -898,10 +938,20 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .cmenu-opt, .cmenu-seam-row { min-height: 42px; font-size: 14.5px; padding: 8px 12px; border-radius: 8px; }
   .cmenu-seam-row input { width: 19px; height: 19px; }
 
-  /* Top-Left World Portal hugs top-left corner cleanly in BOTH Assembly & Print Plates */
+  /* Top-Left World Portal: larger, legible 64x64 square thumbnail */
   .world-pip { top: 12px; left: 12px; right: auto; }
-  .pip-square { width: 52px; height: 52px; border-radius: 11px; }
+  .pip-square { width: 64px; height: 64px; border-radius: 12px; }
   .pip-drawer { display: none; }
+
+  /* Floating contextual selection chip: HIG 44px pill bottom-right/center clear of ViewCube */
+  .sel-float-chip {
+    bottom: calc(14px + env(safe-area-inset-bottom));
+    left: auto; right: 12px; transform: none;
+    max-width: calc(100vw - 112px);
+    min-height: 46px; padding: 3px 6px; border-radius: 13px;
+  }
+  .chip-fil-btn, .chip-act-btn { min-height: 40px; font-size: 13.5px; padding: 0 10px; }
+  .chip-name { max-width: 120px; }
 
   /* Top-Right Pin & Backdrop hug top-right corner cleanly (zero Safari back-swipe conflict!) */
   .canvas-top-left-hud {

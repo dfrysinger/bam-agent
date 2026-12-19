@@ -293,6 +293,8 @@ function applyFilamentToIds(ids, spec) {
   renderColorGroups();
   renderPartList();
   renderSelectedPartControls();
+  const thumb = asmView.captureThumbDataUrl(true);
+  if (thumb) { worldThumbs.assembly = thumb; updateWorldPip(); }
   pushState({ palette: patch });
 }
 
@@ -439,7 +441,6 @@ function openPinPopover(pin) {
   $('pin-coords').textContent = pin.mode === 'slice'
     ? `L${pin.layer} · (${pin.x}, ${pin.y})`
     : `(${pin.x}, ${pin.y}, ${pin.z})`;
-  pop.classList.remove('hidden');
 
   if (isExisting) {
     asmView.clearPinPreview();
@@ -451,19 +452,52 @@ function openPinPopover(pin) {
     renderPins();
   }
 
-  const popW = 310, popH = 190;
-  const sx = pin.screenX ?? (window.innerWidth / 2);
-  const sy = pin.screenY ?? (window.innerHeight / 2);
-  let left = sx + 16;
-  if (left + popW > window.innerWidth - 12) left = sx - popW - 16;
-  left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
-  let top = sy - 22;
-  if (top + popH > window.innerHeight - 12) top = sy - popH - 12;
-  top = Math.max(50, Math.min(window.innerHeight - popH - 12, top));
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
+  const popW = Math.min(310, window.innerWidth - 24);
+  const popH = 205;
+  const topSafe = (isMobileViewport() ? 66 : 56);
+  let sx = pin.screenX ?? (window.innerWidth / 2);
+  let sy = pin.screenY ?? (window.innerHeight * 0.58);
 
-  setTimeout(() => $('pin-note-input').focus(), 20);
+  // If the popover won't fit cleanly ABOVE the pin (or near side edges), pan the 3D camera smoothly so
+  // the comment box grows upward right out of the pin tip without ever covering the pin!
+  let shiftX = 0, shiftY = 0;
+  const minYForPopAbove = topSafe + popH + 22;
+  if (sy < minYForPopAbove) shiftY = minYForPopAbove - sy;
+  const minXForPop = 26;
+  const maxXForPop = window.innerWidth - 26;
+  if (sx < minXForPop) shiftX = minXForPop - sx;
+  else if (sx > maxXForPop) shiftX = maxXForPop - sx;
+
+  const anchorNow = (finalX, finalY) => {
+    let left = finalX - popW * 0.5;
+    left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
+    const tailX = Math.max(20, Math.min(popW - 20, finalX - left));
+    const top = Math.max(topSafe, finalY - popH - 22);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.setProperty('--pop-tail-x', `${Math.round(tailX)}px`);
+    pop.classList.remove('pop-grow');
+    void pop.offsetWidth;
+    pop.classList.add('pop-grow');
+    pop.classList.remove('hidden');
+    if (!isMobileViewport()) setTimeout(() => $('pin-note-input').focus(), 40);
+  };
+
+  if ((Math.abs(shiftX) > 2 || Math.abs(shiftY) > 2) && !isIn2DLayer()) {
+    active3DView().panByScreenPixelsAnimated(shiftX, shiftY, 240);
+    sx += shiftX;
+    sy += shiftY;
+  }
+
+  if (pin._animateDropDelayMs) {
+    pop.classList.add('hidden');
+    setTimeout(() => {
+      if (pendingPin === pin) anchorNow(sx, sy);
+    }, pin._animateDropDelayMs);
+  } else {
+    anchorNow(sx, sy);
+  }
+  return { finalX: sx, finalY: sy, shiftX, shiftY };
 }
 
 async function savePendingPin() {
@@ -949,11 +983,18 @@ function renderPartList() {
     row.onclick = (e) => {
       if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
       if (e.metaKey || e.ctrlKey || e.shiftKey) { toggleId(p.id); return; }
+      const now = performance.now();
+      const isDblTap = row._lastTap && (now - row._lastTap) < 340;
+      row._lastTap = isDblTap ? 0 : now;
       asmView.selectParts([p.id]);
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
       pushState({ selection: { part_id: asmView.selectedPartId } });
+      if (isDblTap) {
+        if (isMobileViewport()) setMobDrawer(null);
+        asmView.frameSelection(true);
+      }
     };
     row.ondblclick = (e) => {
       if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
@@ -1054,32 +1095,57 @@ function renderSelectedPartControls() {
   const ids = [...asmView.selectedIds];
   const infoEl = $('sel-part-info');
   const btn = $('btn-sel-filament');
+  const chip = $('sel-float-chip');
   if (!ids.length) {
     infoEl.textContent = 'Click any part in 3D or check parts in the list';
     btn.classList.add('hidden');
+    chip?.classList.add('hidden');
     return;
   }
   const first = describePartFilament(ids[0]);
   const allSame = ids.every((id) => describePartFilament(id).key === first.key);
   const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
-  infoEl.textContent = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts selected`;
+  const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts selected`;
+  const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
+  infoEl.textContent = titleText;
   btn.classList.remove('hidden');
   btn.innerHTML = `
-    <span class="swatch-chip" style="background:${allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)'}"></span>
+    <span class="swatch-chip" style="background:${swatchBg}"></span>
     <span class="fil-name-row" style="flex:1">
       <span class="fil-name-text">${allSame ? first.colorName : 'Mixed filaments — pick one'}</span>
       ${allSame ? `<span class="muted">${first.typeLabel}</span>${amsBadgeHtml(first.ams_slot)}` : ''}
     </span>
     <span class="caret">▾</span>
   `;
-  btn.onclick = () => {
-    openFilamentPopover(btn, {
-      anchorKey: 'selection',
-      targetIds: ids,
-      title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
-      excludeKey: allSame ? first.key : null,
-    });
-  };
+  const openSelPop = (anchor) => openFilamentPopover(anchor, {
+    anchorKey: 'selection',
+    targetIds: ids,
+    title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
+    excludeKey: allSame ? first.key : null,
+  });
+  btn.onclick = () => openSelPop(btn);
+
+  if (chip) {
+    const showChip = state?.world === 'assembly';
+    chip.classList.toggle('hidden', !showChip);
+    if (showChip) {
+      $('chip-swatch').style.background = swatchBg;
+      $('chip-name').textContent = titleText;
+      $('btn-chip-filament').onclick = () => openSelPop($('btn-chip-filament'));
+      $('btn-chip-frame').onclick = () => asmView.frameSelection(true);
+      $('btn-chip-hide').onclick = () => {
+        const hidden = new Set(state.hidden_parts || []);
+        for (const id of ids) hidden.add(id);
+        state.hidden_parts = [...hidden];
+        asmView.setHiddenParts(state.hidden_parts);
+        asmView.selectParts([]);
+        renderColorGroups();
+        renderPartList();
+        renderSelectedPartControls();
+        pushState({ hidden_parts: state.hidden_parts, selection: { part_id: null } });
+      };
+    }
+  }
 }
 
 function renderPlateList() {
@@ -1276,12 +1342,24 @@ function updateLayerReadouts() {
 const progScrub = {
   dragging: false,
   hovering: false,
+  flash: false,
+  flashTimer: null,
   fineVal: 0,
   lastX: 0,
   anchorY: 0,
   liftPx: 0,
   gearLabel: '',
 };
+
+function flashProgTooltip(ms = 1300) {
+  progScrub.flash = true;
+  clearTimeout(progScrub.flashTimer);
+  renderProgTrack();
+  progScrub.flashTimer = setTimeout(() => {
+    progScrub.flash = false;
+    renderProgTrack();
+  }, ms);
+}
 
 function paintProgMinimap() {
   if (printView.slice3d) {
@@ -1315,7 +1393,7 @@ function renderProgTrack() {
     badge.style.left = `${Math.max(12, Math.min(88, pct)).toFixed(2)}%`;
     badge.style.bottom = `${Math.round(clampedLift + (isMob ? 50 : 18))}px`;
     badge.classList.remove('hidden');
-  } else if (progScrub.dragging || (!isMob && progScrub.hovering)) {
+  } else if (progScrub.dragging || progScrub.flash || (!isMob && progScrub.hovering)) {
     tether.classList.add('hidden');
     badge.textContent = `${activeLayerProg} / ${max}`;
     badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
@@ -1432,12 +1510,24 @@ function setLayerProgression(segVal, opts = {}) {
 const vLayerScrub = {
   dragging: false,
   hovering: false,
+  flash: false,
+  flashTimer: null,
   fineVal: 0,
   lastY: 0,
   anchorX: 0,
   pullPx: 0,
   gearLabel: '',
 };
+
+function flashVLayerTooltip(ms = 1300) {
+  vLayerScrub.flash = true;
+  clearTimeout(vLayerScrub.flashTimer);
+  renderVLayerTrack();
+  vLayerScrub.flashTimer = setTimeout(() => {
+    vLayerScrub.flash = false;
+    renderVLayerTrack();
+  }, ms);
+}
 
 function resetVLayerZoom() {
   vLayerScrub.pullPx = 0;
@@ -1473,7 +1563,7 @@ function renderVLayerTrack() {
     badge.style.bottom = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
     badge.style.right = `${Math.round(clampedPull + (isMob ? 58 : 24))}px`;
     badge.classList.remove('hidden');
-  } else if (vLayerScrub.dragging || (!isMob && vLayerScrub.hovering)) {
+  } else if (vLayerScrub.dragging || vLayerScrub.flash || (!isMob && vLayerScrub.hovering)) {
     tether.classList.add('hidden');
     badge.textContent = lbl;
     badge.style.bottom = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
@@ -1540,14 +1630,18 @@ function updateWorldPip() {
     $('world-pip-sub').textContent = activePl ? `P${activePl.plate_num} · ${activePl.name}` : 'Switch to Print Plates';
     const src = worldThumbs.print || (activePl?.has_thumb ? `/api/plates/${encodeURIComponent(activePl.id)}/thumb` : null);
     if (src) { img.src = src; img.classList.remove('hidden'); ph.classList.add('hidden'); }
-    else { img.classList.add('hidden'); ph.textContent = `P${activePl?.plate_num || 1}`; ph.classList.remove('hidden'); }
+    else { img.classList.add('hidden'); ph.textContent = activePl ? `Plate ${activePl.plate_num}` : 'Plates'; ph.classList.remove('hidden'); }
   } else {
     const nParts = asmMeta?.parts?.length || 0;
     const fname = state.assembly_file ? state.assembly_file.split('/').pop() : 'Assembly';
     $('world-pip-title').textContent = 'Assembly';
     $('world-pip-sub').textContent = nParts ? `${nParts} parts · ${fname}` : fname;
+    if (!worldThumbs.assembly && asmMeta) {
+      const pre = asmView.captureThumbDataUrl(true);
+      if (pre) worldThumbs.assembly = pre;
+    }
     if (worldThumbs.assembly) { img.src = worldThumbs.assembly; img.classList.remove('hidden'); ph.classList.add('hidden'); }
-    else { img.classList.add('hidden'); ph.textContent = '3D'; ph.classList.remove('hidden'); }
+    else { img.classList.add('hidden'); ph.textContent = 'Assembly'; ph.classList.remove('hidden'); }
   }
 }
 
@@ -1823,8 +1917,10 @@ async function switchWorld(world, sync = true) {
     const fname = state.print_file ? state.print_file.split('/').pop() : '';
     $('file-label').textContent = activePl ? `P${activePl.plate_num}: ${activePl.name} · ${fname}` : (fname || 'No print plates loaded');
     $('file-label').title = state.print_file || '';
+    $('sel-float-chip')?.classList.add('hidden');
     await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
   }
+  renderSelectedPartControls();
   updateWorldPip();
   if (sync) pushState({ world, plate_view: state.plate_view });
 }
@@ -1856,6 +1952,9 @@ async function handleLoaded(st) {
         const pct = needPrint ? (8 + (done / total) * 44) : (8 + (done / total) * 88);
         showLoading('Loading Assembly…', pct, `${done} / ${total} parts`);
       });
+      // Pre-render Assembly portal thumbnail immediately so the portal shows a crisp preview from frame 1!
+      const preThumb = asmView.captureThumbDataUrl(true);
+      if (preThumb) worldThumbs.assembly = preThumb;
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
@@ -2217,8 +2316,8 @@ $('slice-v-rail').addEventListener('wheel', (e) => {
   setActiveLayerIndex(activeLayerIdx + dir * step);
 }, { passive: false });
 
-$('btn-layer-up').onclick = () => setActiveLayerIndex(activeLayerIdx + 1);
-$('btn-layer-down').onclick = () => setActiveLayerIndex(activeLayerIdx - 1);
+$('btn-layer-up').onclick = () => { setActiveLayerIndex(activeLayerIdx + 1); flashVLayerTooltip(); };
+$('btn-layer-down').onclick = () => { setActiveLayerIndex(activeLayerIdx - 1); flashVLayerTooltip(); };
 $('btn-below-mode').onclick = () => {
   belowModeBeforeTop2D = null;
   const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
@@ -2298,8 +2397,8 @@ $('slice-prog-bar').addEventListener('wheel', (e) => {
   setLayerProgression(activeLayerProg + dir * step);
 }, { passive: false });
 
-$('btn-prog-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
-$('btn-prog-next').onclick = () => setLayerProgression(activeLayerProg + 1);
+$('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1); flashProgTooltip(); };
+$('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1); flashProgTooltip(); };
 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
 $('btn-gcode-close').onclick = () => setGcodeOpen(false);
@@ -2328,7 +2427,7 @@ $('pin-note-input').addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
 });
 
-// Jaunty Animated Mapping-Style Pin Drag (touch offsets target 78px ABOVE fingertip with crisp hairline crosshair, no giant circle, no tether!)
+// Zero-lag GPU-composited Pin Drag (no animation while dragging; smooth spring-drop + camera fit + popover-grows-upward on release!)
 const hudPinBtn = $('btn-hud-pin');
 const pinGhost = $('pin-drag-ghost');
 const pinGhostLabel = $('pin-drag-label');
@@ -2336,14 +2435,16 @@ const pinCrosshair = $('pin-drop-crosshair');
 const pinMarker = $('pin-drop-marker');
 let pinDrag = null;
 let pinDropHideTimer = null;
+let pinRayRaf = 0;
 
 function hidePinDragVisuals(keepDropping = false) {
   hudPinBtn.classList.remove('dragging');
   pinGhost.classList.add('hidden');
   pinCrosshair?.classList.add('hidden');
+  if (pinRayRaf) { cancelAnimationFrame(pinRayRaf); pinRayRaf = 0; }
   if (!keepDropping && pinMarker) {
     clearTimeout(pinDropHideTimer);
-    pinMarker.classList.remove('floating', 'dropping');
+    pinMarker.classList.remove('dropping');
     pinMarker.classList.add('hidden');
   }
 }
@@ -2355,7 +2456,7 @@ hudPinBtn.addEventListener('pointerdown', (e) => {
   closePinPopover();
   clearTimeout(pinDropHideTimer);
   const isTouch = e.pointerType === 'touch';
-  pinDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
+  pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
   try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
 });
 hudPinBtn.addEventListener('pointermove', (e) => {
@@ -2368,26 +2469,29 @@ hudPinBtn.addEventListener('pointermove', (e) => {
     pinCrosshair?.classList.remove('hidden');
     if (pinMarker) {
       pinMarker.classList.remove('hidden', 'dropping');
-      pinMarker.classList.add('floating');
     }
     if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
   }
   const tx = e.clientX;
   const ty = Math.max(56, e.clientY - pinDrag.offsetY);
-  if (pinCrosshair) {
-    pinCrosshair.style.left = `${tx}px`;
-    pinCrosshair.style.top = `${ty}px`;
+  pinDrag.tx = tx;
+  pinDrag.ty = ty;
+  // Pure GPU translate3d -> silky 60/120fps drag with zero layout/repaint!
+  if (pinCrosshair) pinCrosshair.style.transform = `translate3d(${tx}px, ${ty}px, 0) translate(-50%, -50%)`;
+  if (pinMarker) pinMarker.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  pinGhost.style.transform = `translate3d(${tx}px, ${Math.max(14, ty - 60)}px, 0) translate(-50%, -100%)`;
+
+  // Throttle 3D raycast to 1x per animation frame so 120Hz touch never lags
+  if (!pinRayRaf) {
+    pinRayRaf = requestAnimationFrame(() => {
+      pinRayRaf = 0;
+      if (!pinDrag || !pinDrag.active) return;
+      const hit = isIn2DLayer()
+        ? sliceView.previewPinAtClient(pinDrag.tx, pinDrag.ty)
+        : active3DView().previewPinAtClient(pinDrag.tx, pinDrag.ty, false);
+      pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
+    });
   }
-  if (pinMarker) {
-    pinMarker.style.left = `${tx}px`;
-    pinMarker.style.top = `${ty}px`;
-  }
-  pinGhost.style.left = `${tx}px`;
-  pinGhost.style.top = `${Math.max(12, ty - 62)}px`;
-  const hit = isIn2DLayer()
-    ? sliceView.previewPinAtClient(tx, ty)
-    : active3DView().previewPinAtClient(tx, ty, false);
-  pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
 });
 hudPinBtn.addEventListener('pointerup', (e) => {
   if (!pinDrag) return;
@@ -2407,20 +2511,28 @@ hudPinBtn.addEventListener('pointerup', (e) => {
     ? sliceView.pickPinAtClient(tx, ty)
     : active3DView().pickPinAtClient(tx, ty);
   if (hit) {
-    // Animate jaunty pin springing down right onto the crosshair before fading out into the 3D pin!
+    // Cohesive drop sequence:
+    // 1. Camera smoothly pans if needed so popover fits cleanly ABOVE the pin
+    // 2. Pin glides to final spot & springs down onto the crosshair (240ms)
+    // 3. Comment popover grows upward right out of the pin tip (185ms delay -> lands in sync!)
     hidePinDragVisuals(true);
+    const pinObj = {
+      ...hit,
+      mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly'),
+      _animateDropDelayMs: 185,
+    };
+    const pos = openPinPopover(pinObj);
     if (pinMarker) {
-      pinMarker.style.left = `${tx}px`;
-      pinMarker.style.top = `${ty}px`;
-      pinMarker.classList.remove('floating');
+      pinMarker.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      pinMarker.classList.remove('dropping');
       void pinMarker.offsetWidth;
       pinMarker.classList.add('dropping');
+      if (pos) pinMarker.style.transform = `translate3d(${pos.finalX}px, ${pos.finalY}px, 0)`;
       pinDropHideTimer = setTimeout(() => {
         pinMarker.classList.remove('dropping');
         pinMarker.classList.add('hidden');
-      }, 280);
+      }, 270);
     }
-    openPinPopover({ ...hit, mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly') });
   } else {
     hidePinDragVisuals(false);
     asmView.clearPinPreview(); printView.clearPinPreview(); sliceView.clearPinPreview();
@@ -2631,7 +2743,7 @@ $('pop-add-custom').onclick = () => {
 document.addEventListener('mousedown', (e) => {
   const pop = $('fil-popover');
   if (!pop.classList.contains('hidden')) {
-    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament')) {
+    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament') && !e.target.closest('#btn-chip-filament')) {
       closePopover();
     }
   }
