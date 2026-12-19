@@ -455,10 +455,11 @@ export class AssemblyView {
     // translucent dark silicone sock, and airy brushed-aluminum heatsink fins!
     this.nozzleGroup = new THREE.Group();
     const filPts = [
-      new THREE.Vector2(0.00, 0.00), // converges to a clean pinpoint right on the active extrusion end
-      new THREE.Vector2(0.09, 0.16), // smooth tapered molten cone
-      new THREE.Vector2(0.17, 0.46), // emerging cleanly from the brass nozzle orifice
-      new THREE.Vector2(0.00, 0.46),
+      new THREE.Vector2(0.00, -0.02),
+      new THREE.Vector2(0.24,  0.02), // molten fillet meeting the active extruded bead
+      new THREE.Vector2(0.19,  0.16), // smooth concave melt meniscus
+      new THREE.Vector2(0.16,  0.46), // emerging cleanly from the brass nozzle orifice
+      new THREE.Vector2(0.00,  0.46),
     ];
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, roughness: 0.14, metalness: 0.02,
