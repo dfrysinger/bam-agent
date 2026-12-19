@@ -11,7 +11,7 @@ let state = null;
 let sliceMeta = null;
 let asmMeta = null;
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
-let pinMode = false;
+let pendingPin = null;
 let partCategory = 'printed'; // 'printed' | 'hardware'
 let expandedFamilies = new Set();
 let undoStack = [];
@@ -248,7 +248,7 @@ function setPartCategory(cat) {
 const sliceView = new SliceView($('slice-canvas'), {
   onViewportChange: (bbox) => pushStateDebounced({ viewport_2d: { bbox: bbox.map((v) => +v.toFixed(2)) } }),
   onHoverCoords: (x, y) => { $('slice-coords').textContent = `X=${x.toFixed(1)}  Y=${y.toFixed(1)} mm`; },
-  onDropPin: (pin) => promptAndAddPin(pin),
+  onDropPin: (pin) => openPinPopover(pin),
 });
 
 const asmView = new AssemblyView($('assembly-host'), {
@@ -290,17 +290,66 @@ const asmView = new AssemblyView($('assembly-host'), {
     renderPartList();
     pushState({ palette: pal });
   },
-  onDropPin: (pin) => promptAndAddPin(pin),
+  onDropPin: (pin) => openPinPopover(pin),
 });
 
-async function promptAndAddPin(pin) {
-  const note = window.prompt('Pin note for the agent (optional):', '') ?? '';
+function closePinPopover() {
+  pendingPin = null;
+  $('pin-popover').classList.add('hidden');
+  asmView.clearPinPreview();
+  sliceView.clearPinPreview();
+}
+
+function openPinPopover(pin) {
+  closePopover();
+  pendingPin = pin;
+  const pop = $('pin-popover');
+  $('pin-title-input').value = pin.title || '';
+  $('pin-note-input').value = '';
+  $('pin-coords').textContent = pin.mode === 'slice'
+    ? `L${pin.layer} · (${pin.x}, ${pin.y})`
+    : `(${pin.x}, ${pin.y}, ${pin.z})`;
+  pop.classList.remove('hidden');
+
+  const popW = 310, popH = 185;
+  const sx = pin.screenX ?? (window.innerWidth / 2);
+  const sy = pin.screenY ?? (window.innerHeight / 2);
+  let left = sx + 16;
+  if (left + popW > window.innerWidth - 12) left = sx - popW - 16;
+  left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
+  let top = sy - 22;
+  if (top + popH > window.innerHeight - 12) top = sy - popH - 12;
+  top = Math.max(50, Math.min(window.innerHeight - popH - 12, top));
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+
+  setTimeout(() => $('pin-note-input').focus(), 20);
+}
+
+async function savePendingPin() {
+  if (!pendingPin) return;
+  const title = $('pin-title-input').value.trim() || pendingPin.title || 'Pin';
+  const note = $('pin-note-input').value.trim();
+  const payload = {
+    mode: pendingPin.mode,
+    layer: pendingPin.layer,
+    x: pendingPin.x,
+    y: pendingPin.y,
+    z: pendingPin.z,
+    part_id: pendingPin.part_id || null,
+    part_name: pendingPin.part_name || '',
+    side: pendingPin.side || '',
+    title,
+    note,
+    author: 'human',
+  };
+  closePinPopover();
   const r = await fetch('/api/pins', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...pin, author: 'human', note }),
+    body: JSON.stringify(payload),
   });
-  if (r.ok) toast('Pin dropped and shared with agent');
+  if (r.ok) toast(`Pinned: ${title}`, 1800);
 }
 
 // --- Universal Filament Picker Popover ---
@@ -516,7 +565,7 @@ function renderAmsSwatches() {
     const el = document.createElement('button');
     el.className = 'swatch-pill';
     el.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
-    el.innerHTML = `<span class="swatch-chip" style="background:${s.color_hex}"></span><span>${s.colorName}</span><span class="muted">${s.typeLabel}</span>${amsBadgeHtml(s.ams_slot)}`;
+    el.innerHTML = `<span class="swatch-chip" style="background:${s.color_hex}"></span><span class="fil-name-text">${s.colorName}</span><span class="muted">${s.typeLabel}</span>${amsBadgeHtml(s.ams_slot)}`;
     el.onclick = () => {
       const ids = [...asmView.selectedIds];
       if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
@@ -911,8 +960,16 @@ function renderPins() {
   for (const pin of pins) {
     const el = document.createElement('div');
     el.className = `pin-row ${pin.author}`;
-    const loc = pin.mode === 'slice' ? `L${pin.layer} (${pin.x}, ${pin.y})` : `${pin.part_id || '3D'} (${pin.x}, ${pin.y}, ${pin.z})`;
-    el.innerHTML = `<div class="pin-body"><strong>${pin.id}</strong> <span class="muted">${pin.author} · ${loc}</span><div>${pin.note || '(no note)'}</div></div><button class="pin-del" title="Remove">×</button>`;
+    const loc = pin.mode === 'slice' ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
+    const heading = pin.title || pin.part_name || pin.part_id || loc;
+    el.innerHTML = `
+      <div class="pin-body">
+        <div class="pin-title" title="${heading}">${heading}</div>
+        ${pin.note ? `<div class="pin-note">${pin.note}</div>` : ''}
+        <div class="pin-meta">${pin.id} · ${pin.author} · ${loc}</div>
+      </div>
+      <button class="pin-del" title="Remove">×</button>
+    `;
     el.onclick = async (e) => {
       if (e.target.closest('.pin-del')) return;
       if (pin.mode === 'slice' && sliceMeta) {
@@ -942,6 +999,7 @@ function updateLayerLabel() {
 async function switchMode(mode) {
   if (!state) return;
   closePopover();
+  closePinPopover();
   state.mode = mode;
   $('tab-slice').classList.toggle('active', mode === 'slice');
   $('tab-assembly').classList.toggle('active', mode === 'assembly');
@@ -950,7 +1008,9 @@ async function switchMode(mode) {
   $('slice-canvas').classList.toggle('hidden', mode !== 'slice');
   $('assembly-sidebar').classList.toggle('hidden', mode !== 'assembly');
   $('assembly-host').classList.toggle('hidden', mode !== 'assembly');
-  $('canvas-hud').classList.toggle('hidden', mode !== 'assembly' || !state.file);
+  $('canvas-hud').classList.toggle('hidden', !state.file);
+  $('btn-hud-backdrop').classList.toggle('hidden', mode !== 'assembly');
+  $('viewcube-scene').classList.toggle('hidden', mode !== 'assembly');
   $('right-panel').classList.toggle('hidden', mode !== 'assembly');
   $('empty-state').classList.toggle('hidden', !!state.file);
   if (mode === 'slice' && sliceMeta) {
@@ -969,10 +1029,10 @@ async function switchMode(mode) {
 async function handleLoaded(st) {
   suppressPush = true;
   closePopover();
+  closePinPopover();
   state = st;
   $('file-label').textContent = st.file ? st.file.split('/').pop() : 'No file loaded';
   $('file-label').title = st.file || '';
-  if (st.file) $('open-path').value = st.file;
   $('tab-slice').disabled = !st.has_slice;
   $('tab-assembly').disabled = !st.has_assembly;
 
@@ -1074,30 +1134,120 @@ function connectSSE() {
 
 $('tab-slice').onclick = async () => { await switchMode('slice'); pushState({ mode: 'slice' }); };
 $('tab-assembly').onclick = async () => { await switchMode('assembly'); pushState({ mode: 'assembly' }); };
-$('btn-open').onclick = async () => {
-  const fp = $('open-path').value.trim();
-  if (!fp) return;
-  const r = await fetch('/api/open', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file: fp }),
-  });
-  const d = await r.json();
-  if (!r.ok) toast(`Error: ${d.error}`);
-};
-$('open-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-open').click(); });
-
 $('btn-undo').onclick = doUndo;
-$('btn-pin-mode').onclick = () => {
-  pinMode = !pinMode;
-  sliceView.pinMode = pinMode;
-  asmView.pinMode = pinMode;
-  $('btn-pin-mode').textContent = pinMode ? 'Pin: ON' : 'Pin: Off';
-  $('btn-pin-mode').classList.toggle('active-btn', pinMode);
-};
-$('btn-reset').onclick = () => {
-  if (state?.mode === 'slice') sliceView.resetZoom();
-  else asmView.fitCamera('iso', true);
-};
+
+// Inline Pin Popover bindings
+$('pin-pop-close').onclick = closePinPopover;
+$('pin-pop-cancel').onclick = closePinPopover;
+$('pin-pop-save').onclick = savePendingPin;
+$('pin-title-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); $('pin-note-input').focus(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
+});
+$('pin-note-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); savePendingPin(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
+});
+
+// Draggable Pin icon in the canvas HUD (drag onto 3D model or 2D slice; or right-click model directly)
+const hudPinBtn = $('btn-hud-pin');
+const pinGhost = $('pin-drag-ghost');
+const pinGhostLabel = $('pin-drag-label');
+let pinDrag = null;
+
+hudPinBtn.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !state?.file) return;
+  e.preventDefault();
+  closePopover();
+  closePinPopover();
+  pinDrag = { x0: e.clientX, y0: e.clientY, active: false };
+  hudPinBtn.setPointerCapture(e.pointerId);
+});
+hudPinBtn.addEventListener('pointermove', (e) => {
+  if (!pinDrag) return;
+  if (!pinDrag.active) {
+    if (Math.hypot(e.clientX - pinDrag.x0, e.clientY - pinDrag.y0) < 4) return;
+    pinDrag.active = true;
+    hudPinBtn.classList.add('dragging');
+    pinGhost.classList.remove('hidden');
+  }
+  pinGhost.style.left = `${e.clientX}px`;
+  pinGhost.style.top = `${e.clientY}px`;
+  const hit = state.mode === 'slice'
+    ? sliceView.previewPinAtClient(e.clientX, e.clientY)
+    : asmView.previewPinAtClient(e.clientX, e.clientY);
+  pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
+});
+hudPinBtn.addEventListener('pointerup', (e) => {
+  if (!pinDrag) return;
+  const wasActive = pinDrag.active;
+  pinDrag = null;
+  hudPinBtn.classList.remove('dragging');
+  pinGhost.classList.add('hidden');
+  try { hudPinBtn.releasePointerCapture(e.pointerId); } catch (_) {}
+  if (!wasActive) {
+    toast('Drag this pin onto the model, or right-click anywhere on the model to drop a pin', 2800);
+    return;
+  }
+  const hit = state.mode === 'slice'
+    ? sliceView.pickPinAtClient(e.clientX, e.clientY)
+    : asmView.pickPinAtClient(e.clientX, e.clientY);
+  if (hit) openPinPopover(hit);
+  else { asmView.clearPinPreview(); sliceView.clearPinPreview(); }
+});
+hudPinBtn.addEventListener('pointercancel', () => {
+  pinDrag = null;
+  hudPinBtn.classList.remove('dragging');
+  pinGhost.classList.add('hidden');
+  asmView.clearPinPreview();
+  sliceView.clearPinPreview();
+});
+
+// Full-Window Drag-and-Drop File Loader (.3mf, .gcode.3mf, .stl, .obj, .glb)
+let dropDepth = 0;
+const dropOverlay = $('drop-overlay');
+const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+window.addEventListener('dragenter', (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dropDepth += 1;
+  dropOverlay.classList.remove('hidden');
+});
+window.addEventListener('dragover', (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener('dragleave', (e) => {
+  if (!isFileDrag(e)) return;
+  dropDepth = Math.max(0, dropDepth - 1);
+  if (dropDepth === 0) dropOverlay.classList.add('hidden');
+});
+window.addEventListener('drop', async (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dropDepth = 0;
+  dropOverlay.classList.add('hidden');
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  toast(`Loading ${file.name}...`, 4000);
+  try {
+    const r = await fetch('/api/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const d = await r.json();
+    if (!r.ok) toast(`Load error: ${d.error}`, 3500);
+    else toast(`Opened ${file.name}`, 1800);
+  } catch (err) {
+    toast(`Upload failed: ${err.message}`, 3500);
+  }
+});
 
 $('layer-slider').oninput = async () => {
   if (!sliceMeta) return;
@@ -1232,9 +1382,15 @@ $('pop-add-custom').onclick = () => {
 };
 document.addEventListener('mousedown', (e) => {
   const pop = $('fil-popover');
-  if (pop.classList.contains('hidden')) return;
-  if (pop.contains(e.target) || e.target.closest('.fil-group-swatch') || e.target.closest('.part-swatch-btn') || e.target.closest('#btn-sel-filament')) return;
-  closePopover();
+  if (!pop.classList.contains('hidden')) {
+    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament')) {
+      closePopover();
+    }
+  }
+  const pp = $('pin-popover');
+  if (!pp.classList.contains('hidden') && !pp.contains(e.target)) {
+    closePinPopover();
+  }
 });
 
 // Add Custom Filament form inside My Spools
@@ -1305,6 +1461,7 @@ $('btn-export-3mf').onclick = async () => {
 
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
+    if (pendingPin) { closePinPopover(); return; }
     if (activePop) { closePopover(); return; }
     if (state?.mode === 'assembly' && asmView.selectedIds.size > 0) {
       asmView.selectParts([]);
@@ -1315,7 +1472,7 @@ window.addEventListener('keydown', async (e) => {
     }
     return;
   }
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
     if (e.shiftKey) doRedo(); else doUndo();
@@ -1372,6 +1529,7 @@ window.addEventListener('keydown', async (e) => {
 
 window.addEventListener('resize', () => {
   closePopover();
+  closePinPopover();
   if (state?.mode === 'slice') sliceView.draw();
   else asmView.resize();
 });

@@ -17,6 +17,7 @@ import mimetypes
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -269,6 +270,9 @@ class WorkspaceHub:
                 "y": pin_data.get("y"),
                 "z": pin_data.get("z"),
                 "part_id": pin_data.get("part_id"),
+                "part_name": str(pin_data.get("part_name") or ""),
+                "side": str(pin_data.get("side") or ""),
+                "title": str(pin_data.get("title") or ""),
                 "note": str(pin_data.get("note") or ""),
                 "at": time.strftime("%H:%M:%S"),
             }
@@ -579,6 +583,25 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/open":
                 body = self._read_json()
                 st = HUB.open_file(body["file"], mode=body.get("mode"), plate=body.get("plate"))
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/upload":
+                raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "dropped.3mf")
+                safe_name = os.path.basename(raw_name.replace("\\", "/")).strip() or "dropped.3mf"
+                ext = os.path.splitext(safe_name)[1].lower()
+                if ext not in (".3mf", ".stl", ".obj", ".glb", ".gltf"):
+                    self._send_json(400, {"ok": False, "error": "unsupported file type: %s" % (ext or safe_name)})
+                    return
+                data = self._read_body()
+                if not data:
+                    self._send_json(400, {"ok": False, "error": "empty upload"})
+                    return
+                up_dir = os.path.join(tempfile.gettempdir(), "bam-agent-workspace-uploads")
+                os.makedirs(up_dir, exist_ok=True)
+                dest = os.path.join(up_dir, safe_name)
+                with open(dest, "wb") as f:
+                    f.write(data)
+                st = HUB.open_file(dest)
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/state":

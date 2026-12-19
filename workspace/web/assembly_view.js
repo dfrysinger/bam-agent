@@ -164,11 +164,11 @@ export class AssemblyView {
       color: 0x52b8ff, transparent: true, opacity: 0.95, depthWrite: false,
     });
     this.explodeAmt = 0;
-    this.pinMode = false;
     this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
     this.pinGroup = new THREE.Group();
     this._raycaster = new THREE.Raycaster();
     this._pointerDown = null;
+    this._rightDown = null;
     this._orbitDrag = null;
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
     this._pivotHideTimer = null;
@@ -257,16 +257,119 @@ export class AssemblyView {
     this.pivotDot.visible = false;
     this.scene.add(this.pivotDot);
 
+    // Live preview marker shown while dragging a pin onto the model or composing a pin note
+    this.previewPinMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(2.0, 18, 18),
+      new THREE.MeshBasicMaterial({ color: 0x52b8ff, depthTest: false, transparent: true, opacity: 0.92 })
+    );
+    this.previewPinMesh.renderOrder = 998;
+    this.previewPinMesh.visible = false;
+    this.scene.add(this.previewPinMesh);
+
     this._bindEvents();
     this._animate();
   }
 
-  _ndcFromEvent(e) {
+  _ndcFromClient(clientX, clientY) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     return new THREE.Vector2(
-      ((e.clientX - rect.left) / rect.width) * 2 - 1,
-      -((e.clientY - rect.top) / rect.height) * 2 + 1
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
     );
+  }
+
+  _ndcFromEvent(e) {
+    return this._ndcFromClient(e.clientX, e.clientY);
+  }
+
+  _cleanPartName(raw) {
+    let s = String(raw || 'part').trim();
+    s = s.replace(/\.[a-z0-9]+$/i, '');
+    s = s.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    // Strip trailing instance index ("base slot borders 3" -> "base slot borders") unless whole name is numeric
+    s = s.replace(/\s+#?\d+$/, '').trim() || s;
+    return s;
+  }
+
+  _describeHitSide(hit, rayDir) {
+    if (!hit?.face?.normal) return '';
+    const nMat = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+    const wn = hit.face.normal.clone().applyMatrix3(nMat).normalize();
+    if (wn.dot(rayDir) > 0) wn.negate();
+    const ax = Math.abs(wn.x), ay = Math.abs(wn.y), az = Math.abs(wn.z);
+    if (ay >= ax && ay >= az) return wn.y >= 0 ? 'Top' : 'Bottom';
+    if (ax >= ay && ax >= az) return wn.x >= 0 ? 'Right side' : 'Left side';
+    return wn.z >= 0 ? 'Front' : 'Back';
+  }
+
+  _raycastPinAtClient(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+    this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+    const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
+    const hits = this._raycaster.intersectObjects(meshes, false);
+    if (!hits.length) return null;
+    const d0 = hits[0].distance;
+    const near = [];
+    const seen = new Set();
+    for (const h of hits) {
+      if (h.distance - d0 > 0.25) break;
+      const id = h.object.userData.partId;
+      if (!seen.has(id)) {
+        seen.add(id);
+        const sz = h.object.geometry?.boundingBox?.getSize(new THREE.Vector3());
+        const vol = sz ? (sz.x * sz.y * sz.z) : 1e9;
+        near.push({ hit: h, pid: id, vol });
+      }
+    }
+    near.sort((a, b) => a.vol - b.vol);
+    const hit = near[0].hit;
+    const pid = near[0].pid;
+    const rec = this.partMeshes.get(pid);
+    const rawName = rec?.meta?.name || pid;
+    const cleanName = this._cleanPartName(rawName);
+    const side = this._describeHitSide(hit, this._raycaster.ray.direction);
+    const title = side ? `${side} of ${cleanName}` : cleanName;
+    const p = hit.point;
+    return {
+      mode: 'assembly',
+      part_id: pid,
+      part_name: rawName,
+      side,
+      title,
+      x: +p.x.toFixed(2),
+      y: +(-p.z).toFixed(2),
+      z: +p.y.toFixed(2),
+      screenX: clientX,
+      screenY: clientY,
+      worldPoint: p.clone(),
+    };
+  }
+
+  _placePreviewPin(worldPt) {
+    const dist = this.camera.position.distanceTo(worldPt);
+    const s = THREE.MathUtils.clamp(dist * 0.009, 0.35, 1.8);
+    this.previewPinMesh.position.copy(worldPt);
+    this.previewPinMesh.scale.setScalar(s);
+    this.previewPinMesh.visible = true;
+  }
+
+  previewPinAtClient(clientX, clientY) {
+    const info = this._raycastPinAtClient(clientX, clientY);
+    if (info) this._placePreviewPin(info.worldPoint);
+    else this.previewPinMesh.visible = false;
+    return info;
+  }
+
+  pickPinAtClient(clientX, clientY) {
+    const info = this._raycastPinAtClient(clientX, clientY);
+    if (info) this._placePreviewPin(info.worldPoint);
+    else this.previewPinMesh.visible = false;
+    return info;
+  }
+
+  clearPinPreview() {
+    this.previewPinMesh.visible = false;
   }
 
   _closestVertexOnScreen(ndc, recs) {
@@ -428,21 +531,25 @@ export class AssemblyView {
       this.cb.onCameraChange(this.getCameraState());
     }, { passive: false });
 
+    dom.addEventListener('contextmenu', (e) => e.preventDefault());
+
     dom.addEventListener('pointerdown', (e) => {
+      if (e.button === 2) {
+        this._rightDown = [e.clientX, e.clientY];
+        return;
+      }
       if (e.button !== 0) return;
       this._anim = null;
       this._pointerDown = [e.clientX, e.clientY];
-      if (e.shiftKey && !this.pinMode) {
+      if (e.shiftKey) {
         // Shift + Left-Drag pans smoothly (great for macOS trackpads)
         this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY };
         dom.setPointerCapture(e.pointerId);
         return;
       }
-      if (!this.pinMode) {
-        const pivot = this._smartPivotPoint(e);
-        this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
-        dom.setPointerCapture(e.pointerId);
-      }
+      const pivot = this._smartPivotPoint(e);
+      this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
+      dom.setPointerCapture(e.pointerId);
     });
 
     dom.addEventListener('pointermove', (e) => {
@@ -458,6 +565,15 @@ export class AssemblyView {
     });
 
     dom.addEventListener('pointerup', (e) => {
+      if (e.button === 2 && this._rightDown) {
+        const rdist = Math.hypot(e.clientX - this._rightDown[0], e.clientY - this._rightDown[1]);
+        this._rightDown = null;
+        if (rdist <= 5) {
+          const info = this.pickPinAtClient(e.clientX, e.clientY);
+          if (info) this.cb.onDropPin(info);
+        }
+        return;
+      }
       if (e.button !== 0 || !this._pointerDown) return;
       const drag = this._orbitDrag;
       this._orbitDrag = null;
@@ -492,28 +608,17 @@ export class AssemblyView {
         }
         near.sort((a, b) => a.vol - b.vol);
         let chosen = near[0];
-        if (!this.pinMode && near.length > 1 && this.selectedIds.size === 1 && this.selectedIds.has(chosen.pid)) {
+        if (near.length > 1 && this.selectedIds.size === 1 && this.selectedIds.has(chosen.pid)) {
           chosen = near[1];
         }
-        const hit = chosen.hit;
-        const pid = chosen.pid;
-        if (this.pinMode) {
-          const p = hit.point;
-          this.cb.onDropPin({
-            mode: 'assembly', part_id: pid,
-            x: +p.x.toFixed(2), y: +(-p.z).toFixed(2), z: +p.y.toFixed(2),
-          });
-        } else {
-          this.cb.onSelectPart(pid, e.shiftKey || e.metaKey || e.ctrlKey);
-        }
-      } else if (!this.pinMode) {
+        this.cb.onSelectPart(chosen.pid, e.shiftKey || e.metaKey || e.ctrlKey);
+      } else {
         this.cb.onSelectPart(null, false);
       }
     });
 
     // Double-click any part to smoothly frame it (or empty space to frame whole assembly)
     dom.addEventListener('dblclick', (e) => {
-      if (this.pinMode) return;
       this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);

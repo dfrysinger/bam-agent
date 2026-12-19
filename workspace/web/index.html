@@ -28,11 +28,7 @@
       <button id="tab-assembly" class="tab">Assembly Color Studio</button>
     </div>
     <div class="top-actions">
-      <input id="open-path" type="text" placeholder="Path to .3mf / .gcode.3mf / .stl / .glb ..." />
-      <button id="btn-open">Load</button>
       <button id="btn-undo" title="Undo color change (Cmd+Z)" disabled>Undo</button>
-      <button id="btn-pin-mode" title="Click viewport to drop a pin for the agent">Pin: Off</button>
-      <button id="btn-reset">Reset View</button>
     </div>
   </header>
 
@@ -97,9 +93,15 @@
       <div id="viewport-wrap">
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
-        <!-- 3D Canvas Floating HUD: Interactive ViewCube (faces + corners; double-click to fit) + Backdrop Icon -->
+        <!-- Floating Canvas HUD: Draggable Pin icon + Backdrop toggle + Interactive ViewCube -->
         <div id="canvas-hud" class="canvas-hud hidden">
           <div class="hud-top-row">
+            <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click model)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
+                <circle cx="12" cy="10" r="2.3"/>
+              </svg>
+            </button>
             <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
           </div>
           <div class="viewcube-scene" id="viewcube-scene" title="Click face/corner to rotate · Double-click to fit · Drag to orbit">
@@ -139,7 +141,7 @@
         </div>
         <div id="empty-state" class="empty-state">
           <h2>bam-agent Shared Workspace</h2>
-          <p>Paste a path above to a <code>.gcode.3mf</code>, multi-object <code>.3mf</code>, <code>.stl</code> folder, or <code>.glb</code>, or ask your agent to call <code>workspace_open</code>.</p>
+          <p>Drag and drop a <code>.gcode.3mf</code>, multi-object <code>.3mf</code>, <code>.stl</code>, <code>.obj</code>, or <code>.glb</code> anywhere here — or ask your agent to call <code>workspace_open</code>.</p>
         </div>
         <div id="toast" class="toast hidden"></div>
       </div>
@@ -163,7 +165,7 @@
 
       <div class="section">
         <div class="section-title">Live AMS Spools</div>
-        <div id="ams-swatches" class="swatch-grid"></div>
+        <div id="ams-swatches" class="ams-list"></div>
       </div>
 
       <div class="section myspools-section">
@@ -224,6 +226,39 @@
     <div id="pop-body" class="pop-body"></div>
     <div class="pop-footer">
       <button id="pop-add-custom" class="mini">+ Add Custom Filament to My Spools</button>
+    </div>
+  </div>
+
+  <!-- Inline Pin Comment Popover (anchored at the dropped pin position) -->
+  <div id="pin-popover" class="pin-popover hidden">
+    <div class="pin-pop-header">
+      <span class="pin-pop-dot"></span>
+      <input id="pin-title-input" type="text" placeholder="Pin title..." />
+      <button id="pin-pop-close" class="mini" title="Cancel (Esc)">×</button>
+    </div>
+    <div class="pin-pop-body">
+      <textarea id="pin-note-input" rows="3" placeholder="Add a comment for the agent... (Enter to save, Shift+Enter for newline)"></textarea>
+    </div>
+    <div class="pin-pop-footer">
+      <span id="pin-coords" class="muted mono"></span>
+      <button id="pin-pop-cancel" class="mini">Cancel</button>
+      <button id="pin-pop-save" class="mini active-btn">Save Pin</button>
+    </div>
+  </div>
+
+  <!-- Floating Pin Ghost while dragging from the HUD -->
+  <div id="pin-drag-ghost" class="pin-drag-ghost hidden">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/>
+    </svg>
+    <span id="pin-drag-label">Drop on model</span>
+  </div>
+
+  <!-- Full-Window File Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <strong>Drop file to open</strong>
+      <span class="muted">.3mf · .gcode.3mf · .stl · .obj · .glb</span>
     </div>
   </div>
 

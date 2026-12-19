@@ -29,10 +29,11 @@ export class SliceView {
     this.viewBbox = [0, 0, 256, 256];
     this.highlightBbox = null;
     this.pins = [];
-    this.pinMode = false;
+    this.previewPin = null;
     this._dragging = false;
     this._dragStart = null;
     this._dragBbox = null;
+    this._rightDown = null;
     this._lastTransform = null;
     this._bindEvents();
   }
@@ -55,19 +56,31 @@ export class SliceView {
       this.cb.onViewportChange(this.viewBbox);
     }, { passive: false });
 
+    cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
     cv.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      const rect = cv.getBoundingClientRect();
-      if (this.pinMode) {
-        const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-        const z = this.meta?.layer_z?.[String(this.currentLayer)] ?? 0;
-        this.cb.onDropPin({ mode: 'slice', layer: this.currentLayer, x: +wx.toFixed(2), y: +wy.toFixed(2), z });
+      if (e.button === 2) {
+        this._rightDown = [e.clientX, e.clientY];
         return;
       }
+      if (e.button !== 0) return;
       this._dragging = true;
       this._dragStart = [e.clientX, e.clientY];
       this._dragBbox = [...this.viewBbox];
     });
+
+    cv.addEventListener('mouseup', (e) => {
+      if (e.button === 2 && this._rightDown) {
+        const dist = Math.hypot(e.clientX - this._rightDown[0], e.clientY - this._rightDown[1]);
+        this._rightDown = null;
+        if (dist <= 5) {
+          const info = this.pickPinAtClient(e.clientX, e.clientY);
+          if (info) this.cb.onDropPin(info);
+        }
+      }
+    });
+
+    cv.addEventListener('dblclick', () => this.resetZoom());
 
     window.addEventListener('mousemove', (e) => {
       const rect = cv.getBoundingClientRect();
@@ -149,6 +162,44 @@ export class SliceView {
     const t = this._lastTransform;
     if (!t) return [0, 0];
     return [t.x0 + (sx - t.ox) / t.scale, t.y1 - (sy - t.oy) / t.scale];
+  }
+
+  _pinInfoAtClient(clientX, clientY) {
+    if (!this._lastTransform || !this.meta) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+    const [wx, wy] = this.screenToWorld(clientX - rect.left, clientY - rect.top);
+    const z = this.meta?.layer_z?.[String(this.currentLayer)] ?? 0;
+    const x = +wx.toFixed(2), y = +wy.toFixed(2);
+    return {
+      mode: 'slice',
+      layer: this.currentLayer,
+      x, y, z,
+      title: `Layer ${this.currentLayer} (${x}, ${y})`,
+      screenX: clientX,
+      screenY: clientY,
+    };
+  }
+
+  previewPinAtClient(clientX, clientY) {
+    const info = this._pinInfoAtClient(clientX, clientY);
+    this.previewPin = info ? { x: info.x, y: info.y } : null;
+    this.draw();
+    return info;
+  }
+
+  pickPinAtClient(clientX, clientY) {
+    const info = this._pinInfoAtClient(clientX, clientY);
+    this.previewPin = info ? { x: info.x, y: info.y } : null;
+    this.draw();
+    return info;
+  }
+
+  clearPinPreview() {
+    if (this.previewPin) {
+      this.previewPin = null;
+      this.draw();
+    }
   }
 
   draw() {
@@ -298,7 +349,20 @@ export class SliceView {
       ctx.stroke();
       ctx.fillStyle = '#e6ebf2';
       ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.fillText(`${pin.id}${pin.note ? ': ' + pin.note : ''}`, sx + 9, sy + 4);
+      const txt = pin.title || pin.note || '';
+      ctx.fillText(`${pin.id}${txt ? ': ' + txt : ''}`, sx + 9, sy + 4);
+    }
+
+    // Active preview pin while dragging or composing inline note
+    if (this.previewPin) {
+      const sx = px(this.previewPin.x), sy = py(this.previewPin.y);
+      ctx.fillStyle = 'rgba(82, 184, 255, 0.85)';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
 
     // Scale bar & HUD footer

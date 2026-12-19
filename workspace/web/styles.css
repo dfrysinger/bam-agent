@@ -27,7 +27,7 @@ html, body {
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 12px;
 }
-.brand { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 280px; }
+.brand { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 440px; }
 #file-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--err); flex: none; }
 .dot.online { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
@@ -39,13 +39,9 @@ html, body {
 .tab.active { background: var(--card); color: var(--text); border-color: var(--border); }
 .tab:disabled { opacity: 0.35; cursor: not-allowed; }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
-#open-path {
-  width: 280px; background: var(--bg); color: var(--text);
-  border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px; font-size: 12px;
-}
-button, select, input[type="text"] {
+button, select, input[type="text"], textarea {
   background: var(--card); color: var(--text); border: 1px solid var(--border);
-  border-radius: 5px; padding: 4px 9px; font-size: 12px;
+  border-radius: 5px; padding: 4px 9px; font-size: 12px; font-family: inherit;
 }
 button { cursor: pointer; }
 button:hover { background: var(--card-hover); }
@@ -102,12 +98,16 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .part-eye { background: transparent; border: none; padding: 1px 4px; color: var(--muted); font-size: 12px; }
 
 .pin-row {
-  padding: 5px 7px; background: var(--card); border-radius: 5px;
+  padding: 6px 8px; background: var(--card); border-radius: 5px;
   border-left: 3px solid var(--accent); font-size: 12px;
   display: flex; align-items: flex-start; gap: 6px; cursor: pointer;
 }
+.pin-row:hover { background: var(--card-hover); }
 .pin-row.agent { border-left-color: var(--ok); }
-.pin-row .pin-body { flex: 1; min-width: 0; }
+.pin-row .pin-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pin-row .pin-title { font-weight: 600; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pin-row .pin-note { font-size: 11px; color: #cfd6e3; white-space: pre-wrap; word-break: break-word; }
+.pin-row .pin-meta { font-size: 10px; color: var(--muted); }
 .pin-row .pin-del { background: transparent; border: none; color: var(--muted); padding: 0 3px; }
 
 #stage { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
@@ -140,20 +140,22 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 #finish-select { flex: 1; }
 
 .swatch-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+.ams-list { display: flex; flex-direction: column; gap: 4px; }
 .swatch-pill {
-  display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px;
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px;
   background: var(--card); border: 1px solid var(--border); border-radius: 5px;
-  cursor: pointer; font-size: 11px; max-width: 100%;
+  cursor: pointer; font-size: 11px; width: 100%; text-align: left;
 }
 .swatch-pill:hover { border-color: var(--accent); background: var(--card-hover); }
 .swatch-chip { width: 13px; height: 13px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.25); flex: none; }
 .ams-tag {
+  margin-left: auto;
   font-weight: 700; color: var(--accent); font-size: 10px;
   background: rgba(61, 165, 255, 0.14); border: 1px solid rgba(61, 165, 255, 0.38);
-  border-radius: 4px; padding: 0 4px; line-height: 1.4; flex: none;
+  border-radius: 4px; padding: 0 5px; line-height: 1.45; flex: none;
 }
-.fil-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.fil-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fil-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+.fil-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 .filter-row { display: flex; gap: 5px; }
 .filter-row input, .filter-row select { flex: 1; min-width: 0; }
@@ -297,6 +299,68 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .vc-left   { transform: rotateY(-90deg) translateZ(32px); }
 .vc-top    { transform: rotateX(90deg) translateZ(32px); }
 .vc-bottom { transform: rotateX(-90deg) translateZ(32px); }
+
+#btn-hud-pin { cursor: grab; }
+#btn-hud-pin:active, #btn-hud-pin.dragging { cursor: grabbing; border-color: var(--accent); color: var(--accent); }
+
+/* Inline Pin Comment Popover */
+.pin-popover {
+  position: fixed; z-index: 120; width: 310px;
+  background: #1a1f28; border: 1px solid #3c4658; border-radius: 9px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.pin-pop-header {
+  display: flex; align-items: center; gap: 6px; padding: 7px 8px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.pin-pop-dot {
+  width: 9px; height: 9px; border-radius: 50%; flex: none;
+  background: var(--accent); box-shadow: 0 0 6px var(--accent);
+}
+#pin-title-input {
+  flex: 1; min-width: 0; background: transparent; border: 1px solid transparent;
+  padding: 2px 5px; font-weight: 600; font-size: 12px; color: var(--text);
+}
+#pin-title-input:focus { background: var(--bg); border-color: var(--accent); outline: none; }
+.pin-pop-body { padding: 8px; }
+#pin-note-input {
+  width: 100%; resize: vertical; min-height: 62px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 5px;
+  padding: 6px 8px; color: var(--text); font-size: 12px; line-height: 1.4;
+}
+#pin-note-input:focus { border-color: var(--accent); outline: none; }
+.pin-pop-footer {
+  display: flex; align-items: center; gap: 6px; padding: 7px 8px;
+  background: var(--panel); border-top: 1px solid var(--border);
+}
+#pin-coords { flex: 1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Floating Pin Drag Ghost */
+.pin-drag-ghost {
+  position: fixed; z-index: 140; pointer-events: none;
+  transform: translate(-10px, -24px);
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 9px 4px 6px; border-radius: 999px;
+  background: rgba(24, 30, 42, 0.94); border: 1px solid var(--accent);
+  color: #fff; font-size: 11px; font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.pin-drag-ghost svg { color: var(--accent); flex: none; }
+
+/* Full-Window File Drag & Drop Overlay */
+.drop-overlay {
+  position: fixed; inset: 0; z-index: 200; pointer-events: none;
+  background: rgba(14, 18, 26, 0.78); backdrop-filter: blur(4px);
+  display: grid; place-items: center;
+}
+.drop-box {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 28px 42px; border-radius: 12px;
+  background: var(--panel); border: 2px dashed var(--accent);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  font-size: 15px;
+}
 
 
 

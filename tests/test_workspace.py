@@ -234,13 +234,32 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         assert live["ok"] is True and live["source"] == "browser-live-canvas"
         assert open(live_png, "rb").read() == fake_browser_png
 
-        # 4. Pins + palette update + static assets served
-        pin_r = post("/api/pins", {"author": "agent", "layer": 2, "x": 15.0, "y": 15.0, "note": "Check seam"})
+        # 4. Pins (with title/side/part_name) + palette update + /api/upload + static assets
+        pin_r = post("/api/pins", {
+            "author": "human", "mode": "assembly", "part_id": "p1", "part_name": "base_slot_borders",
+            "side": "Right side", "title": "Right side of base slot borders",
+            "x": 15.0, "y": 15.0, "z": 5.0, "note": "Check clearance",
+        })
         assert pin_r["pin"]["id"] == "P1"
+        assert pin_r["pin"]["title"] == "Right side of base slot borders"
+        assert pin_r["pin"]["side"] == "Right side"
         asm_meta = get_json("/api/assembly/meta")
         pid0 = asm_meta["parts"][0]["id"]
-        st_r = post("/api/state", {"mode": "assembly", "palette": {pid0: {"hex": "#FF6A13", "finish": "gloss"}}})
+        st_r = post("/api/state", {"mode": "assembly", "palette": {pid0: {"hex": "#FF6A13", "finish": "gloss", "color_name": "Orange", "type_label": "PLA Basic"}}})
         assert st_r["state"]["palette"][pid0]["hex"] == "#FF6A13"
+        assert st_r["state"]["palette"][pid0]["color_name"] == "Orange"
+
+        # Upload dropped 3MF bytes via /api/upload
+        up_req = urllib.request.Request(
+            base + "/api/upload",
+            data=open(f3mf, "rb").read(),
+            method="POST",
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "dropped_test.3mf"},
+        )
+        with urllib.request.urlopen(up_req, timeout=10) as ur:
+            up_res = json.loads(ur.read())
+        assert up_res["ok"] is True and up_res["state"]["file"].endswith("dropped_test.3mf")
+
         html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
         assert "bam-agent Workspace" in html
     finally:
