@@ -33,7 +33,6 @@
       </svg>
     </button>
     <div class="brand">
-      <span class="dot" id="sync-dot" title="SSE connection"></span>
       <strong>bam-agent</strong>
       <span id="file-label" class="muted">No file loaded</span>
     </div>
@@ -41,6 +40,7 @@
       <button data-pview="3d_model" class="tab v3d-top-btn">Model</button>
       <button data-pview="3d_sliced" class="tab v3d-top-btn active">Sliced</button>
     </div>
+    <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
     <div class="top-actions">
       <div class="icon-pill-group">
         <button id="btn-undo" class="icon-pill-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
@@ -296,13 +296,17 @@
       <aside id="gcode-panel" class="gcode-panel hidden">
         <div class="gcode-header">
           <div class="gcode-title-row">
-            <strong>G-code</strong>
             <span id="gcode-layer-badge" class="badge">L1</span>
             <div id="gcode-mode-seg" class="gc-mode-seg" title="Switch between Plain English chapters and Raw G-code">
               <button data-gcmode="plain" class="gc-mode-btn active">Plain</button>
               <button data-gcmode="raw" class="gc-mode-btn">Raw</button>
             </div>
-            <button id="btn-gcode-close" class="mini right-auto" title="Close G-code (G)">×</button>
+            <div class="gc-step-group" title="Step previous / next move">
+              <button id="btn-gcode-prev" class="gc-ico-btn" title="Previous extrusion move (←)" aria-label="Previous move">▲</button>
+              <button id="btn-gcode-next" class="gc-ico-btn" title="Next extrusion move (→)" aria-label="Next move">▼</button>
+            </div>
+            <button id="btn-gcode-expand-all" class="gc-compact-btn right-auto" title="Expand or collapse all chapters">Expand all</button>
+            <label id="lbl-gcode-moves" class="chk gc-moves-chk right-auto hidden"><input id="chk-gcode-moves" type="checkbox" /> Moves</label>
           </div>
           <!-- Live Printer Telemetry Dashboard for the active nozzle move -->
           <div id="gcode-dash" class="gcode-dash">
@@ -312,13 +316,6 @@
             <span class="gc-pill" data-metric="temp" title="Nozzle temperature"><i class="gc-plbl">Nozzle</i><b id="gd-temp">--</b></span>
             <span class="gc-pill" data-metric="fan" title="Part cooling fan"><i class="gc-plbl">Fan</i><b id="gd-fan">--</b></span>
             <span class="gc-pill" data-metric="accel" title="Motion acceleration"><i class="gc-plbl">Accel</i><b id="gd-accel">--</b></span>
-          </div>
-          <div class="gcode-ctrl-row">
-            <button id="btn-gcode-prev" class="mini" title="Previous extrusion move (←)">▲ Prev</button>
-            <button id="btn-gcode-next" class="mini" title="Next extrusion move (→)">▼ Next</button>
-            <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
-            <button id="btn-gcode-expand-all" class="mini right-auto" title="Expand or collapse all chapters">Expand all</button>
-            <label id="lbl-gcode-moves" class="chk right-auto hidden"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
           </div>
           <div id="gcode-raw-gloss" class="gcode-raw-gloss hidden"></div>
         </div>

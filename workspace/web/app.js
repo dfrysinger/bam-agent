@@ -1704,7 +1704,253 @@ function featColorForName(featName) {
   return '#7b8aa0';
 }
 
-function updateGcodeDashboard(item) {
+let gcodeSelectedTokEl = null;
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function tokenizeGcodeLine(rawText) {
+  const s = String(rawText || '');
+  const semi = s.indexOf(';');
+  const codePart = semi >= 0 ? s.slice(0, semi) : s;
+  const cmtPart = semi >= 0 ? s.slice(semi).trim() : '';
+  const tokens = [];
+  const words = codePart.trim().split(/\s+/).filter(Boolean);
+  let cmd = '';
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const up = w.toUpperCase();
+    let cls = 'param';
+    if (i === 0 && /^[GMT]\d+/.test(up)) {
+      cmd = up;
+      cls = 'cmd';
+    } else if (/^[XYZIJK]/.test(up)) {
+      cls = 'axis';
+    } else if (/^E/.test(up)) {
+      cls = 'ext';
+    } else if (/^F/.test(up)) {
+      cls = 'spd';
+    }
+    tokens.push({ text: w, cls, cmd });
+  }
+  if (cmtPart) {
+    tokens.push({ text: cmtPart, cls: 'cmt', cmd });
+  }
+  return tokens;
+}
+
+function explainGcodeToken(tok, cmd, item) {
+  const raw = String(tok || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith(';')) {
+    const body = raw.slice(1).trim();
+    const up = body.toUpperCase();
+    if (up.startsWith('TYPE:')) {
+      const f = body.slice(5).trim();
+      return { title: 'Feature Tag', desc: `Marks the upcoming moves as "${f}" (slicer metadata, not executed by motors)` };
+    }
+    if (up.startsWith('WIDTH:')) {
+      return { title: 'Line Width Hint', desc: `Planned bead width is ${body.slice(6).trim()} mm (comment for viewer & flow math)` };
+    }
+    if (up.startsWith('LAYER_HEIGHT:') || up.startsWith('Z_HEIGHT:')) {
+      return { title: 'Layer Metadata', desc: `Records ${body.replace('_', ' ').toLowerCase()} in mm for previewers` };
+    }
+    if (up.includes('WIPE_START')) {
+      return { title: 'Wipe Start', desc: 'Nozzle wipes along already-printed wall while retracting to reduce seam blobs' };
+    }
+    if (up.includes('WIPE_END')) {
+      return { title: 'Wipe End', desc: 'Finishes the seam wipe pass before lifting or traveling away' };
+    }
+    if (up.includes('CHANGE_LAYER')) {
+      return { title: 'Layer Change Marker', desc: 'Marks the start of a new printed layer' };
+    }
+    return { title: 'Comment', desc: 'Ignored by the printer — slicer note for humans and preview tools' };
+  }
+
+  const up = raw.toUpperCase();
+  const cmdUp = String(cmd || '').toUpperCase();
+  const CMD_MAP = {
+    G0:  ['Rapid Travel', 'Move nozzle quickly to a new spot without extruding filament'],
+    G1:  ['Linear Move', 'Move in a straight line — prints plastic when E is present, or travels/retracts'],
+    G2:  ['Clockwise Arc', 'Move along a smooth clockwise circular curve (reduces tiny straight segments)'],
+    G3:  ['Counter-Clockwise Arc', 'Move along a smooth counter-clockwise circular curve'],
+    G4:  ['Dwell (Pause)', 'Hold the nozzle still for a set time before continuing'],
+    G17: ['XY Arc Plane', 'Sets circular arcs (G2/G3) to lie flat in the horizontal X/Y plane'],
+    G28: ['Home Axes', 'Move print head and bed to endstops so the printer knows exact 0,0,0'],
+    G29: ['Auto Bed Level', 'Probe the build plate to compensate for tiny surface tilt/waviness'],
+    G90: ['Absolute Coords', 'X/Y/Z numbers mean exact positions on the bed (e.g. X120 = 120 mm from left)'],
+    G91: ['Relative Coords', 'X/Y/Z numbers mean distance from current position (e.g. Z0.4 = lift 0.4 mm)'],
+    G92: ['Set Position', 'Re-zeroes an axis counter without moving motors (commonly G92 E0 resets extruder)'],
+    M73: ['Print Progress', 'Updates the printer screen with % complete and estimated minutes left'],
+    M82: ['Absolute Extrusion', 'E values are cumulative total filament pushed since last G92 E0'],
+    M83: ['Relative Extrusion', 'Each E value is the exact mm of filament pushed (or retracted) for that single move'],
+    M104: ['Set Nozzle Temp', 'Starts heating/cooling the hotend to S°C without pausing the print'],
+    M106: ['Set Fan Speed', 'Sets cooling fan speed (P = which fan, S = 0–255 power)'],
+    M107: ['Turn Fan Off', 'Stops the part cooling fan (0% power)'],
+    M109: ['Wait for Nozzle Temp', 'Heats hotend to S°C and waits until it stabilizes before printing'],
+    M140: ['Set Bed Temp', 'Sets heated build plate target to S°C without pausing'],
+    M190: ['Wait for Bed Temp', 'Heats build plate to S°C and waits until it reaches temperature'],
+    M204: ['Set Acceleration', 'Sets how aggressively the print head speeds up and brakes into corners (mm/s²)'],
+    M205: ['Cornering / Jerk', 'Limits sudden velocity changes at sharp turns to prevent ringing/ghosting'],
+    M220: ['Speed Override', 'Scales all print speeds by a percentage'],
+    M221: ['Flow Override', 'Scales filament extrusion multiplier by a percentage'],
+    M400: ['Wait for Moves', 'Flushes motion buffer — waits until all queued moves physically finish'],
+    M486: ['Object Tag', 'Identifies which part on the plate is printing (enables Skip Object on failure)'],
+    M620: ['AMS Filament Swap', 'Bambu command coordinating automatic filament unload/load'],
+    M621: ['AMS Swap Complete', 'Finishes Bambu AMS filament changeover'],
+    M622: ['Bambu Conditional', 'Firmware check used in Bambu start/end/AMS macros'],
+    M623: ['End Conditional', 'Closes a Bambu firmware M622 block'],
+    M900: ['Pressure Advance', 'Tunes nozzle pressure compensation (K-factor) for crisp corners and seams'],
+    M1002: ['Bambu Status', 'Bambu printer status / diagnostic hook'],
+  };
+  if (CMD_MAP[up]) {
+    return { title: CMD_MAP[up][0], desc: CMD_MAP[up][1] };
+  }
+  if (/^T\d+$/.test(up)) {
+    const slot = Number(up.slice(1)) + 1;
+    return { title: 'Select Filament', desc: `Switches active tool / filament slot to #${slot} (${up})` };
+  }
+
+  const letter = up[0];
+  const num = Number(up.slice(1));
+  const hasNum = !Number.isNaN(num);
+  const fmt = (v, d = 2) => Number(v).toFixed(d).replace(/\.?0+$/, '');
+
+  if (letter === 'X' && hasNum) {
+    return { title: 'X Position', desc: `Move left/right to ${fmt(num, 3)} mm across the build plate` };
+  }
+  if (letter === 'Y' && hasNum) {
+    return { title: 'Y Position', desc: `Move front/back to ${fmt(num, 3)} mm on the build plate` };
+  }
+  if (letter === 'Z' && hasNum) {
+    const isHop = item?.tag === 'zhop';
+    return {
+      title: isHop ? 'Z-Hop Height' : 'Z Height',
+      desc: isHop
+        ? `Nozzle vertical height ${fmt(num, 3)} mm (lifts clear of print during travel)`
+        : `Vertical nozzle height ${fmt(num, 3)} mm above the build plate`,
+    };
+  }
+  if ((letter === 'I' || letter === 'J') && hasNum) {
+    return { title: `Arc Center ${letter}`, desc: `${letter === 'I' ? 'X' : 'Y'} offset (${fmt(num, 3)} mm) from start point to the arc center` };
+  }
+  if (letter === 'E' && hasNum) {
+    if (cmdUp === 'G92') {
+      return { title: 'Reset Extruder', desc: `Sets extruder position counter to ${fmt(num, 3)} mm (no filament moves)` };
+    }
+    if (num < 0) {
+      return { title: 'Retract Filament', desc: `Pulls back ${fmt(Math.abs(num), 3)} mm of filament to relieve nozzle pressure and stop stringing` };
+    }
+    if (num === 0) {
+      return { title: 'Zero Extrusion', desc: 'No filament pushed during this move' };
+    }
+    const isPrime = item?.tag === 'prime';
+    return {
+      title: isPrime ? 'Prime / Unretract' : 'Extrude Filament',
+      desc: isPrime
+        ? `Pushes ${fmt(num, 3)} mm of filament back into the nozzle to resume printing`
+        : `Pushes ${fmt(num, 4)} mm of 1.75 mm filament through the nozzle along this move`,
+    };
+  }
+  if (letter === 'F' && hasNum) {
+    const mms = num / 60;
+    return { title: 'Feedrate (Speed)', desc: `${Math.round(num)} mm/min = ${mms >= 10 ? Math.round(mms) : fmt(mms, 1)} mm/s (stays active until next F)` };
+  }
+  if (letter === 'S' && hasNum) {
+    if (cmdUp === 'M106') {
+      const pct = Math.round(Math.max(0, Math.min(255, num)) / 255 * 100);
+      return { title: 'Fan Power', desc: `${pct}% speed (${Math.round(num)} out of 255 PWM)` };
+    }
+    if (cmdUp === 'M104' || cmdUp === 'M109') {
+      return { title: 'Nozzle Target Temp', desc: `Target hotend temperature: ${Math.round(num)}°C` };
+    }
+    if (cmdUp === 'M140' || cmdUp === 'M190') {
+      return { title: 'Bed Target Temp', desc: `Target build plate temperature: ${Math.round(num)}°C` };
+    }
+    if (cmdUp === 'M204') {
+      return { title: 'Acceleration', desc: `${Math.round(num).toLocaleString()} mm/s² motion acceleration` };
+    }
+    if (cmdUp === 'M486') {
+      return { title: 'Object Index', desc: num < 0 ? 'End of current object (between parts)' : `Active plate object #${Math.round(num) + 1}` };
+    }
+    if (cmdUp === 'G4') {
+      return { title: 'Pause Seconds', desc: `Hold for ${fmt(num, 2)} seconds` };
+    }
+    return { title: 'Parameter S', desc: `Numeric setting value: ${fmt(num, 3)} for ${cmdUp || 'this command'}` };
+  }
+  if (letter === 'P' && hasNum) {
+    if (cmdUp === 'M106') {
+      const fanName = num === 1 ? 'Part Cooling Fan (on toolhead)' : (num === 2 ? 'Auxiliary Side Fan' : (num === 3 ? 'Chamber Exhaust Fan' : `Fan #${Math.round(num)}`));
+      return { title: 'Fan Channel', desc: `Selects ${fanName}` };
+    }
+    if (cmdUp === 'M73') {
+      return { title: 'Progress %', desc: `Print is ${Math.round(num)}% complete` };
+    }
+    if (cmdUp === 'M204') {
+      return { title: 'Print Acceleration', desc: `Sets extrusion acceleration to ${Math.round(num).toLocaleString()} mm/s²` };
+    }
+    if (cmdUp === 'G4') {
+      return { title: 'Pause Milliseconds', desc: `Hold for ${Math.round(num)} ms` };
+    }
+    return { title: 'Parameter P', desc: `Index/value ${fmt(num, 3)} for ${cmdUp || 'this command'}` };
+  }
+  if (letter === 'R' && hasNum) {
+    if (cmdUp === 'M73') return { title: 'Time Remaining', desc: `Estimated ${Math.round(num)} minutes left in print` };
+    if (cmdUp === 'M204') return { title: 'Retract Accel', desc: `Extruder retract acceleration: ${Math.round(num).toLocaleString()} mm/s²` };
+    if (cmdUp === 'G2' || cmdUp === 'G3') return { title: 'Arc Radius', desc: `Circular arc radius of ${fmt(num, 3)} mm` };
+  }
+  if (letter === 'T' && hasNum && cmdUp === 'M204') {
+    return { title: 'Travel Accel', desc: `Non-printing travel acceleration: ${Math.round(num).toLocaleString()} mm/s²` };
+  }
+  if (letter === 'K' && hasNum && cmdUp === 'M900') {
+    return { title: 'K-Factor', desc: `Pressure Advance K = ${fmt(num, 4)} (pre-compensates nozzle ooze at speed changes)` };
+  }
+  if (letter === 'L' && hasNum && cmdUp === 'M900') {
+    return { title: 'PA Smoothing', desc: `Pressure Advance smoothing window = ${fmt(num, 3)}` };
+  }
+  return { title: `Token ${raw}`, desc: `Parameter for ${cmdUp || 'G-code command'}` };
+}
+
+function renderGcodeRawGloss(item, tokInfo = null) {
+  const gloss = $('gcode-raw-gloss');
+  if (!gloss) return;
+  if (gcodeMode !== 'raw' || (!item?.plain && !tokInfo)) {
+    gloss.classList.add('hidden');
+    return;
+  }
+  const lineSummary = item?.plain ? (item.sub ? `${item.plain} · ${item.sub}` : item.plain) : '';
+  if (tokInfo) {
+    gloss.innerHTML = `
+      <div class="gc-gloss-top">
+        <span class="gc-gloss-tok">${escHtml(tokInfo.tok)}</span>
+        <span class="gc-gloss-title">${escHtml(tokInfo.title)}</span>
+      </div>
+      <div class="gc-gloss-desc">${escHtml(tokInfo.desc)}</div>
+      ${lineSummary ? `<div class="gc-gloss-sub">${escHtml(lineSummary)}</div>` : ''}
+    `;
+  } else {
+    gloss.innerHTML = `
+      <div class="gc-gloss-desc">${escHtml(lineSummary)}</div>
+      <div class="gc-gloss-sub">Tap any code token below to see what it means</div>
+    `;
+  }
+  gloss.classList.remove('hidden');
+}
+
+function scrollListChildIntoView(container, child) {
+  if (!container || !child) return;
+  const cRect = container.getBoundingClientRect();
+  const elRect = child.getBoundingClientRect();
+  const pad = 8;
+  if (elRect.top < cRect.top + pad) {
+    container.scrollTop += (elRect.top - cRect.top - pad);
+  } else if (elRect.bottom > cRect.bottom - pad) {
+    container.scrollTop += (elRect.bottom - cRect.bottom + pad);
+  }
+}
+
+function updateGcodeDashboard(item, tokInfo = null) {
   const st = item?.st;
   const chSet = new Set(item?.changed || []);
   const setPill = (metric, id, text) => {
@@ -1720,6 +1966,7 @@ function updateGcodeDashboard(item) {
     setPill('temp', 'gd-temp', '--');
     setPill('fan', 'gd-fan', '--');
     setPill('accel', 'gd-accel', '--');
+    renderGcodeRawGloss(null, null);
     return;
   }
   const [sp, fl, lw, tmp, fan, acc] = st;
@@ -1729,15 +1976,7 @@ function updateGcodeDashboard(item) {
   setPill('temp', 'gd-temp', tmp > 0 ? `${Math.round(tmp)}°C` : '--');
   setPill('fan', 'gd-fan', `${Math.round(fan)}%`);
   setPill('accel', 'gd-accel', acc > 0 ? (acc >= 1000 ? `${(acc / 1000).toFixed(acc % 1000 === 0 ? 0 : 1)}k` : `${Math.round(acc)}`) : '--');
-  const gloss = $('gcode-raw-gloss');
-  if (gloss) {
-    if (gcodeMode === 'raw' && item?.plain) {
-      gloss.textContent = item.sub ? `${item.plain} · ${item.sub}` : item.plain;
-      gloss.classList.remove('hidden');
-    } else {
-      gloss.classList.add('hidden');
-    }
-  }
+  renderGcodeRawGloss(item, tokInfo);
 }
 
 function buildGcodeChapters(lines) {
@@ -1865,8 +2104,11 @@ function findLineForSeg(segVal) {
 function highlightGcodeForSeg(segVal, scrollIntoView = true) {
   if (!gcodeOpen || !gcodeCurrentData) return;
   const activeItem = findLineForSeg(segVal);
+  if (gcodeSelectedTokEl) {
+    gcodeSelectedTokEl.classList.remove('selected');
+    gcodeSelectedTokEl = null;
+  }
   updateGcodeDashboard(activeItem);
-  $('gcode-feat-tag').textContent = activeItem?.feat || '';
 
   const list = $('gcode-list');
   if (gcodeMode === 'raw') {
@@ -1884,7 +2126,7 @@ function highlightGcodeForSeg(segVal, scrollIntoView = true) {
     gcodeActiveRowEl = match;
     if (match) {
       match.classList.add('active');
-      if (scrollIntoView) match.scrollIntoView({ block: 'nearest' });
+      if (scrollIntoView) scrollListChildIntoView(list, match);
     }
     return;
   }
@@ -1922,7 +2164,7 @@ function highlightGcodeForSeg(segVal, scrollIntoView = true) {
       }
     }
   }
-  if (scrollIntoView && scrollTarget) scrollTarget.scrollIntoView({ block: 'nearest' });
+  if (scrollIntoView && scrollTarget) scrollListChildIntoView(list, scrollTarget);
 }
 
 function updateGcodeModeUi() {
@@ -1936,14 +2178,28 @@ function updateGcodeModeUi() {
   if (expBtn && gcodeMode === 'plain') {
     const expandable = gcodeChapters.filter((c) => c.type !== 'setting').length;
     const allOpen = expandable > 0 && gcodeExpandedChapters.size >= expandable;
-    expBtn.textContent = allOpen ? 'Collapse all' : 'Expand all';
+    expBtn.textContent = allOpen ? 'Collapse' : 'Expand all';
   }
 }
 
-function renderGcodeLines() {
+const GC_CHEV_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
+
+function renderGcodeLines(opts = {}) {
   const list = $('gcode-list');
+  const preserveScroll = !!opts.preserveScroll;
+  const anchorId = opts.anchorChapterId || null;
+  const prevScrollTop = list.scrollTop;
+  let anchorOffset = null;
+  if (preserveScroll && anchorId) {
+    const prevAnchor = list.querySelector(`.gc-chapter[data-cid="${anchorId}"]`);
+    if (prevAnchor) {
+      anchorOffset = prevAnchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    }
+  }
+
   list.innerHTML = '';
   gcodeActiveRowEl = null;
+  gcodeSelectedTokEl = null;
   if (!gcodeCurrentData || !gcodeCurrentData.lines?.length) {
     gcodeChapters = [];
     updateGcodeDashboard(null);
@@ -1967,21 +2223,49 @@ function renderGcodeLines() {
       lnSpan.textContent = String(item.ln);
       const txtSpan = document.createElement('span');
       txtSpan.className = 'gc-txt';
-      txtSpan.textContent = item.text;
+
+      const tokens = tokenizeGcodeLine(item.text);
+      for (const t of tokens) {
+        const tokEl = document.createElement('span');
+        tokEl.className = `gc-tok gc-tok-${t.cls}`;
+        tokEl.textContent = t.text;
+        tokEl.onclick = (e) => {
+          e.stopPropagation();
+          if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
+          gcodeActiveRowEl = row;
+          row.classList.add('active');
+          if (gcodeSelectedTokEl && gcodeSelectedTokEl !== tokEl) gcodeSelectedTokEl.classList.remove('selected');
+          gcodeSelectedTokEl = tokEl;
+          tokEl.classList.add('selected');
+          const info = explainGcodeToken(t.text, t.cmd, item);
+          updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
+          setLayerProgression(item.seg, { fromGcodeClick: true });
+        };
+        txtSpan.appendChild(tokEl);
+      }
+
       row.appendChild(lnSpan);
       row.appendChild(txtSpan);
       row.onclick = () => {
-        if (gcodeActiveRowEl) gcodeActiveRowEl.classList.remove('active');
+        if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
         gcodeActiveRowEl = row;
         row.classList.add('active');
-        updateGcodeDashboard(item);
-        $('gcode-feat-tag').textContent = item.feat || '';
+        if (gcodeSelectedTokEl) {
+          gcodeSelectedTokEl.classList.remove('selected');
+          gcodeSelectedTokEl = null;
+        }
+        updateGcodeDashboard(item, null);
         setLayerProgression(item.seg, { fromGcodeClick: true });
       };
       frag.appendChild(row);
     }
     list.appendChild(frag);
-    highlightGcodeForSeg(activeLayerProg, true);
+    if (preserveScroll) {
+      list.scrollTop = prevScrollTop;
+      highlightGcodeForSeg(activeLayerProg, false);
+    } else {
+      highlightGcodeForSeg(activeLayerProg, true);
+    }
     return;
   }
 
@@ -1993,6 +2277,7 @@ function renderGcodeLines() {
   for (const ch of gcodeChapters) {
     const chEl = document.createElement('div');
     chEl.className = `gc-chapter type-${ch.type}`;
+    chEl.dataset.cid = ch.id;
     chEl.dataset.segStart = String(ch.segStart);
     chEl.dataset.segEnd = String(ch.segEnd);
     chEl.dataset.type = ch.type;
@@ -2011,34 +2296,34 @@ function renderGcodeLines() {
       if (ch.totalLen >= 0.1) subBits.push(`${ch.totalLen.toFixed(1)} mm`);
       if (spTxt) subBits.push(spTxt);
       head.innerHTML = `
-        <span class="gc-ch-chev">${isOpen ? '▾' : '▸'}</span>
+        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
         <span class="gc-ch-dot" style="background:${featColorForName(ch.feat)}"></span>
         <div class="gc-ch-main">
           <div class="gc-ch-title-row">
-            <span class="gc-ch-title">${ch.feat}</span>
+            <span class="gc-ch-title">${escHtml(ch.feat)}</span>
             ${ch.hasScarf ? '<span class="gc-scarf-tag">Scarf</span>' : ''}
           </div>
-          <div class="gc-ch-sub">${subBits.join(' · ')}</div>
+          <div class="gc-ch-sub">${escHtml(subBits.join(' · '))}</div>
         </div>
       `;
     } else if (ch.type === 'move') {
       const icon = ch.tags.has('wipe') || ch.tags.has('retract') ? '↩' : (ch.tags.has('zhop') ? '⤴' : '↗');
       head.innerHTML = `
-        <span class="gc-ch-chev">${isOpen ? '▾' : '▸'}</span>
+        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
         <span class="gc-ch-icon">${icon}</span>
         <div class="gc-ch-main">
-          <div class="gc-ch-title-row"><span class="gc-ch-title">${summarizeMoveChapter(ch)}</span></div>
+          <div class="gc-ch-title-row"><span class="gc-ch-title">${escHtml(summarizeMoveChapter(ch))}</span></div>
           <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · no extrusion</div>
         </div>
       `;
     } else {
       const icon = ch.tag === 'fan' ? '🌀' : '🌡';
       head.innerHTML = `
-        <span class="gc-ch-chev"></span>
+        <span class="gc-ch-chev empty"></span>
         <span class="gc-ch-icon">${icon}</span>
         <div class="gc-ch-main">
-          <div class="gc-ch-title-row"><span class="gc-ch-title">${ch.title}</span></div>
-          ${ch.sub ? `<div class="gc-ch-sub">${ch.sub}</div>` : ''}
+          <div class="gc-ch-title-row"><span class="gc-ch-title">${escHtml(ch.title)}</span></div>
+          ${ch.sub ? `<div class="gc-ch-sub">${escHtml(ch.sub)}</div>` : ''}
         </div>
       `;
     }
@@ -2047,7 +2332,7 @@ function renderGcodeLines() {
       if (ch.type !== 'setting' && (e.target.closest('.gc-ch-chev') || (activeLayerProg >= ch.segStart && activeLayerProg <= ch.segEnd))) {
         if (gcodeExpandedChapters.has(ch.id)) gcodeExpandedChapters.delete(ch.id);
         else gcodeExpandedChapters.add(ch.id);
-        renderGcodeLines();
+        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
         return;
       }
       if (ch.segStart > 0 || ch.type === 'stroke') {
@@ -2068,11 +2353,11 @@ function renderGcodeLines() {
         stEl.dataset.kind = item.kind;
         stEl.innerHTML = `
           <div class="gc-step-top">
-            <span class="gc-step-title">${item.plain}</span>
+            <span class="gc-step-title">${escHtml(item.plain)}</span>
             <span class="gc-step-ln">#${item.ln}</span>
           </div>
-          ${item.sub ? `<div class="gc-step-sub">${item.sub}</div>` : ''}
-          <div class="gc-step-raw hidden">${item.text}</div>
+          ${item.sub ? `<div class="gc-step-sub">${escHtml(item.sub)}</div>` : ''}
+          <div class="gc-step-raw hidden">${escHtml(item.text)}</div>
         `;
         stEl.onclick = (e) => {
           e.stopPropagation();
@@ -2091,7 +2376,19 @@ function renderGcodeLines() {
   }
 
   list.appendChild(frag);
-  highlightGcodeForSeg(activeLayerProg, true);
+  if (preserveScroll) {
+    list.scrollTop = prevScrollTop;
+    if (anchorId && anchorOffset !== null) {
+      const newAnchor = list.querySelector(`.gc-chapter[data-cid="${anchorId}"]`);
+      if (newAnchor) {
+        const curOffset = newAnchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        list.scrollTop += (curOffset - anchorOffset);
+      }
+    }
+    highlightGcodeForSeg(activeLayerProg, false);
+  } else {
+    highlightGcodeForSeg(activeLayerProg, true);
+  }
 }
 
 async function loadGcodeForActiveLayer() {
@@ -2900,11 +3197,44 @@ async function handleCaptureRequest(req) {
 }
 
 function connectSSE() {
+  const dot = $('sync-dot');
+  let offlineTimer = null;
+  let curState = 'reconnecting';
+  const setSyncState = (next) => {
+    curState = next;
+    if (!dot) return;
+    dot.classList.remove('online', 'reconnecting', 'offline');
+    dot.classList.add(next);
+    if (next === 'online') {
+      clearTimeout(offlineTimer);
+      offlineTimer = null;
+      dot.title = 'Connected';
+    } else if (next === 'reconnecting') {
+      dot.title = 'Reconnecting…';
+      if (!offlineTimer) {
+        offlineTimer = setTimeout(() => {
+          offlineTimer = null;
+          if (curState === 'reconnecting') setSyncState('offline');
+        }, 6000);
+      }
+    } else {
+      dot.title = 'Disconnected — retrying…';
+    }
+  };
+
+  setSyncState('reconnecting');
   const es = new EventSource('/api/events');
-  es.onopen = () => $('sync-dot').classList.add('online');
-  es.onerror = () => $('sync-dot').classList.remove('online');
-  es.addEventListener('loaded', (e) => handleLoaded(JSON.parse(e.data)));
-  es.addEventListener('state', (e) => applyRemoteState(JSON.parse(e.data)));
+  es.onopen = () => setSyncState('online');
+  es.onerror = () => {
+    if (curState === 'online') setSyncState('reconnecting');
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && es.readyState !== EventSource.OPEN) {
+      setSyncState('reconnecting');
+    }
+  });
+  es.addEventListener('loaded', (e) => { setSyncState('online'); handleLoaded(JSON.parse(e.data)); });
+  es.addEventListener('state', (e) => { setSyncState('online'); applyRemoteState(JSON.parse(e.data)); });
   es.addEventListener('capture_request', (e) => handleCaptureRequest(JSON.parse(e.data)));
 }
 
@@ -3072,7 +3402,6 @@ $('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1); f
 $('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1); flashProgTooltip(); };
 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
-$('btn-gcode-close').onclick = () => setGcodeOpen(false);
 $('btn-gcode-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
 $('btn-gcode-next').onclick = () => setLayerProgression(activeLayerProg + 1);
 document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
@@ -3090,11 +3419,11 @@ $('btn-gcode-expand-all').onclick = () => {
   if (!allOpen) {
     for (const c of expandable) gcodeExpandedChapters.add(c.id);
   }
-  renderGcodeLines();
+  renderGcodeLines({ preserveScroll: true });
 };
 $('chk-gcode-moves').onchange = () => {
   gcodeMovesOnly = $('chk-gcode-moves').checked;
-  renderGcodeLines();
+  renderGcodeLines({ preserveScroll: true });
 };
 
 $('chk-3d-seams').onchange = () => {
