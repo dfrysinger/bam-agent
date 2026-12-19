@@ -34,6 +34,7 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
   background: var(--card); border: 1px solid var(--border); color: var(--text);
   font-size: 15px; line-height: 1;
 }
+.mob-nav-btn svg { display: block; }
 .mob-nav-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
 .mob-scrim {
   position: fixed; inset: 0; z-index: 55;
@@ -49,14 +50,22 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
 }
 .brand { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 440px; }
 #file-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--err); flex: none; }
-.dot.online { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
-.tabs { display: flex; gap: 4px; }
-.tab {
-  background: transparent; color: var(--muted); border: 1px solid transparent;
-  padding: 5px 10px; border-radius: 6px; cursor: pointer; font-weight: 500;
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err); flex: none; box-shadow: 0 0 6px var(--err); }
+.dot.online { display: none; }
+.tabs {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
 }
-.tab.active { background: var(--card); color: var(--text); border-color: var(--border); }
+.tab {
+  background: transparent; color: var(--muted); border: none;
+  padding: 4px 12px; border-radius: 6px; cursor: pointer; font-weight: 500;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.tab:hover:not(.active):not(:disabled) { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+.tab.active {
+  background: #1e4268; color: #fff; font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(61, 165, 255, 0.45), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
 .tab:disabled { opacity: 0.35; cursor: not-allowed; }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
 .icon-pill-group {
@@ -891,12 +900,13 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     height: calc(100dvh - 54px - env(safe-area-inset-top));
   }
   .mob-nav-btn {
-    width: 44px; height: 44px; font-size: 24px; border-radius: 10px;
+    width: 44px; height: 44px; font-size: 22px; border-radius: 10px;
   }
+  .mob-nav-btn svg { width: 24px; height: 24px; }
   .brand { gap: 5px; max-width: none; flex: none; }
   #file-label { display: none; }
-  .tabs { gap: 4px; }
-  .tab { min-height: 40px; padding: 0 14px; font-size: 14px; border-radius: 9px; }
+  .tabs { border-radius: 10px; padding: 3px; gap: 2px; }
+  .tab { min-height: 36px; padding: 0 15px; font-size: 14px; border-radius: 7px; }
   .icon-pill-group { border-radius: 10px; padding: 2px; }
   .icon-pill-btn { width: 42px; height: 42px; border-radius: 8px; }
   .icon-pill-btn svg { width: 22px; height: 22px; }
@@ -1061,7 +1071,8 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
 @media (max-width: 540px) {
   .brand strong { display: none; }
-  .tab { padding: 0 11px; font-size: 13.5px; }
+  .brand:has(.dot.online) { display: none; }
+  .tab { padding: 0 13px; font-size: 13.5px; }
   .icon-pill-btn { width: 40px; height: 40px; }
 }
 
