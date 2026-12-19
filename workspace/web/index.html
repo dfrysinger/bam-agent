@@ -98,25 +98,44 @@
       <div id="viewport-wrap">
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
-        <!-- 3D Canvas Floating HUD: Interactive ViewCube + Frame Home + Backdrop Icon -->
+        <!-- 3D Canvas Floating HUD: Interactive ViewCube (faces + corners; double-click to fit) + Backdrop Icon -->
         <div id="canvas-hud" class="canvas-hud hidden">
           <div class="hud-top-row">
-            <button id="btn-hud-home" class="hud-icon-btn" title="Frame selection or reset to Iso view (F)">⌂</button>
             <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
           </div>
-          <div class="viewcube-scene" id="viewcube-scene" title="Click a face or corner to snap view; drag to orbit">
+          <div class="viewcube-scene" id="viewcube-scene" title="Click face/corner to rotate · Double-click to fit · Drag to orbit">
             <div class="viewcube" id="viewcube">
-              <div class="vc-face vc-front" data-view="front">FRONT</div>
-              <div class="vc-face vc-back" data-view="back">BACK</div>
-              <div class="vc-face vc-right" data-view="right">RIGHT</div>
-              <div class="vc-face vc-left" data-view="left">LEFT</div>
-              <div class="vc-face vc-top" data-view="top">TOP</div>
-              <div class="vc-face vc-bottom" data-view="bottom">BTM</div>
+              <div class="vc-face vc-front" data-dir="0,0.02,1">
+                <span>FRONT</span>
+                <i class="vc-c tl" data-dir="-1,0.75,1"></i><i class="vc-c tr" data-dir="1,0.75,1"></i>
+                <i class="vc-c bl" data-dir="-1,-0.75,1"></i><i class="vc-c br" data-dir="1,-0.75,1"></i>
+              </div>
+              <div class="vc-face vc-back" data-dir="0,0.02,-1">
+                <span>BACK</span>
+                <i class="vc-c tl" data-dir="1,0.75,-1"></i><i class="vc-c tr" data-dir="-1,0.75,-1"></i>
+                <i class="vc-c bl" data-dir="1,-0.75,-1"></i><i class="vc-c br" data-dir="-1,-0.75,-1"></i>
+              </div>
+              <div class="vc-face vc-right" data-dir="1,0.02,0">
+                <span>RIGHT</span>
+                <i class="vc-c tl" data-dir="1,0.75,1"></i><i class="vc-c tr" data-dir="1,0.75,-1"></i>
+                <i class="vc-c bl" data-dir="1,-0.75,1"></i><i class="vc-c br" data-dir="1,-0.75,-1"></i>
+              </div>
+              <div class="vc-face vc-left" data-dir="-1,0.02,0">
+                <span>LEFT</span>
+                <i class="vc-c tl" data-dir="-1,0.75,-1"></i><i class="vc-c tr" data-dir="-1,0.75,1"></i>
+                <i class="vc-c bl" data-dir="-1,-0.75,-1"></i><i class="vc-c br" data-dir="-1,-0.75,1"></i>
+              </div>
+              <div class="vc-face vc-top" data-dir="0,1,0.02">
+                <span>TOP</span>
+                <i class="vc-c tl" data-dir="-1,0.75,-1"></i><i class="vc-c tr" data-dir="1,0.75,-1"></i>
+                <i class="vc-c bl" data-dir="-1,0.75,1"></i><i class="vc-c br" data-dir="1,0.75,1"></i>
+              </div>
+              <div class="vc-face vc-bottom" data-dir="0,-1,0.02">
+                <span>BTM</span>
+                <i class="vc-c tl" data-dir="-1,-0.75,1"></i><i class="vc-c tr" data-dir="1,-0.75,1"></i>
+                <i class="vc-c bl" data-dir="-1,-0.75,-1"></i><i class="vc-c br" data-dir="1,-0.75,-1"></i>
+              </div>
             </div>
-          </div>
-          <div class="hud-iso-row">
-            <button class="hud-mini-btn" data-view="iso" title="Isometric 3/4 view">ISO</button>
-            <button class="hud-mini-btn" id="btn-hud-frame" title="Frame selected parts (F)">FIT</button>
           </div>
         </div>
         <div id="empty-state" class="empty-state">

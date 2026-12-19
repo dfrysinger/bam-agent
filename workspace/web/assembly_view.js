@@ -759,6 +759,40 @@ export class AssemblyView {
     this._showPivotDot(center, 600);
   }
 
+  snapView(dirArr, fitToScreen = false, animate = true) {
+    this.resize();
+    const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
+    if (dir.lengthSq() < 1e-6) dir.set(0.75, 0.58, 0.85);
+    dir.normalize();
+
+    if (fitToScreen) {
+      // Fit selected part(s), or whole assembly if nothing selected, from this exact face/corner angle
+      const box = new THREE.Box3();
+      if (this.selectedIds.size > 0) {
+        for (const id of this.selectedIds) {
+          const rec = this.partMeshes.get(id);
+          if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
+        }
+      }
+      if (box.isEmpty()) box.setFromObject(this.modelRoot);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const radius = Math.max(8, size.length() * 0.5);
+      const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.18;
+      this.camera.near = Math.max(0.1, dist / 400);
+      this.camera.far = Math.max(2000, dist * 12);
+      this.camera.updateProjectionMatrix();
+      this._animateTo(center.clone().addScaledVector(dir, dist), center, animate);
+      this._showPivotDot(center, 450);
+    } else {
+      // Single-click: rotate smoothly around current pivot keeping current zoom distance
+      const pivot = this.selectedIds.size > 0 ? this._selectionOrModelCenter() : this.controls.target.clone();
+      const dist = Math.max(12, this.camera.position.distanceTo(pivot));
+      this._animateTo(pivot.clone().addScaledVector(dir, dist), pivot, animate);
+    }
+  }
+
   fitCamera(preset = 'iso', animate = false) {
     this.resize();
     const box = new THREE.Box3();

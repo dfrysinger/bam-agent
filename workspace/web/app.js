@@ -1051,14 +1051,28 @@ $('explode-slider').oninput = () => {
   pushStateDebounced({ explode: frac });
 };
 
-// Interactive 3D ViewCube + Floating Canvas HUD (Home, Fit, Backdrop cycle)
+// Interactive 3D ViewCube (faces + 8 corners; single-click rotates, double-click fits, drag orbits)
 asmView.viewCubeEl = $('viewcube');
 let vcDrag = null;
+let vcLastClick = { t: 0, dir: '' };
 const vcScene = $('viewcube-scene');
+
+// Highlight all 3 corner patches sharing the same 3D corner direction on hover
+vcScene.addEventListener('mouseover', (e) => {
+  const c = e.target.closest('.vc-c');
+  document.querySelectorAll('#viewcube .vc-hot').forEach((el) => el.classList.remove('vc-hot'));
+  if (c && c.dataset.dir) {
+    document.querySelectorAll(`#viewcube .vc-c[data-dir="${c.dataset.dir}"]`).forEach((el) => el.classList.add('vc-hot'));
+  }
+});
+vcScene.addEventListener('mouseleave', () => {
+  document.querySelectorAll('#viewcube .vc-hot').forEach((el) => el.classList.remove('vc-hot'));
+});
+
 vcScene.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
-  const view = e.target.closest('[data-view]')?.dataset.view || null;
-  vcDrag = { x: e.clientX, y: e.clientY, moved: false, view };
+  const hitEl = e.target.closest('.vc-c') || e.target.closest('.vc-face');
+  vcDrag = { x: e.clientX, y: e.clientY, moved: false, dirStr: hitEl?.dataset.dir || null };
   vcScene.setPointerCapture(e.pointerId);
 });
 vcScene.addEventListener('pointermove', (e) => {
@@ -1071,20 +1085,18 @@ vcScene.addEventListener('pointermove', (e) => {
 });
 vcScene.addEventListener('pointerup', (e) => {
   if (!vcDrag) return;
-  const { moved, view } = vcDrag;
+  const { moved, dirStr } = vcDrag;
   vcDrag = null;
   asmView._hidePivotDot();
   try { vcScene.releasePointerCapture(e.pointerId); } catch (_) {}
-  if (!moved && view) {
-    asmView.fitCamera(view, true);
+  if (!moved && dirStr) {
+    const now = performance.now();
+    const isDbl = (now - vcLastClick.t) < 340 && vcLastClick.dir === dirStr;
+    vcLastClick = { t: isDbl ? 0 : now, dir: dirStr };
+    const dir = dirStr.split(',').map(Number);
+    asmView.snapView(dir, isDbl, true);
   }
 });
-document.querySelectorAll('#canvas-hud [data-view]').forEach((el) => {
-  if (el.classList.contains('vc-face')) return; // handled by viewcube pointerup
-  el.onclick = () => asmView.fitCamera(el.dataset.view, true);
-});
-$('btn-hud-home').onclick = () => asmView.fitCamera('iso', true);
-$('btn-hud-frame').onclick = () => asmView.frameSelection(true);
 
 const BACKDROP_CYCLE = [
   { id: 'studio', icon: '◐', label: 'Studio Neutral' },
