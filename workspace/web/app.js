@@ -264,6 +264,10 @@ const sliceView = new SliceView($('slice-canvas'), {
   onHoverCoords: (x, y) => { $('slice-coords').textContent = `X=${x.toFixed(1)}  Y=${y.toFixed(1)} mm`; },
   onDropPin: (pin) => openPinPopover(pin),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onPickSliceMove: (mv) => {
+    setLayerProgression(mv.segInLayer);
+    toast(`L${mv.layer} · move ${mv.segInLayer}/${activeLayerSegMax}`, 1200);
+  },
 });
 
 const asmView = new AssemblyView($('assembly-host'), {
@@ -317,6 +321,14 @@ const printView = new AssemblyView($('print-host'), {
   onPartsDiscovered: () => {},
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print' }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onPickSliceMove: async (mv) => {
+    if (mv.layerIdx !== activeLayerIdx) {
+      await setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
+    } else {
+      setLayerProgression(mv.segInLayer);
+    }
+    toast(`L${mv.layer} · move ${mv.segInLayer}/${activeLayerSegMax}`, 1200);
+  },
 }, { meshBaseUrl: '/api/print/mesh', buildPlateMode: true });
 
 function active3DView() {
@@ -1186,51 +1198,51 @@ function updateLayerReadouts() {
   $('gcode-layer-badge').textContent = `L${lay.layer}`;
 }
 
-// Precision Timeline Scrubber state (supports Dwell-to-Zoom, vertical fine-pull, fast-whip release & wheel step)
-const progZoom = {
+// Apple-style Vertical Drag-Up Gear Scrubbing state (full 0..N range always accessible; drag UP for fine gears!)
+const progScrub = {
   dragging: false,
-  winLo: 0,
-  winHi: 0,
-  level: 0,        // 0 = full layer, 1 = FINE dwell zoom, 2 = ULTRA 1:1 zoom
   fineVal: 0,
   lastX: 0,
-  lastT: 0,
   anchorY: 0,
-  dwellX: 0,
-  dwellTimer: null,
-  pullLabel: '',
+  liftPx: 0,
+  gearLabel: '',
 };
 
+function paintProgMinimap() {
+  if (printView.slice3d) {
+    printView.paintLayerMinimap($('prog-minimap'), activeLayerIdx);
+  }
+}
+
 function resetProgZoom() {
-  clearTimeout(progZoom.dwellTimer);
-  progZoom.dwellTimer = null;
-  progZoom.level = 0;
-  progZoom.winLo = 0;
-  progZoom.winHi = activeLayerSegMax;
-  progZoom.pullLabel = '';
+  progScrub.liftPx = 0;
+  progScrub.gearLabel = '';
 }
 
 function renderProgTrack() {
   const max = Math.max(0, activeLayerSegMax);
-  const lo = progZoom.level > 0 ? progZoom.winLo : 0;
-  const hi = progZoom.level > 0 ? Math.max(lo + 1, progZoom.winHi) : Math.max(1, max);
-  const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, ((activeLayerProg - lo) / (hi - lo)) * 100));
-  $('prog-fill').style.width = `${pct.toFixed(3)}%`;
+  const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerProg / max) * 100));
+  $('prog-unplayed').style.width = `${Math.max(0, 100 - pct).toFixed(3)}%`;
   $('prog-thumb').style.left = `${pct.toFixed(3)}%`;
-  $('prog-min-lbl').textContent = String(lo);
-  $('prog-max-lbl').textContent = String(progZoom.level > 0 ? hi : max);
+  $('prog-min-lbl').textContent = '0';
+  $('prog-max-lbl').textContent = String(max);
   $('slice-prog-label').textContent = `${activeLayerProg}/${max}`;
-  const zoomed = progZoom.level > 0 || !!progZoom.pullLabel;
-  $('slice-prog-bar').classList.toggle('is-zoomed', zoomed);
+  const isFine = progScrub.dragging && progScrub.liftPx >= 24;
+  $('slice-prog-bar').classList.toggle('is-zoomed', isFine);
+
+  const tether = $('prog-tether');
   const badge = $('prog-zoom-badge');
-  if (zoomed) {
-    const span = Math.max(1, hi - lo);
-    const mult = max > 0 ? Math.max(1, Math.round(max / span)) : 1;
-    badge.textContent = progZoom.pullLabel
-      || (progZoom.level >= 2 ? `ULTRA ${mult}× · #${activeLayerProg}` : `FINE ${mult}× · #${activeLayerProg}`);
-    badge.style.left = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
+  if (isFine) {
+    const clampedLift = Math.min(180, progScrub.liftPx);
+    tether.style.left = `${pct.toFixed(3)}%`;
+    tether.style.height = `${Math.round(clampedLift)}px`;
+    tether.classList.remove('hidden');
+    badge.textContent = `${progScrub.gearLabel} · #${activeLayerProg}`;
+    badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
+    badge.style.bottom = `${Math.round(clampedLift + 16)}px`;
     badge.classList.remove('hidden');
   } else {
+    tether.classList.add('hidden');
     badge.classList.add('hidden');
   }
 }
@@ -1347,6 +1359,7 @@ async function setActiveLayerIndex(idx, opts = {}) {
   activeLayerSegMax = lay.count || 0;
   activeLayerProg = opts.prog != null ? Math.max(0, Math.min(activeLayerSegMax, opts.prog)) : activeLayerSegMax;
   resetProgZoom();
+  paintProgMinimap();
   renderProgTrack();
 
   if (printView.slice3d) {
@@ -1442,7 +1455,7 @@ function updateSliceLegend() {
     el.innerHTML = `<span class="mono">${lo.toFixed(2)} mm</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(2)} mm</span>`;
     el.classList.remove('hidden');
   } else if (cm === 'seam') {
-    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#1ef0ff"></i>Scarf Ramp</span><span><i class="legend-dot" style="background:#ff3b3b"></i>Open Gap</span>`;
+    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#00f5ff"></i>Scarf Start</span><span><i class="legend-dot" style="background:#ff5ce6"></i>Scarf End</span><span><i class="legend-dot" style="background:#ff2e2e"></i>Open Gap</span>`;
     el.classList.remove('hidden');
   } else {
     el.classList.add('hidden');
@@ -1654,7 +1667,7 @@ async function handleLoaded(st) {
         activeLayerProg = activeLayerSegMax;
         resetProgZoom();
         updateLayerReadouts();
-        renderProgTrack();
+        requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
         if (gcodeOpen) loadGcodeForActiveLayer();
       }
     }
@@ -1774,34 +1787,8 @@ $('btn-below-mode').onclick = () => {
   setBelowLayerMode(next.id, true);
 };
 
-// Precision Timeline Scrubber bindings (Dwell-to-Zoom + Vertical Fine-Pull + Fast-Whip Release + Wheel Step)
+// Apple iOS / QuickTime Vertical Drag-Up Gear Scrubbing (always full-range end-to-end, never boxes you in!)
 const progTrackEl = $('prog-track');
-
-function scheduleProgDwell() {
-  clearTimeout(progZoom.dwellTimer);
-  if (!progZoom.dragging || activeLayerSegMax <= 60 || progZoom.level >= 2) return;
-  const delay = progZoom.level === 0 ? 380 : 480;
-  progZoom.dwellTimer = setTimeout(() => {
-    if (!progZoom.dragging || activeLayerSegMax <= 60) return;
-    const rect = progTrackEl.getBoundingClientRect();
-    const pFrac = Math.max(0.06, Math.min(0.94, (progZoom.lastX - rect.left) / Math.max(1, rect.width)));
-    const nextLevel = progZoom.level + 1;
-    let halfSpan;
-    if (nextLevel === 1) {
-      halfSpan = Math.max(30, Math.min(280, Math.round(activeLayerSegMax * 0.045)));
-    } else {
-      halfSpan = Math.max(12, Math.min(55, Math.round(rect.width / 14)));
-    }
-    const cur = progZoom.fineVal;
-    const lo = Math.max(0, Math.round(cur - pFrac * 2 * halfSpan));
-    const hi = Math.min(activeLayerSegMax, Math.round(lo + 2 * halfSpan));
-    progZoom.level = nextLevel;
-    progZoom.winLo = lo;
-    progZoom.winHi = Math.max(lo + 2, hi);
-    renderProgTrack();
-    if (progZoom.level < 2) scheduleProgDwell();
-  }, delay);
-}
 
 progTrackEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || activeLayerSegMax <= 0) return;
@@ -1809,71 +1796,51 @@ progTrackEl.addEventListener('pointerdown', (e) => {
   progTrackEl.setPointerCapture(e.pointerId);
   const rect = progTrackEl.getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  resetProgZoom();
-  progZoom.dragging = true;
-  progZoom.fineVal = frac * activeLayerSegMax;
-  progZoom.lastX = e.clientX;
-  progZoom.lastT = performance.now();
-  progZoom.anchorY = e.clientY;
-  progZoom.dwellX = e.clientX;
-  setLayerProgression(Math.round(progZoom.fineVal));
-  scheduleProgDwell();
+  const clickSeg = frac * activeLayerSegMax;
+  // Clicking near the thumb grabs without jumping; clicking elsewhere jumps immediately to that feature spot
+  const thumbX = rect.left + (activeLayerProg / Math.max(1, activeLayerSegMax)) * rect.width;
+  progScrub.dragging = true;
+  progScrub.fineVal = Math.abs(e.clientX - thumbX) <= 12 ? activeLayerProg : clickSeg;
+  progScrub.lastX = e.clientX;
+  progScrub.anchorY = rect.top + rect.height * 0.5;
+  progScrub.liftPx = 0;
+  progScrub.gearLabel = 'Hi-Speed';
+  setLayerProgression(Math.round(progScrub.fineVal));
 });
 
 progTrackEl.addEventListener('pointermove', (e) => {
-  if (!progZoom.dragging || activeLayerSegMax <= 0) return;
+  if (!progScrub.dragging || activeLayerSegMax <= 0) return;
   const rect = progTrackEl.getBoundingClientRect();
-  const now = performance.now();
-  const dx = e.clientX - progZoom.lastX;
-  const dt = Math.max(1, now - progZoom.lastT);
-  const vel = Math.abs(dx) / (dt / 1000);
-  progZoom.lastX = e.clientX;
-  progZoom.lastT = now;
+  const dx = e.clientX - progScrub.lastX;
+  progScrub.lastX = e.clientX;
 
-  if (Math.abs(e.clientX - progZoom.dwellX) > 7) {
-    progZoom.dwellX = e.clientX;
-    scheduleProgDwell();
-  }
+  // Vertical distance pulled UP away from the bar selects precision gear smoothly (downward back to bar = Hi-Speed)
+  const lift = Math.max(0, progScrub.anchorY - e.clientY);
+  progScrub.liftPx = lift;
 
-  // Fast sweeping flick smoothly exits zoom so gross navigation is never trapped
-  if (progZoom.level > 0 && vel > 1050) {
-    resetProgZoom();
-    scheduleProgDwell();
-  }
-
-  const dyPull = Math.abs(e.clientY - progZoom.anchorY);
-  let pullScale = 1.0;
-  progZoom.pullLabel = '';
-  if (dyPull > 90) { pullScale = 0.06; progZoom.pullLabel = `PULL ULTRA · #${activeLayerProg}`; }
-  else if (dyPull > 55) { pullScale = 0.16; progZoom.pullLabel = `PULL FINE · #${activeLayerProg}`; }
-  else if (dyPull > 28) { pullScale = 0.35; progZoom.pullLabel = `PULL 3× · #${activeLayerProg}`; }
-
-  if (progZoom.level === 0 && pullScale >= 1.0) {
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    progZoom.fineVal = frac * activeLayerSegMax;
+  let dSeg;
+  if (lift < 24) {
+    progScrub.gearLabel = 'Hi-Speed';
+    // Full-track 1:1 speed (relative so returning down to the bar never snaps/jumps your fine-tuned position!)
+    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax;
+  } else if (lift < 68) {
+    progScrub.gearLabel = 'Half-Speed';
+    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax * 0.25;
+  } else if (lift < 122) {
+    progScrub.gearLabel = 'Fine Scrubbing';
+    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax * 0.06;
   } else {
-    const span = progZoom.level > 0 ? Math.max(2, progZoom.winHi - progZoom.winLo) : activeLayerSegMax;
-    const dSeg = (dx / Math.max(1, rect.width)) * span * pullScale;
-    progZoom.fineVal = Math.max(0, Math.min(activeLayerSegMax, progZoom.fineVal + dSeg));
-    // Pan zoomed window smoothly if fine-scrubbing past its edges
-    if (progZoom.level > 0) {
-      if (progZoom.fineVal < progZoom.winLo) {
-        const shift = progZoom.winLo - progZoom.fineVal;
-        progZoom.winLo = Math.max(0, Math.round(progZoom.winLo - shift));
-        progZoom.winHi = Math.min(activeLayerSegMax, Math.round(progZoom.winLo + span));
-      } else if (progZoom.fineVal > progZoom.winHi) {
-        const shift = progZoom.fineVal - progZoom.winHi;
-        progZoom.winHi = Math.min(activeLayerSegMax, Math.round(progZoom.winHi + shift));
-        progZoom.winLo = Math.max(0, Math.round(progZoom.winHi - span));
-      }
-    }
+    progScrub.gearLabel = '1-Move Scrubbing';
+    // Fixed ~1 single G-code move per 3.5px regardless of layer size (even on a 16,000-move layer!)
+    dSeg = dx / 3.5;
   }
-  setLayerProgression(Math.round(progZoom.fineVal));
+  progScrub.fineVal = Math.max(0, Math.min(activeLayerSegMax, progScrub.fineVal + dSeg));
+  setLayerProgression(Math.round(progScrub.fineVal));
 });
 
 const endProgDrag = (e) => {
-  if (!progZoom.dragging) return;
-  progZoom.dragging = false;
+  if (!progScrub.dragging) return;
+  progScrub.dragging = false;
   try { progTrackEl.releasePointerCapture(e.pointerId); } catch (_) {}
   resetProgZoom();
   renderProgTrack();
@@ -1905,6 +1872,7 @@ $('chk-gcode-moves').onchange = () => {
 $('slice-3d-color').onchange = () => {
   const cm = $('slice-3d-color').value;
   printView.setSlice3DColorMode(cm);
+  paintProgMinimap();
   if (cm === 'seam') {
     $('chk-3d-seams').checked = true;
     printView.setShowSeams3D(true);
@@ -2341,6 +2309,7 @@ window.addEventListener('resize', () => {
   closePinPopover();
   if (isIn2DLayer()) sliceView.draw();
   else active3DView().resize();
+  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
 });
 
 // Boot

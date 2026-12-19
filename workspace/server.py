@@ -643,18 +643,28 @@ class WorkspaceHub:
                 ld = p["layers"][ln]
                 segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
                 seam_start = len(seams_all)
-                # Extract outer wall seams (start of each outer wall chain + open-loop gap indicator)
+                # Extract outer wall seams:
+                #   flags: 0 = standard Z-seam (white), 1 = scarf start (cyan),
+                #          2 = open loop gap (red), 4 = scarf end (magenta)
                 for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
                     sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
                     ex, ey = ch[-1][SEG_X1], ch[-1][SEG_Y1]
-                    scarf = 1 if any(abs(s[SEG_DZ]) > 1e-4 for s in ch) else 0
+                    scarf_segs = [s for s in ch if abs(s[SEG_DZ]) > 1e-4]
                     is_open = 2 if ((ex - sx) ** 2 + (ey - sy) ** 2) > 0.36 else 0
-                    # Estimate physical bead height for the first segment of the chain so the seam sits at bead mid-Z
                     s0 = ch[0]
                     denom0 = (s0[SEG_W] or 0.42) * s0[SEG_SPEED]
                     bh0 = (s0[SEG_FLOW] / denom0 / 0.90) if (denom0 > 1e-4 and s0[SEG_FLOW] > 1e-4) else (ld["height"] or default_lh)
                     bh0 = max(0.06, min(0.80, bh0))
-                    seams_all.append((sx, sy, ld["z"] - bh0 * 0.5, float(scarf | is_open)))
+                    z_mid = ld["z"] - bh0 * 0.5
+                    if scarf_segs:
+                        # Mark exact Scarf Start (first ramp segment start) and Scarf End (last ramp segment end)
+                        sc_sx, sc_sy = scarf_segs[0][SEG_X0], scarf_segs[0][SEG_Y0]
+                        sc_ex, sc_ey = scarf_segs[-1][SEG_X1], scarf_segs[-1][SEG_Y1]
+                        seams_all.append((sc_sx, sc_sy, z_mid, float(1 | is_open)))
+                        if (sc_ex - sc_sx) ** 2 + (sc_ey - sc_sy) ** 2 > 0.04:
+                            seams_all.append((sc_ex, sc_ey, z_mid, 4.0))
+                    else:
+                        seams_all.append((sx, sy, z_mid, float(is_open)))
                 seam_count = len(seams_all) - seam_start
 
                 layers_meta.append({

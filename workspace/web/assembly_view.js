@@ -38,6 +38,19 @@ function heatRgb(t) {
   ];
 }
 
+function pointToSegDistSq2D(px, py, x0, y0, x1, y1) {
+  const vx = x1 - x0, vy = y1 - y0;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1e-8) {
+    const dx = px - x0, dy = py - y0;
+    return dx * dx + dy * dy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - x0) * vx + (py - y0) * vy) / lenSq));
+  const cx = x0 + t * vx, cy = y0 + t * vy;
+  const dx = px - cx, dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
 // Closed 3D extruded filament stadium bead (flat top/bottom weld + smooth rounded side walls + solid end caps)
 // Unit X length [-0.5..0.5], Y height [-0.5..0.5], Z width [-0.5..0.5]
 function makeBeadGeometry() {
@@ -704,6 +717,13 @@ export class AssemblyView {
         this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
         return;
       }
+      if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && this.cb.onPickSliceMove) {
+        const mv = this.pickSliceMoveAtClient(e.clientX, e.clientY);
+        if (mv) {
+          this.cb.onPickSliceMove(mv);
+          return;
+        }
+      }
       this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);
@@ -1130,12 +1150,13 @@ export class AssemblyView {
         const sy = seams[s4 + 2] - cz;
         const flags = Math.round(seams[s4 + 3]);
         const isOpen = (flags & 2) !== 0;
-        const isScarf = (flags & 1) !== 0;
-        const sc = isOpen ? 1.35 : (isScarf ? 1.15 : 1.0);
+        const isScarfEnd = (flags & 4) !== 0;
+        const isScarfStart = (flags & 1) !== 0;
+        const sc = isOpen ? 1.35 : ((isScarfStart || isScarfEnd) ? 1.15 : 1.0);
         const m16 = i * 16;
         smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
         smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
-        tmp.set(isOpen ? '#ff2e2e' : (isScarf ? '#00f5ff' : '#ffffff'));
+        tmp.set(isOpen ? '#ff2e2e' : (isScarfEnd ? '#ff5ce6' : (isScarfStart ? '#00f5ff' : '#ffffff')));
         scArr[i * 3] = tmp.r; scArr[i * 3 + 1] = tmp.g; scArr[i * 3 + 2] = tmp.b;
       }
       seamMesh.instanceMatrix.needsUpdate = true;
@@ -1245,6 +1266,90 @@ export class AssemblyView {
       mat.needsUpdate = true;
     }
     this._refreshSeamVisibility();
+  }
+
+  // Ultra-fast (<3ms) analytical ray-plane + 2D segment hit-test across all visible sliced layers
+  // so clicking ANY filament bead jumps the layer slider & timeline scrubber right to that exact move!
+  pickSliceMoveAtClient(clientX, clientY) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+    this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+    const { origin: O, direction: D } = this._raycaster.ray;
+    const { hdr, coords, belowMode, layerIdx, segInLayer } = this.slice3d;
+    const layers = hdr.layers;
+    const { cx, cy, cz } = this.originOffset;
+    const bbox = hdr.bbox || [0, 0, 256, 256];
+    const minIdx = belowMode === 'single' ? layerIdx : 0;
+
+    let bestT = Infinity;
+    let bestHit = null;
+    const tolSq = 1.2 * 1.2;
+
+    if (Math.abs(D.y) > 1e-4) {
+      for (let li = layerIdx; li >= minIdx; li--) {
+        const lay = layers[li];
+        const segLimit = li === layerIdx ? Math.max(0, segInLayer ?? lay.count) : lay.count;
+        if (segLimit <= 0) continue;
+        const yPlane = (lay.z - (lay.height || 0.2) * 0.5) - cz;
+        const t = (yPlane - O.y) / D.y;
+        if (t <= 0 || t >= bestT) continue;
+        const cadX = (O.x + D.x * t) + cx;
+        const cadY = cy - (O.z + D.z * t);
+        if (cadX < bbox[0] - 2.5 || cadX > bbox[2] + 2.5 || cadY < bbox[1] - 2.5 || cadY > bbox[3] + 2.5) continue;
+
+        let layBestD2 = tolSq;
+        let layBestSeg = -1;
+        const start = lay.start;
+        for (let s = 0; s < segLimit; s++) {
+          const c4 = (start + s) * 4;
+          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+          // Quick bounding check before exact distance
+          const minX = x0 < x1 ? x0 : x1, maxX = x0 > x1 ? x0 : x1;
+          if (cadX < minX - 1.25 || cadX > maxX + 1.25) continue;
+          const minY = y0 < y1 ? y0 : y1, maxY = y0 > y1 ? y0 : y1;
+          if (cadY < minY - 1.25 || cadY > maxY + 1.25) continue;
+          const d2 = pointToSegDistSq2D(cadX, cadY, x0, y0, x1, y1);
+          if (d2 < layBestD2) {
+            layBestD2 = d2;
+            layBestSeg = s;
+          }
+        }
+        if (layBestSeg >= 0) {
+          bestT = t;
+          bestHit = { layerIdx: li, layer: lay.layer, segInLayer: layBestSeg + 1 };
+        }
+      }
+    }
+    return bestHit;
+  }
+
+  // Paint an Ableton-style feature/debug color minimap strip of the active layer into a 2D <canvas>
+  paintLayerMinimap(canvas, layerIdx) {
+    if (!canvas || !this.slice3d) return;
+    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    const w = Math.max(120, Math.round(canvas.clientWidth || 400));
+    const h = Math.max(8, Math.round(canvas.clientHeight || 10));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    if (!lay || !lay.count) return;
+    const colArr = this.slice3d.mesh.instanceColor.array;
+    const start = lay.start;
+    const count = lay.count;
+    const img = ctx.createImageData(w, 1);
+    const data = img.data;
+    for (let x = 0; x < w; x++) {
+      const si = Math.min(count - 1, Math.floor((x / w) * count));
+      const c3 = (start + si) * 3;
+      // Convert linear RGB back to sRGB for crisp 2D canvas display
+      const r = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3]), 1 / 2.2) * 255));
+      const g = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 1]), 1 / 2.2) * 255));
+      const b = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 2]), 1 / 2.2) * 255));
+      const o = x * 4;
+      data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 215;
+    }
+    for (let y = 0; y < h; y++) ctx.putImageData(img, 0, y);
   }
 
   setShowSeams3D(show) {

@@ -87,6 +87,9 @@ export class SliceView {
           const hit = this._hitPinAtClient(e.clientX, e.clientY);
           if (hit && this.cb.onSelectPin) {
             this.cb.onSelectPin(hit.pin, hit.screenX, hit.screenY);
+          } else if (this.cb.onPickSliceMove) {
+            const mv = this._pickMoveAtClient(e.clientX, e.clientY);
+            if (mv) this.cb.onPickSliceMove(mv);
           }
         }
       }
@@ -207,6 +210,29 @@ export class SliceView {
       if (d <= bestD) { bestD = d; best = { pin, screenX: p.screenX, screenY: p.screenY }; }
     }
     return best;
+  }
+
+  _pickMoveAtClient(clientX, clientY) {
+    if (!this._lastTransform || !this.meta) return null;
+    const ld = this.layerCache.get(`${this.currentLayer}_${this.colorMode === 'support' ? 1 : 0}`)
+      || this.layerCache.get(`${this.currentLayer}_0`);
+    if (!ld || !ld.segs?.length) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    const [wx, wy] = this.screenToWorld(clientX - rect.left, clientY - rect.top);
+    const tol = Math.max(0.8, 12 / Math.max(1, this._lastTransform.scale));
+    let bestD2 = tol * tol;
+    let bestIdx = -1;
+    for (let i = 0; i < ld.segs.length; i++) {
+      const s = ld.segs[i];
+      const vx = s[2] - s[0], vy = s[3] - s[1];
+      const lenSq = vx * vx + vy * vy;
+      const t = lenSq < 1e-8 ? 0 : Math.max(0, Math.min(1, ((wx - s[0]) * vx + (wy - s[1]) * vy) / lenSq));
+      const dx = wx - (s[0] + t * vx), dy = wy - (s[1] + t * vy);
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
+    }
+    if (bestIdx < 0) return null;
+    return { layer: this.currentLayer, segInLayer: bestIdx + 1 };
   }
 
   setActivePin(pinId) {

@@ -154,14 +154,15 @@
         <!-- Compact Live Color Legend (shown above progression bar for heatmap / seam views) -->
         <div id="slice-legend" class="slice-legend hidden"></div>
 
-        <!-- Bottom Full-Width Precision Layer Progression Scrubber (hold still to Dwell-Zoom for 1-move precision!) -->
+        <!-- Bottom Full-Width Precision Layer Progression Scrubber (Apple-style drag-up vertical gear scrubbing + feature minimap!) -->
         <div id="slice-prog-bar" class="slice-prog-bar hidden">
           <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (←)">‹</button>
           <span id="prog-min-lbl" class="prog-bound mono">0</span>
-          <div id="prog-track" class="prog-track" title="Drag to scrub moves · Hold still briefly to zoom in for fine control · Scroll wheel for 1-move steps">
-            <div id="prog-ticks" class="prog-ticks"></div>
-            <div id="prog-fill" class="prog-fill"></div>
+          <div id="prog-track" class="prog-track" title="Drag along bar for full speed · Drag UP while holding for fine/1-move scrubbing · Click any filament bead on the model to jump here · Scroll wheel for 1-move steps">
+            <canvas id="prog-minimap" class="prog-minimap"></canvas>
+            <div id="prog-unplayed" class="prog-unplayed"></div>
             <div id="prog-thumb" class="prog-thumb"></div>
+            <div id="prog-tether" class="prog-tether hidden"></div>
             <div id="prog-zoom-badge" class="prog-zoom-badge hidden"></div>
           </div>
           <span id="prog-max-lbl" class="prog-bound mono">0</span>
@@ -178,7 +179,7 @@
             <option value="width">Line Width</option>
             <option value="seam">Seam</option>
           </select>
-          <label id="lbl-3d-seams" class="chk" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, red = open gap)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>
+          <label id="lbl-3d-seams" class="chk" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, magenta = scarf end, red = open gap)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>
         </div>
 
         <!-- Bottom-Left Floating Canvas HUD: Pin + Backdrop icons + Interactive 3D ViewCube -->
