@@ -147,7 +147,13 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 }
 .swatch-pill:hover { border-color: var(--accent); background: var(--card-hover); }
 .swatch-chip { width: 13px; height: 13px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.25); flex: none; }
-.ams-tag { font-weight: 700; color: var(--accent); font-size: 10px; }
+.ams-tag {
+  font-weight: 700; color: var(--accent); font-size: 10px;
+  background: rgba(61, 165, 255, 0.14); border: 1px solid rgba(61, 165, 255, 0.38);
+  border-radius: 4px; padding: 0 4px; line-height: 1.4; flex: none;
+}
+.fil-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.fil-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .filter-row { display: flex; gap: 5px; }
 .filter-row input, .filter-row select { flex: 1; min-width: 0; }

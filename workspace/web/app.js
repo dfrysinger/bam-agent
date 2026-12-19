@@ -66,41 +66,82 @@ function hexToRgb(hx) {
   return [parseInt(s.slice(0, 2), 16) || 0, parseInt(s.slice(2, 4), 16) || 0, parseInt(s.slice(4, 6), 16) || 0];
 }
 
-// Resolve a friendly filament display label from palette spec + catalog/AMS match (filament-first, not hex-first)
+// Match a hex color against My Spools and Filament Catalog to get a real human color name
+function resolveColorName(hx, finish = '', material = '') {
+  const up = String(hx || '#888888').toUpperCase();
+  const myExact = (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === up && (!finish || s.finish === finish))
+    || (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === up);
+  if (myExact) return { color: myExact.color, brand: myExact.brand, filament: myExact.filament };
+
+  const [r0, g0, b0] = hexToRgb(up);
+  let best = null, bestScore = 30;
+  for (const rec of (filData.catalog.records || [])) {
+    const [r1, g1, b1] = hexToRgb(rec.color_hex);
+    const d = Math.hypot(r1 - r0, g1 - g0, b1 - b0);
+    let bonus = 0;
+    if (rec.brand === 'Bambu Lab') bonus -= 4;
+    if (finish && rec.finish === finish) bonus -= 3;
+    if (material && rec.material.toUpperCase() === material.toUpperCase()) bonus -= 2;
+    if (d + bonus < bestScore) { bestScore = d + bonus; best = rec; }
+  }
+  if (best) return { color: best.color, brand: best.brand, filament: best.filament };
+  return { color: up, brand: '', filament: material || (FINISH_LABELS[finish] || 'PLA') };
+}
+
+function enrichAmsSpool(s) {
+  const m = resolveColorName(s.color_hex, s.finish, s.material);
+  const typeLabel = s.filament && s.filament !== s.material ? s.filament : (s.material || m.filament || 'PLA');
+  return {
+    ...s,
+    colorName: m.color,
+    typeLabel,
+  };
+}
+
+function amsBadgeHtml(slot) {
+  return slot ? `<span class="ams-tag">${slot}</span>` : '';
+}
+
+// Unified filament display model for any part: Color name first, Filament type second, optional AMS badge
 function describePartFilament(pid) {
   const pal = state?.palette?.[pid] || {};
   const part = (asmMeta?.parts || []).find((p) => p.id === pid);
   const hx = (pal.hex || part?.color_hex || '#888888').toUpperCase();
   const fin = pal.finish || part?.finish || 'satin';
   const finLabel = FINISH_LABELS[fin] || fin;
-  let label = (pal.filament || part?.filament || '').trim();
 
-  // Upgrade generic slicer preset labels ("PLA Basic", "SUNLU PLA+ 2.0 @BBL P1P", "") with matched color name
-  const isGeneric = !label || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(label)
-    || /^PETG(\s+HF)?$/i.test(label) || /^TPU/i.test(label) || label.includes('@BBL') || label === 'Custom';
-  if (isGeneric) {
-    const amsMatch = (filData.ams || []).find((s) => s.color_hex.toUpperCase() === hx);
-    const myMatch = (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === hx && s.finish === fin)
-      || (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === hx);
-    if (amsMatch) {
-      label = `${amsMatch.ams_slot}: ${amsMatch.filament}`;
-    } else if (myMatch) {
-      label = `${myMatch.brand} ${myMatch.color}`.trim();
+  // Check if explicit structured color/type was saved when user picked from popover
+  let colorName = (pal.color_name || '').trim();
+  let typeLabel = (pal.type_label || '').trim();
+  let amsSlot = pal.ams_slot || null;
+
+  // Auto-detect matching live AMS slot if not already tagged
+  if (!amsSlot) {
+    const amsHit = (filData.ams || []).find((s) => s.color_hex.toUpperCase() === hx);
+    if (amsHit) amsSlot = amsHit.ams_slot;
+  }
+
+  if (!colorName) {
+    const raw = (pal.filament || part?.filament || '').trim();
+    const isGeneric = !raw || /^A\d+:/i.test(raw) || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(raw)
+      || /^PETG(\s+HF)?$/i.test(raw) || /^TPU/i.test(raw) || raw.includes('@BBL') || raw === 'Custom';
+    if (!isGeneric && raw.includes('—')) {
+      const [left, right] = raw.split('—').map((x) => x.trim());
+      colorName = right || left;
+      typeLabel = typeLabel || left;
     } else {
-      // Nearest Bambu Lab / catalog color within tight RGB tolerance (<= 18) for readable names
-      const [r0, g0, b0] = hexToRgb(hx);
-      let best = null, bestD = 22;
-      for (const rec of (filData.catalog.records || [])) {
-        const [r1, g1, b1] = hexToRgb(rec.color_hex);
-        const d = Math.hypot(r1 - r0, g1 - g0, b1 - b0);
-        const bonus = rec.brand === 'Bambu Lab' ? -4 : 0;
-        if (d + bonus < bestD) { bestD = d + bonus; best = rec; }
+      const m = resolveColorName(hx, fin, '');
+      colorName = m.color;
+      if (!typeLabel) {
+        typeLabel = (raw && !raw.includes('@BBL') && !/^A\d+:/i.test(raw) && raw !== 'Custom')
+          ? raw : (m.filament || finLabel);
       }
-      if (best) label = `${best.color} (${best.filament})`;
-      else label = `${finLabel} ${hx}`;
     }
   }
-  return { hex: hx, finish: fin, finishLabel: finLabel, label, ams_slot: pal.ams_slot || null, key: `${hx}|${fin}` };
+  if (!typeLabel) typeLabel = finLabel;
+
+  const label = `${colorName} (${typeLabel})`;
+  return { hex: hx, finish: fin, finishLabel: finLabel, colorName, typeLabel, ams_slot: amsSlot, label, key: `${hx}|${fin}` };
 }
 
 function activeFilamentGroups() {
@@ -160,12 +201,15 @@ function applyFilamentToIds(ids, spec) {
   pushUndoSnapshot();
   const hx = (spec.color_hex || spec.hex || '#888888').toUpperCase();
   const fin = spec.finish || 'satin';
-  let filName = spec.label || '';
-  if (!filName) {
-    if (spec.brand && spec.color) filName = `${spec.brand} ${spec.filament || ''} — ${spec.color}`.replace(/\s+/g, ' ').trim();
-    else if (spec.filament && spec.color) filName = `${spec.filament} — ${spec.color}`;
-    else filName = spec.color || spec.filament || hx;
-  }
+  const colorName = (spec.colorName || spec.color || resolveColorName(hx, fin, spec.material).color).trim();
+  const typeParts = [];
+  if (spec.typeLabel) typeParts.push(spec.typeLabel);
+  else if (spec.filament) typeParts.push(spec.filament);
+  else if (spec.material) typeParts.push(spec.material);
+  else typeParts.push(FINISH_LABELS[fin] || fin);
+  if (spec.brand && !/^AMS\s/i.test(spec.brand) && spec.brand !== 'Custom') typeParts.push(spec.brand);
+  const typeLabel = typeParts.join(' · ');
+  const filName = `${typeLabel} — ${colorName}`;
   const patch = {};
   for (const pid of ids) {
     const cur = (state.palette && state.palette[pid]) || {};
@@ -173,6 +217,8 @@ function applyFilamentToIds(ids, spec) {
       ...cur,
       hex: hx,
       finish: fin,
+      color_name: colorName,
+      type_label: typeLabel,
       filament: filName,
       ams_slot: spec.ams_slot || null,
     };
@@ -316,13 +362,16 @@ function renderPopoverBody() {
     closePopover();
   };
 
-  const addRow = ({ hex, title, sub, badge, starRec, onClick }) => {
+  const addRow = ({ hex, title, sub, badge, amsSlot, starRec, onClick }) => {
     const row = document.createElement('div');
     row.className = 'pop-item';
     row.innerHTML = `
       <span class="swatch-chip" style="background:${hex}"></span>
       <div class="cat-info">
-        <div class="cat-title">${title}</div>
+        <div class="fil-name-row">
+          <span class="cat-title fil-name-text">${title}</span>
+          ${amsBadgeHtml(amsSlot)}
+        </div>
         ${sub ? `<div class="cat-sub">${sub}</div>` : ''}
       </div>
       ${badge ? `<span class="badge">${badge}</span>` : ''}
@@ -345,7 +394,7 @@ function renderPopoverBody() {
   if (!brand && !mat) {
     const others = activeFilamentGroups().filter((g) => {
       if (activePop.excludeKey && g.key === activePop.excludeKey) return false;
-      if (q && !`${g.label} ${g.finishLabel} ${g.hex}`.toLowerCase().includes(q)) return false;
+      if (q && !`${g.label} ${g.typeLabel} ${g.ams_slot || ''} ${g.hex}`.toLowerCase().includes(q)) return false;
       return true;
     });
     if (others.length) {
@@ -353,10 +402,11 @@ function renderPopoverBody() {
       for (const g of others) {
         addRow({
           hex: g.hex,
-          title: g.label,
-          sub: `${g.finishLabel} · used by ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}`,
+          title: g.colorName,
+          amsSlot: g.ams_slot,
+          sub: `${g.typeLabel} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}`,
           badge: `${g.ids.length}`,
-          onClick: () => pick({ hex: g.hex, finish: g.finish, label: g.label, ams_slot: g.ams_slot }),
+          onClick: () => pick({ hex: g.hex, finish: g.finish, colorName: g.colorName, typeLabel: g.typeLabel, ams_slot: g.ams_slot }),
         });
       }
     }
@@ -364,18 +414,18 @@ function renderPopoverBody() {
 
   // 2. Live AMS spools
   if (!brand && !mat) {
-    const ams = (filData.ams || []).filter((s) =>
-      !q || `${s.ams_slot} ${s.filament} ${s.material} ${s.color_hex}`.toLowerCase().includes(q)
+    const ams = (filData.ams || []).map(enrichAmsSpool).filter((s) =>
+      !q || `${s.ams_slot} ${s.colorName} ${s.typeLabel} ${s.material} ${s.color_hex}`.toLowerCase().includes(q)
     );
     if (ams.length) {
       addSec('Live AMS Spools');
       for (const s of ams) {
         addRow({
           hex: s.color_hex,
-          title: `${s.ams_slot} · ${s.filament}`,
-          sub: `${FINISH_LABELS[s.finish] || s.finish}${s.remain_pct != null ? ` · ${s.remain_pct}% left` : ''}`,
-          badge: s.ams_slot,
-          onClick: () => pick({ ...s, label: `${s.ams_slot}: ${s.filament}` }),
+          title: s.colorName,
+          amsSlot: s.ams_slot,
+          sub: `${s.typeLabel}${s.remain_pct != null ? ` · ${s.remain_pct}% left` : ''}`,
+          onClick: () => pick({ hex: s.color_hex, finish: s.finish, colorName: s.colorName, typeLabel: s.typeLabel, ams_slot: s.ams_slot }),
         });
       }
     }
@@ -391,10 +441,12 @@ function renderPopoverBody() {
   if (mySpools.length) {
     addSec('My Spools');
     for (const s of mySpools) {
+      const amsHit = (filData.ams || []).find((a) => a.color_hex.toUpperCase() === s.color_hex.toUpperCase());
       addRow({
         hex: s.color_hex,
         title: `${s.color}`,
-        sub: `${s.brand} · ${s.filament} (${FINISH_LABELS[s.finish] || s.finish})`,
+        amsSlot: amsHit?.ams_slot || null,
+        sub: `${s.filament} · ${s.brand}`,
         starRec: s,
         onClick: () => pick(s),
       });
@@ -414,7 +466,7 @@ function renderPopoverBody() {
     addRow({
       hex: r.color_hex,
       title: r.color,
-      sub: `${r.brand} · ${r.filament} (${FINISH_LABELS[r.finish] || r.finish})`,
+      sub: `${r.filament} · ${r.brand}`,
       starRec: r,
       onClick: () => pick(r),
     });
@@ -454,7 +506,7 @@ function populatePopoverFilters() {
 
 function renderAmsSwatches() {
   const box = $('ams-swatches');
-  const ams = filData.ams || [];
+  const ams = (filData.ams || []).map(enrichAmsSpool);
   if (!ams.length) {
     box.innerHTML = '<span class="muted">Printer offline (no live AMS data)</span>';
     return;
@@ -463,12 +515,12 @@ function renderAmsSwatches() {
   for (const s of ams) {
     const el = document.createElement('button');
     el.className = 'swatch-pill';
-    el.title = `Apply ${s.ams_slot} (${s.filament}) to selected part(s)`;
-    el.innerHTML = `<span class="swatch-chip" style="background:${s.color_hex}"></span><span class="ams-tag">${s.ams_slot}</span><span>${s.filament}</span>`;
+    el.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
+    el.innerHTML = `<span class="swatch-chip" style="background:${s.color_hex}"></span><span>${s.colorName}</span><span class="muted">${s.typeLabel}</span>${amsBadgeHtml(s.ams_slot)}`;
     el.onclick = () => {
       const ids = [...asmView.selectedIds];
       if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
-      applyFilamentToIds(ids, { ...s, label: `${s.ams_slot}: ${s.filament}` });
+      applyFilamentToIds(ids, { hex: s.color_hex, finish: s.finish, colorName: s.colorName, typeLabel: s.typeLabel, ams_slot: s.ams_slot });
     };
     box.appendChild(el);
   }
@@ -484,13 +536,17 @@ function renderMySpools() {
   }
   box.innerHTML = '';
   for (const s of list) {
+    const amsHit = (filData.ams || []).find((a) => a.color_hex.toUpperCase() === s.color_hex.toUpperCase());
     const row = document.createElement('div');
     row.className = 'cat-item';
     row.innerHTML = `
       <span class="swatch-chip" style="background:${s.color_hex}"></span>
       <div class="cat-info">
-        <div class="cat-title">${s.color} <span class="muted">(${FINISH_LABELS[s.finish] || s.finish})</span></div>
-        <div class="cat-sub">${s.brand} · ${s.filament}</div>
+        <div class="fil-name-row">
+          <span class="cat-title fil-name-text">${s.color}</span>
+          ${amsBadgeHtml(amsHit?.ams_slot)}
+        </div>
+        <div class="cat-sub">${s.filament} · ${s.brand}</div>
       </div>
       <button class="star-btn starred" title="Remove from My Spools">★</button>
     `;
@@ -539,8 +595,11 @@ function renderColorGroups() {
         <span class="caret">▾</span>
       </button>
       <div class="fil-group-info">
-        <div class="fil-group-name">${g.label}</div>
-        <div class="fil-group-sub">${g.finishLabel} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}</div>
+        <div class="fil-name-row">
+          <span class="fil-group-name fil-name-text">${g.colorName}</span>
+          ${amsBadgeHtml(g.ams_slot)}
+        </div>
+        <div class="fil-group-sub">${g.typeLabel} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}</div>
       </div>
       <span class="badge">${g.ids.length}</span>
     `;
@@ -556,7 +615,7 @@ function renderColorGroups() {
       openFilamentPopover(anchorRect, {
         anchorKey: aKey,
         targetIds: g.ids,
-        title: `Replace "${g.label}" (${g.ids.length} parts)`,
+        title: `Replace ${g.colorName} (${g.ids.length} parts)`,
         excludeKey: g.key,
       });
     };
@@ -796,7 +855,10 @@ function renderSelectedPartControls() {
   btn.classList.remove('hidden');
   btn.innerHTML = `
     <span class="swatch-chip" style="background:${allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)'}"></span>
-    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${allSame ? first.label : 'Mixed filaments — pick one'}</span>
+    <span class="fil-name-row" style="flex:1">
+      <span class="fil-name-text">${allSame ? first.colorName : 'Mixed filaments — pick one'}</span>
+      ${allSame ? `<span class="muted">${first.typeLabel}</span>${amsBadgeHtml(first.ams_slot)}` : ''}
+    </span>
     <span class="caret">▾</span>
   `;
   btn.onclick = () => {

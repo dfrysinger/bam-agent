@@ -226,7 +226,7 @@ class WorkspaceHub:
                             cur = dict(merged.get(pid) or {})
                             if "hex" in spec or "color_hex" in spec:
                                 cur["hex"] = filaments.normalize_hex(spec.get("hex") or spec.get("color_hex"))
-                            for sk in ("name", "finish", "filament", "brand", "material", "ams_slot"):
+                            for sk in ("name", "finish", "filament", "color_name", "type_label", "brand", "material", "ams_slot"):
                                 if sk in spec:
                                     cur[sk] = spec[sk]
                             merged[pid] = cur
