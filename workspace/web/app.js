@@ -191,7 +191,6 @@ function setPartCategory(cat) {
   document.querySelectorAll('#part-cat-tabs .seg').forEach((b) => {
     b.classList.toggle('active', b.dataset.pcat === partCategory);
   });
-  $('parts-list-title').textContent = partCategory === 'printed' ? 'Printed Parts' : 'Non-Printed / Hardware';
   $('groups-title').textContent = partCategory === 'printed' ? 'Printed Filaments' : 'Hardware Materials';
   const allowed = new Set(partsInActiveCategory().map((p) => p.id));
   asmView.selectParts([...asmView.selectedIds].filter((id) => allowed.has(id)));
@@ -586,14 +585,42 @@ function renderPartList() {
   $('hardware-count').textContent = String(hwParts.length);
   const parts = partCategory === 'printed' ? printedParts : hwParts;
   const hidden = new Set(state?.hidden_parts || []);
+
+  const allPrHidden = printedParts.length > 0 && printedParts.every((p) => hidden.has(p.id));
   const allHwHidden = hwParts.length > 0 && hwParts.every((p) => hidden.has(p.id));
-  $('btn-toggle-hw').textContent = allHwHidden ? 'Show HW' : 'Hide HW';
-  $('btn-toggle-hw').classList.toggle('hidden', hwParts.length === 0);
+  $('btn-vis-printed').textContent = allPrHidden ? '○' : '●';
+  $('btn-vis-printed').classList.toggle('is-hidden', allPrHidden);
+  $('btn-vis-printed').title = allPrHidden ? 'Show all Printed parts' : 'Hide all Printed parts';
+  $('btn-vis-hardware').textContent = allHwHidden ? '○' : '●';
+  $('btn-vis-hardware').classList.toggle('is-hidden', allHwHidden);
+  $('btn-vis-hardware').title = allHwHidden ? 'Show all Hardware parts' : 'Hide all Hardware parts';
+
   list.innerHTML = '';
   if (!parts.length) {
     list.innerHTML = '<div class="muted" style="padding:6px">None in this model</div>';
     return;
   }
+
+  const toggleOrSoloIds = (ids, solo) => {
+    const tabIds = parts.map((x) => x.id);
+    if (solo) {
+      const keep = new Set(ids);
+      const others = tabIds.filter((id) => !keep.has(id));
+      const alreadySolo = others.length > 0 && others.every((id) => hidden.has(id)) && ids.every((id) => !hidden.has(id));
+      if (alreadySolo) {
+        for (const id of tabIds) hidden.delete(id);
+      } else {
+        for (const id of tabIds) { if (keep.has(id)) hidden.delete(id); else hidden.add(id); }
+      }
+    } else {
+      const allHid = ids.every((id) => hidden.has(id));
+      for (const id of ids) { if (allHid) hidden.delete(id); else hidden.add(id); }
+    }
+    state.hidden_parts = [...hidden];
+    asmView.setHiddenParts(state.hidden_parts);
+    renderPartList();
+    pushState({ hidden_parts: state.hidden_parts });
+  };
 
   // Group into families so 61 parts become ~13 scannable rows (base slot borders, knuckles, knobs, etc.)
   const families = [];
@@ -619,7 +646,7 @@ function renderPartList() {
       ${isSub ? '' : '<span class="part-exp"></span>'}
       <button class="part-swatch-btn" style="background:${info.hex}" title="Change filament (${info.label})"></button>
       <span class="part-name" title="${p.name} — ${info.label} (Cmd-click to multi-select, double-click to frame)">${p.name}</span>
-      <button class="part-eye" title="Hide / Show">${hidden.has(p.id) ? '○' : '●'}</button>
+      <button class="part-eye" title="Click: hide/show · Option-click: solo">${hidden.has(p.id) ? '○' : '●'}</button>
     `;
     const toggleId = (id) => {
       const next = new Set(asmView.selectedIds);
@@ -666,12 +693,9 @@ function renderPartList() {
       renderSelectedPartControls();
       asmView.frameSelection(true);
     };
-    row.querySelector('.part-eye').onclick = () => {
-      if (hidden.has(p.id)) hidden.delete(p.id); else hidden.add(p.id);
-      state.hidden_parts = [...hidden];
-      asmView.setHiddenParts(state.hidden_parts);
-      renderPartList();
-      pushState({ hidden_parts: state.hidden_parts });
+    row.querySelector('.part-eye').onclick = (e) => {
+      e.stopPropagation();
+      toggleOrSoloIds([p.id], e.altKey);
     };
     list.appendChild(row);
   };
@@ -699,7 +723,7 @@ function renderPartList() {
       <button class="part-swatch-btn" style="background:${bg}" title="Change filament for all ${ids.length} ${fam.name}"></button>
       <span class="part-name" title="${fam.name} (${ids.length} parts) — click to select all, Cmd-click to add">${fam.name}</span>
       <span class="badge">${ids.length}</span>
-      <button class="part-eye" title="Hide / Show group">${allHid ? '○' : '●'}</button>
+      <button class="part-eye" title="Click: hide/show group · Option-click: solo">${allHid ? '○' : '●'}</button>
     `;
 
     row.querySelector('.part-exp').onclick = (e) => {
@@ -745,12 +769,9 @@ function renderPartList() {
       renderSelectedPartControls();
       asmView.frameSelection(true);
     };
-    row.querySelector('.part-eye').onclick = () => {
-      for (const id of ids) { if (allHid) hidden.delete(id); else hidden.add(id); }
-      state.hidden_parts = [...hidden];
-      asmView.setHiddenParts(state.hidden_parts);
-      renderPartList();
-      pushState({ hidden_parts: state.hidden_parts });
+    row.querySelector('.part-eye').onclick = (e) => {
+      e.stopPropagation();
+      toggleOrSoloIds(ids, e.altKey);
     };
     list.appendChild(row);
     if (isExp) {
@@ -1113,44 +1134,27 @@ $('btn-hud-backdrop').onclick = () => {
   toast(`Backdrop: ${b.label}`, 1200);
 };
 
-document.querySelectorAll('#part-cat-tabs .seg').forEach((btn) => {
-  btn.onclick = () => setPartCategory(btn.dataset.pcat);
+document.querySelectorAll('#part-cat-tabs .seg').forEach((tab) => {
+  tab.onclick = (e) => {
+    if (e.target.closest('.tab-eye')) return;
+    setPartCategory(tab.dataset.pcat);
+  };
 });
-$('btn-sel-all').onclick = () => {
-  if (!asmMeta?.parts) return;
-  asmView.selectParts(partsInActiveCategory().map((p) => p.id));
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
-  pushState({ selection: { part_id: asmView.selectedPartId } });
-};
-$('btn-sel-none').onclick = () => {
-  asmView.selectParts([]);
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
-  pushState({ selection: { part_id: null } });
-};
-$('btn-toggle-hw').onclick = () => {
+
+function toggleCategoryVisibility(wantPrinted) {
   if (!state || !asmMeta?.parts) return;
-  const hwIds = asmMeta.parts.filter((p) => !isPartPrinted(p)).map((p) => p.id);
+  const ids = asmMeta.parts.filter((p) => isPartPrinted(p) === wantPrinted).map((p) => p.id);
+  if (!ids.length) return;
   const hidden = new Set(state.hidden_parts || []);
-  const allHidden = hwIds.every((id) => hidden.has(id));
-  for (const id of hwIds) {
-    if (allHidden) hidden.delete(id); else hidden.add(id);
-  }
+  const allHidden = ids.every((id) => hidden.has(id));
+  for (const id of ids) { if (allHidden) hidden.delete(id); else hidden.add(id); }
   state.hidden_parts = [...hidden];
   asmView.setHiddenParts(state.hidden_parts);
   renderPartList();
   pushState({ hidden_parts: state.hidden_parts });
-};
-$('btn-show-all').onclick = () => {
-  if (!state) return;
-  state.hidden_parts = [];
-  asmView.setHiddenParts([]);
-  renderPartList();
-  pushState({ hidden_parts: [] });
-};
+}
+$('btn-vis-printed').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(true); };
+$('btn-vis-hardware').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(false); };
 
 // Popover bindings
 $('pop-close').onclick = closePopover;
@@ -1238,11 +1242,50 @@ $('btn-export-3mf').onclick = async () => {
 };
 
 window.addEventListener('keydown', async (e) => {
-  if (e.key === 'Escape') { closePopover(); return; }
+  if (e.key === 'Escape') {
+    if (activePop) { closePopover(); return; }
+    if (state?.mode === 'assembly' && asmView.selectedIds.size > 0) {
+      asmView.selectParts([]);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      pushState({ selection: { part_id: null } });
+    }
+    return;
+  }
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
     if (e.shiftKey) doRedo(); else doUndo();
+    return;
+  }
+  if (state?.mode === 'assembly' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+    asmView.selectParts(partsInActiveCategory().map((p) => p.id));
+    renderColorGroups();
+    renderPartList();
+    renderSelectedPartControls();
+    pushState({ selection: { part_id: asmView.selectedPartId } });
+    return;
+  }
+  if (state?.mode === 'assembly' && e.key.toLowerCase() === 'h' && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    if (e.shiftKey || e.altKey) {
+      // Shift+H / Option+H: unhide all parts
+      state.hidden_parts = [];
+      asmView.setHiddenParts([]);
+      renderPartList();
+      pushState({ hidden_parts: [] });
+      toast('All parts visible', 1200);
+    } else if (asmView.selectedIds.size > 0) {
+      // H: hide currently selected parts
+      const hidden = new Set(state.hidden_parts || []);
+      for (const id of asmView.selectedIds) hidden.add(id);
+      state.hidden_parts = [...hidden];
+      asmView.setHiddenParts(state.hidden_parts);
+      renderPartList();
+      pushState({ hidden_parts: state.hidden_parts });
+    }
     return;
   }
   if (state?.mode === 'assembly' && (e.key === 'f' || e.key === 'F')) {
