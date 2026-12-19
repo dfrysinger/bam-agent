@@ -24,8 +24,8 @@
       <span id="file-label" class="muted">No file loaded</span>
     </div>
     <div class="tabs">
-      <button id="tab-slice" class="tab">Slice Explorer</button>
-      <button id="tab-assembly" class="tab">Assembly Color Studio</button>
+      <button id="tab-assembly" class="tab">Assembly</button>
+      <button id="tab-print" class="tab">Print Plates <span id="plates-count" class="badge hidden">0</span></button>
     </div>
     <div class="top-actions">
       <div class="icon-pill-group">
@@ -47,9 +47,16 @@
 
   <div id="layout">
     <aside id="left-panel">
-      <!-- Slice sidebar -->
-      <div id="slice-sidebar" class="panel-group hidden">
-        <div class="section">
+      <!-- Print Plates sidebar (Plates list + Lint Findings) -->
+      <div id="print-sidebar" class="panel-group hidden">
+        <div class="section plates-section">
+          <div class="section-title">
+            Plates <span id="plate-list-badge" class="badge">0</span>
+            <span class="muted right-auto" style="font-weight:400;text-transform:none;font-size:10px">drop file to add</span>
+          </div>
+          <div id="plate-list" class="scroll-list"></div>
+        </div>
+        <div class="section findings-section">
           <div class="section-title">Lint Findings <span id="finding-badge" class="badge">0</span></div>
           <div id="finding-list" class="scroll-list"></div>
         </div>
@@ -106,13 +113,15 @@
       <div id="viewport-wrap">
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
-        <!-- Floating 3D Model / Sliced / Overlay Switcher (same viewport & locked camera!) -->
-        <div id="view-3d-switcher" class="view-3d-switcher hidden" title="Switch between Model geometry and 3D Sliced toolpaths without moving the camera (V)">
-          <button data-v3d="model" class="v3d-btn active">Model</button>
-          <button data-v3d="sliced" class="v3d-btn">Sliced</button>
-          <button data-v3d="overlay" class="v3d-btn">Overlay</button>
+        <div id="print-host" class="viewport hidden"></div>
+        <!-- Floating Print Plate View Switcher (3D Model / 3D Sliced / Overlay share locked camera; 2D Layer syncs layer) -->
+        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the 3D camera (V: Model/Sliced, Shift+V: Overlay, 2: 2D Layer)">
+          <button data-pview="3d_model" class="v3d-btn">3D Model</button>
+          <button data-pview="3d_sliced" class="v3d-btn active">3D Sliced</button>
+          <button data-pview="overlay" class="v3d-btn">Overlay</button>
+          <button data-pview="2d" class="v3d-btn">2D Layer</button>
         </div>
-        <!-- Floating 3D Slicer Layer & Color Controls (visible in Sliced / Overlay 3D view) -->
+        <!-- Floating 3D Slicer Layer & Color Controls (visible in 3D Sliced / Overlay) -->
         <div id="slice-3d-bar" class="slice-3d-bar hidden">
           <span class="s3d-title">Layer</span>
           <input id="slice-3d-slider" type="range" min="0" max="0" value="0" />
@@ -125,6 +134,17 @@
             <option value="seam">Seam</option>
           </select>
         </div>
+        <!-- Clickable Corner Preview Card to jump to the other World (Assembly <-> Print Plates) -->
+        <button id="world-pip" class="world-pip hidden" title="Click to switch worlds">
+          <div class="pip-thumb-wrap">
+            <img id="world-pip-img" alt="" class="hidden" />
+            <div id="world-pip-placeholder" class="pip-placeholder">3D</div>
+          </div>
+          <div class="pip-meta">
+            <strong id="world-pip-title">Print Plates</strong>
+            <span id="world-pip-sub" class="muted">Click to switch</span>
+          </div>
+        </button>
         <!-- Floating Canvas HUD: Draggable Pin icon + Backdrop toggle + Interactive ViewCube -->
         <div id="canvas-hud" class="canvas-hud hidden">
           <div class="hud-top-row">

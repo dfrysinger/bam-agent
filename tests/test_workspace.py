@@ -271,6 +271,24 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
             up_res = json.loads(ur.read())
         assert up_res["ok"] is True and up_res["state"]["file"].endswith("dropped_test.3mf")
 
+        # 5. Two-World + Multi-Plate: load Assembly world + append a second Print Plate without losing Assembly!
+        asm_only = str(tmp_path / "assembled.3mf")
+        assembly.write_assembly_3mf([
+            {"name": "Body", "vertices": [(0, 0, 0), (10, 0, 0), (10, 10, 0)], "triangles": [(0, 1, 2)], "color_hex": "#222222"},
+        ], asm_only, title="Assembled")
+        r_asm = post("/api/open", {"file": asm_only, "world": "assembly"})
+        assert r_asm["state"]["world"] == "assembly" and r_asm["state"]["has_assembly_world"] is True
+        assert r_asm["state"]["has_print_world"] is True  # Print plates preserved!
+
+        r_pl2 = post("/api/open", {"file": f3mf, "world": "print", "append_plate": True})
+        assert r_pl2["state"]["world"] == "print" and len(r_pl2["state"]["plates"]) == 2
+        assert r_pl2["state"]["has_assembly_world"] is True  # Assembly world preserved!
+        pmeta = get_json("/api/print/meta")
+        assert pmeta["plate_id"] == r_pl2["state"]["active_plate_id"]
+        first_pid = r_pl2["state"]["plates"][0]["id"]
+        r_sel = post("/api/plates/select", {"plate_id": first_pid})
+        assert r_sel["state"]["active_plate_id"] == first_pid
+
         html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
         assert "bam-agent Workspace" in html
     finally:

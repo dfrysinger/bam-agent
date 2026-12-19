@@ -190,9 +190,11 @@ function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35, edgeDeg = 28) {
 }
 
 export class AssemblyView {
-  constructor(host, callbacks) {
+  constructor(host, callbacks, opts = {}) {
     this.host = host;
     this.cb = callbacks;
+    this.meshBaseUrl = opts.meshBaseUrl || '/api/assembly/mesh';
+    this.buildPlateMode = !!opts.buildPlateMode;
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
@@ -285,6 +287,22 @@ export class AssemblyView {
     this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
     this.grid.position.y = -0.12;
     this.scene.add(this.grid);
+
+    if (this.buildPlateMode) {
+      // Crisp 256x256 P1S build plate perimeter + front-edge indicator (+Z = printer front door)
+      const bpVerts = new Float32Array([
+        -128, -0.06, -128,   128, -0.06, -128,
+         128, -0.06, -128,   128, -0.06,  128,
+         128, -0.06,  128,  -128, -0.06,  128,
+        -128, -0.06,  128,  -128, -0.06, -128,
+      ]);
+      const bpGeo = new THREE.BufferGeometry();
+      bpGeo.setAttribute('position', new THREE.BufferAttribute(bpVerts, 3));
+      this.scene.add(new THREE.LineSegments(bpGeo, new THREE.LineBasicMaterial({ color: 0x62708a, transparent: true, opacity: 0.78 })));
+      const frontGeo = new THREE.BufferGeometry();
+      frontGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-32, -0.04, 128, 32, -0.04, 128]), 3));
+      this.scene.add(new THREE.LineSegments(frontGeo, new THREE.LineBasicMaterial({ color: 0x3da5ff, transparent: true, opacity: 0.9 })));
+    }
 
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
@@ -793,16 +811,16 @@ export class AssemblyView {
       return;
     }
 
-    // Center X/Y around origin and rest bottom Z on y=0
+    // Center X/Y around origin (or true 256x256 build plate center in Print Plate mode) and rest bottom on y=0
     const [minx, miny, minz, maxx, maxy, maxz] = meta.bbox;
-    const cx = (minx + maxx) / 2;
-    const cy = (miny + maxy) / 2;
-    const cz = minz;
+    const cx = this.buildPlateMode ? 128.0 : (minx + maxx) / 2;
+    const cy = this.buildPlateMode ? 128.0 : (miny + maxy) / 2;
+    const cz = this.buildPlateMode ? 0.0 : minz;
     this.originOffset = { cx, cy, cz };
-    const asmCenterYUp = new THREE.Vector3(0, (maxz - minz) / 2, 0);
+    const asmCenterYUp = new THREE.Vector3(0, (maxz - cz) / 2, 0);
 
     const loads = meta.parts.map(async (p) => {
-      const r = await fetch(`/api/assembly/mesh/${encodeURIComponent(p.id)}`);
+      const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
       if (!r.ok) return;
       const ab = await r.arrayBuffer();
       const dv = new DataView(ab);
@@ -943,7 +961,9 @@ export class AssemblyView {
     const attrs = new Uint8Array(arrayBuffer, offAttrs, n * 4);
     const widths = new Uint16Array(arrayBuffer, offWidths, n);
 
-    if (this.partMeshes.size === 0 && hdr.bbox) {
+    if (this.buildPlateMode) {
+      this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
+    } else if (this.partMeshes.size === 0 && hdr.bbox) {
       this.originOffset = {
         cx: (hdr.bbox[0] + hdr.bbox[2]) * 0.5,
         cy: (hdr.bbox[1] + hdr.bbox[3]) * 0.5,
@@ -1370,7 +1390,7 @@ export class AssemblyView {
     const geo = new THREE.SphereGeometry(2.0, 18, 18);
     const ringGeo = new THREE.SphereGeometry(2.75, 18, 18);
     for (const pin of pins || []) {
-      if (pin.mode !== 'assembly' || pin.x == null || pin.y == null || pin.z == null) continue;
+      if ((pin.mode !== 'assembly' && pin.mode !== 'print') || pin.x == null || pin.y == null || pin.z == null) continue;
       const mat = new THREE.MeshBasicMaterial({
         color: pin.author === 'agent' ? 0x38d37b : 0x3da5ff,
         depthTest: false,
@@ -1389,6 +1409,23 @@ export class AssemblyView {
       m.userData.pin = pin;
       m.userData.ring = ring;
       this.pinGroup.add(m);
+    }
+  }
+
+  captureThumbDataUrl() {
+    if (this.host.classList.contains('hidden')) return null;
+    try {
+      this.resize();
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      const src = this.renderer.domElement;
+      const c = document.createElement('canvas');
+      c.width = 160; c.height = 120;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(src, 0, 0, c.width, c.height);
+      return c.toDataURL('image/png');
+    } catch (_) {
+      return null;
     }
   }
 

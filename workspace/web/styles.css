@@ -74,6 +74,33 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .panel-group { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .section { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; min-height: 0; }
 .panel-group > .section:first-child { flex: 1; }
+#print-sidebar .plates-section { flex: 0 1 48%; min-height: 110px; }
+#print-sidebar .findings-section { flex: 1 1 52%; min-height: 110px; }
+
+.plate-card {
+  display: flex; align-items: center; gap: 8px; padding: 6px 7px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 6px;
+  cursor: pointer; transition: border-color 0.12s, background 0.12s;
+}
+.plate-card:hover { background: var(--card-hover); }
+.plate-card.active { border-color: var(--accent); background: #1c2c3f; }
+.plate-thumb {
+  width: 38px; height: 38px; border-radius: 4px; flex: none;
+  background: var(--bg); border: 1px solid var(--border);
+  overflow: hidden; display: grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: var(--muted);
+}
+.plate-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.plate-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.plate-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.plate-num { font-size: 10px; font-weight: 700; color: var(--accent); flex: none; }
+.plate-name { font-size: 12px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plate-sub { font-size: 10px; color: var(--muted); display: flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plate-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--muted); }
+.plate-dot.sliced { background: var(--ok); }
+.plate-del { background: transparent; border: none; color: var(--muted); padding: 0 3px; opacity: 0.5; flex: none; }
+.plate-card:hover .plate-del { opacity: 1; }
+.plate-del:hover { color: var(--err); }
 .catalog-section { flex: 1; min-height: 160px; }
 .pins-section { max-height: 210px; }
 .export-section { border-bottom: none; }
@@ -132,7 +159,7 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .chk { display: flex; align-items: center; gap: 4px; cursor: pointer; color: var(--muted); }
 #viewport-wrap { flex: 1; position: relative; overflow: hidden; background: var(--bg); }
 .viewport { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-#assembly-host canvas { width: 100% !important; height: 100% !important; display: block; }
+#assembly-host canvas, #print-host canvas { width: 100% !important; height: 100% !important; display: block; }
 .empty-state {
   position: absolute; inset: 0; display: flex; flex-direction: column;
   align-items: center; justify-content: center; text-align: center; padding: 24px; color: var(--muted);
@@ -329,8 +356,29 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
   transition: background 0.12s, color 0.12s;
 }
-.v3d-btn:hover:not(.active) { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.v3d-btn:hover:not(.active):not(:disabled) { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.v3d-btn:disabled { opacity: 0.3; cursor: default; }
 .v3d-btn.active { background: #1e4268; color: #fff; font-weight: 600; box-shadow: inset 0 0 0 1px rgba(61, 165, 255, 0.45); }
+
+/* Clickable Corner World Switcher Preview Card (like Bambu Studio PiP) */
+.world-pip {
+  position: absolute; bottom: 16px; left: 16px; z-index: 16;
+  display: flex; align-items: center; gap: 9px; padding: 6px 10px 6px 6px;
+  background: rgba(24, 28, 35, 0.86); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48); text-align: left;
+  max-width: 220px; transition: border-color 0.14s, transform 0.14s, background 0.14s;
+}
+.world-pip:hover { border-color: var(--accent); background: rgba(34, 42, 56, 0.94); transform: translateY(-1px); }
+.pip-thumb-wrap {
+  width: 48px; height: 38px; border-radius: 6px; flex: none; overflow: hidden;
+  background: #141821; border: 1px solid var(--border); display: grid; place-items: center;
+}
+.pip-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pip-placeholder { font-size: 11px; font-weight: 700; color: var(--accent); }
+.pip-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pip-meta strong { font-size: 11px; color: var(--text); white-space: nowrap; }
+.pip-meta span { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Floating 3D Slicer Layer & Color Controls Bar (bottom-center of viewport) */
 .slice-3d-bar {

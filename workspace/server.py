@@ -89,11 +89,19 @@ class WorkspaceHub:
         self.lock = threading.RLock()
         self.state = {
             "version": 1,
-            "mode": "assembly",
+            "world": "assembly",            # "assembly" (Assembled World) | "print" (Print Plates World)
+            "plate_view": "3d_model",       # "3d_model" | "3d_sliced" | "overlay" | "2d"
+            "mode": "assembly",             # backward-compatible: "slice" iff world=="print" and plate_view=="2d"
             "file": None,
+            "assembly_file": None,
+            "print_file": None,
+            "has_assembly_world": False,
+            "has_print_world": False,
             "has_slice": False,
             "has_assembly": False,
             "plate": 1,
+            "plates": [],
+            "active_plate_id": None,
             "layer": 1,
             "color_mode": "feature",
             "show_ghost": True,
@@ -113,8 +121,11 @@ class WorkspaceHub:
         self.lint_report = None
         self.layer_cache = {}
         self._slice_3d_cache = None
-        self.loaded_assembly = None
-        self.clients = set()            # set of queue.Queue
+        self.loaded_assembly = None         # Assembled World mesh payload
+        self.print_loaded_mesh = None       # Active Print Plate mesh payload
+        self.plates = []                    # Ordered list of Print Plate records
+        self._plate_seq = 0
+        self.clients = set()                # set of queue.Queue
         self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
         self.last_png = None
         self.last_png_at = 0.0
@@ -154,7 +165,127 @@ class WorkspaceHub:
             st["clients"] = len(self.clients)
             return st
 
-    def open_file(self, path, mode=None, plate=None):
+    def _public_plates(self):
+        return [
+            {
+                "id": pl["id"],
+                "file": pl["file"],
+                "plate_num": pl["plate_num"],
+                "name": pl["name"],
+                "has_gcode": pl["has_gcode"],
+                "has_mesh": pl["has_mesh"],
+                "has_thumb": bool(pl.get("thumb_file")),
+                "prediction_s": pl.get("prediction_s"),
+                "weight_g": pl.get("weight_g"),
+                "object_count": pl.get("object_count"),
+            }
+            for pl in self.plates
+        ]
+
+    def _sync_active_world_fields(self):
+        w = self.state["world"]
+        pv = self.state["plate_view"]
+        self.state["plates"] = self._public_plates()
+        self.state["has_assembly_world"] = self.loaded_assembly is not None
+        self.state["has_print_world"] = len(self.plates) > 0
+        self.state["mode"] = "slice" if (w == "print" and pv == "2d") else "assembly"
+        self.state["view_3d"] = (
+            "sliced" if pv == "3d_sliced" else ("overlay" if pv == "overlay" else "model")
+        )
+        self.state["file"] = (
+            self.state["print_file"] if (w == "print" and self.state["print_file"])
+            else (self.state["assembly_file"] or self.state["print_file"])
+        )
+
+    def _ensure_plate_loaded(self, pl):
+        """Lazily load and cache mesh + gcode + lint for a plate record."""
+        if pl["has_mesh"] and pl["_loaded_mesh"] is None:
+            try:
+                pl["_loaded_mesh"] = assembly.load(pl["file"], plate_num=pl["plate_num"])
+                if pl["object_count"] is None:
+                    pl["object_count"] = len(pl["_loaded_mesh"]["parts"])
+            except Exception:
+                pl["has_mesh"] = False
+        if pl["has_gcode"] and pl["_parsed_slice"] is None:
+            parsed = gc_parser.parse(pl["file"], plate=pl["plate_num"])
+            pl["_parsed_slice"] = parsed
+            pl["_lint_report"] = gc_lint.lint(parsed)
+
+    def _activate_plate_locked(self, plate_id, preferred_view=None):
+        pl = next((x for x in self.plates if x["id"] == plate_id), None)
+        if pl is None:
+            return None
+        self._ensure_plate_loaded(pl)
+        self.print_loaded_mesh = pl["_loaded_mesh"]
+        self.parsed_slice = pl["_parsed_slice"]
+        self.lint_report = pl["_lint_report"]
+        self.layer_cache = pl["_layer_cache"]
+        self._slice_3d_cache = pl["_slice_3d_cache"]
+        self.state["active_plate_id"] = pl["id"]
+        self.state["print_file"] = pl["file"]
+        self.state["plate"] = pl["plate_num"]
+        self.state["has_slice"] = self.parsed_slice is not None
+        self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
+        if self.parsed_slice:
+            lnums = self.parsed_slice["layer_nums"]
+            self.state["layer"] = lnums[0] if lnums else 1
+            self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in self.parsed_slice["bbox"]]}
+        if preferred_view in ("3d_model", "3d_sliced", "overlay", "2d"):
+            pv = preferred_view
+        else:
+            pv = self.state.get("plate_view") or "3d_sliced"
+        if pv in ("3d_sliced", "overlay", "2d") and not pl["has_gcode"]:
+            pv = "3d_model"
+        elif pv in ("3d_model", "overlay") and not pl["has_mesh"] and pl["has_gcode"]:
+            pv = "3d_sliced"
+        self.state["plate_view"] = pv
+        self._sync_active_world_fields()
+        return pl
+
+    def select_plate(self, plate_id):
+        with self.lock:
+            pl = self._activate_plate_locked(plate_id)
+            if pl is None:
+                raise KeyError("plate not found: %s" % plate_id)
+            self.state["world"] = "print"
+            self._sync_active_world_fields()
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("loaded", st)
+        return st
+
+    def remove_plate(self, plate_id):
+        with self.lock:
+            self.plates = [pl for pl in self.plates if pl["id"] != plate_id]
+            if self.state["active_plate_id"] == plate_id:
+                if self.plates:
+                    self._activate_plate_locked(self.plates[0]["id"])
+                else:
+                    self.print_loaded_mesh = None
+                    self.parsed_slice = None
+                    self.lint_report = None
+                    self.layer_cache = {}
+                    self._slice_3d_cache = None
+                    self.state["active_plate_id"] = None
+                    self.state["print_file"] = None
+                    self.state["has_slice"] = False
+                    self.state["has_assembly"] = self.loaded_assembly is not None
+                    if self.loaded_assembly is not None:
+                        self.state["world"] = "assembly"
+            self._sync_active_world_fields()
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("loaded", st)
+        return st
+
+    def plate_thumb(self, plate_id):
+        with self.lock:
+            pl = next((x for x in self.plates if x["id"] == plate_id), None)
+            if not pl or not pl.get("thumb_file"):
+                return None
+            return assembly.read_3mf_entry(pl["file"], pl["thumb_file"])
+
+    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False):
         ap = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(ap):
             raise FileNotFoundError("file not found: %s" % ap)
@@ -162,42 +293,27 @@ class WorkspaceHub:
         if not has_slice and not has_asm:
             raise ValueError("unsupported file or empty 3MF: %s" % ap)
 
+        inspected = assembly.inspect_3mf_plates(ap) if ap.lower().endswith(".3mf") else []
         want_mode = (mode or "").lower()
-        if want_mode not in ("slice", "assembly"):
-            want_mode = "slice" if (has_slice and not has_asm) else ("assembly" if has_asm else "slice")
-        if want_mode == "slice" and not has_slice:
-            want_mode = "assembly"
-        if want_mode == "assembly" and not has_asm:
-            want_mode = "slice"
+        want_world = (world or "").lower()
+        if want_world not in ("assembly", "print"):
+            if want_mode == "slice" or has_slice or len(inspected) > 1:
+                want_world = "print"
+            else:
+                want_world = "assembly"
+        if want_world == "assembly" and not has_asm:
+            want_world = "print"
 
-        parsed = lint_rep = asm = None
-        if has_slice:
-            parsed = gc_parser.parse(ap, plate=plate)
-            lint_rep = gc_lint.lint(parsed)
-        if has_asm:
+        if want_world == "assembly":
             asm = assembly.load(ap)
-
-        with self.lock:
-            self.parsed_slice = parsed
-            self.lint_report = lint_rep
-            self.layer_cache = {}
-            self._slice_3d_cache = None
-            self.loaded_assembly = asm
-            self.state["version"] += 1
-            self.state["file"] = ap
-            self.state["has_slice"] = has_slice
-            self.state["has_assembly"] = has_asm
-            self.state["mode"] = want_mode
-            self.state["view_3d"] = "model" if has_asm else "sliced"
-            self.state["pins"] = []
-            self.state["hidden_parts"] = []
-            self.state["explode"] = 0.0
-            self.state["selection"] = {"part_id": None, "finding_id": None, "point_mm": None}
-            if parsed:
-                self.state["plate"] = parsed["plate"]
-                self.state["layer"] = parsed["layer_nums"][0] if parsed["layer_nums"] else 1
-                self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in parsed["bbox"]]}
-            if asm:
+            with self.lock:
+                self.loaded_assembly = asm
+                self.state["world"] = "assembly"
+                self.state["assembly_file"] = ap
+                self.state["has_assembly"] = True
+                self.state["hidden_parts"] = []
+                self.state["explode"] = 0.0
+                self.state["selection"] = {"part_id": None, "finding_id": None, "point_mm": None}
                 self.state["camera_3d"] = {"pos": None, "target": None, "fov": 38}
                 self.state["palette"] = {
                     p["id"]: {
@@ -209,8 +325,85 @@ class WorkspaceHub:
                     }
                     for p in asm["parts"]
                 }
+                self._sync_active_world_fields()
+                self.state["version"] += 1
+                st = self.snapshot_state()
+            self.broadcast("loaded", st)
+            return st
+
+        # Print Plates World (multi-plate Bambu .3mf OR single/appended .gcode.3mf / .3mf)
+        plate_specs = inspected or [{
+            "plate_num": 1,
+            "name": os.path.splitext(os.path.basename(ap))[0],
+            "object_ids": None,
+            "has_gcode": has_slice,
+            "gcode_file": None,
+            "thumb_file": None,
+            "prediction_s": None,
+            "weight_g": None,
+            "object_count": None,
+        }]
+
+        with self.lock:
+            if not append_plate:
+                self.plates = []
+            added_ids = []
+            for ps in plate_specs:
+                existing = next(
+                    (x for x in self.plates if x["file"] == ap and x["plate_num"] == ps["plate_num"]),
+                    None,
+                )
+                if existing is not None:
+                    added_ids.append(existing["id"])
+                    continue
+                self._plate_seq += 1
+                pid = "pl_%d" % self._plate_seq
+                self.plates.append({
+                    "id": pid,
+                    "file": ap,
+                    "plate_num": ps["plate_num"],
+                    "name": ps["name"],
+                    "has_gcode": bool(ps["has_gcode"]),
+                    "has_mesh": has_asm,
+                    "thumb_file": ps.get("thumb_file"),
+                    "prediction_s": ps.get("prediction_s"),
+                    "weight_g": ps.get("weight_g"),
+                    "object_count": ps.get("object_count"),
+                    "_loaded_mesh": None,
+                    "_parsed_slice": None,
+                    "_lint_report": None,
+                    "_layer_cache": {},
+                    "_slice_3d_cache": None,
+                })
+                added_ids.append(pid)
+
+            target_id = added_ids[0] if added_ids else (self.plates[0]["id"] if self.plates else None)
+            if plate is not None:
+                match = next((x["id"] for x in self.plates if x["file"] == ap and x["plate_num"] == int(plate)), None)
+                if match:
+                    target_id = match
+
+            if want_mode == "slice":
+                pref_view = "2d"
             else:
-                self.state["palette"] = {}
+                target_pl = next((x for x in self.plates if x["id"] == target_id), None)
+                pref_view = "3d_sliced" if (target_pl and target_pl["has_gcode"]) else "3d_model"
+
+            self.state["world"] = "print"
+            self._activate_plate_locked(target_id, preferred_view=pref_view)
+            # If no assembly is loaded yet and this plate has meshes, mirror palette for compatibility
+            if self.loaded_assembly is None and self.print_loaded_mesh:
+                self.state["palette"] = {
+                    p["id"]: {
+                        "name": p["name"],
+                        "hex": p["color_hex"],
+                        "finish": p["finish"],
+                        "filament": p.get("filament") or "",
+                        "ams_slot": None,
+                    }
+                    for p in self.print_loaded_mesh["parts"]
+                }
+            self.state["version"] += 1
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         return st
@@ -218,7 +411,7 @@ class WorkspaceHub:
     def update_state(self, patch, source="agent"):
         with self.lock:
             allowed = (
-                "mode", "layer", "color_mode", "show_ghost", "show_seams", "show_travels",
+                "world", "plate_view", "mode", "layer", "color_mode", "show_ghost", "show_seams", "show_travels",
                 "viewport_2d", "camera_3d", "view_3d", "explode", "hidden_parts", "selection", "palette", "note",
             )
             changed = False
@@ -257,6 +450,13 @@ class WorkspaceHub:
                     self.state[k] = patch[k]
                     changed = True
             if changed:
+                if "world" in patch or "plate_view" in patch:
+                    self._sync_active_world_fields()
+                elif "mode" in patch:
+                    if patch["mode"] == "slice" and self.plates:
+                        self.state["world"] = "print"
+                        self.state["plate_view"] = "2d"
+                        self._sync_active_world_fields()
                 self.state["version"] += 1
             st = self.snapshot_state()
         if changed and source != "browser":
@@ -483,25 +683,48 @@ class WorkspaceHub:
             hdr_padded = hdr_bytes + (b" " * pad)
             blob = struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(widths)
             self._slice_3d_cache = blob
+            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            if active_pl is not None:
+                active_pl["_slice_3d_cache"] = blob
             return blob
+
+    def _format_mesh_meta(self, a, extra=None):
+        if not a:
+            return None
+        out = {
+            "file": a["file"],
+            "format": a["format"],
+            "bbox": a["bbox"],
+            "center": a["center"],
+            "parts": a["parts"],
+            "filament_colours": a.get("filament_colours") or [],
+        }
+        if extra:
+            out.update(extra)
+        return out
 
     def assembly_meta(self):
         with self.lock:
-            a = self.loaded_assembly
-            if not a:
-                return None
-            return {
-                "file": a["file"],
-                "format": a["format"],
-                "bbox": a["bbox"],
-                "center": a["center"],
-                "parts": a["parts"],
-                "filament_colours": a.get("filament_colours") or [],
-            }
+            a = self.loaded_assembly or self.print_loaded_mesh
+            return self._format_mesh_meta(a)
 
     def assembly_buffer(self, part_id):
         with self.lock:
-            a = self.loaded_assembly
+            a = self.loaded_assembly or self.print_loaded_mesh
+            if not a:
+                return None
+            return a["buffers"].get(part_id)
+
+    def print_meta(self):
+        with self.lock:
+            a = self.print_loaded_mesh
+            pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else None
+            return self._format_mesh_meta(a, extra=extra)
+
+    def print_buffer(self, part_id):
+        with self.lock:
+            a = self.print_loaded_mesh
             if not a:
                 return None
             return a["buffers"].get(part_id)
@@ -674,6 +897,26 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_bytes(200, buf, "application/octet-stream")
             return
+        if p == "/api/print/meta":
+            meta = HUB.print_meta()
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no print plate mesh loaded"})
+            return
+        if p.startswith("/api/print/mesh/"):
+            pid = urllib.parse.unquote(p[len("/api/print/mesh/"):])
+            buf = HUB.print_buffer(pid)
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "plate mesh buffer not found"})
+            else:
+                self._send_bytes(200, buf, "application/octet-stream")
+            return
+        if p.startswith("/api/plates/") and p.endswith("/thumb"):
+            pl_id = urllib.parse.unquote(p[len("/api/plates/"):-len("/thumb")])
+            png = HUB.plate_thumb(pl_id)
+            if png is None:
+                self._send_json(404, {"ok": False, "error": "thumbnail not found"})
+            else:
+                self._send_bytes(200, png, "image/png")
+            return
         if p == "/api/assembly/gltf":
             meta = HUB.assembly_meta()
             if not meta or meta["format"] != "gltf":
@@ -702,7 +945,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if p == "/api/open":
                 body = self._read_json()
-                st = HUB.open_file(body["file"], mode=body.get("mode"), plate=body.get("plate"))
+                st = HUB.open_file(
+                    body["file"], mode=body.get("mode"), plate=body.get("plate"),
+                    world=body.get("world"), append_plate=bool(body.get("append_plate")),
+                )
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/plates/select":
+                body = self._read_json()
+                st = HUB.select_plate(body["plate_id"])
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/upload":
@@ -721,7 +972,9 @@ class Handler(BaseHTTPRequestHandler):
                 dest = os.path.join(up_dir, safe_name)
                 with open(dest, "wb") as f:
                     f.write(data)
-                st = HUB.open_file(dest)
+                req_world = (self.headers.get("X-World") or "").strip().lower() or None
+                append_pl = (self.headers.get("X-Append-Plate") or "").strip().lower() in ("1", "true", "yes")
+                st = HUB.open_file(dest, world=req_world, append_plate=append_pl)
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/state":
@@ -822,6 +1075,11 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.startswith("/api/pins/"):
             pid = u.path.rsplit("/", 1)[-1]
             st = HUB.delete_pin(pid)
+            self._send_json(200, {"ok": True, "state": st})
+            return
+        if u.path.startswith("/api/plates/"):
+            pl_id = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
+            st = HUB.remove_plate(pl_id)
             self._send_json(200, {"ok": True, "state": st})
             return
         self._send_json(404, {"ok": False, "error": "unknown endpoint"})

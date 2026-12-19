@@ -222,8 +222,166 @@ def _parse_model_settings_parts(xml_bytes):
     return obj_meta
 
 
-def _load_3mf(path):
-    """Load a multi-object .3mf into normalized assembly dict + binary mesh buffers."""
+def _parse_model_settings_plates(xml_bytes):
+    """Extract Bambu Studio <plate> definitions from Metadata/model_settings.config."""
+    plates = []
+    if not xml_bytes:
+        return plates
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return plates
+    for idx, pl in enumerate(root.findall("plate"), 1):
+        md = {m.get("key"): m.get("value") for m in pl.findall("metadata")}
+        try:
+            pnum = int(md.get("plater_id") or idx)
+        except ValueError:
+            pnum = idx
+        obj_ids = []
+        for inst in pl.findall("model_instance"):
+            imd = {m.get("key"): m.get("value") for m in inst.findall("metadata")}
+            oid = imd.get("object_id")
+            if oid and oid not in obj_ids:
+                obj_ids.append(oid)
+        plates.append({
+            "plate_num": pnum,
+            "name": (md.get("plater_name") or "").strip() or ("Plate %d" % pnum),
+            "object_ids": obj_ids,
+            "gcode_file": (md.get("gcode_file") or "").lstrip("/") or None,
+            "thumb_file": (md.get("thumbnail_file") or "").lstrip("/") or None,
+        })
+    return plates
+
+
+def _parse_slice_info_plates(xml_bytes):
+    """Extract per-plate print time prediction (seconds) and weight (grams) from Metadata/slice_info.config."""
+    info = {}
+    if not xml_bytes:
+        return info
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return info
+    for idx, pl in enumerate(root.findall("plate"), 1):
+        md = {m.get("key"): m.get("value") for m in pl.findall("metadata")}
+        try:
+            pnum = int(md.get("index") or idx)
+        except ValueError:
+            pnum = idx
+        pred = None
+        wt = None
+        try:
+            if md.get("prediction"):
+                pred = int(round(float(md["prediction"])))
+        except ValueError:
+            pass
+        try:
+            if md.get("weight"):
+                wt = round(float(md["weight"]), 1)
+        except ValueError:
+            pass
+        info[pnum] = {"prediction_s": pred, "weight_g": wt}
+    return info
+
+
+def inspect_3mf_plates(path):
+    """Inspect all plates inside a Bambu Studio .3mf / .gcode.3mf without parsing full meshes."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    if not ap.lower().endswith(".3mf") or not zipfile.is_zipfile(ap):
+        return [{
+            "plate_num": 1,
+            "name": os.path.splitext(os.path.basename(ap))[0],
+            "object_ids": None,
+            "has_gcode": False,
+            "gcode_file": None,
+            "thumb_file": None,
+            "prediction_s": None,
+            "weight_g": None,
+            "object_count": None,
+        }]
+    with zipfile.ZipFile(ap) as z:
+        names = set(z.namelist())
+        ms_plates = _parse_model_settings_plates(
+            z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
+        )
+        si_map = _parse_slice_info_plates(
+            z.read("Metadata/slice_info.config") if "Metadata/slice_info.config" in names else None
+        )
+        gcode_entries = sorted(n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode"))
+
+        if not ms_plates:
+            # Synthesize plate entries from Metadata/plate_*.gcode or a single default plate
+            if gcode_entries:
+                for ge in gcode_entries:
+                    m = re.search(r"plate_(\d+)\.gcode$", ge)
+                    pnum = int(m.group(1)) if m else 1
+                    ms_plates.append({
+                        "plate_num": pnum,
+                        "name": "Plate %d" % pnum,
+                        "object_ids": None,
+                        "gcode_file": ge,
+                        "thumb_file": None,
+                    })
+            else:
+                ms_plates.append({
+                    "plate_num": 1,
+                    "name": os.path.splitext(os.path.basename(ap))[0],
+                    "object_ids": None,
+                    "gcode_file": None,
+                    "thumb_file": None,
+                })
+
+        out = []
+        for pl in ms_plates:
+            pnum = pl["plate_num"]
+            gc = pl.get("gcode_file")
+            if not gc or gc not in names:
+                cand = "Metadata/plate_%d.gcode" % pnum
+                gc = cand if cand in names else None
+            th = None
+            for cand in (
+                "Metadata/plate_%d_small.png" % pnum,
+                pl.get("thumb_file") or "",
+                "Metadata/plate_%d.png" % pnum,
+            ):
+                if cand and cand in names:
+                    th = cand
+                    break
+            si = si_map.get(pnum) or {}
+            # Skip empty placeholder plates left by single-plate Bambu Studio CLI exports
+            if not gc and pl["object_ids"] is not None and len(pl["object_ids"]) == 0:
+                continue
+            out.append({
+                "plate_num": pnum,
+                "name": pl["name"],
+                "object_ids": pl["object_ids"],
+                "has_gcode": bool(gc),
+                "gcode_file": gc,
+                "thumb_file": th,
+                "prediction_s": si.get("prediction_s"),
+                "weight_g": si.get("weight_g"),
+                "object_count": len(pl["object_ids"]) if pl["object_ids"] is not None else None,
+            })
+        return out
+
+
+def read_3mf_entry(path, entry_name):
+    """Read a binary entry (such as a plate thumbnail PNG) from a .3mf archive."""
+    if not path or not entry_name or not zipfile.is_zipfile(path):
+        return None
+    with zipfile.ZipFile(path) as z:
+        if entry_name in z.namelist():
+            return z.read(entry_name)
+    return None
+
+
+def _load_3mf(path, plate_num=None):
+    """Load a multi-object .3mf into normalized assembly dict + binary mesh buffers.
+
+    When `plate_num` is given on a multi-plate Bambu Studio .3mf, loads only the objects
+    assigned to that plate and shifts the plate's Bambu grid offset (307.2 mm steps) back
+    to [0..256, 0..256] build-plate coordinates so it aligns 1:1 with Metadata/plate_N.gcode.
+    """
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         if "3D/3dmodel.model" not in names:
@@ -257,6 +415,35 @@ def _load_3mf(path):
         root_objs, build_items, root_base_colors = get_model("3D/3dmodel.model")
         if not build_items:
             build_items = [{"objectid": oid, "transform": _mat_identity()} for oid in root_objs]
+
+        # Optional per-plate filtering + Bambu multi-plate grid normalization (307.2 mm plate step)
+        plate_offset = (0.0, 0.0)
+        if plate_num is not None:
+            ms_plates = _parse_model_settings_plates(
+                z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
+            )
+            target_pl = next((pl for pl in ms_plates if pl["plate_num"] == int(plate_num)), None)
+            if target_pl and target_pl.get("object_ids"):
+                allowed_oids = set(target_pl["object_ids"])
+                filtered = [it for it in build_items if it["objectid"] in allowed_oids]
+                if filtered:
+                    build_items = filtered
+                    xs = [it["transform"][3] for it in build_items]
+                    ys = [it["transform"][7] for it in build_items]
+                    mx = sum(xs) / len(xs)
+                    my = sum(ys) / len(ys)
+                    step = 307.2  # 256 mm P1S/X1C bed * 1.2 Bambu Studio plate spacing
+                    col = round((mx - 128.0) / step)
+                    row = round((my - 128.0) / step)
+                    if col != 0 or row != 0:
+                        plate_offset = (col * step, row * step)
+                        shifted = []
+                        for it in build_items:
+                            m = list(it["transform"])
+                            m[3] -= plate_offset[0]
+                            m[7] -= plate_offset[1]
+                            shifted.append({"objectid": it["objectid"], "transform": m})
+                        build_items = shifted
 
         parts = []
         buffers = {}
@@ -518,8 +705,12 @@ def _finalize_assembly(path, fmt, parts, buffers, extra=None):
     return out
 
 
-def load(path):
-    """Load an assembly (.3mf, .stl, directory of .stl, .obj, or .glb/.gltf)."""
+def load(path, plate_num=None):
+    """Load an assembly (.3mf, .stl, directory of .stl, .obj, or .glb/.gltf).
+
+    On multi-plate Bambu Studio .3mf files, pass `plate_num` (1-based) to load only that
+    plate's objects normalized to [0..256, 0..256] build-plate coordinates.
+    """
     ap = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(ap):
         raise FileNotFoundError(ap)
@@ -527,7 +718,7 @@ def load(path):
         return _load_stl_or_dir(ap)
     low = ap.lower()
     if low.endswith(".3mf"):
-        return _load_3mf(ap)
+        return _load_3mf(ap, plate_num=plate_num)
     if low.endswith(".stl"):
         return _load_stl_or_dir(ap)
     if low.endswith(".obj"):
