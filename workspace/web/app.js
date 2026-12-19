@@ -1186,8 +1186,57 @@ function updateLayerReadouts() {
   $('gcode-layer-badge').textContent = `L${lay.layer}`;
 }
 
+// Precision Timeline Scrubber state (supports Dwell-to-Zoom, vertical fine-pull, fast-whip release & wheel step)
+const progZoom = {
+  dragging: false,
+  winLo: 0,
+  winHi: 0,
+  level: 0,        // 0 = full layer, 1 = FINE dwell zoom, 2 = ULTRA 1:1 zoom
+  fineVal: 0,
+  lastX: 0,
+  lastT: 0,
+  anchorY: 0,
+  dwellX: 0,
+  dwellTimer: null,
+  pullLabel: '',
+};
+
+function resetProgZoom() {
+  clearTimeout(progZoom.dwellTimer);
+  progZoom.dwellTimer = null;
+  progZoom.level = 0;
+  progZoom.winLo = 0;
+  progZoom.winHi = activeLayerSegMax;
+  progZoom.pullLabel = '';
+}
+
+function renderProgTrack() {
+  const max = Math.max(0, activeLayerSegMax);
+  const lo = progZoom.level > 0 ? progZoom.winLo : 0;
+  const hi = progZoom.level > 0 ? Math.max(lo + 1, progZoom.winHi) : Math.max(1, max);
+  const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, ((activeLayerProg - lo) / (hi - lo)) * 100));
+  $('prog-fill').style.width = `${pct.toFixed(3)}%`;
+  $('prog-thumb').style.left = `${pct.toFixed(3)}%`;
+  $('prog-min-lbl').textContent = String(lo);
+  $('prog-max-lbl').textContent = String(progZoom.level > 0 ? hi : max);
+  $('slice-prog-label').textContent = `${activeLayerProg}/${max}`;
+  const zoomed = progZoom.level > 0 || !!progZoom.pullLabel;
+  $('slice-prog-bar').classList.toggle('is-zoomed', zoomed);
+  const badge = $('prog-zoom-badge');
+  if (zoomed) {
+    const span = Math.max(1, hi - lo);
+    const mult = max > 0 ? Math.max(1, Math.round(max / span)) : 1;
+    badge.textContent = progZoom.pullLabel
+      || (progZoom.level >= 2 ? `ULTRA ${mult}× · #${activeLayerProg}` : `FINE ${mult}× · #${activeLayerProg}`);
+    badge.style.left = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
 function updateProgReadout() {
-  $('slice-prog-label').textContent = `${activeLayerProg}/${activeLayerSegMax}`;
+  renderProgTrack();
 }
 
 function highlightGcodeForSeg(segVal, scrollIntoView = true) {
@@ -1276,9 +1325,8 @@ async function loadGcodeForActiveLayer() {
 }
 
 function setLayerProgression(segVal, opts = {}) {
-  activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, segVal));
-  $('slice-prog-slider').value = String(activeLayerProg);
-  updateProgReadout();
+  activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
+  renderProgTrack();
   if (printView.slice3d) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
   }
@@ -1298,9 +1346,8 @@ async function setActiveLayerIndex(idx, opts = {}) {
 
   activeLayerSegMax = lay.count || 0;
   activeLayerProg = opts.prog != null ? Math.max(0, Math.min(activeLayerSegMax, opts.prog)) : activeLayerSegMax;
-  $('slice-prog-slider').max = String(activeLayerSegMax);
-  $('slice-prog-slider').value = String(activeLayerProg);
-  updateProgReadout();
+  resetProgZoom();
+  renderProgTrack();
 
   if (printView.slice3d) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
@@ -1431,6 +1478,7 @@ function updatePlateViewControls() {
   const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
   $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
+  $('slice-prog-bar').classList.toggle('wide-2d', pv === '2d');
   $('slice-3d-color').classList.toggle('hidden', pv === '2d');
   $('lbl-3d-seams').classList.toggle('hidden', pv === '2d');
   $('btn-below-mode').classList.toggle('hidden', pv === '2d');
@@ -1604,10 +1652,9 @@ async function handleLoaded(st) {
         const topLay = hdr.layers?.[maxIdx];
         activeLayerSegMax = topLay?.count || 0;
         activeLayerProg = activeLayerSegMax;
-        $('slice-prog-slider').max = String(activeLayerSegMax);
-        $('slice-prog-slider').value = String(activeLayerProg);
+        resetProgZoom();
         updateLayerReadouts();
-        updateProgReadout();
+        renderProgTrack();
         if (gcodeOpen) loadGcodeForActiveLayer();
       }
     }
@@ -1727,7 +1774,122 @@ $('btn-below-mode').onclick = () => {
   setBelowLayerMode(next.id, true);
 };
 
-$('slice-prog-slider').oninput = () => setLayerProgression(+$('slice-prog-slider').value);
+// Precision Timeline Scrubber bindings (Dwell-to-Zoom + Vertical Fine-Pull + Fast-Whip Release + Wheel Step)
+const progTrackEl = $('prog-track');
+
+function scheduleProgDwell() {
+  clearTimeout(progZoom.dwellTimer);
+  if (!progZoom.dragging || activeLayerSegMax <= 60 || progZoom.level >= 2) return;
+  const delay = progZoom.level === 0 ? 380 : 480;
+  progZoom.dwellTimer = setTimeout(() => {
+    if (!progZoom.dragging || activeLayerSegMax <= 60) return;
+    const rect = progTrackEl.getBoundingClientRect();
+    const pFrac = Math.max(0.06, Math.min(0.94, (progZoom.lastX - rect.left) / Math.max(1, rect.width)));
+    const nextLevel = progZoom.level + 1;
+    let halfSpan;
+    if (nextLevel === 1) {
+      halfSpan = Math.max(30, Math.min(280, Math.round(activeLayerSegMax * 0.045)));
+    } else {
+      halfSpan = Math.max(12, Math.min(55, Math.round(rect.width / 14)));
+    }
+    const cur = progZoom.fineVal;
+    const lo = Math.max(0, Math.round(cur - pFrac * 2 * halfSpan));
+    const hi = Math.min(activeLayerSegMax, Math.round(lo + 2 * halfSpan));
+    progZoom.level = nextLevel;
+    progZoom.winLo = lo;
+    progZoom.winHi = Math.max(lo + 2, hi);
+    renderProgTrack();
+    if (progZoom.level < 2) scheduleProgDwell();
+  }, delay);
+}
+
+progTrackEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || activeLayerSegMax <= 0) return;
+  e.preventDefault();
+  progTrackEl.setPointerCapture(e.pointerId);
+  const rect = progTrackEl.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  resetProgZoom();
+  progZoom.dragging = true;
+  progZoom.fineVal = frac * activeLayerSegMax;
+  progZoom.lastX = e.clientX;
+  progZoom.lastT = performance.now();
+  progZoom.anchorY = e.clientY;
+  progZoom.dwellX = e.clientX;
+  setLayerProgression(Math.round(progZoom.fineVal));
+  scheduleProgDwell();
+});
+
+progTrackEl.addEventListener('pointermove', (e) => {
+  if (!progZoom.dragging || activeLayerSegMax <= 0) return;
+  const rect = progTrackEl.getBoundingClientRect();
+  const now = performance.now();
+  const dx = e.clientX - progZoom.lastX;
+  const dt = Math.max(1, now - progZoom.lastT);
+  const vel = Math.abs(dx) / (dt / 1000);
+  progZoom.lastX = e.clientX;
+  progZoom.lastT = now;
+
+  if (Math.abs(e.clientX - progZoom.dwellX) > 7) {
+    progZoom.dwellX = e.clientX;
+    scheduleProgDwell();
+  }
+
+  // Fast sweeping flick smoothly exits zoom so gross navigation is never trapped
+  if (progZoom.level > 0 && vel > 1050) {
+    resetProgZoom();
+    scheduleProgDwell();
+  }
+
+  const dyPull = Math.abs(e.clientY - progZoom.anchorY);
+  let pullScale = 1.0;
+  progZoom.pullLabel = '';
+  if (dyPull > 90) { pullScale = 0.06; progZoom.pullLabel = `PULL ULTRA · #${activeLayerProg}`; }
+  else if (dyPull > 55) { pullScale = 0.16; progZoom.pullLabel = `PULL FINE · #${activeLayerProg}`; }
+  else if (dyPull > 28) { pullScale = 0.35; progZoom.pullLabel = `PULL 3× · #${activeLayerProg}`; }
+
+  if (progZoom.level === 0 && pullScale >= 1.0) {
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    progZoom.fineVal = frac * activeLayerSegMax;
+  } else {
+    const span = progZoom.level > 0 ? Math.max(2, progZoom.winHi - progZoom.winLo) : activeLayerSegMax;
+    const dSeg = (dx / Math.max(1, rect.width)) * span * pullScale;
+    progZoom.fineVal = Math.max(0, Math.min(activeLayerSegMax, progZoom.fineVal + dSeg));
+    // Pan zoomed window smoothly if fine-scrubbing past its edges
+    if (progZoom.level > 0) {
+      if (progZoom.fineVal < progZoom.winLo) {
+        const shift = progZoom.winLo - progZoom.fineVal;
+        progZoom.winLo = Math.max(0, Math.round(progZoom.winLo - shift));
+        progZoom.winHi = Math.min(activeLayerSegMax, Math.round(progZoom.winLo + span));
+      } else if (progZoom.fineVal > progZoom.winHi) {
+        const shift = progZoom.fineVal - progZoom.winHi;
+        progZoom.winHi = Math.min(activeLayerSegMax, Math.round(progZoom.winHi + shift));
+        progZoom.winLo = Math.max(0, Math.round(progZoom.winHi - span));
+      }
+    }
+  }
+  setLayerProgression(Math.round(progZoom.fineVal));
+});
+
+const endProgDrag = (e) => {
+  if (!progZoom.dragging) return;
+  progZoom.dragging = false;
+  try { progTrackEl.releasePointerCapture(e.pointerId); } catch (_) {}
+  resetProgZoom();
+  renderProgTrack();
+};
+progTrackEl.addEventListener('pointerup', endProgDrag);
+progTrackEl.addEventListener('pointercancel', endProgDrag);
+
+// Scroll wheel over bottom progression bar steps 1 move at a time (Shift = 10 moves)
+$('slice-prog-bar').addEventListener('wheel', (e) => {
+  if (activeLayerSegMax <= 0) return;
+  e.preventDefault();
+  const step = e.shiftKey ? 10 : 1;
+  const dir = (e.deltaY > 0 || e.deltaX > 0) ? -1 : 1;
+  setLayerProgression(activeLayerProg + dir * step);
+}, { passive: false });
+
 $('btn-prog-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
 $('btn-prog-next').onclick = () => setLayerProgression(activeLayerProg + 1);
 
@@ -1743,7 +1905,10 @@ $('chk-gcode-moves').onchange = () => {
 $('slice-3d-color').onchange = () => {
   const cm = $('slice-3d-color').value;
   printView.setSlice3DColorMode(cm);
-  if (cm === 'seam') $('chk-3d-seams').checked = true;
+  if (cm === 'seam') {
+    $('chk-3d-seams').checked = true;
+    printView.setShowSeams3D(true);
+  }
   updateSliceLegend();
   pushState({ color_mode: cm });
 };

@@ -1112,11 +1112,11 @@ export class AssemblyView {
     topMesh.count = 0;
     this.slice3dGroup.add(topMesh);
 
-    // 3D Outer-wall Seam markers (white = Z-seam, cyan = scarf seam, bright red = open seam gap)
+    // 3D Outer-wall Seam markers (proud of 0.42-0.50mm walls: white = Z-seam, cyan = scarf start, red = open gap)
     let seamMesh = null;
     let topSeamMesh = null;
     if (seamN > 0) {
-      const sGeo = new THREE.SphereGeometry(0.42, 10, 10);
+      const sGeo = new THREE.SphereGeometry(0.62, 12, 12);
       const sMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
       seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
       seamMesh.frustumCulled = false;
@@ -1135,7 +1135,7 @@ export class AssemblyView {
         const m16 = i * 16;
         smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
         smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
-        tmp.set(isOpen ? '#ff3b3b' : (isScarf ? '#28f5ff' : '#ffffff'));
+        tmp.set(isOpen ? '#ff2e2e' : (isScarf ? '#00f5ff' : '#ffffff'));
         scArr[i * 3] = tmp.r; scArr[i * 3 + 1] = tmp.g; scArr[i * 3 + 2] = tmp.b;
       }
       seamMesh.instanceMatrix.needsUpdate = true;
@@ -1212,7 +1212,7 @@ export class AssemblyView {
   _refreshSeamVisibility() {
     if (!this.slice3d) return;
     const s = this.slice3d;
-    const wantSeams = s.showSeams || s.colorMode === 'seam';
+    const wantSeams = !!s.showSeams;
     if (s.seamMesh) {
       s.seamMesh.visible = wantSeams && s.belowMode !== 'single';
       s.seamMesh.material.transparent = s.belowMode === 'ghost';
