@@ -443,28 +443,37 @@ body.hud-hidden .canvas-hud {
   pointer-events: none !important;
 }
 
-/* Floating Contextual Selection Chip (Assembly mode: quick Filament + Frame + Hide!) */
+/* Floating Contextual Selection / Action Toolbar (Assembly, Print Model, & Print Sliced views!) */
 .sel-float-chip {
-  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 20;
+  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 22;
   display: inline-flex; align-items: center; gap: 3px; padding: 3px 5px;
   max-width: calc(100% - 140px);
-  background: rgba(20, 24, 32, 0.90); backdrop-filter: blur(12px);
+  background: rgba(20, 24, 32, 0.92); backdrop-filter: blur(12px);
   border: 1px solid rgba(61, 165, 255, 0.42); border-radius: 11px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48); user-select: none;
-  transition: opacity 0.18s ease;
+  transition: opacity 0.18s ease, bottom 0.16s ease, left 0.16s ease;
 }
+#stage.slicer-rails-active .sel-float-chip { bottom: 72px; }
+#stage.gcode-open .sel-float-chip { left: calc((100% - 340px) * 0.5); }
 .chip-fil-btn {
   display: inline-flex; align-items: center; gap: 7px; min-width: 0;
   border: none; background: transparent; color: var(--text);
   padding: 5px 8px; border-radius: 7px; font-size: 12px; font-weight: 600;
 }
-.chip-fil-btn:hover { background: rgba(255, 255, 255, 0.08); }
-.chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+.chip-fil-btn:hover:not(.static) { background: rgba(255, 255, 255, 0.08); }
+.chip-fil-btn.static { cursor: default; }
+.chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
 .chip-act-btn {
   border: none; background: transparent; color: #b8d8ff;
   padding: 5px 10px; border-radius: 7px; font-size: 12px; font-weight: 600; flex: none;
 }
 .chip-act-btn:hover { background: #1e4268; color: #fff; }
+.chip-close-btn {
+  border: none; background: transparent; color: var(--muted);
+  width: 28px; height: 28px; padding: 0; border-radius: 7px; flex: none;
+  display: grid; place-items: center; font-size: 17px; line-height: 1;
+}
+.chip-close-btn:hover { background: rgba(255, 255, 255, 0.10); color: #fff; }
 
 /* Subtle active 1-handed gesture badge (Zoom / Pan) */
 .gesture-pill {
@@ -791,9 +800,9 @@ body.hud-hidden .canvas-hud {
 }
 .pin-pop-dot {
   width: 9px; height: 9px; border-radius: 50%; flex: none;
-  background: var(--accent); box-shadow: 0 0 6px var(--accent);
+  background: #e03232; box-shadow: 0 0 6px rgba(224, 50, 50, 0.85);
 }
-.pin-pop-dot.agent { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.pin-pop-dot.agent { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
 .pin-pop-id {
   font-size: 10px; font-weight: 700; color: var(--muted); flex: none;
   background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px;
@@ -921,15 +930,25 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .pip-square { width: 64px; height: 64px; border-radius: 12px; }
   .pip-drawer { display: none; }
 
-  /* Floating contextual selection chip: HIG 44px pill bottom-right/center clear of ViewCube */
+  /* Floating contextual selection / action pill: HIG 44px pill clear of ViewCube & bottom timeline! */
   .sel-float-chip {
     bottom: calc(14px + env(safe-area-inset-bottom));
     left: auto; right: 12px; transform: none;
-    max-width: calc(100vw - 112px);
+    max-width: calc(100vw - 108px);
     min-height: 46px; padding: 3px 6px; border-radius: 13px;
   }
-  .chip-fil-btn, .chip-act-btn { min-height: 40px; font-size: 13.5px; padding: 0 10px; }
-  .chip-name { max-width: 120px; }
+  #stage.slicer-rails-active .sel-float-chip {
+    bottom: calc(78px + env(safe-area-inset-bottom));
+    right: 70px;
+    max-width: calc(100vw - 166px);
+  }
+  #stage.gcode-open .sel-float-chip {
+    left: auto;
+    bottom: calc(42dvh + 76px);
+  }
+  .chip-fil-btn, .chip-act-btn { min-height: 40px; font-size: 13.5px; padding: 0 9px; }
+  .chip-close-btn { width: 40px; height: 40px; font-size: 22px; }
+  .chip-name { max-width: 112px; }
 
   /* Top-Right Pin & Backdrop hug top-right corner cleanly (zero Safari back-swipe conflict!) */
   .canvas-top-left-hud {

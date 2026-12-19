@@ -33,6 +33,41 @@ let pushTimer = null;
 let lastAppliedFocusSeq = 0;
 let mobDrawer = null; // 'left' | 'right' | null
 let hudHidden = false;
+let printHiddenParts = new Set();
+
+// Adaptive precision scrub gears capped by the track's real pixels-per-step ratio!
+// Never creates a gear slower than `finePxPerStep`, and disables zoom gears completely when 1:1 is already fine enough.
+function resolveScrubGear(maxSteps, trackPx, pullPx, { fineLabel = '1-Step', finePxPerStep = 10 } = {}) {
+  const safeTrack = Math.max(1, trackPx);
+  const safeSteps = Math.max(1, maxSteps);
+  const basePxPerStep = safeTrack / safeSteps;
+  const ratio = finePxPerStep / basePxPerStep;
+
+  if (ratio <= 1.35) {
+    return { isFine: false, label: '', stepsPerPx: safeSteps / safeTrack };
+  }
+
+  const gears = [{ label: 'Hi-Speed', pxPerStep: basePxPerStep }];
+  if (ratio <= 3.5) {
+    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
+  } else if (ratio <= 12) {
+    gears.push({ label: 'Half-Speed', pxPerStep: Math.sqrt(basePxPerStep * finePxPerStep) });
+    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
+  } else {
+    gears.push({ label: 'Half-Speed', pxPerStep: basePxPerStep * Math.pow(ratio, 1 / 3) });
+    gears.push({ label: 'Fine Scrubbing', pxPerStep: basePxPerStep * Math.pow(ratio, 2 / 3) });
+    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
+  }
+
+  if (pullPx < 24) {
+    return { isFine: false, label: gears[0].label, stepsPerPx: 1 / gears[0].pxPerStep };
+  }
+  const extraCount = gears.length - 1;
+  const bandPx = extraCount === 1 ? 0 : (extraCount === 2 ? 56 : 44);
+  const idx = Math.min(gears.length - 1, 1 + (bandPx > 0 ? Math.floor((pullPx - 24) / bandPx) : 0));
+  const g = gears[idx];
+  return { isFine: true, label: g.label, stepsPerPx: 1 / g.pxPerStep };
+}
 
 function isMobileViewport() {
   return window.innerWidth <= 900;
@@ -372,6 +407,7 @@ const printView = new AssemblyView($('print-host'), {
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam }, 200),
   onSelectPart: (pid) => {
     printView.selectParts(pid ? [pid] : []);
+    renderContextChip();
   },
   onPartsDiscovered: () => {},
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print', _animateDropDelayMs: 175 }),
@@ -1094,15 +1130,222 @@ function renderPartList() {
   }
 }
 
+function renderContextChip() {
+  const chip = $('sel-float-chip');
+  if (!chip || !state) return;
+  const primBtn = $('btn-chip-filament');
+  const swatch = $('chip-swatch');
+  const nameEl = $('chip-name');
+  const sep = $('chip-sep');
+  const act1 = $('btn-chip-frame');
+  const act2 = $('btn-chip-hide');
+  const clearBtn = $('btn-chip-clear');
+
+  const showChip = ({ swatchBg = null, label = '', clickable = false, onPrimary = null, a1 = null, a2 = null, onClear = null }) => {
+    chip.classList.remove('hidden');
+    primBtn.classList.toggle('static', !clickable);
+    primBtn.onclick = clickable ? onPrimary : null;
+    primBtn.title = clickable ? 'Change filament color' : label;
+    if (swatchBg) {
+      swatch.style.background = swatchBg;
+      swatch.classList.remove('hidden');
+    } else {
+      swatch.classList.add('hidden');
+    }
+    nameEl.textContent = label;
+    sep.classList.toggle('hidden', !a1 && !a2 && !onClear);
+    if (a1) {
+      act1.textContent = a1.label;
+      act1.title = a1.title || a1.label;
+      act1.onclick = a1.onClick;
+      act1.classList.remove('hidden');
+    } else {
+      act1.classList.add('hidden');
+    }
+    if (a2) {
+      act2.textContent = a2.label;
+      act2.title = a2.title || a2.label;
+      act2.onclick = a2.onClick;
+      act2.classList.remove('hidden');
+    } else {
+      act2.classList.add('hidden');
+    }
+    if (onClear) {
+      clearBtn.onclick = onClear;
+      clearBtn.classList.remove('hidden');
+    } else {
+      clearBtn.classList.add('hidden');
+    }
+  };
+
+  // 1. Assembly View: Filament swatch + Frame + Hide + Deselect (or Show All when parts are hidden)
+  if (state.world === 'assembly') {
+    const ids = [...asmView.selectedIds];
+    if (ids.length > 0) {
+      const first = describePartFilament(ids[0]);
+      const allSame = ids.every((id) => describePartFilament(id).key === first.key);
+      const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
+      const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
+      showChip({
+        swatchBg,
+        label: titleText,
+        clickable: true,
+        onPrimary: () => openFilamentPopover(primBtn, {
+          anchorKey: 'selection',
+          targetIds: ids,
+          title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
+          excludeKey: allSame ? first.key : null,
+        }),
+        a1: { label: 'Frame', title: 'Zoom to fit selected part (F)', onClick: () => asmView.frameSelection(true) },
+        a2: {
+          label: 'Hide',
+          title: 'Hide selected part (H)',
+          onClick: () => {
+            const hidden = new Set(state.hidden_parts || []);
+            for (const id of ids) hidden.add(id);
+            state.hidden_parts = [...hidden];
+            asmView.setHiddenParts(state.hidden_parts);
+            asmView.selectParts([]);
+            renderColorGroups();
+            renderPartList();
+            renderSelectedPartControls();
+            pushState({ hidden_parts: state.hidden_parts, selection: { part_id: null } });
+          },
+        },
+        onClear: () => {
+          closePopover();
+          asmView.selectParts([]);
+          renderColorGroups();
+          renderPartList();
+          renderSelectedPartControls();
+          pushState({ selection: { part_id: null } });
+        },
+      });
+      return;
+    }
+    const hidCount = (state.hidden_parts || []).length;
+    if (hidCount > 0) {
+      showChip({
+        label: `${hidCount} hidden`,
+        a1: {
+          label: 'Show All',
+          title: 'Unhide all parts (Shift+H)',
+          onClick: () => {
+            state.hidden_parts = [];
+            asmView.setHiddenParts([]);
+            renderPartList();
+            renderSelectedPartControls();
+            pushState({ hidden_parts: [] });
+          },
+        },
+      });
+      return;
+    }
+    chip.classList.add('hidden');
+    return;
+  }
+
+  // 2. Print World -> 3D Model View: Frame + Hide + Deselect (or Show All if plate parts hidden)
+  if (state.world === 'print' && state.plate_view === '3d_model') {
+    const ids = [...printView.selectedIds];
+    if (ids.length > 0) {
+      const part0 = (printMeta?.parts || []).find((p) => p.id === ids[0]);
+      const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      showChip({
+        swatchBg: part0?.color_hex || '#8e9089',
+        label: titleText,
+        a1: { label: 'Frame', title: 'Zoom to fit selected part (F)', onClick: () => printView.frameSelection(true) },
+        a2: {
+          label: 'Hide',
+          title: 'Temporarily hide this part on the plate',
+          onClick: () => {
+            for (const id of ids) printHiddenParts.add(id);
+            printView.setHiddenParts([...printHiddenParts]);
+            printView.selectParts([]);
+            renderContextChip();
+          },
+        },
+        onClear: () => {
+          printView.selectParts([]);
+          renderContextChip();
+        },
+      });
+      return;
+    }
+    if (printHiddenParts.size > 0) {
+      showChip({
+        label: `${printHiddenParts.size} hidden`,
+        a1: {
+          label: 'Show All',
+          title: 'Show all hidden plate parts',
+          onClick: () => {
+            printHiddenParts.clear();
+            printView.setHiddenParts([]);
+            renderContextChip();
+          },
+        },
+      });
+      return;
+    }
+    chip.classList.add('hidden');
+    return;
+  }
+
+  // 3. Print World -> 3D Sliced View: Active Lint Finding OR Mid-Layer Nozzle Inspection!
+  if (state.world === 'print' && state.plate_view !== '3d_model' && !isIn2DLayer() && printView.slice3d) {
+    const f = printView.highlightedFinding;
+    if (f) {
+      const sevCol = f.severity === 'error' ? '#ff3344' : (f.severity === 'warn' ? '#e59a28' : '#3da5ff');
+      showChip({
+        swatchBg: sevCol,
+        label: `${f.id} · ${f.category} L${f.layer}`,
+        a1: {
+          label: 'Focus',
+          title: 'Zoom to finding',
+          onClick: () => { if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true); },
+        },
+        a2: {
+          label: gcodeOpen ? 'Hide G-code' : 'G-code',
+          title: 'Toggle G-code inspector (G)',
+          onClick: () => { setGcodeOpen(!gcodeOpen); renderContextChip(); },
+        },
+        onClear: () => clearFindingHighlight(true),
+      });
+      return;
+    }
+    if (activeLayerSegMax > 0 && activeLayerProg < activeLayerSegMax) {
+      const mv = printView.getSliceMoveInfo(activeLayerIdx, Math.max(1, activeLayerProg));
+      showChip({
+        swatchBg: mv?.hex || '#3da5ff',
+        label: mv ? `${mv.feature} · ${activeLayerProg}/${activeLayerSegMax}` : `Move ${activeLayerProg}/${activeLayerSegMax}`,
+        a1: {
+          label: 'Focus',
+          title: 'Zoom to nozzle position',
+          onClick: () => printView.focusSliceMove(activeLayerIdx, Math.max(1, activeLayerProg), 14, true),
+        },
+        a2: {
+          label: gcodeOpen ? 'Hide G-code' : 'G-code',
+          title: 'Toggle G-code inspector (G)',
+          onClick: () => { setGcodeOpen(!gcodeOpen); renderContextChip(); },
+        },
+        onClear: () => setLayerProgression(activeLayerSegMax),
+      });
+      return;
+    }
+  }
+
+  chip.classList.add('hidden');
+}
+
 function renderSelectedPartControls() {
   const ids = [...asmView.selectedIds];
   const infoEl = $('sel-part-info');
   const btn = $('btn-sel-filament');
-  const chip = $('sel-float-chip');
   if (!ids.length) {
     infoEl.textContent = 'Click any part in 3D or check parts in the list';
     btn.classList.add('hidden');
-    chip?.classList.add('hidden');
+    renderContextChip();
     return;
   }
   const first = describePartFilament(ids[0]);
@@ -1127,28 +1370,7 @@ function renderSelectedPartControls() {
     excludeKey: allSame ? first.key : null,
   });
   btn.onclick = () => openSelPop(btn);
-
-  if (chip) {
-    const showChip = state?.world === 'assembly';
-    chip.classList.toggle('hidden', !showChip);
-    if (showChip) {
-      $('chip-swatch').style.background = swatchBg;
-      $('chip-name').textContent = titleText;
-      $('btn-chip-filament').onclick = () => openSelPop($('btn-chip-filament'));
-      $('btn-chip-frame').onclick = () => asmView.frameSelection(true);
-      $('btn-chip-hide').onclick = () => {
-        const hidden = new Set(state.hidden_parts || []);
-        for (const id of ids) hidden.add(id);
-        state.hidden_parts = [...hidden];
-        asmView.setHiddenParts(state.hidden_parts);
-        asmView.selectParts([]);
-        renderColorGroups();
-        renderPartList();
-        renderSelectedPartControls();
-        pushState({ hidden_parts: state.hidden_parts, selection: { part_id: null } });
-      };
-    }
-  }
+  renderContextChip();
 }
 
 function renderPlateList() {
@@ -1214,6 +1436,7 @@ function clearFindingHighlight(sync = true) {
   printView.setHighlightedFinding(null);
   if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
   renderFindingList();
+  renderContextChip();
   if (sync) pushState({ selection: { finding_id: null } });
 }
 
@@ -1262,6 +1485,7 @@ function renderFindingList() {
         pushState({ layer: f.layer, color_mode: cm3d, selection: { finding_id: f.id } });
       }
       renderFindingList();
+      renderContextChip();
     };
     list.appendChild(el);
   }
@@ -1341,7 +1565,7 @@ function updateLayerReadouts() {
   $('gcode-layer-badge').textContent = `L${lay.layer}`;
 }
 
-// Apple-style Vertical Drag-Up Gear Scrubbing state (full 0..N range always accessible; drag UP for fine gears!)
+// Apple-style Vertical Drag-Up Gear Scrubbing state (adaptive gears capped by pixels-per-step ratio!)
 const progScrub = {
   dragging: false,
   hovering: false,
@@ -1351,6 +1575,7 @@ const progScrub = {
   lastX: 0,
   anchorY: 0,
   liftPx: 0,
+  isFine: false,
   gearLabel: '',
 };
 
@@ -1372,6 +1597,7 @@ function paintProgMinimap() {
 
 function resetProgZoom() {
   progScrub.liftPx = 0;
+  progScrub.isFine = false;
   progScrub.gearLabel = '';
 }
 
@@ -1380,7 +1606,7 @@ function renderProgTrack() {
   const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerProg / max) * 100));
   $('prog-unplayed').style.width = `${Math.max(0, 100 - pct).toFixed(3)}%`;
   $('prog-thumb').style.left = `${pct.toFixed(3)}%`;
-  const isFine = progScrub.dragging && progScrub.liftPx >= 24;
+  const isFine = progScrub.dragging && progScrub.isFine;
   $('slice-prog-bar').classList.toggle('is-zoomed', isFine);
 
   const tether = $('prog-tether');
@@ -1507,9 +1733,10 @@ function setLayerProgression(segVal, opts = {}) {
     sliceView.setLayerProgress(activeLayerProg >= activeLayerSegMax ? null : activeLayerProg);
   }
   if (!opts.fromGcodeClick) highlightGcodeForSeg(activeLayerProg, true);
+  renderContextChip();
 }
 
-// Precision Vertical Layer Scrubber (matches horizontal timeline + drag LEFT for fine/1-layer gear scrubbing!)
+// Precision Vertical Layer Scrubber (adaptive gears capped by pixels-per-layer ratio!)
 const vLayerScrub = {
   dragging: false,
   hovering: false,
@@ -1519,6 +1746,7 @@ const vLayerScrub = {
   lastY: 0,
   anchorX: 0,
   pullPx: 0,
+  isFine: false,
   gearLabel: '',
 };
 
@@ -1534,6 +1762,7 @@ function flashVLayerTooltip(ms = 1300) {
 
 function resetVLayerZoom() {
   vLayerScrub.pullPx = 0;
+  vLayerScrub.isFine = false;
   vLayerScrub.gearLabel = '';
 }
 
@@ -1546,7 +1775,7 @@ function renderVLayerTrack() {
   if (fill) fill.style.height = `${pct.toFixed(3)}%`;
   if (thumb) thumb.style.bottom = `${pct.toFixed(3)}%`;
 
-  const isFine = vLayerScrub.dragging && vLayerScrub.pullPx >= 24;
+  const isFine = vLayerScrub.dragging && vLayerScrub.isFine;
   $('slice-v-rail')?.classList.toggle('is-zoomed', isFine);
 
   const tether = $('v-layer-tether');
@@ -1605,6 +1834,7 @@ async function setActiveLayerIndex(idx, opts = {}) {
     if (activeLayerProg < activeLayerSegMax) sliceView.setLayerProgress(activeLayerProg);
   }
   if (gcodeOpen) loadGcodeForActiveLayer();
+  renderContextChip();
   if (opts.sync !== false) pushStateDebounced({ layer: lay.layer });
 }
 
@@ -1863,6 +2093,7 @@ async function setPlateView(pv, sync = true) {
     updateLayerReadouts();
   }
   updatePlateViewControls();
+  renderContextChip();
   if (sync) pushState({ world: state.world, plate_view: pv });
 }
 
@@ -1920,7 +2151,6 @@ async function switchWorld(world, sync = true) {
     const fname = state.print_file ? state.print_file.split('/').pop() : '';
     $('file-label').textContent = activePl ? `P${activePl.plate_num}: ${activePl.name} · ${fname}` : (fname || 'No print plates loaded');
     $('file-label').title = state.print_file || '';
-    $('sel-float-chip')?.classList.add('hidden');
     await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
   }
   renderSelectedPartControls();
@@ -1972,9 +2202,12 @@ async function handleLoaded(st) {
     loadedPlateKey = plateKey;
     sliceMeta = null;
     printMeta = null;
+    printHiddenParts.clear();
     printView.clearSlice3D();
     worldThumbs.print = null;
-    showLoading('Loading Print Plate…', needAsm ? 58 : 20, 'Fetching plate geometry');
+    const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
+    const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
+    showLoading(plTitle, needAsm ? 58 : 20, 'Fetching plate geometry');
 
     const pmRes = await fetch('/api/print/meta');
     if (pmRes.ok) {
@@ -1982,7 +2215,7 @@ async function handleLoaded(st) {
       await printView.loadAssembly(printMeta, null, (done, total) => {
         const base = needAsm ? 58 : 20;
         const span = st.has_slice ? 18 : 74;
-        showLoading('Loading Print Plate…', base + (done / total) * span, `${done} / ${total} parts`);
+        showLoading(plTitle, base + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
       });
     }
     if (st.has_slice) {
@@ -2277,24 +2510,13 @@ vLayerTrackEl.addEventListener('pointermove', (e) => {
   const dy = vLayerScrub.lastY - e.clientY; // positive when dragging UP (higher layer)
   vLayerScrub.lastY = e.clientY;
 
-  // Horizontal distance pulled LEFT away from vertical rail selects precision gear smoothly!
+  // Adaptive horizontal pull gears capped by real px/layer ratio (no pointless slow gears on short prints!)
   const pull = Math.max(0, vLayerScrub.anchorX - e.clientX);
   vLayerScrub.pullPx = pull;
-
-  let dLay;
-  if (pull < 24) {
-    vLayerScrub.gearLabel = 'Hi-Speed';
-    dLay = (dy / Math.max(1, rect.height)) * maxIdx;
-  } else if (pull < 68) {
-    vLayerScrub.gearLabel = 'Half-Speed';
-    dLay = (dy / Math.max(1, rect.height)) * maxIdx * 0.28;
-  } else if (pull < 122) {
-    vLayerScrub.gearLabel = 'Fine Scrubbing';
-    dLay = (dy / Math.max(1, rect.height)) * maxIdx * 0.08;
-  } else {
-    vLayerScrub.gearLabel = '1-Layer Scrubbing';
-    dLay = dy / 10.0;
-  }
+  const gear = resolveScrubGear(maxIdx, rect.height, pull, { fineLabel: '1-Layer Scrubbing', finePxPerStep: 12 });
+  vLayerScrub.isFine = gear.isFine;
+  vLayerScrub.gearLabel = gear.label;
+  const dLay = dy * gear.stepsPerPx;
   vLayerScrub.fineVal = Math.max(0, Math.min(maxIdx, vLayerScrub.fineVal + dLay));
   const rounded = Math.round(vLayerScrub.fineVal);
   if (rounded !== activeLayerIdx) setActiveLayerIndex(rounded);
@@ -2357,26 +2579,13 @@ progTrackEl.addEventListener('pointermove', (e) => {
   const dx = e.clientX - progScrub.lastX;
   progScrub.lastX = e.clientX;
 
-  // Vertical distance pulled UP away from the bar selects precision gear smoothly (downward back to bar = Hi-Speed)
+  // Adaptive vertical lift gears capped by real px/move ratio (only offers fine gears when the layer actually needs them!)
   const lift = Math.max(0, progScrub.anchorY - e.clientY);
   progScrub.liftPx = lift;
-
-  let dSeg;
-  if (lift < 24) {
-    progScrub.gearLabel = 'Hi-Speed';
-    // Full-track 1:1 speed (relative so returning down to the bar never snaps/jumps your fine-tuned position!)
-    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax;
-  } else if (lift < 68) {
-    progScrub.gearLabel = 'Half-Speed';
-    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax * 0.25;
-  } else if (lift < 122) {
-    progScrub.gearLabel = 'Fine Scrubbing';
-    dSeg = (dx / Math.max(1, rect.width)) * activeLayerSegMax * 0.06;
-  } else {
-    progScrub.gearLabel = '1-Move Scrubbing';
-    // Fixed ~1 single G-code move per 3.5px regardless of layer size (even on a 16,000-move layer!)
-    dSeg = dx / 3.5;
-  }
+  const gear = resolveScrubGear(activeLayerSegMax, rect.width, lift, { fineLabel: '1-Move Scrubbing', finePxPerStep: 6 });
+  progScrub.isFine = gear.isFine;
+  progScrub.gearLabel = gear.label;
+  const dSeg = dx * gear.stepsPerPx;
   progScrub.fineVal = Math.max(0, Math.min(activeLayerSegMax, progScrub.fineVal + dSeg));
   setLayerProgression(Math.round(progScrub.fineVal));
 });
@@ -2451,7 +2660,7 @@ hudPinBtn.addEventListener('pointerdown', (e) => {
   closePopover();
   closePinPopover();
   const isTouch = e.pointerType === 'touch';
-  pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
+  pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, lastHeadY: null, active: false };
   try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
 });
 hudPinBtn.addEventListener('pointermove', (e) => {
@@ -2461,7 +2670,7 @@ hudPinBtn.addEventListener('pointermove', (e) => {
     pinDrag.active = true;
     hudPinBtn.classList.add('dragging');
     pinGhost.classList.remove('hidden');
-    pinCrosshair?.classList.remove('hidden');
+    if (isIn2DLayer()) pinCrosshair?.classList.remove('hidden');
     if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
   }
   const tx = e.clientX;
@@ -2469,9 +2678,10 @@ hudPinBtn.addEventListener('pointermove', (e) => {
   pinDrag.tx = tx;
   pinDrag.ty = ty;
   if (pinCrosshair) pinCrosshair.style.transform = `translate3d(${tx}px, ${ty}px, 0) translate(-50%, -50%)`;
-  pinGhost.style.transform = `translate3d(${tx}px, ${Math.max(14, ty - 46)}px, 0) translate(-50%, -100%)`;
+  const ghostY = Math.max(14, Math.min(ty - 96, (pinDrag.lastHeadY ?? ty) - 24));
+  pinGhost.style.transform = `translate3d(${tx}px, ${ghostY}px, 0) translate(-50%, -100%)`;
 
-  // 1x per animation frame fast AABB-culled raycast -> moves real 3D pin smoothly in WebGL!
+  // 1x per animation frame fast AABB-culled raycast -> moves real shiny 3D pushpin smoothly (even over empty air!)
   if (!pinRayRaf) {
     pinRayRaf = requestAnimationFrame(() => {
       pinRayRaf = 0;
@@ -2480,9 +2690,15 @@ hudPinBtn.addEventListener('pointermove', (e) => {
       const hit = in2d
         ? sliceView.previewPinAtClient(pinDrag.tx, pinDrag.ty)
         : active3DView().previewPinAtClient(pinDrag.tx, pinDrag.ty, true);
-      pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
-      // In 3D, hide the 2D crosshair whenever the real 3D pin & surface ring are locked onto the model!
-      if (pinCrosshair) pinCrosshair.classList.toggle('hidden', !in2d && !!hit);
+      const onModel = !!(hit && hit.overModel !== false);
+      pinGhostLabel.textContent = onModel ? hit.title : 'Drop on model';
+      if (hit?.headScreenY != null) {
+        pinDrag.lastHeadY = hit.headScreenY;
+        const gy = Math.max(14, Math.min(pinDrag.ty - 96, hit.headScreenY - 24));
+        pinGhost.style.transform = `translate3d(${pinDrag.tx}px, ${gy}px, 0) translate(-50%, -100%)`;
+      }
+      // In 3D, the real 3D pushpin is ALWAYS visible, so hide the 2D crosshair completely in 3D!
+      if (pinCrosshair) pinCrosshair.classList.toggle('hidden', !in2d);
     });
   }
 });
@@ -2811,7 +3027,12 @@ window.addEventListener('keydown', async (e) => {
       clearFindingHighlight(true);
       return;
     }
-    if (state?.mode === 'assembly' && asmView.selectedIds.size > 0) {
+    if (state?.world === 'print' && printView.selectedIds.size > 0) {
+      printView.selectParts([]);
+      renderContextChip();
+      return;
+    }
+    if (state?.world === 'assembly' && asmView.selectedIds.size > 0) {
       asmView.selectParts([]);
       renderColorGroups();
       renderPartList();

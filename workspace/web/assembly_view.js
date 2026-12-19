@@ -381,30 +381,71 @@ export class AssemblyView {
     this.pivotDot.visible = false;
     this.scene.add(this.pivotDot);
 
-    // Shared geometries for sculptural 3D map pins (C1-tangent teardrop cone + sphere + white top cap + surface anchor)
-    const pinConeGeo = new THREE.ConeGeometry(1.432, 3.457, 24);
-    pinConeGeo.rotateX(Math.PI);
-    pinConeGeo.translate(0, 3.457 * 0.5, 0);
-    const pinHeadGeo = new THREE.SphereGeometry(1.55, 24, 18);
-    pinHeadGeo.translate(0, 4.05, 0);
-    const pinCapGeo = new THREE.SphereGeometry(0.62, 16, 12);
-    pinCapGeo.scale(1, 0.38, 1);
-    pinCapGeo.translate(0, 5.48, 0);
-    const pinHaloGeo = new THREE.SphereGeometry(1.98, 20, 16);
-    pinHaloGeo.translate(0, 4.05, 0);
-    const pinAnchorRingGeo = new THREE.RingGeometry(0.62, 1.0, 24);
+    // Compact studio softbox PMREM envMap used ONLY on the glossy 3D pushpins (keeps PLA & slicer lighting untouched!)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0x283140);
+    const addSoftbox = (col, pos, w, h) => {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, h),
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide })
+      );
+      m.position.set(pos[0], pos[1], pos[2]);
+      m.lookAt(0, 0, 0);
+      envScene.add(m);
+    };
+    addSoftbox(0xffffff, [ 8, 14,  8], 18, 18); // crisp overhead key softbox
+    addSoftbox(0xd8eeff, [-14, 6,  6], 10, 16); // cool left specular strip
+    addSoftbox(0xffffff, [ 3,  8, -14], 16,  7); // bright rim reflection
+    addSoftbox(0x788496, [-4, -10,  6], 16, 16); // soft floor bounce
+    this._pinEnvMap = pmrem.fromScene(envScene, 0.035).texture;
+    pmrem.dispose();
+
+    // Shared geometries for classic glossy 3D pushpins (gleaming steel needle + LatheGeometry dome/waist/cap!)
+    const needlePts = [
+      new THREE.Vector2(0.00, 0.00),
+      new THREE.Vector2(0.13, 0.34),
+      new THREE.Vector2(0.19, 0.58),
+      new THREE.Vector2(0.19, 2.08),
+      new THREE.Vector2(0.00, 2.08),
+    ];
+    const pushBodyPts = [
+      new THREE.Vector2(0.17, 1.92), // center underside around needle
+      new THREE.Vector2(1.42, 1.92), // flat underside of dome skirt
+      new THREE.Vector2(1.62, 1.98), // crisp molded bottom lip
+      new THREE.Vector2(1.68, 2.08), // outer rim peak
+      new THREE.Vector2(1.62, 2.20), // upper edge of lip
+      new THREE.Vector2(1.52, 2.52), // lower convex dome
+      new THREE.Vector2(1.26, 2.90), // upper convex dome
+      new THREE.Vector2(0.92, 3.18), // dome-to-waist fillet
+      new THREE.Vector2(0.84, 3.34), // neck base
+      new THREE.Vector2(0.76, 4.46), // sleek tapered waist
+      new THREE.Vector2(0.82, 4.62), // under-cap fillet
+      new THREE.Vector2(1.30, 4.74), // underside of top thumb cap
+      new THREE.Vector2(1.44, 4.88), // lower cap bevel
+      new THREE.Vector2(1.46, 5.14), // cap outer band
+      new THREE.Vector2(1.36, 5.34), // upper cap bevel
+      new THREE.Vector2(1.04, 5.49), // gently domed top
+      new THREE.Vector2(0.52, 5.56), // inner crown
+      new THREE.Vector2(0.00, 5.59), // top center
+    ];
+    const pinNeedleGeo = new THREE.LatheGeometry(needlePts, 20);
+    const pinBodyGeo = new THREE.LatheGeometry(pushBodyPts, 32);
+    const pinHaloGeo = new THREE.TorusGeometry(1.78, 0.14, 12, 32);
+    pinHaloGeo.rotateX(Math.PI / 2);
+    pinHaloGeo.translate(0, 5.02, 0);
+    const pinAnchorRingGeo = new THREE.RingGeometry(0.58, 0.96, 24);
     pinAnchorRingGeo.rotateX(-Math.PI / 2);
     pinAnchorRingGeo.translate(0, 0.05, 0);
-    const pinAnchorDotGeo = new THREE.CircleGeometry(0.42, 16);
+    const pinAnchorDotGeo = new THREE.CircleGeometry(0.38, 16);
     pinAnchorDotGeo.rotateX(-Math.PI / 2);
     pinAnchorDotGeo.translate(0, 0.06, 0);
-    const pinShadowGeo = new THREE.CircleGeometry(1.18, 20);
+    const pinShadowGeo = new THREE.CircleGeometry(1.28, 20);
     pinShadowGeo.rotateX(-Math.PI / 2);
     pinShadowGeo.translate(0, 0.03, 0);
     this._pinGeos = {
-      cone: pinConeGeo,
-      head: pinHeadGeo,
-      cap: pinCapGeo,
+      needle: pinNeedleGeo,
+      body: pinBodyGeo,
       halo: pinHaloGeo,
       anchorRing: pinAnchorRingGeo,
       anchorDot: pinAnchorDotGeo,
@@ -413,8 +454,8 @@ export class AssemblyView {
     this._pinUpVec = new THREE.Vector3(0, 1, 0);
     this._pinDropAnim = null;
 
-    // Live 3D map-pin shown while dragging onto the model, spring-dropping on release, and composing a note
-    this.previewPinMesh = this._create3DPin(0x3da5ff, { isPreview: true });
+    // Live 3D pushpin shown continuously while dragging (even over air!), spring-dropping on release, and composing a note
+    this.previewPinMesh = this._create3DPin(0xd92626, { isPreview: true });
     this.previewPinMesh.visible = false;
     this.scene.add(this.previewPinMesh);
 
@@ -467,7 +508,7 @@ export class AssemblyView {
 
     const shadow = new THREE.Mesh(
       g.shadow,
-      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.30, depthWrite: false, side: THREE.DoubleSide })
     );
     shadow.renderOrder = 988;
     root.add(shadow);
@@ -485,7 +526,7 @@ export class AssemblyView {
     const anchorDot = new THREE.Mesh(
       g.anchorDot,
       new THREE.MeshBasicMaterial({
-        color: colorHex, transparent: true, opacity: isPreview ? 0.98 : 0.62,
+        color: colorHex, transparent: true, opacity: isPreview ? 0.98 : 0.65,
         depthTest: false, depthWrite: false, side: THREE.DoubleSide,
       })
     );
@@ -493,23 +534,36 @@ export class AssemblyView {
     root.add(anchorDot);
 
     const pinBody = new THREE.Group();
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: colorHex, roughness: 0.28, metalness: 0.06,
-      emissive: colorHex, emissiveIntensity: 0.22,
+    const needleMat = new THREE.MeshStandardMaterial({
+      color: 0xe6edf6,
+      metalness: 0.94,
+      roughness: 0.14,
+      envMap: this._pinEnvMap,
+      envMapIntensity: 1.55,
     });
-    const cone = new THREE.Mesh(g.cone, bodyMat);
-    const head = new THREE.Mesh(g.head, bodyMat);
-    const cap = new THREE.Mesh(g.cap, new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    const bodyMat = new THREE.MeshPhysicalMaterial({
+      color: colorHex,
+      roughness: 0.09,
+      metalness: 0.04,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      reflectivity: 1.0,
+      envMap: this._pinEnvMap,
+      envMapIntensity: 1.35,
+      emissive: colorHex,
+      emissiveIntensity: 0.12,
+    });
+    const needle = new THREE.Mesh(g.needle, needleMat);
+    const body = new THREE.Mesh(g.body, bodyMat);
     const ring = new THREE.Mesh(
       g.halo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.38, depthTest: false, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, depthTest: false, depthWrite: false })
     );
-    cone.renderOrder = 991;
-    head.renderOrder = 991;
-    cap.renderOrder = 992;
+    needle.renderOrder = 991;
+    body.renderOrder = 991;
     ring.renderOrder = 993;
     ring.visible = false;
-    pinBody.add(cone, head, cap, ring);
+    pinBody.add(needle, body, ring);
     root.add(pinBody);
 
     root.userData = {
@@ -524,7 +578,7 @@ export class AssemblyView {
   }
 
   _pinScaleForDist(dist) {
-    return THREE.MathUtils.clamp(dist * 0.0068, 0.26, 1.55);
+    return THREE.MathUtils.clamp(dist * 0.0074, 0.28, 1.65);
   }
 
   _applyPinNormal(pinObj, normalThree) {
@@ -535,12 +589,12 @@ export class AssemblyView {
     pinObj.userData.normal = n;
   }
 
-  _pinHeadScreenPos(worldPt, normalThree, scale) {
+  _pinHeadScreenPos(worldPt, normalThree, scale, extraLift = 0) {
     this.camera.updateMatrixWorld();
     const rect = this.renderer.domElement.getBoundingClientRect();
     const n = normalThree || this._pinUpVec;
     const tipNdc = worldPt.clone().project(this.camera);
-    const headWorld = worldPt.clone().addScaledVector(n, 5.55 * scale);
+    const headWorld = worldPt.clone().addScaledVector(n, (5.65 + extraLift) * scale);
     const headNdc = headWorld.project(this.camera);
     const tipX = rect.left + (tipNdc.x * 0.5 + 0.5) * rect.width;
     const tipY = rect.top + (-tipNdc.y * 0.5 + 0.5) * rect.height;
@@ -687,17 +741,20 @@ export class AssemblyView {
     };
   }
 
-  _placePreviewPin(worldPt, worldNormal = null, hoverLift = 0) {
+  _placePreviewPin(worldPt, worldNormal = null, hoverLift = 0, showSurfaceAnchor = true) {
     const dist = this.camera.position.distanceTo(worldPt);
     const s = this._pinScaleForDist(dist);
     this.previewPinMesh.position.copy(worldPt);
     this._applyPinNormal(this.previewPinMesh, worldNormal);
     this.previewPinMesh.scale.setScalar(s);
-    const body = this.previewPinMesh.userData.pinBody;
-    if (body) {
-      body.position.y = hoverLift;
-      body.scale.set(1, 1, 1);
+    const ud = this.previewPinMesh.userData;
+    if (ud.pinBody) {
+      ud.pinBody.position.y = hoverLift;
+      ud.pinBody.scale.set(1, 1, 1);
     }
+    if (ud.anchorRing) ud.anchorRing.visible = showSurfaceAnchor;
+    if (ud.anchorDot) ud.anchorDot.visible = showSurfaceAnchor;
+    if (ud.shadow) ud.shadow.visible = showSurfaceAnchor;
     this.previewPinMesh.visible = true;
     return s;
   }
@@ -706,23 +763,52 @@ export class AssemblyView {
     const info = this._raycastPinAtClient(clientX, clientY);
     if (info && showMesh) {
       this._pinDropAnim = null;
-      this._placePreviewPin(info.worldPoint, info.worldNormal, 3.0);
-    } else {
-      this.previewPinMesh.visible = false;
+      const s = this._placePreviewPin(info.worldPoint, info.worldNormal, 2.5, true);
+      const head = this._pinHeadScreenPos(info.worldPoint, info.worldNormal, s, 2.5);
+      info.overModel = true;
+      info.headScreenX = head.screenX;
+      info.headScreenY = head.screenY;
+      return info;
     }
+    if (showMesh) {
+      // Keep the shiny 3D pushpin visible floating in 3D space even when not over a model!
+      this._pinDropAnim = null;
+      this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+      const camDir = new THREE.Vector3();
+      this.camera.getWorldDirection(camDir);
+      const camPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, this.controls.target);
+      const airPt = new THREE.Vector3();
+      if (!this._raycaster.ray.intersectPlane(camPlane, airPt)) {
+        const dist = Math.max(40, this.camera.position.distanceTo(this.controls.target));
+        this._raycaster.ray.at(dist, airPt);
+      }
+      // Subtle classic tilted pushpin posture in mid-air (tilted right & up relative to screen)
+      const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+      const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+      const airNorm = camUp.clone().multiplyScalar(0.92).addScaledVector(camRight, 0.34).addScaledVector(camDir, -0.18).normalize();
+      const s = this._placePreviewPin(airPt, airNorm, 0.0, false);
+      const head = this._pinHeadScreenPos(airPt, airNorm, s, 0.0);
+      return {
+        overModel: false,
+        title: 'Drop on model',
+        headScreenX: head.screenX,
+        headScreenY: head.screenY,
+      };
+    }
+    this.previewPinMesh.visible = false;
     return info;
   }
 
   pickPinAtClient(clientX, clientY, { animateDrop = true } = {}) {
     const info = this._raycastPinAtClient(clientX, clientY);
     if (info) {
-      const s = this._placePreviewPin(info.worldPoint, info.worldNormal, animateDrop ? 3.2 : 0);
+      const s = this._placePreviewPin(info.worldPoint, info.worldNormal, animateDrop ? 2.8 : 0, true);
       if (animateDrop) {
-        this._pinDropAnim = { t0: performance.now(), dur: 220, h0: 3.2 };
+        this._pinDropAnim = { t0: performance.now(), dur: 220, h0: 2.8 };
       } else {
         this._pinDropAnim = null;
       }
-      const anchor = this._pinHeadScreenPos(info.worldPoint, info.worldNormal, s);
+      const anchor = this._pinHeadScreenPos(info.worldPoint, info.worldNormal, s, 0);
       info.screenX = anchor.screenX;
       info.screenY = anchor.screenY;
       info.tipX = anchor.tipX;
@@ -2602,15 +2688,13 @@ export class AssemblyView {
       const n = m.userData?.normal || this._pinUpVec;
       const s = m.scale.x || 1;
       vTip.copy(m.position).project(this.camera);
-      vHead.copy(m.position).addScaledVector(n, 4.05 * s).project(this.camera);
+      vHead.copy(m.position).addScaledVector(n, 5.1 * s).project(this.camera);
       if (vTip.z < -1 || vTip.z > 1) continue;
       const tx = rect.left + (vTip.x * 0.5 + 0.5) * rect.width;
       const ty = rect.top + (-vTip.y * 0.5 + 0.5) * rect.height;
       const hx = rect.left + (vHead.x * 0.5 + 0.5) * rect.width;
       const hy = rect.top + (-vHead.y * 0.5 + 0.5) * rect.height;
-      const dTip = Math.hypot(tx - clientX, ty - clientY);
-      const dHead = Math.hypot(hx - clientX, hy - clientY);
-      const pxDist = Math.min(dTip, dHead);
+      const pxDist = Math.sqrt(pointToSegDistSq2D(clientX, clientY, tx, ty, hx, hy));
       if (pxDist <= maxPx) {
         const camDist = this.camera.position.distanceTo(m.position);
         const score = pxDist * 0.25 + camDist * 0.01;
@@ -2669,11 +2753,22 @@ export class AssemblyView {
     };
   }
 
+  getSliceMoveInfo(layerIdx, segInLayer) {
+    if (!this.slice3d) return null;
+    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    if (!lay || !lay.count) return null;
+    const idx = Math.max(0, Math.min(lay.count - 1, Math.round(segInLayer) - 1));
+    const fi = this.slice3d.attrs?.[(lay.start + idx) * 4];
+    const featName = this.slice3d.hdr.feat_names?.[fi] || 'Extrusion';
+    const featHex = this.slice3d.hdr.feat_colors?.[fi] || '#3da5ff';
+    return { layer: lay.layer, z: lay.z, seg: idx + 1, total: lay.count, feature: featName, hex: featHex };
+  }
+
   setPins(pins) {
     this.pinGroup.clear();
     for (const pin of pins || []) {
       if ((pin.mode !== 'assembly' && pin.mode !== 'print') || pin.x == null || pin.y == null || pin.z == null) continue;
-      const col = pin.author === 'agent' ? 0x38d37b : 0x3da5ff;
+      const col = pin.author === 'agent' ? 0x22c55e : 0xd92626;
       const m = this._create3DPin(col, { isPreview: false });
       m.position.copy(this._pinWorldPos(pin));
       this._applyPinNormal(m, this._pinWorldNormal(pin));
