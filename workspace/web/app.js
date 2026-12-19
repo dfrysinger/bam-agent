@@ -2437,13 +2437,15 @@ function visibleSliceCanvasInsets() {
 }
 
 function setLayerProgression(segVal, opts = {}) {
+  const prevProg = activeLayerProg;
   activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
   renderProgTrack();
   if (printView.slice3d) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
     if (opts.trackNozzle) {
+      const dirSign = activeLayerProg < prevProg ? -1 : 1;
       printView.panToNozzle(activeLayerIdx, activeLayerProg, {
-        mode: opts.trackNozzle,
+        dirSign,
         insets: visibleSliceCanvasInsets(),
       });
     }

@@ -359,8 +359,6 @@ export class AssemblyView {
     this._longPressFired = false;
     this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
-    this._glideTarget = null;        // gentle continuous nozzle-follow pan target (cancelled on any user gesture)
-    this._lastFrameTs = performance.now();
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
@@ -1184,7 +1182,6 @@ export class AssemblyView {
     dom.addEventListener('wheel', (e) => {
       e.preventDefault();
       this._anim = null;
-      this._glideTarget = null;
       const pt = this._smartPivotPoint(e);
       const delta = Math.max(-160, Math.min(160, e.deltaY));
       this._zoomAboutPoint(pt, Math.pow(1.0018, delta));
@@ -1236,7 +1233,6 @@ export class AssemblyView {
     };
 
     dom.addEventListener('pointerdown', (e) => {
-      this._glideTarget = null;
       if (e.pointerType === 'touch') {
         this._anim = null;
         this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1556,12 +1552,9 @@ export class AssemblyView {
     requestAnimationFrame(() => this._animate());
     if (this.host.classList.contains('hidden')) return;
     this.resize();
-    const nowTs = performance.now();
-    const dtMs = Math.min(50, Math.max(4, nowTs - (this._lastFrameTs || nowTs)));
-    this._lastFrameTs = nowTs;
     if (this._anim) {
       const a = this._anim;
-      const t = Math.min(1, (nowTs - a.t0) / a.dur);
+      const t = Math.min(1, (performance.now() - a.t0) / a.dur);
       const ease = 1 - Math.pow(1 - t, 3);
       if (a.spherical) {
         const az = a.az0 + a.dAz * ease;
@@ -1589,21 +1582,6 @@ export class AssemblyView {
         this._anim = null;
         this.cb.onCameraChange(this.getCameraState());
         if (done) done();
-      }
-    } else if (this._glideTarget) {
-      const delta = this._glideTarget.clone().sub(this.controls.target);
-      if (delta.lengthSq() < 0.0025) {
-        this.controls.target.add(delta);
-        this.camera.position.add(delta);
-        this.camera.lookAt(this.controls.target);
-        this._glideTarget = null;
-        this.cb.onCameraChange(this.getCameraState());
-      } else {
-        const alpha = 1 - Math.exp(-0.011 * dtMs);
-        delta.multiplyScalar(alpha);
-        this.controls.target.add(delta);
-        this.camera.position.add(delta);
-        this.camera.lookAt(this.controls.target);
       }
     } else {
       this.controls.update();
@@ -1656,12 +1634,10 @@ export class AssemblyView {
   orbitByDelta(dxPx, dyPx) {
     if (this.isTop2D) this.setTop2DMode(false, false);
     this._anim = null;
-    this._glideTarget = null;
     this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
   }
 
   _startSphericalAnim({ target1, dir1, fov1, hVis1 = null, dur = 300, animate = true, onDone = null }) {
-    this._glideTarget = null;
     const c0 = this.controls.target.clone();
     const curOff = this.camera.position.clone().sub(c0);
     const curDist = Math.max(5, curOff.length());
@@ -1790,11 +1766,12 @@ export class AssemblyView {
     return true;
   }
 
-  // Smooth pan-only nozzle framing (preserves current zoom & orbit angle, accounts for open drawers/bars!).
-  // mode:
-  //   'center' -> G-code click: smoothly pan to center nozzle in visible canvas if outside inner 34%
-  //   'soft'   -> Stepper arrows: stay rock-steady inside inner 62% safe zone, gently pan when nearing edge
-  //   'glide'  -> Fine-Zoom drag: damped gimbal glide when nozzle drifts outside inner 62% safe zone
+  // Minimal-reframe look-ahead nozzle camera (preserves exact current zoom & orbit angle!):
+  // - Never moves the camera while the nozzle is anywhere inside the wide 82% unobstructed frame
+  //   (so the model stays rock-solid still and you watch the nozzle move across the screen!).
+  // - The moment the nozzle exits the unobstructed frame, executes ONE smooth look-ahead pan
+  //   that places the nozzle in the trailing third with ~65% of the screen ahead as fresh runway,
+  //   minimizing future reframes during stepping or scrubbing!
   panToNozzle(layerIdx, segInLayer, opts = {}) {
     if (!this.slice3d || this.view3dMode === 'model') return false;
     const lay = this.slice3d.hdr.layers?.[layerIdx];
@@ -1806,11 +1783,14 @@ export class AssemblyView {
     const { cx, cy, cz } = this.originOffset;
     const adx = this.sliceAlign?.dx || 0;
     const ady = this.sliceAlign?.dy || 0;
-    const c4 = segAbs * 4;
-    const wx = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
-    const wz = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
-    const wy = lay.z - cz;
-    const P = new THREE.Vector3(wx, wy, wz);
+    const coords = this.slice3d.coords;
+    const segPt = (idx, useEnd = true) => {
+      const c4 = idx * 4;
+      const x = ((useEnd ? coords[c4 + 2] : coords[c4]) + adx) - cx;
+      const z = -(((useEnd ? coords[c4 + 3] : coords[c4 + 1]) + ady) - cy);
+      return new THREE.Vector3(x, lay.z - cz, z);
+    };
+    const P = segPt(segAbs, segN > 0);
 
     const w = this.host.clientWidth || 800;
     const h = this.host.clientHeight || 600;
@@ -1823,44 +1803,78 @@ export class AssemblyView {
     const vCy = (visT + visB) * 0.5;
     const vW = visR - visL;
     const vH = visB - visT;
+    // Wide 82% safe frame (only 9% breathing margin from edges/drawers) -> zero unnecessary camera moves!
+    const halfSafeW = vW * 0.41;
+    const halfSafeH = vH * 0.41;
 
     this.camera.updateMatrixWorld();
-    const proj = P.clone().project(this.camera);
-    const sx = (proj.x + 1) * 0.5;
-    const sy = (1 - proj.y) * 0.5;
-    const mode = opts.mode || 'soft';
-    const halfSafeW = vW * (mode === 'center' ? 0.17 : 0.31);
-    const halfSafeH = vH * (mode === 'center' ? 0.17 : 0.31);
-    const inFront = proj.z >= -1 && proj.z <= 1;
-    if (inFront && Math.abs(sx - vCx) <= halfSafeW && Math.abs(sy - vCy) <= halfSafeH) {
-      return false;
-    }
-
-    // Universal pan target placing P cleanly at unobstructed visible center (vCx, vCy)
-    const ndcX = vCx * 2 - 1;
-    const ndcY = 1 - vCy * 2;
     const curOff = this.camera.position.clone().sub(this.controls.target);
     const dist = Math.max(5, curOff.length());
     const halfH = dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
     const halfW = halfH * this.camera.aspect;
     const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
     const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
-    const target1 = P.clone()
+    const fwd = curOff.clone().normalize().negate();
+
+    // Check if P is already comfortably inside the unobstructed 82% frame (using destination target if already panning!)
+    const refTarget = (this._anim && this._anim.isNozzleReframe && this._anim.c1)
+      ? this._anim.c1
+      : this.controls.target;
+    const refCamPos = refTarget.clone().add(curOff);
+    const rel = P.clone().sub(refCamPos);
+    const depth = rel.dot(fwd);
+    if (depth > 0.2) {
+      const dHalfH = depth * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+      const dHalfW = dHalfH * this.camera.aspect;
+      const sx = 0.5 + (rel.dot(right) / Math.max(1e-4, dHalfW)) * 0.5;
+      const sy = 0.5 - (rel.dot(up) / Math.max(1e-4, dHalfH)) * 0.5;
+      if (Math.abs(sx - vCx) <= halfSafeW && Math.abs(sy - vCy) <= halfSafeH) {
+        return false;
+      }
+    }
+
+    // Nozzle exited the safe frame -> compute look-ahead runway along upcoming moves (in step direction)
+    // and clamp screen lead to <=24% of visible canvas so nozzle lands in trailing third with ~65% runway ahead!
+    const dirSign = opts.dirSign < 0 ? -1 : 1;
+    let sumR = 0, sumU = 0, sumW = 0;
+    let prevPt = P;
+    const maxLook = 16;
+    for (let k = 1; k <= maxLook; k++) {
+      const nextLocal = (segN > 0 ? segN - 1 : 0) + dirSign * k;
+      if (nextLocal < 0 || nextLocal >= lay.count) break;
+      const np = segPt(lay.start + nextLocal, true);
+      if (np.distanceTo(prevPt) > 18) break; // stop at large travel jumps
+      const wt = 1 / (1 + k * 0.14);
+      const diff = np.clone().sub(P);
+      sumR += diff.dot(right) * wt;
+      sumU += diff.dot(up) * wt;
+      sumW += wt;
+      prevPt = np;
+    }
+    let leadR = sumW > 0 ? (sumR / sumW) : 0;
+    let leadU = sumW > 0 ? (sumU / sumW) : 0;
+    const maxLeadR = vW * 0.24 * (2 * halfW);
+    const maxLeadU = vH * 0.24 * (2 * halfH);
+    leadR = THREE.MathUtils.clamp(leadR, -maxLeadR, maxLeadR);
+    leadU = THREE.MathUtils.clamp(leadU, -maxLeadU, maxLeadU);
+
+    const focusPt = P.clone()
+      .addScaledVector(right, leadR)
+      .addScaledVector(up, leadU);
+    const ndcX = vCx * 2 - 1;
+    const ndcY = 1 - vCy * 2;
+    const target1 = focusPt
       .addScaledVector(right, -ndcX * halfW)
       .addScaledVector(up, -ndcY * halfH);
 
-    if (mode === 'glide') {
-      this._anim = null;
-      this._glideTarget = target1;
-      return true;
-    }
     this._startSphericalAnim({
       target1,
       dir1: curOff.normalize(),
       fov1: this.camera.fov,
-      dur: mode === 'center' ? 250 : 210,
+      dur: 260,
       animate: true,
     });
+    if (this._anim) this._anim.isNozzleReframe = true;
     return true;
   }
 
