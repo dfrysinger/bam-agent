@@ -137,6 +137,21 @@ def test_air_print_and_support_z_gap(tmp_path):
     rep_int = lint.lint(p_int)
     assert not [f for f in rep_int["findings"] if f["category"] == "AIR_PRINT"]
 
+    # Elephant-foot / mild chamfer (+0.29 mm step on a long vertical wall from 0.50mm L1 to 0.42mm L2)
+    # has ~40% physical overlap and must be symmetric regardless of +/-X direction (no Pillow dr.line bias!)
+    g_ef = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END", "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.50",
+        "G1 X136.801 Y170.276 F3000", "G1 X136.802 Y162.145 E0.4 F3000",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X137.091 Y169.668 F9300", "G1 X137.092 Y162.156 E0.4 F9300",
+    ])
+    p_ef = parser.parse(_write_3mf(tmp_path / "elephant_foot.gcode.3mf", g_ef))
+    rep_ef = lint.lint(p_ef)
+    assert not [f for f in rep_ef["findings"] if f["category"] == "AIR_PRINT"]
+
 
 def test_config_and_path_lint_rules(tmp_path):
     # Exercises: PLATE_TYPE_MISMATCH, SCARF_NOOP, MATERIAL_SUPPORT_CONFLICT, FLUSH_MATRIX_STALE,

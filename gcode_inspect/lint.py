@@ -99,11 +99,19 @@ def _layer_mask(segs, bbox, scale=MASK_PX_PER_MM, pad_mm=2.0, include_support=Tr
         ft = s[SEG_FEAT]
         if ft in NON_MODEL_FEATURES and not (include_support and ft in SUPPORT_FEATURES):
             continue
-        pw = max(2, int(round((s[SEG_W] + expand_mm) * scale)))
+        r = max(1.0, ((s[SEG_W] + expand_mm) * 0.5) * scale)
         p0 = ((s[SEG_X0] - x0) * scale, (s[SEG_Y0] - y0) * scale)
         p1 = ((s[SEG_X1] - x0) * scale, (s[SEG_Y1] - y0) * scale)
-        dr.line([p0, p1], fill=255, width=pw)
-        r = pw / 2.0
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        seg_l = math.hypot(dx, dy)
+        if seg_l > 1e-4:
+            nx, ny = (-dy / seg_l) * r, (dx / seg_l) * r
+            dr.polygon([
+                (p0[0] + nx, p0[1] + ny),
+                (p1[0] + nx, p1[1] + ny),
+                (p1[0] - nx, p1[1] - ny),
+                (p0[0] - nx, p0[1] - ny),
+            ], fill=255)
         dr.ellipse([p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r], fill=255)
         dr.ellipse([p1[0] - r, p1[1] - r, p1[0] + r, p1[1] + r], fill=255)
     return im, x0, y0, scale
