@@ -608,8 +608,11 @@ body.hud-hidden .canvas-hud {
 }
 .v-step-btn:hover { border-color: var(--accent); background: var(--card-hover); }
 .v-layer-track {
-  position: relative; flex: 1; min-height: 80px; width: 32px;
+  position: relative; flex: 1; min-height: 80px; width: 32px; padding: 9px 0;
   display: flex; justify-content: center; cursor: ns-resize; touch-action: none;
+}
+.v-layer-inner {
+  position: relative; width: 100%; height: 100%; display: flex; justify-content: center;
 }
 .v-layer-rail-bg {
   position: absolute; top: 0; bottom: 0; width: 9px; border-radius: 999px;
@@ -667,6 +670,10 @@ body.hud-hidden .canvas-hud {
   width: 96px; height: 7px; border-radius: 4px;
   background: linear-gradient(90deg, rgb(40,95,245), rgb(30,215,235), rgb(65,220,95), rgb(245,215,45), rgb(245,55,45));
 }
+.legend-bar.scarf-grad {
+  width: 68px;
+  background: linear-gradient(90deg, #20e3d5, #6884ff, #d946ef);
+}
 .legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; vertical-align: middle; margin-right: 3px; }
 
 /* Full-Width Bottom Precision Layer Progression Scrubber (Apple-style vertical drag-up gear scrubbing + feature minimap) */
@@ -693,8 +700,11 @@ body.hud-hidden .canvas-hud {
 .prog-gcode-btn:hover { color: var(--text); border-color: var(--accent); }
 .prog-gcode-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
 .prog-track {
-  position: relative; flex: 1; min-width: 120px; height: 22px;
+  position: relative; flex: 1; min-width: 120px; height: 22px; padding: 0 10px;
   display: flex; align-items: center; cursor: ew-resize; touch-action: none;
+}
+.prog-inner {
+  position: relative; width: 100%; height: 100%; display: flex; align-items: center;
 }
 .prog-minimap {
   position: absolute; left: 0; right: 0; width: 100%; height: 9px;
@@ -970,7 +980,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .v-rail-readout span { font-size: 10px; }
   .v-step-btn { width: 44px; height: 38px; font-size: 16px; border-radius: 10px; }
   .v-mode-btn { width: 44px; height: 44px; font-size: 21px; border-radius: 10px; }
-  .v-layer-track { width: 46px; }
+  .v-layer-track { width: 46px; padding: 15px 0; }
   .v-layer-rail-bg, .v-layer-fill { width: 11px; }
   .v-layer-thumb { width: 24px; height: 24px; border-width: 2.5px; }
   .slice-v-rail.is-zoomed .v-layer-thumb { width: 26px; height: 26px; }
@@ -996,7 +1006,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   .prog-step-btn { width: 44px; height: 44px; font-size: 26px; border-radius: 10px; }
   .prog-gcode-btn { height: 44px; min-width: 46px; padding: 0 10px; font-size: 15px; border-radius: 10px; }
-  .prog-track { height: 48px; min-width: 80px; }
+  .prog-track { height: 48px; min-width: 80px; padding: 0 18px; }
   .prog-minimap, .prog-unplayed { height: 12px; }
   .prog-thumb { width: 28px; height: 28px; border-width: 2.5px; }
   .slice-prog-bar.is-zoomed .prog-thumb { width: 30px; height: 30px; }

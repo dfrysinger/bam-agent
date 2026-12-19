@@ -1993,7 +1993,7 @@ function updateSliceLegend() {
     el.innerHTML = `<span class="mono">${lo.toFixed(2)} mm</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(2)} mm</span>`;
     el.classList.remove('hidden');
   } else if (cm === 'seam') {
-    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#00f5ff"></i>Scarf Start</span><span><i class="legend-dot" style="background:#ff3344"></i>Scarf End</span><span><i class="legend-dot" style="background:#ff1a24"></i>Open Gap</span>`;
+    el.innerHTML = `<span><i class="legend-dot" style="background:#d6dce6"></i>Z-Seam</span><span>Scarf Start</span><span class="legend-bar scarf-grad"></span><span>End</span><span><i class="legend-dot" style="background:#ff2434"></i>Open Gap</span>`;
     el.classList.remove('hidden');
   } else {
     el.classList.add('hidden');
@@ -2490,12 +2490,12 @@ vLayerTrackEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || maxIdx <= 0) return;
   e.preventDefault();
   vLayerTrackEl.setPointerCapture(e.pointerId);
-  const rect = vLayerTrackEl.getBoundingClientRect();
+  const rect = ($('v-layer-inner') || vLayerTrackEl).getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / Math.max(1, rect.height)));
   const clickIdx = frac * maxIdx;
   const thumbY = rect.bottom - (activeLayerIdx / maxIdx) * rect.height;
   vLayerScrub.dragging = true;
-  vLayerScrub.fineVal = Math.abs(e.clientY - thumbY) <= 16 ? activeLayerIdx : clickIdx;
+  vLayerScrub.fineVal = Math.abs(e.clientY - thumbY) <= (e.pointerType === 'touch' ? 28 : 16) ? activeLayerIdx : clickIdx;
   vLayerScrub.lastY = e.clientY;
   vLayerScrub.anchorX = rect.left + rect.width * 0.5;
   vLayerScrub.pullPx = 0;
@@ -2506,7 +2506,7 @@ vLayerTrackEl.addEventListener('pointerdown', (e) => {
 vLayerTrackEl.addEventListener('pointermove', (e) => {
   const maxIdx = Math.max(0, getLayerList().length - 1);
   if (!vLayerScrub.dragging || maxIdx <= 0) return;
-  const rect = vLayerTrackEl.getBoundingClientRect();
+  const rect = ($('v-layer-inner') || vLayerTrackEl).getBoundingClientRect();
   const dy = vLayerScrub.lastY - e.clientY; // positive when dragging UP (higher layer)
   vLayerScrub.lastY = e.clientY;
 
@@ -2558,12 +2558,12 @@ progTrackEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || activeLayerSegMax <= 0) return;
   e.preventDefault();
   progTrackEl.setPointerCapture(e.pointerId);
-  const rect = progTrackEl.getBoundingClientRect();
+  const rect = ($('prog-inner') || progTrackEl).getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
   const clickSeg = frac * activeLayerSegMax;
   // Clicking/touching near the thumb grabs without jumping; elsewhere jumps immediately to that feature spot
   const thumbX = rect.left + (activeLayerProg / Math.max(1, activeLayerSegMax)) * rect.width;
-  const grabSlop = e.pointerType === 'touch' ? 30 : 14;
+  const grabSlop = e.pointerType === 'touch' ? 32 : 14;
   progScrub.dragging = true;
   progScrub.fineVal = Math.abs(e.clientX - thumbX) <= grabSlop ? activeLayerProg : clickSeg;
   progScrub.lastX = e.clientX;
@@ -2575,7 +2575,7 @@ progTrackEl.addEventListener('pointerdown', (e) => {
 
 progTrackEl.addEventListener('pointermove', (e) => {
   if (!progScrub.dragging || activeLayerSegMax <= 0) return;
-  const rect = progTrackEl.getBoundingClientRect();
+  const rect = ($('prog-inner') || progTrackEl).getBoundingClientRect();
   const dx = e.clientX - progScrub.lastX;
   progScrub.lastX = e.clientX;
 

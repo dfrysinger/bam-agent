@@ -1897,8 +1897,9 @@ export class AssemblyView {
     const ady = this.sliceAlign.dy;
 
     const beadGeo = makeBeadGeometry();
-    const beadMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff, vertexColors: true, roughness: 0.56, metalness: 0.03,
+    const beadMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
+      clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     const mesh = new THREE.InstancedMesh(beadGeo, beadMat, Math.max(1, n));
     mesh.frustumCulled = false;
@@ -1965,8 +1966,9 @@ export class AssemblyView {
     this.slice3dGroup.add(mesh);
 
     // Dedicated opaque InstancedMesh for ONLY the active top layer (enables O(1) Solid / Ghost / Single below-layer modes!)
-    const topMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff, vertexColors: true, roughness: 0.56, metalness: 0.03,
+    const topMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
+      clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
@@ -1976,12 +1978,42 @@ export class AssemblyView {
     topMesh.count = 0;
     this.slice3dGroup.add(topMesh);
 
-    // 3D Outer-wall Seam markers (proud of 0.42-0.50mm walls: white = Z-seam, cyan = scarf start, red = open gap)
+    // Precompute normalized 0..1 arc-length progression along each contiguous scarf ramp run per layer
+    // so scarf seams render as a clean Start (cyan) -> End (magenta) gradient directly on the filament beads!
+    const scarfT = new Float32Array(n);
+    scarfT.fill(-1);
+    for (const lay of hdr.layers) {
+      const end = lay.start + lay.count;
+      let i = lay.start;
+      while (i < end) {
+        if ((dims[i * 2] & 0x8000) === 0) { i += 1; continue; }
+        const run = [];
+        let cumLen = 0;
+        let prevX = null, prevY = null;
+        while (i < end && (dims[i * 2] & 0x8000) !== 0) {
+          const c4 = i * 4;
+          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+          if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
+          const segLen = Math.hypot(x1 - x0, y1 - y0);
+          run.push({ idx: i, mid: cumLen + segLen * 0.5 });
+          cumLen += segLen;
+          prevX = x1; prevY = y1;
+          i += 1;
+        }
+        const denom = cumLen > 1e-4 ? cumLen : 1;
+        for (const item of run) {
+          scarfT[item.idx] = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+        }
+      }
+    }
+
+    // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.34mm) & open gaps (red, 0.46mm).
+    // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
     let seamMesh = null;
     let topSeamMesh = null;
     if (seamN > 0) {
-      const sGeo = new THREE.SphereGeometry(0.62, 12, 12);
-      const sMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const sGeo = new THREE.SphereGeometry(0.34, 12, 12);
+      const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
       seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
       seamMesh.frustumCulled = false;
       const smArr = seamMesh.instanceMatrix.array;
@@ -1994,13 +2026,17 @@ export class AssemblyView {
         const sy = seams[s4 + 2] - cz;
         const flags = Math.round(seams[s4 + 3]);
         const isOpen = (flags & 2) !== 0;
-        const isScarfEnd = (flags & 4) !== 0;
-        const isScarfStart = (flags & 1) !== 0;
-        const sc = isOpen ? 1.35 : ((isScarfStart || isScarfEnd) ? 1.15 : 1.0);
+        const isScarf = (flags & 1) !== 0 || (flags & 4) !== 0;
+        const sc = isOpen ? 1.35 : (isScarf ? 0.0 : 1.0);
         const m16 = i * 16;
-        smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
-        smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
-        tmp.set(isOpen ? '#ff1a24' : (isScarfEnd ? '#ff3344' : (isScarfStart ? '#00f5ff' : '#ffffff')));
+        if (sc <= 0) {
+          smArr.fill(0, m16, m16 + 16);
+          smArr[m16 + 15] = 1;
+        } else {
+          smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
+          smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
+        }
+        tmp.set(isOpen ? '#ff2434' : '#d6dce6');
         scArr[i * 3] = tmp.r; scArr[i * 3 + 1] = tmp.g; scArr[i * 3 + 2] = tmp.b;
       }
       seamMesh.instanceMatrix.needsUpdate = true;
@@ -2009,7 +2045,7 @@ export class AssemblyView {
       seamMesh.visible = false;
       this.slice3dGroup.add(seamMesh);
 
-      const tsMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      const tsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
       topSeamMesh = new THREE.InstancedMesh(sGeo, tsMat, maxLaySeams);
       topSeamMesh.frustumCulled = false;
       topSeamMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySeams * 3), 3);
@@ -2024,7 +2060,7 @@ export class AssemblyView {
 
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, attrs, dims, env, mesh, topMesh, seamMesh, topSeamMesh, bboxBox,
+      hdr, coords, attrs, dims, env, scarfT, mesh, topMesh, seamMesh, topSeamMesh, bboxBox,
       colorMode: 'feature',
       showSeams: true,
       belowMode: 'ghost', // 'solid' | 'ghost' | 'single'
@@ -2320,7 +2356,8 @@ export class AssemblyView {
   setShowSeams3D(show) {
     if (!this.slice3d) return;
     this.slice3d.showSeams = !!show;
-    this._refreshSeamVisibility();
+    // Re-apply colors so scarf seam start->end gradient toggles cleanly together with Z-seam dots
+    this.setSlice3DColorMode(this.slice3d.colorMode || 'feature');
   }
 
   setSlice3DLayerIndex(idx, segInLayer = null) {
@@ -2368,7 +2405,7 @@ export class AssemblyView {
   setSlice3DColorMode(colorMode) {
     if (!this.slice3d) return;
     this.slice3d.colorMode = colorMode || 'feature';
-    const { hdr, attrs, dims, env, mesh } = this.slice3d;
+    const { hdr, attrs, dims, env, scarfT, mesh, showSeams } = this.slice3d;
     const n = hdr.seg_total || 0;
     const colArr = mesh.instanceColor.array;
     const tmp = new THREE.Color();
@@ -2380,9 +2417,19 @@ export class AssemblyView {
       return [tmp.r, tmp.g, tmp.b];
     });
     const fallbackRgb = [0.62, 0.65, 0.70];
-    const scarfRgb = (() => { tmp.set('#1ef0ff'); return [tmp.r, tmp.g, tmp.b]; })();
     const seamOuterRgb = (() => { tmp.set('#6d788c'); return [tmp.r, tmp.g, tmp.b]; })();
     const dimRgb = (() => { tmp.set('#3b414d'); return [tmp.r, tmp.g, tmp.b]; })();
+    // Scarf seam gradient stops: Start = Mint-Cyan (#20e3d5) -> Mid = Violet-Blue (#6884ff) -> End = Orchid-Magenta (#d946ef)
+    const scStart = new THREE.Color('#20e3d5');
+    const scMid = new THREE.Color('#6884ff');
+    const scEnd = new THREE.Color('#d946ef');
+    const scarfGrad = (t) => {
+      const u = Math.max(0, Math.min(1, t));
+      if (u <= 0.5) tmp.copy(scStart).lerp(scMid, u * 2);
+      else tmp.copy(scMid).lerp(scEnd, (u - 0.5) * 2);
+      return [tmp.r, tmp.g, tmp.b];
+    };
+    const paintScarfOverlay = colorMode === 'seam' || !!showSeams;
 
     const [tLo, tHi] = hdr.temp_range || [190, 230];
     const tSpan = tHi > tLo + 0.5 ? (tHi - tLo) : 40;
@@ -2399,7 +2446,10 @@ export class AssemblyView {
       const spU8 = attrs[a4 + 2];
       const flU8 = attrs[a4 + 3];
       let rgb = fallbackRgb;
-      if (colorMode === 'filament') {
+      const st = scarfT ? scarfT[i] : -1;
+      if (paintScarfOverlay && st >= 0) {
+        rgb = scarfGrad(st);
+      } else if (colorMode === 'filament') {
         rgb = filRgb[fil] || filRgb[0] || fallbackRgb;
       } else if (colorMode === 'speed') {
         const [r, g, b] = heatRgb(spU8 / 255);
@@ -2430,8 +2480,7 @@ export class AssemblyView {
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         rgb = [tmp.r, tmp.g, tmp.b];
       } else if (colorMode === 'seam') {
-        const isScarf = (dims[i * 2] & 0x8000) !== 0;
-        rgb = isScarf ? scarfRgb : (fi === 0 ? seamOuterRgb : dimRgb);
+        rgb = fi === 0 ? seamOuterRgb : dimRgb;
       } else {
         rgb = featRgb[fi] || fallbackRgb;
       }

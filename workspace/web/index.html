@@ -163,7 +163,7 @@
             <button class="cmenu-opt" data-cm="seam">Seam</button>
           </div>
           <div class="cmenu-divider"></div>
-          <label id="lbl-3d-seams" class="cmenu-seam-row" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, red = scarf end / open gap)">
+          <label id="lbl-3d-seams" class="cmenu-seam-row" title="Toggle 3D seams (subtle pearl dot = Z-seam · cyan → magenta gradient = scarf ramp start → end · red dot = open gap)">
             <input id="chk-3d-seams" type="checkbox" />
             <span>Show Seams</span>
           </label>
@@ -188,11 +188,13 @@
           </div>
           <button id="btn-layer-up" class="v-step-btn" title="Next layer (↑ or ])">▲</button>
           <div id="v-layer-track" class="v-layer-track" title="Drag up/down for full speed · Drag LEFT while holding for fine/1-layer scrubbing · Scroll wheel for 1-layer steps">
-            <div class="v-layer-rail-bg"></div>
-            <div id="v-layer-fill" class="v-layer-fill"></div>
-            <div id="v-layer-thumb" class="v-layer-thumb"></div>
-            <div id="v-layer-tether" class="v-layer-tether hidden"></div>
-            <div id="v-layer-badge" class="v-layer-badge hidden"></div>
+            <div id="v-layer-inner" class="v-layer-inner">
+              <div class="v-layer-rail-bg"></div>
+              <div id="v-layer-fill" class="v-layer-fill"></div>
+              <div id="v-layer-thumb" class="v-layer-thumb"></div>
+              <div id="v-layer-tether" class="v-layer-tether hidden"></div>
+              <div id="v-layer-badge" class="v-layer-badge hidden"></div>
+            </div>
           </div>
           <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
           <button id="btn-below-mode" class="v-mode-btn active" title="Layers below active layer: Ghost (click or press L to cycle Solid / Ghost / Single)">◫</button>
@@ -205,11 +207,13 @@
         <div id="slice-prog-bar" class="slice-prog-bar hidden">
           <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (←)">‹</button>
           <div id="prog-track" class="prog-track" title="Drag along bar for full speed · Drag UP while holding for fine/1-move scrubbing · Click any filament bead on the model to jump here · Scroll wheel for 1-move steps">
-            <canvas id="prog-minimap" class="prog-minimap"></canvas>
-            <div id="prog-unplayed" class="prog-unplayed"></div>
-            <div id="prog-thumb" class="prog-thumb"></div>
-            <div id="prog-tether" class="prog-tether hidden"></div>
-            <div id="prog-zoom-badge" class="prog-zoom-badge hidden"></div>
+            <div id="prog-inner" class="prog-inner">
+              <canvas id="prog-minimap" class="prog-minimap"></canvas>
+              <div id="prog-unplayed" class="prog-unplayed"></div>
+              <div id="prog-thumb" class="prog-thumb"></div>
+              <div id="prog-tether" class="prog-tether hidden"></div>
+              <div id="prog-zoom-badge" class="prog-zoom-badge hidden"></div>
+            </div>
           </div>
           <button id="btn-prog-next" class="prog-step-btn" title="Next move (→)">›</button>
           <button id="btn-gcode-toggle" class="prog-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
