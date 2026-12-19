@@ -528,11 +528,63 @@ export class AssemblyView {
     return bestPt;
   }
 
+  _closestSlicePointOnScreen(ndc) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
+    const { hdr, coords, belowMode, layerIdx, segInLayer } = this.slice3d;
+    const layers = hdr.layers;
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const minIdx = belowMode === 'single' ? layerIdx : 0;
+    // Sample active top layer densely + a handful of lower layers so cursor always snaps to visible beads
+    const sampleLayers = [layerIdx];
+    if (minIdx < layerIdx) {
+      const lStep = Math.max(1, Math.floor((layerIdx - minIdx) / 6));
+      for (let li = minIdx; li < layerIdx; li += lStep) sampleLayers.push(li);
+    }
+    let bestPt = null;
+    let bestScore = Infinity;
+    const worldV = new THREE.Vector3();
+    const projV = new THREE.Vector3();
+    for (const li of sampleLayers) {
+      const lay = layers[li];
+      const segLimit = li === layerIdx ? Math.max(0, segInLayer ?? lay.count) : lay.count;
+      if (segLimit <= 0) continue;
+      const yMid = (lay.z - (lay.height || 0.2) * 0.5) - cz;
+      const step = Math.max(1, Math.floor(segLimit / (li === layerIdx ? 700 : 180)));
+      const start = lay.start;
+      for (let s = 0; s < segLimit; s += step) {
+        const c4 = (start + s) * 4;
+        const mx = (((coords[c4] + coords[c4 + 2]) * 0.5) + adx) - cx;
+        const mz = -((((coords[c4 + 1] + coords[c4 + 3]) * 0.5) + ady) - cy);
+        worldV.set(mx, yMid, mz);
+        projV.copy(worldV).project(this.camera);
+        if (projV.z < -1 || projV.z > 1) continue;
+        const dx = projV.x - ndc.x;
+        const dy = projV.y - ndc.y;
+        const score = dx * dx + dy * dy;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPt = worldV.clone();
+        }
+      }
+    }
+    return bestPt;
+  }
+
   _smartPivotPoint(e) {
     // Blended Selection + Cursor pivot:
-    // - If parts are selected: hit point or visually closest vertex on the SELECTED part(s) to the cursor.
-    // - If nothing is selected: hit point or visually closest vertex on the WHOLE assembly to the cursor.
+    // - In 3D Sliced mode (modelRoot hidden): hit-test or snap to visually closest VISIBLE filament bead!
+    // - In Model / Assembly mode: hit point or visually closest vertex on SELECTED part(s) (or whole model).
     const ndc = this._ndcFromEvent(e);
+    if (this.view3dMode === 'sliced' && this.slice3d) {
+      const hit = this.pickSliceMoveAtClient(e.clientX, e.clientY);
+      if (hit?.worldPt) return hit.worldPt;
+      const nearBead = this._closestSlicePointOnScreen(ndc);
+      if (nearBead) return nearBead;
+      return this._selectionOrModelCenter();
+    }
+    if (!this.modelRoot.visible) return this._selectionOrModelCenter();
     this._raycaster.setFromCamera(ndc, this.camera);
     let recs = [];
     if (this.selectedIds.size > 0) {
@@ -1600,7 +1652,12 @@ export class AssemblyView {
         }
         if (layBestSeg >= 0) {
           bestT = t;
-          bestHit = { layerIdx: li, layer: lay.layer, segInLayer: layBestSeg + 1 };
+          bestHit = {
+            layerIdx: li,
+            layer: lay.layer,
+            segInLayer: layBestSeg + 1,
+            worldPt: new THREE.Vector3(O.x + D.x * t, yPlane, O.z + D.z * t),
+          };
         }
       }
     }
