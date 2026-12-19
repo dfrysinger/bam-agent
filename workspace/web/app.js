@@ -1541,7 +1541,8 @@ function renderPins() {
   $('pin-badge').textContent = String(pins.length);
   sliceView.pins = pins;
   asmView.setPins(pins.filter((p) => p.mode === 'assembly'));
-  printView.setPins(pins.filter((p) => p.mode === 'print'));
+  printView.setPins(pins.filter((p) => p.mode === 'print' && (!p.plate_id || p.plate_id === state?.active_plate_id)));
+  renderVLayerPinTicks();
   if (isIn2DLayer()) sliceView.draw();
   list.innerHTML = '';
   for (const pin of pins) {
@@ -1820,6 +1821,34 @@ function resetVLayerZoom() {
   vLayerScrub.pullPx = 0;
   vLayerScrub.isFine = false;
   vLayerScrub.gearLabel = '';
+}
+
+function renderVLayerPinTicks() {
+  const host = $('v-layer-pin-ticks');
+  if (!host) return;
+  host.innerHTML = '';
+  const layers = getLayerList();
+  const maxIdx = layers.length - 1;
+  if (maxIdx <= 0) return;
+  const activePl = state?.active_plate_id;
+  const layerMap = new Map(); // layerNum -> 'human' | 'agent'
+  for (const pin of state?.pins || []) {
+    if (pin.mode !== 'print' && pin.mode !== 'slice') continue;
+    if (pin.plate_id && activePl && pin.plate_id !== activePl) continue;
+    if (pin.layer == null) continue;
+    if (!layerMap.has(pin.layer) || pin.author === 'human') {
+      layerMap.set(pin.layer, pin.author === 'agent' ? 'agent' : 'human');
+    }
+  }
+  for (const [ln, author] of layerMap.entries()) {
+    const idx = layers.findIndex((l) => l.layer === ln);
+    if (idx < 0) continue;
+    const pct = Math.max(0, Math.min(100, (idx / maxIdx) * 100));
+    const tick = document.createElement('div');
+    tick.className = `v-layer-pin-tick${author === 'agent' ? ' agent' : ''}`;
+    tick.style.bottom = `${pct.toFixed(3)}%`;
+    host.appendChild(tick);
+  }
 }
 
 function renderVLayerTrack() {

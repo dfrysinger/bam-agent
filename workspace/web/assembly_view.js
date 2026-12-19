@@ -442,6 +442,7 @@ export class AssemblyView {
       shadow: pinShadowGeo,
     };
     this._pinUpVec = new THREE.Vector3(0, 1, 0);
+    this._top2DPinNormal = new THREE.Vector3(0.48, 0.74, -0.48).normalize();
     this._pinDropAnim = null;
 
     // Live 3D map-pin shown continuously while dragging (even over air!), spring-dropping on release, and composing a note
@@ -450,42 +451,55 @@ export class AssemblyView {
     this.scene.add(this.previewPinMesh);
 
     // Realistic miniature Bambu-style hotend nozzle shown when scrubbing layer progression or stepping G-code:
-    // razor-clear 0.4mm machined brass tip hovered cleanly above the active bead, topped by brass hex collar,
-    // translucent matte-dark silicone sock, and airy brushed-aluminum heatsink fins fading gracefully upward!
+    // molten color-matched filament cone emerging from a 0.36mm machined brass tip, topped by brass hex collar,
+    // translucent dark silicone sock, and airy brushed-aluminum heatsink fins!
     this.nozzleGroup = new THREE.Group();
+    const filPts = [
+      new THREE.Vector2(0.00, -0.02),
+      new THREE.Vector2(0.24,  0.02), // molten fillet meeting the active extruded bead
+      new THREE.Vector2(0.19,  0.16), // smooth concave melt meniscus
+      new THREE.Vector2(0.16,  0.46), // emerging cleanly from the brass nozzle orifice
+      new THREE.Vector2(0.00,  0.46),
+    ];
+    this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff, roughness: 0.14, metalness: 0.02,
+      clearcoat: 0.90, clearcoatRoughness: 0.08,
+      emissive: 0xffffff, emissiveIntensity: 0.14,
+    });
+    this._nozFilamentMesh = new THREE.Mesh(new THREE.LatheGeometry(filPts, 18), this._nozFilamentMat);
     const brassMat = new THREE.MeshStandardMaterial({
       color: 0xe6ad3e, roughness: 0.22, metalness: 0.88,
       envMap: this._pinEnvMap, envMapIntensity: 1.4,
     });
     const tipPts = [
-      new THREE.Vector2(0.00, 0.20),
-      new THREE.Vector2(0.18, 0.20), // crisp 0.36mm nozzle flat hovered 0.20mm above bead crown
-      new THREE.Vector2(0.24, 0.34),
-      new THREE.Vector2(0.86, 1.42), // tapered brass nozzle cone
-      new THREE.Vector2(0.86, 1.54),
-      new THREE.Vector2(0.00, 1.54),
+      new THREE.Vector2(0.00, 0.42),
+      new THREE.Vector2(0.18, 0.42), // crisp 0.36mm nozzle flat right above the molten strand
+      new THREE.Vector2(0.24, 0.56),
+      new THREE.Vector2(0.86, 1.64), // tapered brass nozzle cone
+      new THREE.Vector2(0.86, 1.76),
+      new THREE.Vector2(0.00, 1.76),
     ];
     const nozTipCone = new THREE.Mesh(new THREE.LatheGeometry(tipPts, 20), brassMat);
     const nozHex = new THREE.Mesh(new THREE.CylinderGeometry(1.12, 1.12, 0.62, 6), brassMat);
-    nozHex.position.y = 1.82;
+    nozHex.position.y = 2.04;
     const sockMat = new THREE.MeshStandardMaterial({
       color: 0x262c36, roughness: 0.72, metalness: 0.08,
       transparent: true, opacity: 0.74,
     });
     const heaterSock = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.55, 2.2), sockMat);
-    heaterSock.position.y = 2.90;
+    heaterSock.position.y = 3.12;
     const alumMat = new THREE.MeshStandardMaterial({
       color: 0xd0d8e4, roughness: 0.28, metalness: 0.84,
       envMap: this._pinEnvMap, envMapIntensity: 1.2,
       transparent: true, opacity: 0.50,
     });
     const heatbreak = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 2.45, 14), alumMat);
-    heatbreak.position.y = 4.90;
-    this.nozzleGroup.add(nozTipCone, nozHex, heaterSock, heatbreak);
+    heatbreak.position.y = 5.12;
+    this.nozzleGroup.add(this._nozFilamentMesh, nozTipCone, nozHex, heaterSock, heatbreak);
     const finGeo = new THREE.CylinderGeometry(1.32, 1.32, 0.16, 18);
     for (let fi = 0; fi < 4; fi++) {
       const fin = new THREE.Mesh(finGeo, alumMat);
-      fin.position.y = 4.25 + fi * 0.56;
+      fin.position.y = 4.47 + fi * 0.56;
       this.nozzleGroup.add(fin);
     }
     this.nozzleGroup.visible = false;
@@ -571,11 +585,30 @@ export class AssemblyView {
       g.halo,
       new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.34, depthTest: true, depthWrite: false })
     );
+    // Subtle X-ray ghost silhouette rendered ONLY where the pin is occluded behind/inside a model (THREE.GreaterDepth)!
+    const ghostHead = new THREE.Mesh(
+      g.head,
+      new THREE.MeshBasicMaterial({
+        color: colorHex, transparent: true, opacity: 0.26,
+        depthTest: true, depthFunc: THREE.GreaterDepth, depthWrite: false,
+      })
+    );
+    const ghostNeedle = new THREE.Mesh(
+      g.needle,
+      new THREE.MeshBasicMaterial({
+        color: 0xdce6f5, transparent: true, opacity: 0.22,
+        depthTest: true, depthFunc: THREE.GreaterDepth, depthWrite: false,
+      })
+    );
     needle.renderOrder = 991;
     head.renderOrder = 991;
     ring.renderOrder = 992;
+    ghostHead.renderOrder = 994;
+    ghostNeedle.renderOrder = 994;
     ring.visible = false;
-    pinBody.add(needle, head, ring);
+    ghostHead.visible = !isPreview;
+    ghostNeedle.visible = !isPreview;
+    pinBody.add(needle, head, ring, ghostHead, ghostNeedle);
     root.add(pinBody);
 
     root.userData = {
@@ -583,21 +616,30 @@ export class AssemblyView {
       ring,
       crosshair,
       shadow,
+      headMat,
+      needleMat,
+      ghostHead,
+      ghostNeedle,
+      baseNormal: new THREE.Vector3(0, 1, 0),
       normal: new THREE.Vector3(0, 1, 0),
     };
     return root;
   }
 
   _pinScaleForDist(dist) {
-    return THREE.MathUtils.clamp(dist * 0.0074, 0.28, 1.65);
+    // FOV-invariant scaling so pins stay the exact same visual size in 38° 3D AND 7° 2D Top modes!
+    const halfVisH = dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    return THREE.MathUtils.clamp(halfVisH * 0.021, 0.22, 1.65);
   }
 
   _applyPinNormal(pinObj, normalThree) {
-    const n = (normalThree && normalThree.lengthSq() > 0.01)
+    const baseN = (normalThree && normalThree.lengthSq() > 0.01)
       ? normalThree.clone().normalize()
       : new THREE.Vector3(0, 1, 0);
-    pinObj.quaternion.setFromUnitVectors(this._pinUpVec, n);
-    pinObj.userData.normal = n;
+    pinObj.userData.baseNormal = baseN;
+    const effN = (this.isTop2D && baseN.y > 0.65) ? this._top2DPinNormal : baseN;
+    pinObj.quaternion.setFromUnitVectors(this._pinUpVec, effN);
+    pinObj.userData.normal = effN;
   }
 
   _pinHeadScreenPos(worldPt, normalThree, scale, extraLift = 0) {
@@ -2443,6 +2485,21 @@ export class AssemblyView {
     const z = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
     const y = lay.z - cz;
     this.nozzleGroup.position.set(x, y, z);
+    // Match the molten filament cone color & width dynamically to the active extruded bead in the current color mode!
+    if (this._nozFilamentMat && this.slice3d.mesh?.instanceColor) {
+      const colArr = this.slice3d.mesh.instanceColor.array;
+      const c3 = segAbs * 3;
+      const r = colArr[c3] ?? 0.9;
+      const g = colArr[c3 + 1] ?? 0.6;
+      const b = colArr[c3 + 2] ?? 0.2;
+      this._nozFilamentMat.color.setRGB(r, g, b);
+      this._nozFilamentMat.emissive.setRGB(r, g, b);
+    }
+    if (this._nozFilamentMesh && this.slice3d.dims) {
+      const wMm = Math.max(0.15, (this.slice3d.dims[segAbs * 2] & 0x3fff) / 100.0);
+      const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.65);
+      this._nozFilamentMesh.scale.set(ws, 1, ws);
+    }
     this.nozzleGroup.visible = true;
   }
 
@@ -2537,6 +2594,8 @@ export class AssemblyView {
     mesh.instanceColor.needsUpdate = true;
     this._syncTopLayerBuffers(true);
     this._refreshSeamVisibility();
+    const curLay = hdr.layers?.[this.slice3d.layerIdx];
+    if (curLay) this._updateNozzleMarker(curLay, this.slice3d.segInLayer ?? curLay.count);
   }
 
   setView3DMode(mode) {
@@ -2751,8 +2810,9 @@ export class AssemblyView {
     if (!pin || pin.x == null || pin.y == null || pin.z == null) return null;
     const wp = this._pinWorldPos(pin);
     const wn = this._pinWorldNormal(pin);
+    const effN = (this.isTop2D && wn.y > 0.65) ? this._top2DPinNormal : wn;
     const s = this._pinScaleForDist(this.camera.position.distanceTo(wp));
-    const anchor = this._pinHeadScreenPos(wp, wn, s);
+    const anchor = this._pinHeadScreenPos(wp, effN, s);
     const rect = this.renderer.domElement.getBoundingClientRect();
     const inView = anchor.ndcZ >= -1 && anchor.ndcZ <= 1
       && anchor.screenX >= rect.left + 24 && anchor.screenX <= rect.right - 24
@@ -2777,6 +2837,7 @@ export class AssemblyView {
     const vTip = new THREE.Vector3();
     const vHead = new THREE.Vector3();
     for (const m of this.pinGroup.children) {
+      if (!m.visible) continue;
       const pin = m.userData?.pin;
       if (!pin) continue;
       const n = m.userData?.normal || this._pinUpVec;
@@ -2803,14 +2864,70 @@ export class AssemblyView {
   }
 
   _updatePinScales() {
+    const inSliced = (this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && !!this.slice3d;
+    const activeLay = inSliced ? (this.slice3d.hdr.layers?.[this.slice3d.layerIdx]?.layer ?? null) : null;
+    const activeOnly = this.isTop2D || (inSliced && this.slice3d?.belowMode === 'single');
+
     for (const m of this.pinGroup.children) {
-      const pin = m.userData?.pin;
+      const ud = m.userData;
+      const pin = ud?.pin;
+      if (inSliced && activeLay != null && pin?.layer != null) {
+        if (pin.layer > activeLay || (activeOnly && pin.layer !== activeLay)) {
+          m.visible = false;
+          continue;
+        }
+        m.visible = true;
+        const isBelow = pin.layer < activeLay;
+        if (ud.headMat) {
+          const wantOp = isBelow ? 0.42 : 1.0;
+          if (ud.headMat.opacity !== wantOp) {
+            ud.headMat.opacity = wantOp;
+            ud.headMat.transparent = isBelow;
+            ud.headMat.needsUpdate = true;
+          }
+        }
+        if (ud.needleMat) {
+          const wantOp = isBelow ? 0.38 : 1.0;
+          if (ud.needleMat.opacity !== wantOp) {
+            ud.needleMat.opacity = wantOp;
+            ud.needleMat.transparent = isBelow;
+            ud.needleMat.needsUpdate = true;
+          }
+        }
+        if (ud.crosshair) ud.crosshair.visible = !isBelow;
+        if (ud.ghostHead) ud.ghostHead.visible = !this.isTop2D;
+        if (ud.ghostNeedle) ud.ghostNeedle.visible = !this.isTop2D;
+      } else {
+        m.visible = true;
+        if (ud.headMat && ud.headMat.opacity !== 1.0) {
+          ud.headMat.opacity = 1.0;
+          ud.headMat.transparent = false;
+          ud.headMat.needsUpdate = true;
+        }
+        if (ud.needleMat && ud.needleMat.opacity !== 1.0) {
+          ud.needleMat.opacity = 1.0;
+          ud.needleMat.transparent = false;
+          ud.needleMat.needsUpdate = true;
+        }
+        if (ud.crosshair) ud.crosshair.visible = true;
+        if (ud.ghostHead) ud.ghostHead.visible = !this.isTop2D;
+        if (ud.ghostNeedle) ud.ghostNeedle.visible = !this.isTop2D;
+      }
+
+      // In 2D Top mode, tilt upright pins 42° up-right so the needle tip & crosshair stay clearly visible!
+      const baseN = ud.baseNormal || this._pinUpVec;
+      const effN = (this.isTop2D && baseN.y > 0.65) ? this._top2DPinNormal : baseN;
+      if (ud.normal !== effN) {
+        m.quaternion.setFromUnitVectors(this._pinUpVec, effN);
+        ud.normal = effN;
+      }
+
       const dist = this.camera.position.distanceTo(m.position);
       const base = this._pinScaleForDist(dist);
       const active = !!(pin && (pin.id === this._activePinId || pin.id === this._hoverPinId));
       m.scale.setScalar(base * (active ? 1.24 : 1.0));
-      if (m.userData.ring) {
-        m.userData.ring.visible = active;
+      if (ud.ring) {
+        ud.ring.visible = active;
       }
     }
     if (this.previewPinMesh && this.previewPinMesh.visible) {

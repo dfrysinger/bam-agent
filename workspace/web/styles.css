@@ -636,6 +636,17 @@ body.hud-hidden .canvas-hud {
   position: absolute; bottom: 0; width: 9px; border-radius: 999px;
   background: linear-gradient(to top, #1f6ec2, var(--accent)); pointer-events: none;
 }
+.v-layer-pin-ticks {
+  position: absolute; inset: 0; pointer-events: none; z-index: 1;
+}
+.v-layer-pin-tick {
+  position: absolute; left: 50%; width: 20px; height: 2.5px; border-radius: 2px;
+  transform: translate(-50%, 50%);
+  background: #e63939; box-shadow: 0 0 5px rgba(230, 57, 57, 0.85);
+}
+.v-layer-pin-tick.agent {
+  background: #22c55e; box-shadow: 0 0 5px rgba(34, 197, 94, 0.85);
+}
 .v-layer-thumb {
   position: absolute; left: 50%; width: 15px; height: 15px; border-radius: 50%;
   transform: translate(-50%, 50%); pointer-events: none; z-index: 2;
@@ -998,6 +1009,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .v-mode-btn { width: 44px; height: 44px; font-size: 21px; border-radius: 10px; }
   .v-layer-track { width: 46px; padding: 15px 0; }
   .v-layer-rail-bg, .v-layer-fill { width: 11px; }
+  .v-layer-pin-tick { width: 26px; height: 3px; }
   .v-layer-thumb { width: 24px; height: 24px; border-width: 2.5px; }
   .slice-v-rail.is-zoomed .v-layer-thumb { width: 26px; height: 26px; }
   .v-layer-badge { right: 66px; font-size: 12.5px; padding: 5px 11px; }
