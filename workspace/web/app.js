@@ -362,7 +362,7 @@ const asmView = new AssemblyView($('assembly-host'), {
     renderPartList();
     pushState({ palette: pal });
   },
-  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly' }),
+  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly', _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
@@ -374,7 +374,7 @@ const printView = new AssemblyView($('print-host'), {
     printView.selectParts(pid ? [pid] : []);
   },
   onPartsDiscovered: () => {},
-  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print' }),
+  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print', _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onTop2DChange: (isTop) => handleTop2DChanged(isTop),
   onToggleHud: () => toggleHud(),
@@ -458,10 +458,10 @@ function openPinPopover(pin) {
   let sx = pin.screenX ?? (window.innerWidth / 2);
   let sy = pin.screenY ?? (window.innerHeight * 0.58);
 
-  // If the popover won't fit cleanly ABOVE the pin (or near side edges), pan the 3D camera smoothly so
-  // the comment box grows upward right out of the pin tip without ever covering the pin!
+  // If the popover won't fit cleanly ABOVE the 3D pin head (or near side edges), pan the 3D camera smoothly so
+  // the comment box grows upward right out of the pin head without ever covering the 3D pin!
   let shiftX = 0, shiftY = 0;
-  const minYForPopAbove = topSafe + popH + 22;
+  const minYForPopAbove = topSafe + popH + 14;
   if (sy < minYForPopAbove) shiftY = minYForPopAbove - sy;
   const minXForPop = 26;
   const maxXForPop = window.innerWidth - 26;
@@ -472,7 +472,7 @@ function openPinPopover(pin) {
     let left = finalX - popW * 0.5;
     left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
     const tailX = Math.max(20, Math.min(popW - 20, finalX - left));
-    const top = Math.max(topSafe, finalY - popH - 22);
+    const top = Math.max(topSafe, finalY - popH - 14);
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
     pop.style.setProperty('--pop-tail-x', `${Math.round(tailX)}px`);
@@ -521,6 +521,9 @@ async function savePendingPin() {
     x: pendingPin.x,
     y: pendingPin.y,
     z: pendingPin.z,
+    nx: pendingPin.nx ?? null,
+    ny: pendingPin.ny ?? null,
+    nz: pendingPin.nz ?? null,
     part_id: pendingPin.part_id || null,
     part_name: pendingPin.part_name || '',
     side: pendingPin.side || '',
@@ -2427,26 +2430,19 @@ $('pin-note-input').addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
 });
 
-// Zero-lag GPU-composited Pin Drag (no animation while dragging; smooth spring-drop + camera fit + popover-grows-upward on release!)
+// Native 3D Pin Drag & Spring-Drop (zero 2D SVG overlay hacks — single 3D pin from drag -> spring-drop -> saved pin!)
 const hudPinBtn = $('btn-hud-pin');
 const pinGhost = $('pin-drag-ghost');
 const pinGhostLabel = $('pin-drag-label');
 const pinCrosshair = $('pin-drop-crosshair');
-const pinMarker = $('pin-drop-marker');
 let pinDrag = null;
-let pinDropHideTimer = null;
 let pinRayRaf = 0;
 
-function hidePinDragVisuals(keepDropping = false) {
+function hidePinDragVisuals() {
   hudPinBtn.classList.remove('dragging');
   pinGhost.classList.add('hidden');
   pinCrosshair?.classList.add('hidden');
   if (pinRayRaf) { cancelAnimationFrame(pinRayRaf); pinRayRaf = 0; }
-  if (!keepDropping && pinMarker) {
-    clearTimeout(pinDropHideTimer);
-    pinMarker.classList.remove('dropping');
-    pinMarker.classList.add('hidden');
-  }
 }
 
 hudPinBtn.addEventListener('pointerdown', (e) => {
@@ -2454,7 +2450,6 @@ hudPinBtn.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   closePopover();
   closePinPopover();
-  clearTimeout(pinDropHideTimer);
   const isTouch = e.pointerType === 'touch';
   pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
   try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
@@ -2467,29 +2462,27 @@ hudPinBtn.addEventListener('pointermove', (e) => {
     hudPinBtn.classList.add('dragging');
     pinGhost.classList.remove('hidden');
     pinCrosshair?.classList.remove('hidden');
-    if (pinMarker) {
-      pinMarker.classList.remove('hidden', 'dropping');
-    }
     if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
   }
   const tx = e.clientX;
   const ty = Math.max(56, e.clientY - pinDrag.offsetY);
   pinDrag.tx = tx;
   pinDrag.ty = ty;
-  // Pure GPU translate3d -> silky 60/120fps drag with zero layout/repaint!
   if (pinCrosshair) pinCrosshair.style.transform = `translate3d(${tx}px, ${ty}px, 0) translate(-50%, -50%)`;
-  if (pinMarker) pinMarker.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
-  pinGhost.style.transform = `translate3d(${tx}px, ${Math.max(14, ty - 60)}px, 0) translate(-50%, -100%)`;
+  pinGhost.style.transform = `translate3d(${tx}px, ${Math.max(14, ty - 46)}px, 0) translate(-50%, -100%)`;
 
-  // Throttle 3D raycast to 1x per animation frame so 120Hz touch never lags
+  // 1x per animation frame fast AABB-culled raycast -> moves real 3D pin smoothly in WebGL!
   if (!pinRayRaf) {
     pinRayRaf = requestAnimationFrame(() => {
       pinRayRaf = 0;
       if (!pinDrag || !pinDrag.active) return;
-      const hit = isIn2DLayer()
+      const in2d = isIn2DLayer();
+      const hit = in2d
         ? sliceView.previewPinAtClient(pinDrag.tx, pinDrag.ty)
-        : active3DView().previewPinAtClient(pinDrag.tx, pinDrag.ty, false);
+        : active3DView().previewPinAtClient(pinDrag.tx, pinDrag.ty, true);
       pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
+      // In 3D, hide the 2D crosshair whenever the real 3D pin & surface ring are locked onto the model!
+      if (pinCrosshair) pinCrosshair.classList.toggle('hidden', !in2d && !!hit);
     });
   }
 });
@@ -2498,8 +2491,8 @@ hudPinBtn.addEventListener('pointerup', (e) => {
   const { active: wasActive, offsetY } = pinDrag;
   pinDrag = null;
   try { hudPinBtn.releasePointerCapture(e.pointerId); } catch (_) {}
+  hidePinDragVisuals();
   if (!wasActive) {
-    hidePinDragVisuals(false);
     toast(e.pointerType === 'touch'
       ? 'Drag this pin onto the model, or tap & hold anywhere on the model'
       : 'Drag this pin onto the model, or right-click anywhere on the model', 2800);
@@ -2507,40 +2500,25 @@ hudPinBtn.addEventListener('pointerup', (e) => {
   }
   const tx = e.clientX;
   const ty = Math.max(56, e.clientY - offsetY);
-  const hit = isIn2DLayer()
+  const in2d = isIn2DLayer();
+  const hit = in2d
     ? sliceView.pickPinAtClient(tx, ty)
-    : active3DView().pickPinAtClient(tx, ty);
+    : active3DView().pickPinAtClient(tx, ty, { animateDrop: true });
   if (hit) {
-    // Cohesive drop sequence:
-    // 1. Camera smoothly pans if needed so popover fits cleanly ABOVE the pin
-    // 2. Pin glides to final spot & springs down onto the crosshair (240ms)
-    // 3. Comment popover grows upward right out of the pin tip (185ms delay -> lands in sync!)
-    hidePinDragVisuals(true);
-    const pinObj = {
+    // Native 3D pin springs onto the surface (220ms) while camera pans for headroom if needed,
+    // and comment popover grows cleanly upward out of the 3D pin head!
+    openPinPopover({
       ...hit,
-      mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly'),
-      _animateDropDelayMs: 185,
-    };
-    const pos = openPinPopover(pinObj);
-    if (pinMarker) {
-      pinMarker.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
-      pinMarker.classList.remove('dropping');
-      void pinMarker.offsetWidth;
-      pinMarker.classList.add('dropping');
-      if (pos) pinMarker.style.transform = `translate3d(${pos.finalX}px, ${pos.finalY}px, 0)`;
-      pinDropHideTimer = setTimeout(() => {
-        pinMarker.classList.remove('dropping');
-        pinMarker.classList.add('hidden');
-      }, 270);
-    }
+      mode: in2d ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly'),
+      _animateDropDelayMs: in2d ? 0 : 175,
+    });
   } else {
-    hidePinDragVisuals(false);
     asmView.clearPinPreview(); printView.clearPinPreview(); sliceView.clearPinPreview();
   }
 });
 hudPinBtn.addEventListener('pointercancel', () => {
   pinDrag = null;
-  hidePinDragVisuals(false);
+  hidePinDragVisuals();
   asmView.clearPinPreview();
   printView.clearPinPreview();
   sliceView.clearPinPreview();

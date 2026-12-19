@@ -819,7 +819,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 }
 #pin-coords { flex: 1; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Zero-lag GPU-composited Pin Drag + Clean Spring-Drop Animation (no drag animation!) */
+/* Lightweight Drag Crosshair (over empty air) + Clean Text Pill for native 3D Pin placement */
 .pin-drop-crosshair {
   position: fixed; top: 0; left: 0; z-index: 140; pointer-events: none;
   width: 14px; height: 14px; will-change: transform;
@@ -831,28 +831,6 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 }
 .pin-drop-crosshair::before { left: 50%; top: 0; bottom: 0; width: 1.5px; transform: translateX(-50%); }
 .pin-drop-crosshair::after  { top: 50%; left: 0; right: 0; height: 1.5px; transform: translateY(-50%); }
-
-@keyframes pinSpringLand {
-  0%   { transform: translate(-50%, calc(-100% - 14px)) scale(1.06); }
-  58%  { transform: translate(-50%, -100%) scale(0.95); }
-  82%  { transform: translate(-50%, calc(-100% - 3px)) scale(1.02); }
-  100% { transform: translate(-50%, -100%) scale(1); }
-}
-.pin-drop-marker {
-  position: fixed; top: 0; left: 0; z-index: 141; pointer-events: none;
-  will-change: transform;
-}
-.pin-drop-marker svg {
-  display: block;
-  transform: translate(-50%, calc(-100% - 14px));
-  transform-origin: 50% 100%;
-}
-.pin-drop-marker.dropping {
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.pin-drop-marker.dropping svg {
-  animation: pinSpringLand 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
 .pin-drag-ghost {
   position: fixed; top: 0; left: 0; z-index: 142; pointer-events: none;
   will-change: transform;

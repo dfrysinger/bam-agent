@@ -40,23 +40,25 @@ TEXT_COL = (232, 236, 242)
 MUTED = (150, 158, 170)
 
 FEATURE_COLORS = {
-    "Outer wall": (245, 152, 42),
-    "Inner wall": (240, 212, 65),
-    "Overhang wall": (45, 145, 255),
-    "Bridge": (55, 220, 255),
-    "Top surface": (58, 210, 178),
-    "Bottom surface": (145, 140, 235),
-    "Floating vertical shell": (162, 184, 212),
-    "Internal solid infill": (175, 105, 235),
-    "Sparse infill": (128, 78, 162),
-    "Gap infill": (232, 235, 240),
-    "Ironing": (180, 215, 255),
-    "Support": (72, 195, 98),
-    "Support interface": (42, 145, 76),
-    "Support transition": (92, 168, 114),
-    "Brim": (118, 165, 135),
-    "Skirt": (112, 118, 128),
-    "Prime tower": (115, 105, 130),
+    # Harmonized mid-luminance matte-studio palette (Rec.709 L ~ 85..150):
+    # preserves crisp inter-bead shading across large flat surfaces and reserves red strictly for errors & seam ends.
+    "Outer wall": (222, 132, 42),
+    "Inner wall": (184, 150, 48),
+    "Overhang wall": (52, 124, 212),
+    "Bridge": (44, 152, 186),
+    "Top surface": (44, 144, 128),
+    "Bottom surface": (106, 102, 186),
+    "Floating vertical shell": (118, 138, 162),
+    "Internal solid infill": (146, 86, 194),
+    "Sparse infill": (114, 70, 152),
+    "Gap infill": (138, 144, 158),
+    "Ironing": (122, 152, 188),
+    "Support": (56, 148, 82),
+    "Support interface": (38, 114, 64),
+    "Support transition": (74, 134, 94),
+    "Brim": (88, 128, 104),
+    "Skirt": (92, 98, 108),
+    "Prime tower": (96, 86, 114),
 }
 
 
