@@ -24,6 +24,45 @@ const BACKDROPS = {
   dark:   { bg: 0x161920, gridA: 0x394252, gridB: 0x252b36, shadowOp: 0.38 },
 };
 
+function heatRgb(t) {
+  const clamped = Math.max(0, Math.min(1, t));
+  const stops = [[40, 95, 245], [30, 215, 235], [65, 220, 95], [245, 215, 45], [245, 55, 45]];
+  const pos = clamped * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(pos));
+  const f = pos - i;
+  const a = stops[i], b = stops[i + 1];
+  return [
+    (a[0] + (b[0] - a[0]) * f) / 255,
+    (a[1] + (b[1] - a[1]) * f) / 255,
+    (a[2] + (b[2] - a[2]) * f) / 255,
+  ];
+}
+
+// Chamfered 6-sided filament bead prism (unit X length [-0.5..0.5], Y height [-0.5..0.5], Z width [-0.5..0.5])
+function makeBeadGeometry() {
+  const prof = [
+    [ 0.5, -0.36],
+    [ 0.5,  0.36],
+    [ 0.0,  0.50],
+    [-0.5,  0.36],
+    [-0.5, -0.36],
+    [ 0.0, -0.50],
+  ];
+  const pos = [];
+  for (let i = 0; i < 6; i++) {
+    const [y0, z0] = prof[i];
+    const [y1, z1] = prof[(i + 1) % 6];
+    pos.push(
+      -0.5, y0, z0,  -0.5, y1, z1,   0.5, y1, z1,
+      -0.5, y0, z0,   0.5, y1, z1,   0.5, y0, z0,
+    );
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
 // CAD & 3MF use Z-up; Three.js uses Y-up -> map (x, y, z)_cad -> (x, z, -y)_three
 const Z_UP_TO_Y_UP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
 
@@ -166,6 +205,15 @@ export class AssemblyView {
     this.explodeAmt = 0;
     this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
     this.pinGroup = new THREE.Group();
+    this.slice3dGroup = new THREE.Group();
+    this.slice3dGroup.visible = false;
+    this.slice3d = null;             // { hdr, coords, attrs, widths, mesh, bboxBox, colorMode, layerIdx }
+    this.view3dMode = 'model';       // 'model' | 'sliced' | 'overlay'
+    this.originOffset = { cx: 0, cy: 0, cz: 0 };
+    this._ghostMat = new THREE.MeshPhysicalMaterial({
+      color: 0xb8d4ff, roughness: 0.42, metalness: 0.0,
+      transparent: true, opacity: 0.22, depthWrite: false, side: THREE.FrontSide,
+    });
     this._activePinId = null;
     this._hoverPinId = null;
     this._raycaster = new THREE.Raycaster();
@@ -240,6 +288,7 @@ export class AssemblyView {
 
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
+    this.scene.add(this.slice3dGroup);
     this.scene.add(this.selectionHelpers);
     this.scene.add(this.pinGroup);
 
@@ -437,7 +486,7 @@ export class AssemblyView {
         if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
       }
     }
-    if (box.isEmpty()) box.setFromObject(this.modelRoot);
+    if (box.isEmpty()) box.copy(this._allContentBox());
     if (box.isEmpty()) return new THREE.Vector3(0, 0, 0);
     return box.getCenter(new THREE.Vector3());
   }
@@ -749,6 +798,7 @@ export class AssemblyView {
     const cx = (minx + maxx) / 2;
     const cy = (miny + maxy) / 2;
     const cz = minz;
+    this.originOffset = { cx, cy, cz };
     const asmCenterYUp = new THREE.Vector3(0, (maxz - minz) / 2, 0);
 
     const loads = meta.parts.map(async (p) => {
@@ -855,16 +905,222 @@ export class AssemblyView {
     };
   }
 
+  _allContentBox() {
+    const box = new THREE.Box3();
+    if (this.partMeshes.size > 0) box.setFromObject(this.modelRoot);
+    if (box.isEmpty() && this.slice3d?.bboxBox) box.copy(this.slice3d.bboxBox);
+    return box;
+  }
+
+  clearSlice3D() {
+    if (this.slice3d?.mesh) {
+      this.slice3d.mesh.geometry?.dispose();
+      this.slice3d.mesh.material?.dispose();
+    }
+    this.slice3dGroup.clear();
+    this.slice3d = null;
+    this.slice3dGroup.visible = false;
+    this.setView3DMode('model');
+  }
+
+  loadSlice3D(arrayBuffer) {
+    if (this.slice3d?.mesh) {
+      this.slice3d.mesh.geometry?.dispose();
+      this.slice3d.mesh.material?.dispose();
+    }
+    this.slice3dGroup.clear();
+    this.slice3d = null;
+
+    const dv = new DataView(arrayBuffer);
+    const hdrLen = dv.getUint32(0, true);
+    const hdrText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 4, hdrLen));
+    const hdr = JSON.parse(hdrText);
+    const n = hdr.seg_total || 0;
+    const offCoords = 4 + hdrLen;
+    const offAttrs = offCoords + n * 16;
+    const offWidths = offAttrs + n * 4;
+    const coords = new Float32Array(arrayBuffer, offCoords, n * 4);
+    const attrs = new Uint8Array(arrayBuffer, offAttrs, n * 4);
+    const widths = new Uint16Array(arrayBuffer, offWidths, n);
+
+    if (this.partMeshes.size === 0 && hdr.bbox) {
+      this.originOffset = {
+        cx: (hdr.bbox[0] + hdr.bbox[2]) * 0.5,
+        cy: (hdr.bbox[1] + hdr.bbox[3]) * 0.5,
+        cz: 0,
+      };
+    }
+    const { cx, cy, cz } = this.originOffset;
+
+    const beadGeo = makeBeadGeometry();
+    const beadMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const mesh = new THREE.InstancedMesh(beadGeo, beadMat, Math.max(1, n));
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+
+    const matArr = mesh.instanceMatrix.array;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const lay of hdr.layers) {
+      const h = Math.max(0.06, lay.height || 0.2);
+      const yMid = (lay.z - h * 0.5) - cz;
+      const hy = h * 0.94;
+      const end = lay.start + lay.count;
+      for (let i = lay.start; i < end; i++) {
+        const c4 = i * 4;
+        const x0 = coords[c4] - cx;
+        const z0 = -(coords[c4 + 1] - cy);
+        const x1 = coords[c4 + 2] - cx;
+        const z1 = -(coords[c4 + 3] - cy);
+        const dx = x1 - x0;
+        const dz = z1 - z0;
+        const len = Math.hypot(dx, dz);
+        const m16 = i * 16;
+        if (len < 1e-4) {
+          matArr.fill(0, m16, m16 + 16);
+          matArr[m16 + 15] = 1;
+          continue;
+        }
+        const ux = dx / len, uz = dz / len;
+        const px = -uz, pz = ux;
+        const w = Math.max(0.15, (widths[i] & 0x7fff) / 100.0);
+        const lCap = len + w * 0.28;
+        const mx = (x0 + x1) * 0.5;
+        const mz = (z0 + z1) * 0.5;
+        matArr[m16 + 0] = ux * lCap;
+        matArr[m16 + 1] = 0;
+        matArr[m16 + 2] = uz * lCap;
+        matArr[m16 + 3] = 0;
+        matArr[m16 + 4] = 0;
+        matArr[m16 + 5] = hy;
+        matArr[m16 + 6] = 0;
+        matArr[m16 + 7] = 0;
+        matArr[m16 + 8] = px * w;
+        matArr[m16 + 9] = 0;
+        matArr[m16 + 10] = pz * w;
+        matArr[m16 + 11] = 0;
+        matArr[m16 + 12] = mx;
+        matArr[m16 + 13] = yMid;
+        matArr[m16 + 14] = mz;
+        matArr[m16 + 15] = 1;
+        if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
+        if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
+        if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
+      }
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, n) * 3), 3);
+    mesh.count = n;
+    this.slice3dGroup.add(mesh);
+
+    const bboxBox = isFinite(minX)
+      ? new THREE.Box3(new THREE.Vector3(minX, Math.max(0, minY - 0.5), minZ), new THREE.Vector3(maxX, maxY + 0.5, maxZ))
+      : null;
+
+    this.slice3d = {
+      hdr, coords, attrs, widths, mesh, bboxBox,
+      colorMode: 'feature',
+      layerIdx: Math.max(0, hdr.layers.length - 1),
+    };
+    this.setSlice3DColorMode('feature');
+    this.setView3DMode(this.view3dMode);
+    if (this.partMeshes.size === 0 && bboxBox) {
+      this.fitCamera('iso', false);
+    }
+    return hdr;
+  }
+
+  setSlice3DLayerIndex(idx) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
+    const layers = this.slice3d.hdr.layers;
+    const clamped = Math.max(0, Math.min(layers.length - 1, idx));
+    this.slice3d.layerIdx = clamped;
+    const lay = layers[clamped];
+    this.slice3d.mesh.count = lay.start + lay.count;
+  }
+
+  setSlice3DColorMode(colorMode) {
+    if (!this.slice3d) return;
+    this.slice3d.colorMode = colorMode || 'feature';
+    const { hdr, attrs, widths, mesh } = this.slice3d;
+    const n = hdr.seg_total || 0;
+    const colArr = mesh.instanceColor.array;
+    const tmp = new THREE.Color();
+
+    const featRgb = (hdr.feat_colors || []).map((hx) => { tmp.set(hx || '#bbbbbb'); return [tmp.r, tmp.g, tmp.b]; });
+    const filRgb = (hdr.filament_colours || ['#DCDCDC']).map((hx) => {
+      const c = (hx || '#DCDCDC').toLowerCase();
+      tmp.set((c === '#000000' || c === '#161616') ? '#3a3f4a' : hx);
+      return [tmp.r, tmp.g, tmp.b];
+    });
+    const fallbackRgb = [0.62, 0.65, 0.70];
+    const scarfRgb = (() => { tmp.set('#28ebf5'); return [tmp.r, tmp.g, tmp.b]; })();
+    const outerRgb = (() => { tmp.set('#f09141'); return [tmp.r, tmp.g, tmp.b]; })();
+    const dimRgb = (() => { tmp.set('#4c525e'); return [tmp.r, tmp.g, tmp.b]; })();
+
+    for (let i = 0; i < n; i++) {
+      const a4 = i * 4;
+      const fi = attrs[a4];
+      const fil = attrs[a4 + 1];
+      const spU8 = attrs[a4 + 2];
+      const flU8 = attrs[a4 + 3];
+      let rgb = fallbackRgb;
+      if (colorMode === 'filament') {
+        rgb = filRgb[fil] || filRgb[0] || fallbackRgb;
+      } else if (colorMode === 'speed') {
+        const [r, g, b] = heatRgb(spU8 / 255);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'flow') {
+        const [r, g, b] = heatRgb(flU8 / 255);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'seam') {
+        const isScarf = (widths[i] & 0x8000) !== 0;
+        rgb = isScarf ? scarfRgb : (fi === 0 ? outerRgb : dimRgb);
+      } else {
+        rgb = featRgb[fi] || fallbackRgb;
+      }
+      const c3 = i * 3;
+      colArr[c3] = rgb[0];
+      colArr[c3 + 1] = rgb[1];
+      colArr[c3 + 2] = rgb[2];
+    }
+    mesh.instanceColor.needsUpdate = true;
+  }
+
+  setView3DMode(mode) {
+    const next = (mode === 'sliced' || mode === 'overlay') && this.slice3d ? mode : 'model';
+    this.view3dMode = next;
+    const isOverlay = next === 'overlay';
+    for (const rec of this.partMeshes.values()) {
+      if (isOverlay) {
+        if (!rec.origMat) rec.origMat = rec.mesh.material;
+        rec.mesh.material = this._ghostMat;
+        rec.mesh.castShadow = false;
+        rec.mesh.receiveShadow = false;
+      } else if (rec.origMat) {
+        rec.mesh.material = rec.origMat;
+        rec.origMat = null;
+        rec.mesh.castShadow = true;
+        rec.mesh.receiveShadow = true;
+      }
+    }
+    this.modelRoot.visible = (next === 'model' || next === 'overlay');
+    this.selectionHelpers.visible = (next === 'model');
+    this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
+  }
+
   frameSelection(animate = true) {
     this.resize();
     const box = new THREE.Box3();
-    if (this.selectedIds.size > 0) {
+    if (this.selectedIds.size > 0 && this.view3dMode === 'model') {
       for (const id of this.selectedIds) {
         const rec = this.partMeshes.get(id);
         if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
       }
     }
-    if (box.isEmpty()) box.setFromObject(this.modelRoot);
+    if (box.isEmpty()) box.copy(this._allContentBox());
     if (box.isEmpty()) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
@@ -892,7 +1148,7 @@ export class AssemblyView {
           if (rec && rec.mesh.visible) box.expandByObject(rec.mesh);
         }
       }
-      if (box.isEmpty()) box.setFromObject(this.modelRoot);
+      if (box.isEmpty()) box.copy(this._allContentBox());
       if (box.isEmpty()) return;
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
@@ -913,10 +1169,7 @@ export class AssemblyView {
 
   fitCamera(preset = 'iso', animate = false) {
     this.resize();
-    const box = new THREE.Box3();
-    // If snapping to a preset while parts are selected, keep framing around selection if requested,
-    // otherwise frame the whole assembly cleanly.
-    box.setFromObject(this.modelRoot);
+    const box = this._allContentBox();
     if (box.isEmpty()) return;
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -996,7 +1249,7 @@ export class AssemblyView {
     for (const [pid, spec] of Object.entries(palette)) {
       const rec = this.partMeshes.get(pid);
       if (!rec) continue;
-      const mat = rec.mesh.material;
+      const mat = rec.origMat || rec.mesh.material;
       if (spec.hex) mat.color.set(spec.hex);
       const fin = this.finishPresets[spec.finish] || this.finishPresets.satin;
       mat.roughness = fin.roughness;

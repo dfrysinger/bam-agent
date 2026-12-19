@@ -195,6 +195,15 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         assert opened["ok"] is True
         assert opened["state"]["has_slice"] is True and opened["state"]["has_assembly"] is True
 
+        # 1b. Binary 3D slice toolpaths endpoint matches header + packed segment arrays
+        import struct
+        raw_3d = urllib.request.urlopen(base + "/api/slice/3d", timeout=10).read()
+        hdr_len = struct.unpack_from("<I", raw_3d, 0)[0]
+        hdr_3d = json.loads(raw_3d[4:4 + hdr_len].decode("utf-8"))
+        seg_n = hdr_3d["seg_total"]
+        assert seg_n > 0 and len(hdr_3d["layers"]) == 2
+        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 2)
+
         # 2. Headless fallback /api/see when no browser connected in slice mode
         out_png = str(tmp_path / "fallback.png")
         seen = post("/api/see", {"out_path": out_png})

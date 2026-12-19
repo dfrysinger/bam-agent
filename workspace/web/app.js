@@ -155,9 +155,11 @@ function activeFilamentGroups() {
   return [...map.values()].sort((a, b) => b.ids.length - a.ids.length);
 }
 
-function updateUndoBtn() {
-  const b = $('btn-undo');
-  if (b) b.disabled = undoStack.length === 0;
+function updateUndoRedoBtns() {
+  const u = $('btn-undo');
+  const r = $('btn-redo');
+  if (u) u.disabled = undoStack.length === 0;
+  if (r) r.disabled = redoStack.length === 0;
 }
 
 function pushUndoSnapshot() {
@@ -165,7 +167,7 @@ function pushUndoSnapshot() {
   undoStack.push(JSON.parse(JSON.stringify(state.palette)));
   if (undoStack.length > 50) undoStack.shift();
   redoStack = [];
-  updateUndoBtn();
+  updateUndoRedoBtns();
 }
 
 function doUndo() {
@@ -177,7 +179,7 @@ function doUndo() {
   renderColorGroups();
   renderPartList();
   renderSelectedPartControls();
-  updateUndoBtn();
+  updateUndoRedoBtns();
   pushState({ palette: prev });
   toast('Undid color change', 1500);
 }
@@ -191,7 +193,7 @@ function doRedo() {
   renderColorGroups();
   renderPartList();
   renderSelectedPartControls();
-  updateUndoBtn();
+  updateUndoRedoBtns();
   pushState({ palette: next });
   toast('Redid color change', 1500);
 }
@@ -1051,6 +1053,37 @@ function updateLayerLabel() {
   $('layer-label').textContent = `L${ln}/${sliceMeta.layers[sliceMeta.layers.length - 1]} (z=${z}mm)`;
 }
 
+function updateSlice3DLabel() {
+  const layers = asmView.slice3d?.hdr?.layers;
+  if (!layers || !layers.length) return;
+  const idx = asmView.slice3d.layerIdx ?? (layers.length - 1);
+  const lay = layers[idx];
+  const last = layers[layers.length - 1];
+  $('slice-3d-label').textContent = `L${lay.layer}/${last.layer} · ${lay.z.toFixed(1)}mm`;
+}
+
+function updateView3DControls() {
+  const in3d = state?.mode === 'assembly';
+  const hasSlice3d = !!asmView.slice3d;
+  const hasModel = !!asmMeta;
+  const showSwitcher = in3d && hasSlice3d;
+  $('view-3d-switcher').classList.toggle('hidden', !showSwitcher);
+  document.querySelectorAll('#view-3d-switcher .v3d-btn').forEach((btn) => {
+    const m = btn.dataset.v3d;
+    btn.disabled = (m === 'model' || m === 'overlay') && !hasModel;
+    btn.classList.toggle('active', asmView.view3dMode === m);
+  });
+  const showBar = showSwitcher && (asmView.view3dMode === 'sliced' || asmView.view3dMode === 'overlay');
+  $('slice-3d-bar').classList.toggle('hidden', !showBar);
+}
+
+function setView3DMode(mode, sync = true) {
+  asmView.setView3DMode(mode);
+  if (state) state.view_3d = asmView.view3dMode;
+  updateView3DControls();
+  if (sync) pushState({ view_3d: asmView.view3dMode });
+}
+
 async function switchMode(mode) {
   if (!state) return;
   closePopover();
@@ -1068,6 +1101,7 @@ async function switchMode(mode) {
   $('viewcube-scene').classList.toggle('hidden', mode !== 'assembly');
   $('right-panel').classList.toggle('hidden', mode !== 'assembly');
   $('empty-state').classList.toggle('hidden', !!state.file);
+  updateView3DControls();
   if (mode === 'slice' && sliceMeta) {
     await sliceView.setLayer(state.layer || sliceMeta.layers[0], {
       colorMode: state.color_mode,
@@ -1085,25 +1119,19 @@ async function handleLoaded(st) {
   suppressPush = true;
   closePopover();
   closePinPopover();
+  undoStack = [];
+  redoStack = [];
+  updateUndoRedoBtns();
   state = st;
   $('file-label').textContent = st.file ? st.file.split('/').pop() : 'No file loaded';
   $('file-label').title = st.file || '';
   $('tab-slice').disabled = !st.has_slice;
-  $('tab-assembly').disabled = !st.has_assembly;
+  $('tab-assembly').disabled = !(st.has_assembly || st.has_slice);
 
   sliceMeta = null;
   asmMeta = null;
-  if (st.has_slice) {
-    const r = await fetch('/api/slice/meta');
-    if (r.ok) {
-      sliceMeta = await r.json();
-      sliceView.setMeta(sliceMeta);
-      $('layer-slider').max = String(Math.max(0, sliceMeta.layers.length - 1));
-      const idx = Math.max(0, sliceMeta.layers.indexOf(st.layer));
-      $('layer-slider').value = String(idx);
-      renderFindingList();
-    }
-  }
+  asmView.clearSlice3D();
+
   if (st.has_assembly) {
     const r = await fetch('/api/assembly/meta');
     if (r.ok) {
@@ -1114,7 +1142,30 @@ async function handleLoaded(st) {
       renderSelectedPartControls();
     }
   }
+  if (st.has_slice) {
+    const [mr, br] = await Promise.all([fetch('/api/slice/meta'), fetch('/api/slice/3d')]);
+    if (mr.ok) {
+      sliceMeta = await mr.json();
+      sliceView.setMeta(sliceMeta);
+      $('layer-slider').max = String(Math.max(0, sliceMeta.layers.length - 1));
+      const idx = Math.max(0, sliceMeta.layers.indexOf(st.layer));
+      $('layer-slider').value = String(idx);
+      renderFindingList();
+    }
+    if (br.ok) {
+      const ab = await br.arrayBuffer();
+      const hdr = asmView.loadSlice3D(ab);
+      const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
+      $('slice-3d-slider').max = String(maxIdx);
+      $('slice-3d-slider').value = String(maxIdx);
+      $('slice-3d-color').value = 'feature';
+      updateSlice3DLabel();
+    }
+  }
+  const initV3d = st.view_3d || (st.has_assembly ? 'model' : 'sliced');
+  asmView.setView3DMode(initV3d);
   await switchMode(st.mode);
+  updateView3DControls();
   renderPins();
   suppressPush = false;
 }
@@ -1155,6 +1206,7 @@ async function applyRemoteState(st) {
       asmView.setExplode(st.explode);
     }
     if (st.camera_3d?.pos) asmView.setCameraState(st.camera_3d);
+    if (st.view_3d && st.view_3d !== asmView.view3dMode) setView3DMode(st.view_3d, false);
     if (st.selection?.part_id !== undefined) asmView.selectPart(st.selection.part_id);
     renderColorGroups();
     renderPartList();
@@ -1190,6 +1242,27 @@ function connectSSE() {
 $('tab-slice').onclick = async () => { await switchMode('slice'); pushState({ mode: 'slice' }); };
 $('tab-assembly').onclick = async () => { await switchMode('assembly'); pushState({ mode: 'assembly' }); };
 $('btn-undo').onclick = doUndo;
+$('btn-redo').onclick = doRedo;
+
+// 3D Model / Sliced / Overlay switcher + 3D Slicer layer & color controls (camera stays locked!)
+document.querySelectorAll('#view-3d-switcher .v3d-btn').forEach((btn) => {
+  btn.onclick = () => {
+    if (btn.disabled) return;
+    setView3DMode(btn.dataset.v3d, true);
+  };
+});
+$('slice-3d-slider').oninput = () => {
+  const idx = +$('slice-3d-slider').value;
+  asmView.setSlice3DLayerIndex(idx);
+  updateSlice3DLabel();
+  const lay = asmView.slice3d?.hdr?.layers?.[idx];
+  if (lay) pushStateDebounced({ layer: lay.layer });
+};
+$('slice-3d-color').onchange = () => {
+  const cm = $('slice-3d-color').value;
+  asmView.setSlice3DColorMode(cm);
+  pushState({ color_mode: cm });
+};
 
 // Inline Pin Popover bindings
 $('pin-pop-close').onclick = closePinPopover;
@@ -1568,6 +1641,32 @@ window.addEventListener('keydown', async (e) => {
   if (state?.mode === 'assembly' && (e.key === 'f' || e.key === 'F')) {
     e.preventDefault();
     asmView.frameSelection(true);
+    return;
+  }
+  if (state?.mode === 'assembly' && asmView.slice3d && (e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      if (asmMeta) setView3DMode(asmView.view3dMode === 'overlay' ? 'model' : 'overlay', true);
+    } else if (asmMeta) {
+      setView3DMode(asmView.view3dMode === 'model' ? 'sliced' : 'model', true);
+    }
+    return;
+  }
+  if (state?.mode === 'assembly' && asmView.slice3d && asmView.view3dMode !== 'model'
+      && (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault();
+    const layers = asmView.slice3d.hdr.layers || [];
+    if (layers.length) {
+      const cur = +$('slice-3d-slider').value;
+      const delta = (e.key === ']' || e.key === 'ArrowUp') ? 1 : -1;
+      const next = Math.max(0, Math.min(layers.length - 1, cur + delta));
+      if (next !== cur) {
+        $('slice-3d-slider').value = String(next);
+        asmView.setSlice3DLayerIndex(next);
+        updateSlice3DLabel();
+        pushStateDebounced({ layer: layers[next].layer });
+      }
+    }
     return;
   }
   if (state?.mode === 'slice' && sliceMeta && (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {

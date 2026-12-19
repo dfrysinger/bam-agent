@@ -16,6 +16,7 @@ import json
 import mimetypes
 import os
 import queue
+import struct
 import sys
 import tempfile
 import threading
@@ -100,6 +101,7 @@ class WorkspaceHub:
             "show_travels": False,
             "viewport_2d": {"bbox": None},
             "camera_3d": {"pos": None, "target": None, "fov": 38},
+            "view_3d": "model",
             "explode": 0.0,
             "hidden_parts": [],
             "selection": {"part_id": None, "finding_id": None, "point_mm": None},
@@ -110,6 +112,7 @@ class WorkspaceHub:
         self.parsed_slice = None
         self.lint_report = None
         self.layer_cache = {}
+        self._slice_3d_cache = None
         self.loaded_assembly = None
         self.clients = set()            # set of queue.Queue
         self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
@@ -178,12 +181,14 @@ class WorkspaceHub:
             self.parsed_slice = parsed
             self.lint_report = lint_rep
             self.layer_cache = {}
+            self._slice_3d_cache = None
             self.loaded_assembly = asm
             self.state["version"] += 1
             self.state["file"] = ap
             self.state["has_slice"] = has_slice
             self.state["has_assembly"] = has_asm
             self.state["mode"] = want_mode
+            self.state["view_3d"] = "model" if has_asm else "sliced"
             self.state["pins"] = []
             self.state["hidden_parts"] = []
             self.state["explode"] = 0.0
@@ -214,7 +219,7 @@ class WorkspaceHub:
         with self.lock:
             allowed = (
                 "mode", "layer", "color_mode", "show_ghost", "show_seams", "show_travels",
-                "viewport_2d", "camera_3d", "explode", "hidden_parts", "selection", "palette", "note",
+                "viewport_2d", "camera_3d", "view_3d", "explode", "hidden_parts", "selection", "palette", "note",
             )
             changed = False
             for k in allowed:
@@ -389,6 +394,97 @@ class WorkspaceHub:
             self.layer_cache[ck] = payload
             return payload
 
+    def slice_3d_payload(self):
+        """Pack all sliced extrusion segments across all layers into a compact binary buffer for WebGL 3D viewing."""
+        with self.lock:
+            p = self.parsed_slice
+            if not p:
+                return None
+            if self._slice_3d_cache is not None:
+                return self._slice_3d_cache
+
+            # First pass: collect filtered segments and speed/flow ranges
+            layers_meta = []
+            filtered_layers = []
+            sp_lo, sp_hi = 1e9, 0.0
+            fl_lo, fl_hi = 1e9, 0.0
+            seg_total = 0
+
+            for ln in p["layer_nums"]:
+                ld = p["layers"][ln]
+                segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
+                layers_meta.append({
+                    "layer": ln,
+                    "z": round(ld["z"], 3),
+                    "height": round(ld["height"] or 0.2, 3),
+                    "start": seg_total,
+                    "count": len(segs),
+                })
+                for s in segs:
+                    sp = s[SEG_SPEED]
+                    fl = s[SEG_FLOW]
+                    if sp > 0:
+                        if sp < sp_lo:
+                            sp_lo = sp
+                        if sp > sp_hi:
+                            sp_hi = sp
+                    if fl > 0:
+                        if fl < fl_lo:
+                            fl_lo = fl
+                        if fl > fl_hi:
+                            fl_hi = fl
+                filtered_layers.append(segs)
+                seg_total += len(segs)
+
+            if sp_lo > sp_hi:
+                sp_lo, sp_hi = 10.0, 200.0
+            if fl_lo > fl_hi:
+                fl_lo, fl_hi = 1.0, 18.0
+            sp_span = max(1e-3, sp_hi - sp_lo)
+            fl_span = max(1e-3, fl_hi - fl_lo)
+
+            coords = bytearray(seg_total * 16)
+            attrs = bytearray(seg_total * 4)
+            widths = bytearray(seg_total * 2)
+            pack_f4 = struct.Struct("<ffff").pack_into
+            pack_u2 = struct.Struct("<H").pack_into
+
+            idx = 0
+            for segs in filtered_layers:
+                for s in segs:
+                    pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+                    fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
+                    fil = max(0, min(255, int(s[SEG_FIL])))
+                    sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
+                    fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
+                    aoff = idx * 4
+                    attrs[aoff] = fi
+                    attrs[aoff + 1] = fil
+                    attrs[aoff + 2] = sp_u8
+                    attrs[aoff + 3] = fl_u8
+                    w_code = max(1, min(32767, int(round((s[SEG_W] or 0.42) * 100.0))))
+                    if abs(s[SEG_DZ]) > 1e-4:
+                        w_code |= 0x8000
+                    pack_u2(widths, idx * 2, w_code)
+                    idx += 1
+
+            hdr = {
+                "layers": layers_meta,
+                "seg_total": seg_total,
+                "bbox": [round(v, 2) for v in p["bbox"]],
+                "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
+                "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
+                "feat_names": FEAT_LIST,
+                "feat_colors": FEAT_HEX,
+                "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
+            }
+            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            pad = (-len(hdr_bytes)) & 3
+            hdr_padded = hdr_bytes + (b" " * pad)
+            blob = struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(widths)
+            self._slice_3d_cache = blob
+            return blob
+
     def assembly_meta(self):
         with self.lock:
             a = self.loaded_assembly
@@ -548,6 +644,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/slice/meta":
             meta = HUB.slice_meta()
             self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"})
+            return
+        if p == "/api/slice/3d":
+            buf = HUB.slice_3d_payload()
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "no slice loaded"})
+            else:
+                self._send_bytes(200, buf, "application/octet-stream")
             return
         if p.startswith("/api/slice/layer/"):
             try:

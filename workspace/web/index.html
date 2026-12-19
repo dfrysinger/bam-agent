@@ -28,7 +28,20 @@
       <button id="tab-assembly" class="tab">Assembly Color Studio</button>
     </div>
     <div class="top-actions">
-      <button id="btn-undo" title="Undo color change (Cmd+Z)" disabled>Undo</button>
+      <div class="icon-pill-group">
+        <button id="btn-undo" class="icon-pill-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 14L4 9l5-5"/>
+            <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+          </svg>
+        </button>
+        <button id="btn-redo" class="icon-pill-btn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 14l5-5-5-5"/>
+            <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -93,6 +106,25 @@
       <div id="viewport-wrap">
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
+        <!-- Floating 3D Model / Sliced / Overlay Switcher (same viewport & locked camera!) -->
+        <div id="view-3d-switcher" class="view-3d-switcher hidden" title="Switch between Model geometry and 3D Sliced toolpaths without moving the camera (V)">
+          <button data-v3d="model" class="v3d-btn active">Model</button>
+          <button data-v3d="sliced" class="v3d-btn">Sliced</button>
+          <button data-v3d="overlay" class="v3d-btn">Overlay</button>
+        </div>
+        <!-- Floating 3D Slicer Layer & Color Controls (visible in Sliced / Overlay 3D view) -->
+        <div id="slice-3d-bar" class="slice-3d-bar hidden">
+          <span class="s3d-title">Layer</span>
+          <input id="slice-3d-slider" type="range" min="0" max="0" value="0" />
+          <span id="slice-3d-label" class="mono">L1</span>
+          <select id="slice-3d-color" title="3D toolpath color mode">
+            <option value="feature">Feature</option>
+            <option value="filament">Filament</option>
+            <option value="speed">Speed</option>
+            <option value="flow">Flow</option>
+            <option value="seam">Seam</option>
+          </select>
+        </div>
         <!-- Floating Canvas HUD: Draggable Pin icon + Backdrop toggle + Interactive ViewCube -->
         <div id="canvas-hud" class="canvas-hud hidden">
           <div class="hud-top-row">

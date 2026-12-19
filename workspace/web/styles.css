@@ -39,6 +39,18 @@ html, body {
 .tab.active { background: var(--card); color: var(--text); border-color: var(--border); }
 .tab:disabled { opacity: 0.35; cursor: not-allowed; }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.icon-pill-group {
+  display: inline-flex; align-items: center;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 2px; gap: 2px;
+}
+.icon-pill-btn {
+  width: 28px; height: 26px; padding: 0; border: none; border-radius: 5px;
+  background: transparent; color: var(--text);
+  display: grid; place-items: center; transition: background 0.12s, opacity 0.12s;
+}
+.icon-pill-btn:hover:not(:disabled) { background: var(--card-hover); }
+.icon-pill-btn:active:not(:disabled) { background: #1e4268; color: #fff; }
+.icon-pill-btn:disabled { opacity: 0.28; cursor: default; color: var(--muted); }
 button, select, input[type="text"], textarea {
   background: var(--card); color: var(--text); border: 1px solid var(--border);
   border-radius: 5px; padding: 4px 9px; font-size: 12px; font-family: inherit;
@@ -303,6 +315,36 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 
 #btn-hud-pin { cursor: grab; }
 #btn-hud-pin:active, #btn-hud-pin.dragging { cursor: grabbing; border-color: var(--accent); color: var(--accent); }
+
+/* Floating 3D Model / Sliced / Overlay Switcher (top-center of viewport) */
+.view-3d-switcher {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 16;
+  display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+  background: rgba(24, 28, 35, 0.82); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38); user-select: none;
+}
+.v3d-btn {
+  border: none; background: transparent; color: var(--muted);
+  padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  transition: background 0.12s, color 0.12s;
+}
+.v3d-btn:hover:not(.active) { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.v3d-btn.active { background: #1e4268; color: #fff; font-weight: 600; box-shadow: inset 0 0 0 1px rgba(61, 165, 255, 0.45); }
+
+/* Floating 3D Slicer Layer & Color Controls Bar (bottom-center of viewport) */
+.slice-3d-bar {
+  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 16;
+  display: inline-flex; align-items: center; gap: 10px; padding: 7px 12px;
+  background: rgba(24, 28, 35, 0.86); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); user-select: none;
+  max-width: calc(100% - 36px);
+}
+.slice-3d-bar .s3d-title { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+#slice-3d-slider { width: 220px; accent-color: var(--accent); cursor: pointer; }
+#slice-3d-label { font-size: 11px; min-width: 112px; color: var(--text); }
+#slice-3d-color { background: rgba(33, 38, 48, 0.92); font-size: 11px; padding: 3px 7px; }
 
 /* Inline Pin Comment Popover */
 .pin-popover {
