@@ -169,10 +169,18 @@ class WorkspaceHub:
         if not path or self._restoring:
             return
         with self.lock:
+            self._capture_active_plate_view_locked()
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             data = {
                 "assembly_file": self.state.get("assembly_file"),
-                "plates": [{"file": pl["file"], "plate_num": pl["plate_num"]} for pl in self.plates],
+                "plates": [
+                    {
+                        "file": pl["file"],
+                        "plate_num": pl["plate_num"],
+                        "view_state": pl.get("view_state"),
+                    }
+                    for pl in self.plates
+                ],
                 "active_plate_file": active_pl["file"] if active_pl else None,
                 "active_plate_num": active_pl["plate_num"] if active_pl else None,
                 "world": self.state.get("world"),
@@ -229,6 +237,11 @@ class WorkspaceHub:
                     try:
                         self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate)
                         loaded_any_plate = True
+                        if isinstance(pl.get("view_state"), dict):
+                            with self.lock:
+                                match_p = next((x for x in reversed(self.plates) if x["file"] == os.path.abspath(pf) and (pl.get("plate_num") is None or x["plate_num"] == pl.get("plate_num"))), None)
+                                if match_p is not None:
+                                    match_p["view_state"] = json.loads(json.dumps(pl["view_state"]))
                     except Exception:
                         pass
             with self.lock:
@@ -352,10 +365,30 @@ class WorkspaceHub:
             pl["_parsed_slice"] = parsed
             pl["_lint_report"] = gc_lint.lint(parsed)
 
+    def _capture_active_plate_view_locked(self):
+        cur_id = self.state.get("active_plate_id")
+        if not cur_id:
+            return
+        cur_pl = next((x for x in self.plates if x["id"] == cur_id), None)
+        if cur_pl is None:
+            return
+        cur_pl["view_state"] = {
+            "layer": self.state.get("layer"),
+            "seg_in_layer": self.state.get("seg_in_layer"),
+            "camera_print": json.loads(json.dumps(self.state.get("camera_print") or {"pos": None, "target": None, "fov": 38})),
+            "top_2d": bool(self.state.get("top_2d")),
+            "plate_view": self.state.get("plate_view"),
+            "below_mode": self.state.get("below_mode"),
+            "color_mode": self.state.get("color_mode"),
+        }
+
     def _activate_plate_locked(self, plate_id, preferred_view=None):
         pl = next((x for x in self.plates if x["id"] == plate_id), None)
         if pl is None:
             return None
+        prev_id = self.state.get("active_plate_id")
+        if prev_id and prev_id != plate_id:
+            self._capture_active_plate_view_locked()
         self._ensure_plate_loaded(pl)
         self.print_loaded_mesh = pl["_loaded_mesh"]
         self.parsed_slice = pl["_parsed_slice"]
@@ -367,12 +400,36 @@ class WorkspaceHub:
         self.state["plate"] = pl["plate_num"]
         self.state["has_slice"] = self.parsed_slice is not None
         self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
+
+        vs = pl.get("view_state") if isinstance(pl.get("view_state"), dict) else None
         if self.parsed_slice:
             lnums = self.parsed_slice["layer_nums"]
-            self.state["layer"] = lnums[0] if lnums else 1
+            saved_lay = vs.get("layer") if vs else None
+            if saved_lay in lnums:
+                self.state["layer"] = saved_lay
+            else:
+                self.state["layer"] = lnums[-1] if lnums else 1
+            self.state["seg_in_layer"] = vs.get("seg_in_layer") if vs else None
             self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in self.parsed_slice["bbox"]]}
+        else:
+            self.state["seg_in_layer"] = None
+
+        if vs and isinstance(vs.get("camera_print"), dict) and vs["camera_print"].get("pos"):
+            self.state["camera_print"] = json.loads(json.dumps(vs["camera_print"]))
+        else:
+            self.state["camera_print"] = {"pos": None, "target": None, "fov": 38}
+        if self.state.get("world") == "print":
+            self.state["camera_3d"] = json.loads(json.dumps(self.state["camera_print"]))
+        self.state["top_2d"] = bool(vs.get("top_2d")) if vs else False
+        if vs and vs.get("below_mode") in ("solid", "ghost", "single"):
+            self.state["below_mode"] = vs["below_mode"]
+        if vs and vs.get("color_mode"):
+            self.state["color_mode"] = vs["color_mode"]
+
         if preferred_view in ("3d_model", "3d_sliced", "overlay", "2d"):
             pv = preferred_view
+        elif vs and vs.get("plate_view") in ("3d_model", "3d_sliced", "overlay", "2d"):
+            pv = vs["plate_view"]
         else:
             pv = self.state.get("plate_view") or "3d_sliced"
         if pv in ("3d_sliced", "overlay", "2d") and not pl["has_gcode"]:

@@ -2064,40 +2064,35 @@ function explainGcodeToken(tok, cmd, item) {
 function renderGcodeRawGloss(item, tokInfo = null) {
   const gloss = $('gcode-raw-gloss');
   if (!gloss) return;
-  if (gcodeMode !== 'raw' || gcodeGlossDismissed || (!item?.plain && !tokInfo)) {
+  if (gcodeMode !== 'raw' || (!item?.plain && !tokInfo)) {
     gloss.classList.add('hidden');
     return;
   }
   const lineSummary = item?.plain ? (item.sub ? `${item.plain} · ${item.sub}` : item.plain) : '';
-  const closeBtn = '<button type="button" class="gc-gloss-close" title="Close explanation" aria-label="Close">×</button>';
   if (tokInfo) {
+    gloss.classList.remove('line-only');
     gloss.innerHTML = `
-      ${closeBtn}
+      <button type="button" class="gc-gloss-close" title="Close token details" aria-label="Close">×</button>
       <div class="gc-gloss-top">
         <span class="gc-gloss-tok">${escHtml(tokInfo.tok)}</span>
         <span class="gc-gloss-title">${escHtml(tokInfo.title)}</span>
       </div>
       <div class="gc-gloss-desc">${escHtml(tokInfo.desc)}</div>
-      ${lineSummary ? `<div class="gc-gloss-sub">${escHtml(lineSummary)}</div>` : ''}
     `;
+    const btn = gloss.querySelector('.gc-gloss-close');
+    if (btn) {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        if (gcodeSelectedTokEl) {
+          gcodeSelectedTokEl.classList.remove('selected');
+          gcodeSelectedTokEl = null;
+        }
+        renderGcodeRawGloss(item, null);
+      };
+    }
   } else {
-    gloss.innerHTML = `
-      ${closeBtn}
-      <div class="gc-gloss-desc">${escHtml(lineSummary)}</div>
-      <div class="gc-gloss-sub">Tap any code token below to see what it means</div>
-    `;
-  }
-  const btn = gloss.querySelector('.gc-gloss-close');
-  if (btn) {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      gcodeGlossDismissed = true;
-      if (gcodeSelectedTokEl) {
-        gcodeSelectedTokEl.classList.remove('selected');
-        gcodeSelectedTokEl = null;
-      }
-      gloss.classList.add('hidden');
-    };
+    gloss.classList.add('line-only');
+    gloss.innerHTML = `<div class="gc-gloss-desc">${escHtml(lineSummary)}</div>`;
   }
   gloss.classList.remove('hidden');
 }
@@ -2421,25 +2416,33 @@ function renderGcodeLines(opts = {}) {
         tokEl.textContent = t.text;
         tokEl.onclick = (e) => {
           e.stopPropagation();
-          // Second tap on the already-selected token closes its explanation cleanly
-          if (gcodeSelectedTokEl === tokEl && !gcodeGlossDismissed) {
-            tokEl.classList.remove('selected');
-            gcodeSelectedTokEl = null;
-            gcodeGlossDismissed = true;
-            $('gcode-raw-gloss')?.classList.add('hidden');
+          // 1st click on an inactive line selects the line (moves head + shows compact 1-line summary);
+          // 2nd click on a code chunk in the active line opens that chunk's explanation;
+          // clicking the already-selected chunk again closes the token explanation back to the line summary!
+          if (gcodeActiveRowEl !== row) {
+            activeGcodeLineLn = item.ln;
+            if (gcodeActiveRowEl) gcodeActiveRowEl.classList.remove('active');
+            gcodeActiveRowEl = row;
+            row.classList.add('active');
+            if (gcodeSelectedTokEl) {
+              gcodeSelectedTokEl.classList.remove('selected');
+              gcodeSelectedTokEl = null;
+            }
+            updateGcodeDashboard(item, null);
+            setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
             return;
           }
-          gcodeGlossDismissed = false;
-          activeGcodeLineLn = item.ln;
-          if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
-          gcodeActiveRowEl = row;
-          row.classList.add('active');
-          if (gcodeSelectedTokEl && gcodeSelectedTokEl !== tokEl) gcodeSelectedTokEl.classList.remove('selected');
+          if (gcodeSelectedTokEl === tokEl) {
+            tokEl.classList.remove('selected');
+            gcodeSelectedTokEl = null;
+            renderGcodeRawGloss(item, null);
+            return;
+          }
+          if (gcodeSelectedTokEl) gcodeSelectedTokEl.classList.remove('selected');
           gcodeSelectedTokEl = tokEl;
           tokEl.classList.add('selected');
           const info = explainGcodeToken(t.text, t.cmd, item);
           updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
-          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
         };
         txtSpan.appendChild(tokEl);
       }
@@ -2447,13 +2450,6 @@ function renderGcodeLines(opts = {}) {
       row.appendChild(lnSpan);
       row.appendChild(txtSpan);
       row.onclick = () => {
-        // Second tap on the active row (with no token selected) toggles the gloss box closed
-        if (gcodeActiveRowEl === row && !gcodeSelectedTokEl && !gcodeGlossDismissed) {
-          gcodeGlossDismissed = true;
-          $('gcode-raw-gloss')?.classList.add('hidden');
-          return;
-        }
-        gcodeGlossDismissed = false;
         activeGcodeLineLn = item.ln;
         if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
         gcodeActiveRowEl = row;
@@ -3323,7 +3319,10 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
   loadedPlateKey = plateKey;
   sliceMeta = null;
   printMeta = null;
+  activeGcodeLineLn = null;
+  gcodeCurrentData = null;
   printHiddenParts.clear();
+  printView.setNozzlePose(null);
   printView.clearSlice3D();
   const sig = st.print_sig || '';
   const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
@@ -3385,11 +3384,14 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
   if (savedPrintCam) {
     printView.setCameraState(savedPrintCam);
     printView.isTop2D = !!st.top_2d;
-    const topBtn = $('btn-top-2d');
-    if (topBtn) {
-      topBtn.classList.toggle('active', printView.isTop2D);
-      topBtn.textContent = printView.isTop2D ? '2D' : '3D';
-    }
+  } else {
+    printView.isTop2D = false;
+    printView.fitCamera('iso', false);
+  }
+  const topBtn = $('btn-top-2d');
+  if (topBtn) {
+    topBtn.classList.toggle('active', printView.isTop2D);
+    topBtn.textContent = printView.isTop2D ? '2D' : '3D';
   }
   const prePrintThumb = printView.captureThumbDataUrl(true);
   if (prePrintThumb) {

@@ -2115,6 +2115,7 @@ export class AssemblyView {
     }
     this.slice3dGroup.clear();
     this.slice3d = null;
+    this._nozzlePoseOverride = null;
     this.highlightedFinding = null;
     this._clearFindingOutline();
     this.slice3dGroup.visible = false;
@@ -2142,6 +2143,7 @@ export class AssemblyView {
     }
     this.slice3dGroup.clear();
     this.slice3d = null;
+    this._nozzlePoseOverride = null;
 
     const dv = new DataView(arrayBuffer);
     const hdrLen = dv.getUint32(0, true);
