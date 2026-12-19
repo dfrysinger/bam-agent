@@ -31,6 +31,20 @@ let redoStack = [];
 let suppressPush = false;
 let pushTimer = null;
 let lastAppliedFocusSeq = 0;
+let mobDrawer = null; // 'left' | 'right' | null
+
+function isMobileViewport() {
+  return window.innerWidth <= 900;
+}
+
+function setMobDrawer(which) {
+  mobDrawer = which || null;
+  $('left-panel').classList.toggle('mob-open', mobDrawer === 'left');
+  $('right-panel').classList.toggle('mob-open', mobDrawer === 'right');
+  $('mob-scrim').classList.toggle('hidden', !mobDrawer);
+  $('btn-mob-left')?.classList.toggle('active', mobDrawer === 'left');
+  $('btn-mob-right')?.classList.toggle('active', mobDrawer === 'right');
+}
 
 // Active popover state: { anchorKey: string, targetIds: string[], title: string, excludeKey?: string }
 let activePop = null;
@@ -1070,6 +1084,7 @@ function renderPlateList() {
     `;
     el.onclick = async (e) => {
       if (e.target.closest('.plate-del')) return;
+      if (isMobileViewport()) setMobDrawer(null);
       if (pl.id === state?.active_plate_id && state?.world === 'print') return;
       toast(`Loading ${pl.name}...`, 2200);
       await fetch('/api/plates/select', {
@@ -1113,6 +1128,7 @@ function renderFindingList() {
     if (state?.selection?.finding_id === f.id) el.classList.add('selected');
     el.innerHTML = `<div class="finding-meta">${f.id} · ${f.category} · L${f.layer} (z=${f.z})</div><div>${f.summary}</div>`;
     el.onclick = async () => {
+      if (isMobileViewport()) setMobDrawer(null);
       if (state?.selection?.finding_id === f.id) {
         clearFindingHighlight(true);
         return;
@@ -1169,6 +1185,7 @@ function renderPins() {
     `;
     el.onclick = async (e) => {
       if (e.target.closest('.pin-del')) return;
+      if (isMobileViewport()) setMobDrawer(null);
       if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if (pin.mode === 'slice' && sliceMeta) {
         if (state?.world !== 'print') await switchWorld('print', true);
@@ -1617,6 +1634,7 @@ async function switchWorld(world, sync = true) {
 
   closePopover();
   closePinPopover();
+  setMobDrawer(null);
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
@@ -1626,6 +1644,7 @@ async function switchWorld(world, sync = true) {
   $('assembly-sidebar').classList.toggle('hidden', !inAsm);
   $('print-sidebar').classList.toggle('hidden', !inPrint);
   $('right-panel').classList.toggle('hidden', !inAsm);
+  $('btn-mob-right')?.classList.toggle('hidden', !inAsm);
   $('assembly-host').classList.toggle('hidden', !inAsm);
 
   const hasContent = inAsm ? !!state.has_assembly_world : !!state.has_print_world;
@@ -1942,6 +1961,9 @@ function connectSSE() {
 $('tab-assembly').onclick = () => switchWorld('assembly', true);
 $('tab-print').onclick = () => switchWorld('print', true);
 $('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print' : 'assembly', true);
+$('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'left');
+$('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
+$('mob-scrim').onclick = () => setMobDrawer(null);
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;
 
@@ -2490,5 +2512,8 @@ window.addEventListener('resize', () => {
 });
 
 // Boot
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 loadFilaments();
 connectSSE();

@@ -259,6 +259,11 @@ export class AssemblyView {
     this._pointerDown = null;
     this._rightDown = null;
     this._orbitDrag = null;
+    this._touches = new Map();
+    this._pinch = null;
+    this._longPressTimer = null;
+    this._longPressFired = false;
+    this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
     this._pivotHideTimer = null;
 
@@ -681,8 +686,24 @@ export class AssemblyView {
     this.controls.target.add(move);
   }
 
+  _zoomAboutPoint(pt, k) {
+    const curDist = this.camera.position.distanceTo(pt);
+    const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+    const nextDist = THREE.MathUtils.clamp(curDist * k, 6 * fovScale, 2400 * fovScale);
+    const ratio = nextDist / Math.max(1e-4, curDist);
+    const camVec = this.camera.position.clone().sub(pt);
+    const tgtVec = this.controls.target.clone().sub(pt);
+    this.camera.position.copy(pt).addScaledVector(camVec, ratio);
+    this.controls.target.copy(pt).addScaledVector(tgtVec, ratio);
+    if (this.camera.position.distanceTo(this.controls.target) < 4) {
+      this.controls.target.copy(pt);
+    }
+    this.camera.lookAt(this.controls.target);
+  }
+
   _bindEvents() {
     const dom = this.renderer.domElement;
+    dom.style.touchAction = 'none';
 
     // Raycast Zoom-to-Cursor (blended with selection: closest point on selection, or assembly if none)
     dom.addEventListener('wheel', (e) => {
@@ -690,59 +711,108 @@ export class AssemblyView {
       this._anim = null;
       const pt = this._smartPivotPoint(e);
       const delta = Math.max(-160, Math.min(160, e.deltaY));
-      const k = Math.pow(1.0018, delta);
-      const curDist = this.camera.position.distanceTo(pt);
-      const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
-      const nextDist = THREE.MathUtils.clamp(curDist * k, 6 * fovScale, 2400 * fovScale);
-      const ratio = nextDist / Math.max(1e-4, curDist);
-
-      // P' = H + (P - H) * ratio, T' = H + (T - H) * ratio -> preserves gaze direction & screen pixel of H!
-      const camVec = this.camera.position.clone().sub(pt);
-      const tgtVec = this.controls.target.clone().sub(pt);
-      this.camera.position.copy(pt).addScaledVector(camVec, ratio);
-      this.controls.target.copy(pt).addScaledVector(tgtVec, ratio);
-      if (this.camera.position.distanceTo(this.controls.target) < 4) {
-        this.controls.target.copy(pt);
-      }
-      this.camera.lookAt(this.controls.target);
+      this._zoomAboutPoint(pt, Math.pow(1.0018, delta));
       this._showPivotDot(pt, 450);
       this.cb.onCameraChange(this.getCameraState());
     }, { passive: false });
 
     dom.addEventListener('contextmenu', (e) => e.preventDefault());
 
-    dom.addEventListener('pointerdown', (e) => {
-      if (e.button === 2) {
-        this._rightDown = [e.clientX, e.clientY];
-        return;
+    const clearLongPress = () => {
+      if (this._longPressTimer) {
+        clearTimeout(this._longPressTimer);
+        this._longPressTimer = null;
       }
-      if (e.button !== 0) return;
+    };
+
+    dom.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') {
+        this._anim = null;
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+        if (this._touches.size === 2) {
+          clearLongPress();
+          this._orbitDrag = null;
+          this._pointerDown = null;
+          const [p1, p2] = [...this._touches.values()];
+          const mx = (p1.x + p2.x) * 0.5;
+          const my = (p1.y + p2.y) * 0.5;
+          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const pivot = this._smartPivotPoint({ clientX: mx, clientY: my });
+          this._pinch = { mx, my, dist, pivot };
+          this._showPivotDot(pivot, 0);
+          return;
+        }
+        if (this._touches.size > 2) return;
+        this._longPressFired = false;
+        const sx = e.clientX, sy = e.clientY;
+        clearLongPress();
+        this._longPressTimer = setTimeout(() => {
+          this._longPressTimer = null;
+          if (this._touches.size === 1 && !this._pinch && (!this._orbitDrag || !this._orbitDrag.moved)) {
+            this._longPressFired = true;
+            this._orbitDrag = null;
+            this._hidePivotDot();
+            const info = this.pickPinAtClient(sx, sy);
+            if (info) this.cb.onDropPin(info);
+          }
+        }, 550);
+      } else {
+        if (e.button === 2) {
+          this._rightDown = [e.clientX, e.clientY];
+          return;
+        }
+        if (e.button !== 0) return;
+      }
       this._anim = null;
       this._pointerDown = [e.clientX, e.clientY];
       if (e.shiftKey || this.isTop2D) {
-        // Shift + Left-Drag (or plain Left-Drag in 2D Top mode) pans smoothly!
-        this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY };
-        dom.setPointerCapture(e.pointerId);
+        // Shift + Left-Drag (or plain Left-Drag / 1-finger drag in 2D Top mode) pans smoothly!
+        this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY, moved: false };
+        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
         return;
       }
       const pivot = this._smartPivotPoint(e);
       this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
-      dom.setPointerCapture(e.pointerId);
+      try { dom.setPointerCapture(e.pointerId); } catch (_) {}
     });
 
     dom.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch' && this._touches.has(e.pointerId)) {
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this._touches.size >= 2 && this._pinch) {
+          const [p1, p2] = [...this._touches.values()];
+          const mx = (p1.x + p2.x) * 0.5;
+          const my = (p1.y + p2.y) * 0.5;
+          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const dx = mx - this._pinch.mx;
+          const dy = my - this._pinch.my;
+          if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) this._panScreen(dx, dy);
+          const ratio = this._pinch.dist / dist;
+          if (Math.abs(ratio - 1) > 0.002) this._zoomAboutPoint(this._pinch.pivot, ratio);
+          this._pinch.mx = mx;
+          this._pinch.my = my;
+          this._pinch.dist = dist;
+          this._showPivotDot(this._pinch.pivot, 0);
+          return;
+        }
+      }
       if (!this._orbitDrag) {
-        const hit = this._hitPinAtClient(e.clientX, e.clientY);
-        const hid = hit ? hit.pin.id : null;
-        if (hid !== this._hoverPinId) {
-          this._hoverPinId = hid;
-          dom.style.cursor = hid ? 'pointer' : '';
+        if (e.pointerType !== 'touch') {
+          const hit = this._hitPinAtClient(e.clientX, e.clientY);
+          const hid = hit ? hit.pin.id : null;
+          if (hid !== this._hoverPinId) {
+            this._hoverPinId = hid;
+            dom.style.cursor = hid ? 'pointer' : '';
+          }
         }
         return;
       }
       const dx = e.clientX - this._orbitDrag.x;
       const dy = e.clientY - this._orbitDrag.y;
-      if (!this._orbitDrag.moved && Math.hypot(dx, dy) < 3) return;
+      const thresh = e.pointerType === 'touch' ? 6 : 3;
+      if (!this._orbitDrag.moved && Math.hypot(dx, dy) < thresh) return;
+      clearLongPress();
       this._orbitDrag.moved = true;
       this._orbitDrag.x = e.clientX;
       this._orbitDrag.y = e.clientY;
@@ -750,8 +820,35 @@ export class AssemblyView {
       else this._orbitAround(this._orbitDrag.pivot, dx, dy);
     });
 
-    dom.addEventListener('pointerup', (e) => {
-      if (e.button === 2 && this._rightDown) {
+    const endTouchOrMouse = (e, cancelled = false) => {
+      clearLongPress();
+      if (e.pointerType === 'touch') {
+        this._touches.delete(e.pointerId);
+        try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
+        if (this._pinch) {
+          if (this._touches.size < 2) {
+            this._pinch = null;
+            this._orbitDrag = null;
+            this._pointerDown = null;
+            this._hidePivotDot();
+            this.cb.onCameraChange(this.getCameraState());
+          }
+          return;
+        }
+        if (this._longPressFired) {
+          this._longPressFired = false;
+          this._orbitDrag = null;
+          this._pointerDown = null;
+          return;
+        }
+        if (cancelled) {
+          this._orbitDrag = null;
+          this._pointerDown = null;
+          this._hidePivotDot();
+          return;
+        }
+      }
+      if (e.pointerType !== 'touch' && e.button === 2 && this._rightDown) {
         const rdist = Math.hypot(e.clientX - this._rightDown[0], e.clientY - this._rightDown[1]);
         this._rightDown = null;
         if (rdist <= 5) {
@@ -760,7 +857,7 @@ export class AssemblyView {
         }
         return;
       }
-      if (e.button !== 0 || !this._pointerDown) return;
+      if ((e.pointerType !== 'touch' && e.button !== 0) || !this._pointerDown) return;
       const drag = this._orbitDrag;
       this._orbitDrag = null;
       this._hidePivotDot();
@@ -771,7 +868,19 @@ export class AssemblyView {
         this.cb.onCameraChange(this.getCameraState());
         return;
       }
-      if (dist > 5) return;
+      if (dist > (e.pointerType === 'touch' ? 10 : 5)) return;
+
+      // Double-tap on touch frames tapped part (or fits whole model)
+      if (e.pointerType === 'touch') {
+        const now = performance.now();
+        if (now - this._lastTap.t < 330 && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 28) {
+          this._lastTap = { t: 0, x: 0, y: 0 };
+          this.frameSelection(true);
+          return;
+        }
+        this._lastTap = { t: now, x: e.clientX, y: e.clientY };
+      }
+
       const pinHit = this._hitPinAtClient(e.clientX, e.clientY);
       if (pinHit && this.cb.onSelectPin) {
         this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
@@ -784,13 +893,11 @@ export class AssemblyView {
           return;
         }
       }
+      if (!this.modelRoot.visible) return;
       this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);
       if (hits.length > 0) {
-        // Resolve coplanar flush inlays (e.g. inset slot borders flush with base top):
-        // among hits within 0.25 mm of the closest hit, prefer the smaller-bbox part (the inlay),
-        // and if already selected, cycle to the next overlapping hit.
         const d0 = hits[0].distance;
         const near = [];
         const seenPids = new Set();
@@ -813,7 +920,10 @@ export class AssemblyView {
       } else {
         this.cb.onSelectPart(null, false);
       }
-    });
+    };
+
+    dom.addEventListener('pointerup', (e) => endTouchOrMouse(e, false));
+    dom.addEventListener('pointercancel', (e) => endTouchOrMouse(e, true));
 
     // Double-click any part to smoothly frame it (or empty space to frame whole assembly)
     dom.addEventListener('dblclick', (e) => {

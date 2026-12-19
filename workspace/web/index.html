@@ -2,8 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="BamStudio" />
+  <meta name="theme-color" content="#181c23" />
   <title>bam-agent Workspace</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
   <link rel="stylesheet" href="/styles.css" />
   <script type="importmap">
   {
@@ -18,6 +25,7 @@
 </head>
 <body>
   <header id="topbar">
+    <button id="btn-mob-left" class="mob-only mob-nav-btn" title="Plates / Parts / Findings / Pins" aria-label="Open panel">☰</button>
     <div class="brand">
       <span class="dot" id="sync-dot" title="SSE connection"></span>
       <strong>bam-agent</strong>
@@ -42,10 +50,12 @@
           </svg>
         </button>
       </div>
+      <button id="btn-mob-right" class="mob-only mob-nav-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
     </div>
   </header>
 
   <div id="layout">
+    <div id="mob-scrim" class="mob-scrim hidden"></div>
     <aside id="left-panel">
       <!-- Print Plates sidebar (Plates list + Lint Findings) -->
       <div id="print-sidebar" class="panel-group hidden">

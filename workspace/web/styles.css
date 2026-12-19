@@ -16,14 +16,30 @@ html, body {
   margin: 0; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  overscroll-behavior: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .muted { color: var(--muted); }
 .right-auto { margin-left: auto; }
+.mob-only { display: none; }
+.mob-nav-btn {
+  width: 32px; height: 30px; padding: 0; border-radius: 7px; flex: none;
+  background: var(--card); border: 1px solid var(--border); color: var(--text);
+  font-size: 15px; line-height: 1;
+}
+.mob-nav-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
+.mob-scrim {
+  position: fixed; inset: 0; z-index: 55;
+  background: rgba(8, 10, 14, 0.52); backdrop-filter: blur(2px);
+}
 
 #topbar {
-  height: 44px; padding: 0 12px; background: var(--panel);
+  height: calc(44px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 12px 0 12px;
+  background: var(--panel);
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 12px;
 }
@@ -60,7 +76,11 @@ button:hover { background: var(--card-hover); }
 button.active-btn { background: #1e4268; border-color: var(--accent); color: #fff; }
 button.mini { padding: 3px 7px; font-size: 11px; }
 
-#layout { display: flex; height: calc(100vh - 44px); }
+#layout {
+  display: flex;
+  height: calc(100vh - 44px);
+  height: calc(100dvh - 44px - env(safe-area-inset-top));
+}
 #left-panel {
   width: 300px; flex: none; background: var(--panel);
   border-right: 1px solid var(--border);
@@ -639,6 +659,129 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   background: var(--panel); border: 2px dashed var(--accent);
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
   font-size: 15px;
+}
+
+/* ==================== Mobile & Tablet Responsive PWA Layout ==================== */
+@media (max-width: 900px) {
+  .mob-only { display: inline-grid; place-items: center; }
+  #topbar {
+    gap: 6px;
+    padding: env(safe-area-inset-top) 8px 0 8px;
+  }
+  .brand { gap: 5px; max-width: none; flex: none; }
+  #file-label { display: none; }
+  .tabs { gap: 3px; }
+  .tab { padding: 5px 8px; font-size: 12px; }
+
+  /* Slide-over drawers for Left (Plates/Parts/Findings/Pins) & Right (Filaments) panels */
+  #left-panel, #right-panel {
+    position: fixed;
+    top: calc(44px + env(safe-area-inset-top));
+    bottom: 0;
+    width: min(86vw, 330px);
+    z-index: 60;
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 12px 42px rgba(0, 0, 0, 0.72);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #left-panel { left: 0; transform: translateX(-108%); }
+  #left-panel.mob-open { transform: translateX(0); }
+  #right-panel { right: 0; transform: translateX(108%); }
+  #right-panel.mob-open { transform: translateX(0); }
+
+  /* Floating Top Bar: single compact pill at top center */
+  .view-3d-switcher {
+    top: 8px; left: 50%; transform: translateX(-50%);
+    max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none;
+    gap: 2px; padding: 3px 4px;
+  }
+  .view-3d-switcher::-webkit-scrollbar { display: none; }
+  .v3d-btn { padding: 4px 7px; font-size: 11px; }
+  .v3d-sep { margin: 0 1px; }
+  #slice-3d-color { font-size: 11px; padding: 3px 4px; max-width: 82px; }
+  .v3d-chk { font-size: 11px; padding: 0 3px 0 1px; }
+
+  /* Top-Left Pin & Backdrop tucked below top bar on mobile */
+  .canvas-top-left-hud {
+    top: 52px; left: 10px;
+    flex-direction: column; gap: 6px;
+  }
+  .hud-icon-btn { width: 32px; height: 32px; font-size: 15px; }
+
+  /* Compact World Portal below top bar on right */
+  .world-pip { top: 52px; right: 10px; }
+  .pip-square { width: 52px; height: 52px; border-radius: 9px; }
+  .pip-drawer { display: none; }
+
+  /* Vertical Layer Rail fits cleanly between World Portal & bottom scrubber */
+  .slice-v-rail {
+    right: 10px; top: 114px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    width: 44px; padding: 6px 3px; gap: 5px;
+  }
+  .v-step-btn { width: 30px; height: 24px; }
+  .v-mode-btn { width: 32px; height: 26px; }
+
+  /* Scaled ViewCube seated cleanly above the full-width bottom timeline bar */
+  .canvas-hud {
+    left: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    transform: scale(0.76);
+    transform-origin: bottom left;
+  }
+
+  /* Full-width thumb-friendly bottom progression scrubber */
+  .slice-prog-bar, .slice-prog-bar.wide-2d {
+    left: 10px; right: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    padding: 6px 8px; gap: 6px;
+  }
+  .prog-step-btn { width: 30px; height: 30px; font-size: 16px; }
+  .prog-gcode-btn { height: 30px; padding: 0 9px; font-size: 12px; }
+  .prog-track { height: 30px; min-width: 80px; }
+  .prog-thumb { width: 18px; height: 18px; }
+  .slice-legend {
+    bottom: calc(58px + env(safe-area-inset-bottom));
+    font-size: 10px; padding: 3px 8px; gap: 6px;
+  }
+  .legend-bar { width: 64px; }
+
+  /* Bottom-sheet G-code drawer on mobile (keep 3D canvas visible in top half!) */
+  .gcode-panel {
+    top: auto; left: 0; right: 0; bottom: 0;
+    width: 100%; height: 42dvh;
+    border-left: none; border-top: 1px solid rgba(255, 255, 255, 0.16);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.55);
+  }
+  #stage.gcode-open .world-pip,
+  #stage.gcode-open .slice-v-rail { right: 10px; }
+  #stage.gcode-open .slice-v-rail { bottom: calc(42dvh + 56px); }
+  #stage.gcode-open .slice-prog-bar {
+    right: 10px;
+    bottom: calc(42dvh + 8px);
+  }
+  #stage.gcode-open .canvas-hud { bottom: calc(42dvh + 60px); }
+  #stage.gcode-open .view-3d-switcher,
+  #stage.gcode-open .slice-legend { left: 50%; }
+  #stage.gcode-open .slice-legend { bottom: calc(42dvh + 54px); }
+
+  /* Popovers fit cleanly inside narrow phone screens */
+  .fil-popover, .pin-popover {
+    width: min(92vw, 330px);
+    max-height: 70dvh;
+  }
+  .toast {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+}
+
+@media (max-width: 540px) {
+  .brand strong { display: none; }
+  .tab { padding: 5px 7px; font-size: 11.5px; }
+  .icon-pill-btn { width: 26px; height: 26px; }
 }
 
 

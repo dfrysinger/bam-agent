@@ -1031,6 +1031,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif target.endswith(".html"):
             ctype = "text/html; charset=utf-8"
+        elif target.endswith(".webmanifest"):
+            ctype = "application/manifest+json; charset=utf-8"
         self._send_bytes(200, open(target, "rb").read(), ctype or "application/octet-stream")
 
     def do_GET(self):
@@ -1305,11 +1307,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "unknown endpoint"})
 
 
-def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None):
+def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1"):
     if initial_file:
         HUB.open_file(initial_file, mode=initial_mode)
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(json.dumps({"ok": True, "url": "http://127.0.0.1:%d" % port, "pid": os.getpid()}), flush=True)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -1320,11 +1322,12 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; use tailscale serve for remote HTTPS)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--file", help="optional initial .3mf/.gcode.3mf/.stl/.glb file or directory to load")
     ap.add_argument("--mode", choices=["slice", "assembly"], help="initial view mode")
     a = ap.parse_args()
-    run_server(port=a.port, initial_file=a.file, initial_mode=a.mode)
+    run_server(port=a.port, initial_file=a.file, initial_mode=a.mode, host=a.host)
 
 
 if __name__ == "__main__":
