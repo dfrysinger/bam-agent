@@ -1307,10 +1307,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "unknown endpoint"})
 
 
+class WorkspaceHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1"):
     if initial_file:
         HUB.open_file(initial_file, mode=initial_mode)
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = WorkspaceHTTPServer((host, port), Handler)
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()

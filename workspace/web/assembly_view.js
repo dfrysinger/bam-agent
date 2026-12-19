@@ -1206,10 +1206,19 @@ export class AssemblyView {
     this.originOffset = { cx, cy, cz };
     const asmCenterYUp = new THREE.Vector3(0, (maxz - cz) / 2, 0);
 
-    const loads = meta.parts.map(async (p) => {
-      const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
-      if (!r.ok) return;
-      const ab = await r.arrayBuffer();
+    const loadOnePart = async (p) => {
+      let ab = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
+          if (r.ok) {
+            ab = await r.arrayBuffer();
+            break;
+          }
+        } catch (_) {}
+        await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
+      }
+      if (!ab || ab.byteLength < 8) return;
       const dv = new DataView(ab);
       const nVerts = dv.getUint32(0, true);
       const nIdxs = dv.getUint32(4, true);
@@ -1238,9 +1247,18 @@ export class AssemblyView {
       if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
       else dir.normalize();
       this.partMeshes.set(p.id, { mesh, basePos: new THREE.Vector3(0, 0, 0), dir, meta: p, edgesGeo });
+    };
+
+    // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
+    const queue = [...meta.parts];
+    const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+      while (queue.length) {
+        const p = queue.shift();
+        if (p) await loadOnePart(p);
+      }
     });
 
-    await Promise.all(loads);
+    await Promise.all(workers);
     this.fitCamera('iso');
   }
 
