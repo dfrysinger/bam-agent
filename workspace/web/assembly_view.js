@@ -2361,6 +2361,7 @@ export class AssemblyView {
     // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
     let seamMesh = null;
     let topSeamMesh = null;
+    const seamSegs = seamN > 0 ? new Int32Array(seamN) : null;
     if (seamN > 0) {
       const sGeo = new THREE.SphereGeometry(0.32, 12, 12);
       const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.34, metalness: 0.05 });
@@ -2374,7 +2375,9 @@ export class AssemblyView {
         const sx = (seams[s4] + adx) - cx;
         const sz = -((seams[s4 + 1] + ady) - cy);
         const sy = seams[s4 + 2] - cz;
-        const flags = Math.round(seams[s4 + 3]);
+        const rawFlag = Math.round(seams[s4 + 3]);
+        const flags = rawFlag & 7;
+        seamSegs[i] = rawFlag >> 3;
         const isScarf = (flags & 1) !== 0 || (flags & 4) !== 0;
         const isOpen = !isScarf && (flags & 2) !== 0;
         const sc = isScarf ? 0.0 : (isOpen ? 1.35 : 1.0);
@@ -2412,7 +2415,7 @@ export class AssemblyView {
     this.slice3d = {
       hdr, coords, attrs, dims, env, scarfT, mesh, topMesh,
       jointMesh, topJointMesh, jointSegIdx, segJointCount, jointTotal,
-      seamMesh, topSeamMesh, bboxBox,
+      seamMesh, topSeamMesh, seamSegs, bboxBox,
       colorMode: 'feature',
       showSeams: true,
       belowMode: 'ghost', // 'solid' | 'ghost' | 'single'
@@ -2778,7 +2781,18 @@ export class AssemblyView {
       this.slice3d.seamMesh.count = lay.seam_start || 0;
     }
     if (this.slice3d.topSeamMesh) {
-      this.slice3d.topSeamMesh.count = segN > 0 ? (lay.seam_count || 0) : 0;
+      const ss = lay.seam_start || 0;
+      const sc = lay.seam_count || 0;
+      const sSegs = this.slice3d.seamSegs;
+      let visSeams = 0;
+      if (segN > 0 && sc > 0 && sSegs) {
+        for (let k = 0; k < sc; k++) {
+          const triggerSeg = sSegs[ss + k];
+          if (triggerSeg <= segN) visSeams = k + 1;
+          else break;
+        }
+      }
+      this.slice3d.topSeamMesh.count = visSeams;
     }
     this._updateNozzleMarker(lay, segN);
   }

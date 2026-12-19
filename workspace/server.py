@@ -833,13 +833,16 @@ class WorkspaceHub:
                 ld = p["layers"][ln]
                 lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
                 segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
+                seg_idx_map = {id(s): (i + 1) for i, s in enumerate(segs)}
                 seam_start = len(seams_all)
-                # Extract outer wall seams:
-                #   flags: 0 = standard Z-seam (subtle pearl dot),
-                #          1 = scarf start (shown via bead gradient, no dot),
-                #          4 = scarf end (shown via bead gradient, no dot)
+                lay_seams = []  # (seam_seg, x, y, z, flags)
+                # Extract outer wall seams with their exact 1-based seg_in_layer:
+                #   flags (bits 0..2): 0 = standard Z-seam (subtle pearl dot, appears when loop closes),
+                #                      1 = scarf start (shown via bead gradient, no dot),
+                #                      4 = scarf end (shown via bead gradient, no dot)
                 for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
                     sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
+                    end_seg = seg_idx_map.get(id(ch[-1]), seg_idx_map.get(id(ch[0]), 1))
                     scarf_segs = [s for s in ch if abs(s[SEG_DZ]) > 1e-4]
                     s0 = ch[0]
                     denom0 = (s0[SEG_W] or 0.42) * s0[SEG_SPEED]
@@ -850,9 +853,11 @@ class WorkspaceHub:
                         # Mark exact Scarf Start & Scarf End (never flag scarf overlap as an open gap!)
                         sc_sx, sc_sy = scarf_segs[0][SEG_X0], scarf_segs[0][SEG_Y0]
                         sc_ex, sc_ey = scarf_segs[-1][SEG_X1], scarf_segs[-1][SEG_Y1]
-                        seams_all.append((sc_sx, sc_sy, z_mid, 1.0))
+                        sc_s_seg = seg_idx_map.get(id(scarf_segs[0]), 1)
+                        sc_e_seg = seg_idx_map.get(id(scarf_segs[-1]), end_seg)
+                        lay_seams.append((sc_s_seg, sc_sx, sc_sy, z_mid, 1))
                         if (sc_ex - sc_sx) ** 2 + (sc_ey - sc_sy) ** 2 > 0.04:
-                            seams_all.append((sc_ex, sc_ey, z_mid, 4.0))
+                            lay_seams.append((sc_e_seg, sc_ex, sc_ey, z_mid, 4))
                         # Also flag the matching ceiling-down closing taper segments at the tail of this scarf chain
                         # so BOTH interlocking scarf wedges render with the start->end gradient (visible from above too!).
                         sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
@@ -870,7 +875,11 @@ class WorkspaceHub:
                             else:
                                 break
                     else:
-                        seams_all.append((sx, sy, z_mid, 0.0))
+                        lay_seams.append((end_seg, sx, sy, z_mid, 0))
+                lay_seams.sort(key=lambda item: item[0])
+                for s_seg, sx, sy, z_mid, flg in lay_seams:
+                    packed_flag = float(((int(s_seg) & 0x1FFFFF) << 3) | (int(flg) & 7))
+                    seams_all.append((sx, sy, z_mid, packed_flag))
                 seam_count = len(seams_all) - seam_start
 
                 layers_meta.append({
