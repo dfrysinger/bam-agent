@@ -121,7 +121,12 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   border-left: 3px solid var(--warn); cursor: pointer; font-size: 12px;
 }
 .finding-card.error { border-left-color: var(--err); }
-.finding-card:hover, .finding-card.selected { background: var(--card-hover); }
+.finding-card:hover { background: var(--card-hover); }
+.finding-card.selected {
+  background: rgba(255, 0, 238, 0.14);
+  border-left-color: #ff00ee;
+  box-shadow: inset 0 0 0 1px rgba(255, 0, 238, 0.38);
+}
 .finding-meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
 
 .part-row {
@@ -284,19 +289,25 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .pop-item:hover { background: var(--card-hover); border-color: var(--accent); }
 .pop-footer { padding: 7px 10px; border-top: 1px solid var(--border); background: var(--panel); }
 
-/* Floating 3D Canvas HUD (Bottom-Left: Pin + Backdrop icons + ViewCube) */
+/* Top-Left Floating Canvas Tools (Pin + Backdrop) */
+.canvas-top-left-hud {
+  position: absolute; top: 14px; left: 16px; z-index: 16;
+  display: flex; align-items: center; gap: 6px; user-select: none;
+}
+
+/* Floating 3D Canvas HUD (Bottom-Left: ViewCube) */
 .canvas-hud {
   position: absolute; bottom: 14px; left: 16px; z-index: 15;
   display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
   user-select: none; pointer-events: none;
 }
 .canvas-hud button, .viewcube-scene { pointer-events: auto; }
-.hud-top-row { display: flex; gap: 5px; }
 .hud-icon-btn {
   width: 28px; height: 28px; padding: 0; border-radius: 6px;
-  background: rgba(24, 28, 35, 0.78); backdrop-filter: blur(6px);
+  background: rgba(24, 28, 35, 0.82); backdrop-filter: blur(8px);
   border: 1px solid rgba(255, 255, 255, 0.14); color: var(--text);
   font-size: 14px; line-height: 1; display: grid; place-items: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 .hud-icon-btn:hover { background: rgba(42, 49, 64, 0.92); border-color: var(--accent); }
 

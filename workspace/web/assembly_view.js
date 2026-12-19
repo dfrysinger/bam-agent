@@ -246,6 +246,9 @@ export class AssemblyView {
     this.sliceAlign = { dx: 0, dy: 0 };
     this.isTop2D = false;
     this._saved3DCam = null;
+    this.highlightedFinding = null;
+    this.findingHighlightGroup = new THREE.Group();
+    this.findingHighlightGroup.visible = false;
     this._ghostMat = new THREE.MeshPhysicalMaterial({
       color: 0xb8d4ff, roughness: 0.42, metalness: 0.0,
       transparent: true, opacity: 0.22, depthWrite: false, side: THREE.FrontSide,
@@ -341,6 +344,7 @@ export class AssemblyView {
     this.modelRoot = new THREE.Group();
     this.scene.add(this.modelRoot);
     this.scene.add(this.slice3dGroup);
+    this.scene.add(this.findingHighlightGroup);
     this.scene.add(this.selectionHelpers);
     this.scene.add(this.pinGroup);
 
@@ -782,13 +786,15 @@ export class AssemblyView {
       const a = this._anim;
       const t = Math.min(1, (performance.now() - a.t0) / a.dur);
       const ease = 1 - Math.pow(1 - t, 3);
-      if (a.dolly) {
-        const fov = THREE.MathUtils.lerp(a.fov0, a.fov1, ease);
+      if (a.spherical) {
+        const az = a.az0 + a.dAz * ease;
+        const polar = THREE.MathUtils.lerp(a.polar0, a.polar1, ease);
+        const sinP = Math.sin(polar);
+        const dir = new THREE.Vector3(sinP * Math.sin(az), Math.cos(polar), sinP * Math.cos(az));
+        const tanCur = a.tan0 * Math.pow(a.tan1 / a.tan0, ease);
+        const fov = THREE.MathUtils.radToDeg(2 * Math.atan(tanCur));
         const hVis = THREE.MathUtils.lerp(a.hVis0, a.hVis1, ease);
-        const dist = hVis / Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(fov / 2)));
-        const dir = a.dir0.clone().lerp(a.dir1, ease);
-        if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0.002);
-        dir.normalize();
+        const dist = hVis / Math.max(0.015, tanCur);
         this.controls.target.lerpVectors(a.c0, a.c1, ease);
         this.camera.position.copy(this.controls.target).addScaledVector(dir, dist);
         this.camera.fov = fov;
@@ -836,69 +842,84 @@ export class AssemblyView {
     this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
   }
 
+  _startSphericalAnim({ target1, dir1, fov1, hVis1 = null, dur = 300, animate = true, onDone = null }) {
+    const c0 = this.controls.target.clone();
+    const curOff = this.camera.position.clone().sub(c0);
+    const curDist = Math.max(5, curOff.length());
+    const dir0 = curOff.clone().normalize();
+    const tan0 = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+    const tan1 = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(fov1 / 2)));
+    const hVis0 = curDist * tan0;
+    const hEnd = hVis1 != null ? hVis1 : hVis0;
+    const d1 = dir1.clone().normalize();
+    const c1 = target1 ? target1.clone() : c0.clone();
+
+    if (!animate) {
+      this._anim = null;
+      const dist1 = hEnd / tan1;
+      this.controls.target.copy(c1);
+      this.camera.fov = fov1;
+      this.camera.near = Math.max(0.2, dist1 * 0.015);
+      this.camera.far = Math.max(8000, dist1 * 4.5);
+      this.camera.updateProjectionMatrix();
+      this.camera.position.copy(c1).addScaledVector(d1, dist1);
+      this.camera.lookAt(c1);
+      this.controls.update();
+      if (onDone) onDone();
+      return;
+    }
+
+    const polar0 = Math.acos(THREE.MathUtils.clamp(dir0.y, -1, 1));
+    const az0 = Math.hypot(dir0.x, dir0.z) > 1e-5 ? Math.atan2(dir0.x, dir0.z) : 0;
+    const polar1 = Math.acos(THREE.MathUtils.clamp(d1.y, -1, 1));
+    const az1 = Math.hypot(d1.x, d1.z) > 1e-5 ? Math.atan2(d1.x, d1.z) : 0;
+    let dAz = az1 - az0;
+    while (dAz > Math.PI) dAz -= Math.PI * 2;
+    while (dAz < -Math.PI) dAz += Math.PI * 2;
+
+    this._anim = {
+      spherical: true,
+      t0: performance.now(),
+      dur,
+      az0, dAz,
+      polar0, polar1,
+      tan0, tan1,
+      hVis0, hVis1: hEnd,
+      c0, c1,
+      onDone,
+    };
+  }
+
   setTop2DMode(enable, animate = true) {
     const want = !!enable;
     if (want === this.isTop2D && !animate) return;
     const curTarget = this.controls.target.clone();
     const curOff = this.camera.position.clone().sub(curTarget);
-    const curDist = Math.max(5, curOff.length());
     const curDir = curOff.clone().normalize();
-    const curFov = this.camera.fov;
-    const hVis0 = curDist * Math.tan(THREE.MathUtils.degToRad(curFov / 2));
 
     if (want) {
       if (!this.isTop2D) {
-        this._saved3DCam = {
-          dir: curDir.clone(),
-          target: curTarget.clone(),
-          hVis: hVis0,
-          fov: 38,
-        };
+        this._saved3DCam = { dir: curDir.clone(), fov: 38 };
       }
       this.isTop2D = true;
-      const dir1 = new THREE.Vector3(0, 1, 0.002).normalize();
-      if (!animate) {
-        const dist1 = hVis0 / Math.tan(THREE.MathUtils.degToRad(3.5));
-        this.camera.fov = 7;
-        this.camera.near = Math.max(0.2, dist1 * 0.015);
-        this.camera.far = Math.max(8000, dist1 * 4.5);
-        this.camera.updateProjectionMatrix();
-        this.camera.position.copy(curTarget).addScaledVector(dir1, dist1);
-        this.camera.lookAt(curTarget);
-        this.controls.update();
-      } else {
-        this._anim = {
-          dolly: true, t0: performance.now(), dur: 320,
-          fov0: curFov, fov1: 7,
-          hVis0, hVis1: hVis0,
-          dir0: curDir, dir1,
-          c0: curTarget, c1: curTarget.clone(),
-        };
-      }
+      this._startSphericalAnim({
+        target1: curTarget,
+        dir1: new THREE.Vector3(0, 1, 0.002),
+        fov1: 7,
+        dur: 320,
+        animate,
+      });
     } else {
       this.isTop2D = false;
       const saved = this._saved3DCam;
       const dir1 = saved ? saved.dir.clone() : new THREE.Vector3(0.75, 0.58, 0.85).normalize();
-      const target1 = curTarget.clone();
-      const fov1 = 38;
-      if (!animate) {
-        const dist1 = hVis0 / Math.tan(THREE.MathUtils.degToRad(fov1 / 2));
-        this.camera.fov = fov1;
-        this.camera.near = 0.2;
-        this.camera.far = Math.max(5000, dist1 * 6);
-        this.camera.updateProjectionMatrix();
-        this.camera.position.copy(target1).addScaledVector(dir1, dist1);
-        this.camera.lookAt(target1);
-        this.controls.update();
-      } else {
-        this._anim = {
-          dolly: true, t0: performance.now(), dur: 300,
-          fov0: curFov, fov1,
-          hVis0, hVis1: hVis0,
-          dir0: curDir, dir1,
-          c0: curTarget, c1: target1,
-        };
-      }
+      this._startSphericalAnim({
+        target1: curTarget,
+        dir1,
+        fov1: 38,
+        dur: 300,
+        animate,
+      });
     }
     if (this.cb.onTop2DChange) this.cb.onTop2DChange(this.isTop2D);
   }
@@ -1109,6 +1130,8 @@ export class AssemblyView {
     }
     this.slice3dGroup.clear();
     this.slice3d = null;
+    this.highlightedFinding = null;
+    this._clearFindingOutline();
     this.slice3dGroup.visible = false;
     this.nozzleGroup.visible = false;
     this.setView3DMode('model');
@@ -1308,6 +1331,89 @@ export class AssemblyView {
     return hdr;
   }
 
+  _clearFindingOutline() {
+    while (this.findingHighlightGroup.children.length) {
+      const ch = this.findingHighlightGroup.children.pop();
+      ch.geometry?.dispose();
+      ch.material?.dispose();
+    }
+    this.findingHighlightGroup.visible = false;
+  }
+
+  _matchedFindingSegSet(lay) {
+    const f = this.highlightedFinding;
+    if (!f || !lay || !this.slice3d || f.layer !== lay.layer) return null;
+    const matched = new Set();
+    if (Array.isArray(f.seg_indices) && f.seg_indices.length > 0) {
+      for (const ix of f.seg_indices) {
+        if (ix >= 0 && ix < lay.count) matched.add(ix);
+      }
+    } else if (Array.isArray(f.bbox) && f.bbox.length === 4) {
+      const [bx0, by0, bx1, by1] = f.bbox;
+      const pad = 0.5;
+      const coords = this.slice3d.coords;
+      const start = lay.start;
+      for (let si = 0; si < lay.count; si++) {
+        const c4 = (start + si) * 4;
+        const mx = (coords[c4] + coords[c4 + 2]) * 0.5;
+        const my = (coords[c4 + 1] + coords[c4 + 3]) * 0.5;
+        if (mx >= bx0 - pad && mx <= bx1 + pad && my >= by0 - pad && my <= by1 + pad) {
+          matched.add(si);
+        }
+      }
+    }
+    return matched;
+  }
+
+  _rebuildFindingOutline(lay) {
+    this._clearFindingOutline();
+    const f = this.highlightedFinding;
+    if (!f || !lay || f.layer !== lay.layer || !Array.isArray(f.bbox) || f.bbox.length !== 4) return;
+    if (this.view3dMode === 'model') return;
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const pad = 0.65;
+    const x0 = (f.bbox[0] - pad + adx) - cx;
+    const x1 = (f.bbox[2] + pad + adx) - cx;
+    const z0 = -((f.bbox[1] - pad + ady) - cy);
+    const z1 = -((f.bbox[3] + pad + ady) - cy);
+    const yTop = (lay.z - cz) + 0.14;
+    const yBot = Math.max(-0.02, (lay.z - (lay.height || 0.2) - cz) - 0.04);
+
+    // Crisp neon-magenta 3D callout frame around the offending extrusion region
+    const verts = new Float32Array([
+      // Top loop
+      x0, yTop, z0,  x1, yTop, z0,
+      x1, yTop, z0,  x1, yTop, z1,
+      x1, yTop, z1,  x0, yTop, z1,
+      x0, yTop, z1,  x0, yTop, z0,
+      // Subtle vertical corner ticks
+      x0, yBot, z0,  x0, yTop, z0,
+      x1, yBot, z0,  x1, yTop, z0,
+      x1, yBot, z1,  x1, yTop, z1,
+      x0, yBot, z1,  x0, yTop, z1,
+    ]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color: 0xff00ee, transparent: true, opacity: 0.95, depthTest: false,
+    });
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.renderOrder = 15;
+    this.findingHighlightGroup.add(lines);
+    this.findingHighlightGroup.visible = true;
+  }
+
+  setHighlightedFinding(finding) {
+    this.highlightedFinding = finding || null;
+    if (this.slice3d) {
+      this._syncTopLayerBuffers(true);
+    } else {
+      this._clearFindingOutline();
+    }
+  }
+
   _syncTopLayerBuffers(force = false) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
     const s = this.slice3d;
@@ -1316,13 +1422,37 @@ export class AssemblyView {
     if (force || s._copiedTopIdx !== s.layerIdx) {
       s._copiedTopIdx = s.layerIdx;
       if (lay.count > 0) {
-        s.topMesh.instanceMatrix.array.set(
-          s.mesh.instanceMatrix.array.subarray(lay.start * 16, (lay.start + lay.count) * 16)
-        );
+        const topMat = s.topMesh.instanceMatrix.array;
+        const topCol = s.topMesh.instanceColor.array;
+        topMat.set(s.mesh.instanceMatrix.array.subarray(lay.start * 16, (lay.start + lay.count) * 16));
+        topCol.set(s.mesh.instanceColor.array.subarray(lay.start * 3, (lay.start + lay.count) * 3));
+
+        // If a lint finding is active on this layer, dim non-problem beads and light up the exact offending
+        // extrusion segments in unmistakable electric neon magenta (#ff00ee) with proud cross-section!
+        const matched = this._matchedFindingSegSet(lay);
+        if (matched && matched.size > 0) {
+          const hiCol = new THREE.Color('#ff00ee');
+          for (let si = 0; si < lay.count; si++) {
+            const c3 = si * 3;
+            if (matched.has(si)) {
+              topCol[c3] = hiCol.r;
+              topCol[c3 + 1] = hiCol.g;
+              topCol[c3 + 2] = hiCol.b;
+              // Puff bead height (col 1: indices 4..6) and width (col 2: indices 8..10) slightly so it pops
+              const m16 = si * 16;
+              topMat[m16 + 4] *= 1.32; topMat[m16 + 5] *= 1.32; topMat[m16 + 6] *= 1.32;
+              topMat[m16 + 8] *= 1.32; topMat[m16 + 9] *= 1.32; topMat[m16 + 10] *= 1.32;
+            } else {
+              const r = topCol[c3], g = topCol[c3 + 1], b = topCol[c3 + 2];
+              const lum = 0.25 * r + 0.65 * g + 0.10 * b;
+              const dim = lum * 0.28 + 0.035;
+              topCol[c3] = r * 0.24 + dim * 0.76;
+              topCol[c3 + 1] = g * 0.24 + dim * 0.76;
+              topCol[c3 + 2] = b * 0.24 + dim * 0.76;
+            }
+          }
+        }
         s.topMesh.instanceMatrix.needsUpdate = true;
-        s.topMesh.instanceColor.array.set(
-          s.mesh.instanceColor.array.subarray(lay.start * 3, (lay.start + lay.count) * 3)
-        );
         s.topMesh.instanceColor.needsUpdate = true;
       }
       if (s.seamMesh && s.topSeamMesh && (lay.seam_count || 0) > 0) {
@@ -1337,6 +1467,7 @@ export class AssemblyView {
         );
         s.topSeamMesh.instanceColor.needsUpdate = true;
       }
+      this._rebuildFindingOutline(lay);
     }
   }
 
@@ -1449,15 +1580,20 @@ export class AssemblyView {
     const count = lay.count;
     const img = ctx.createImageData(w, 1);
     const data = img.data;
+    const matched = this._matchedFindingSegSet(lay);
     for (let x = 0; x < w; x++) {
       const si = Math.min(count - 1, Math.floor((x / w) * count));
-      const c3 = (start + si) * 3;
-      // Convert linear RGB back to sRGB for crisp 2D canvas display
-      const r = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3]), 1 / 2.2) * 255));
-      const g = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 1]), 1 / 2.2) * 255));
-      const b = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 2]), 1 / 2.2) * 255));
       const o = x * 4;
-      data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 215;
+      if (matched && matched.has(si)) {
+        data[o] = 255; data[o + 1] = 20; data[o + 2] = 238; data[o + 3] = 255;
+      } else {
+        const c3 = (start + si) * 3;
+        // Convert linear RGB back to sRGB for crisp 2D canvas display
+        const r = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3]), 1 / 2.2) * 255));
+        const g = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 1]), 1 / 2.2) * 255));
+        const b = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 2]), 1 / 2.2) * 255));
+        data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 215;
+      }
     }
     for (let y = 0; y < h; y++) ctx.putImageData(img, 0, y);
   }
@@ -1610,10 +1746,13 @@ export class AssemblyView {
     this.modelRoot.visible = (next === 'model' || next === 'overlay');
     this.selectionHelpers.visible = (next === 'model');
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
-    if (next === 'model') this.nozzleGroup.visible = false;
-    else if (this.slice3d) {
+    if (next === 'model') {
+      this.nozzleGroup.visible = false;
+      this.findingHighlightGroup.visible = false;
+    } else if (this.slice3d) {
       const lay = this.slice3d.hdr.layers[this.slice3d.layerIdx];
       this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay?.count ?? 0);
+      this._rebuildFindingOutline(lay);
     }
   }
 
@@ -1644,33 +1783,15 @@ export class AssemblyView {
     const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
     if (dir.lengthSq() < 1e-6) dir.set(0.75, 0.58, 0.85);
     dir.normalize();
-    // Clicking a non-Top face/corner from 2D Top smoothly dolly-zooms back to 38 deg perspective at the exact same screen scale!
     const isTopDir = Math.abs(dirArr[0]) < 0.05 && dirArr[1] > 0.9 && Math.abs(dirArr[2]) < 0.05;
-    if (this.isTop2D && !isTopDir && !fitToScreen) {
-      const curTarget = this.controls.target.clone();
-      const curOff = this.camera.position.clone().sub(curTarget);
-      const hVis0 = Math.max(5, curOff.length()) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const leavingTop2D = this.isTop2D && !isTopDir;
+    const targetFov = leavingTop2D ? 38 : this.camera.fov;
+    if (leavingTop2D) {
       this.isTop2D = false;
-      this._anim = {
-        dolly: true, t0: performance.now(), dur: 280,
-        fov0: this.camera.fov, fov1: 38,
-        hVis0, hVis1: hVis0,
-        dir0: curOff.normalize(), dir1: dir,
-        c0: curTarget, c1: curTarget.clone(),
-      };
-      if (this.cb.onTop2DChange) this.cb.onTop2DChange(false);
-      return;
-    }
-    if (this.isTop2D && !isTopDir) {
-      this.isTop2D = false;
-      this.camera.fov = 38;
-      this.camera.near = 0.2;
-      this.camera.updateProjectionMatrix();
       if (this.cb.onTop2DChange) this.cb.onTop2DChange(false);
     }
 
     if (fitToScreen) {
-      // Fit selected part(s), or whole assembly if nothing selected, from this exact face/corner angle
       const box = new THREE.Box3();
       if (this.selectedIds.size > 0) {
         for (const id of this.selectedIds) {
@@ -1683,17 +1804,13 @@ export class AssemblyView {
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
       const radius = Math.max(8, size.length() * 0.5);
-      const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.18;
-      this.camera.near = Math.max(0.1, dist / 400);
-      this.camera.far = Math.max(2000, dist * 12);
-      this.camera.updateProjectionMatrix();
-      this._animateTo(center.clone().addScaledVector(dir, dist), center, animate);
+      const tan1 = Math.tan(THREE.MathUtils.degToRad(targetFov / 2));
+      const hVis1 = radius * 1.18 * (tan1 / Math.sin(THREE.MathUtils.degToRad(targetFov / 2)));
+      this._startSphericalAnim({ target1: center, dir1: dir, fov1: targetFov, hVis1, dur: 280, animate });
       this._showPivotDot(center, 450);
     } else {
-      // Single-click: rotate smoothly around current pivot keeping current zoom distance
       const pivot = this.selectedIds.size > 0 ? this._selectionOrModelCenter() : this.controls.target.clone();
-      const dist = Math.max(12, this.camera.position.distanceTo(pivot));
-      this._animateTo(pivot.clone().addScaledVector(dir, dist), pivot, animate);
+      this._startSphericalAnim({ target1: pivot, dir1: dir, fov1: targetFov, dur: 280, animate });
     }
   }
 

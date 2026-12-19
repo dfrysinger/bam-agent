@@ -116,11 +116,21 @@
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
-        <!-- Floating Print Plate Top Bar: Geometry Mode + Smooth 2D Top + Debug View + Seams -->
-        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the camera (V: Model/Sliced, Shift+V: Overlay, 2: 2D Top)">
+        <!-- Top-Left Floating Canvas Tools: Draggable Pin + Backdrop Switcher -->
+        <div id="canvas-top-left-hud" class="canvas-top-left-hud hidden">
+          <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click model)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
+              <circle cx="12" cy="10" r="2.3"/>
+            </svg>
+          </button>
+          <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
+        </div>
+
+        <!-- Floating Print Plate Top Bar: Model / Sliced + Smooth 2D Top + Debug View + Seams -->
+        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the camera (V: Model/Sliced, 2: 2D Top)">
           <button data-pview="3d_model" class="v3d-btn">Model</button>
           <button data-pview="3d_sliced" class="v3d-btn active">Sliced</button>
-          <button data-pview="overlay" class="v3d-btn">Overlay</button>
           <span class="v3d-sep"></span>
           <button id="btn-top-2d" class="v3d-btn" title="Smoothly animate to flat Top-Down 2D view (2)">2D Top</button>
           <span id="v3d-slice-sep" class="v3d-sep"></span>
@@ -181,17 +191,8 @@
           <button id="btn-gcode-toggle" class="prog-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
         </div>
 
-        <!-- Bottom-Left Floating Canvas HUD: Pin + Backdrop icons + Interactive 3D ViewCube -->
+        <!-- Bottom-Left Floating Interactive 3D ViewCube -->
         <div id="canvas-hud" class="canvas-hud hidden">
-          <div class="hud-top-row">
-            <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click model)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
-                <circle cx="12" cy="10" r="2.3"/>
-              </svg>
-            </button>
-            <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
-          </div>
           <div class="viewcube-scene" id="viewcube-scene" title="Click face/corner to rotate · Double-click to fit · Drag to orbit">
             <div class="viewcube" id="viewcube">
               <div class="vc-face vc-front" data-dir="0,0.02,1">

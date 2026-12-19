@@ -50,6 +50,19 @@ BASELINE_SAFETY_KEYS = frozenset({
 })
 
 MASK_PX_PER_MM = 10.0           # 0.1 mm resolution (~4x finer than 0.42 mm nozzle)
+_VIEW_SKIP_FEATS = frozenset({"Prime tower", "Wipe tower", "Custom"})
+
+
+def _layer_view_index_map(segs):
+    """Map raw index in ld['segs'] -> filtered segment index used by workspace /api/slice/3d."""
+    out = {}
+    fi = 0
+    for i, s in enumerate(segs):
+        if s[SEG_FEAT] in _VIEW_SKIP_FEATS:
+            continue
+        out[i] = fi
+        fi += 1
+    return out
 
 
 def _seg_len(s):
@@ -374,26 +387,29 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
         prev_px = prev_mask.load()
 
         runs_by_obj = defaultdict(list)
+        vmap = _layer_view_index_map(segs)
         run = []
+        run_idxs = []
         run_len = 0.0
         run_c_sum = 0.0
         run_spd_sum = 0.0
 
         def flush_run():
-            nonlocal run, run_len, run_c_sum, run_spd_sum
+            nonlocal run, run_idxs, run_len, run_c_sum, run_spd_sum
             if run and run_len >= min_run_mm:
                 avg_c = run_c_sum / max(run_len, 1e-6)
                 avg_spd = run_spd_sum / max(run_len, 1e-6)
                 runs_by_obj[run[0][SEG_OBJ]].append({
                     "feat": run[0][SEG_FEAT],
                     "bbox": _chain_bbox(run),
+                    "seg_indices": list(run_idxs),
                     "length_mm": round(run_len, 2),
                     "contact_pct": round(avg_c * 100, 1),
                     "mean_speed": round(avg_spd, 1),
                 })
-            run, run_len, run_c_sum, run_spd_sum = [], 0.0, 0.0, 0.0
+            run, run_idxs, run_len, run_c_sum, run_spd_sum = [], [], 0.0, 0.0, 0.0
 
-        for s in segs:
+        for si, s in enumerate(segs):
             if s[SEG_FEAT] not in ("Outer wall", "Inner wall"):
                 flush_run()
                 continue
@@ -406,6 +422,8 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                             or math.hypot(s[SEG_X0] - run[-1][SEG_X1], s[SEG_Y0] - run[-1][SEG_Y1]) > 0.5):
                     flush_run()
                 run.append(s)
+                if si in vmap:
+                    run_idxs.append(vmap[si])
                 run_len += L
                 run_c_sum += c * L
                 run_spd_sum += s[SEG_SPEED] * L
@@ -432,6 +450,7 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                         "layer": ln,
                         "z": ld["z"],
                         "bbox": r["bbox"],
+                        "seg_indices": r["seg_indices"],
                         "length_mm": r["length_mm"],
                         "contact_pct": r["contact_pct"],
                         "mean_speed": r["mean_speed"],
@@ -442,6 +461,7 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                 worst = max(runs, key=lambda r: (1 if _sev(r) == "error" else 0, r["length_mm"] * (100 - r["contact_pct"])))
                 total_mm = round(sum(r["length_mm"] for r in runs), 1)
                 sev = "error" if any(_sev(r) == "error" for r in runs) else "warn"
+                all_idxs = [ix for r in runs for ix in r["seg_indices"]]
                 findings.append({
                     "severity": sev,
                     "category": "AIR_PRINT",
@@ -449,6 +469,7 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                     "layer": ln,
                     "z": ld["z"],
                     "bbox": worst["bbox"],
+                    "seg_indices": all_idxs,
                     "run_count": len(runs),
                     "total_length_mm": total_mm,
                     "length_mm": worst["length_mm"],
@@ -468,7 +489,10 @@ def _check_unclosed_loops(parsed, max_layer=5):
         if ln > max_layer:
             break
         ld = parsed["layers"][ln]
-        for ch in _extract_wall_chains(ld["segs"], "Outer wall"):
+        segs = ld["segs"]
+        vmap = _layer_view_index_map(segs)
+        id_to_vidx = {id(s): vmap[i] for i, s in enumerate(segs) if i in vmap}
+        for ch in _extract_wall_chains(segs, "Outer wall"):
             total_len = sum(_seg_len(s) for s in ch)
             if total_len < 3.0:
                 continue
@@ -485,6 +509,7 @@ def _check_unclosed_loops(parsed, max_layer=5):
                     "layer": ln,
                     "z": ld["z"],
                     "bbox": _chain_bbox(ch),
+                    "seg_indices": [id_to_vidx[id(s)] for s in ch if id(s) in id_to_vidx],
                     "gap_mm": round(gap, 2),
                     "summary": "Layer %d (z=%.2f) outer-wall loop has %.2f mm open gap (perimeter %.1f mm)"
                                % (ln, ld["z"], gap, total_len),
@@ -499,6 +524,7 @@ def _check_speed_jumps(parsed, min_ratio=4.0, min_high_speed=120.0):
     for ln in parsed["layer_nums"]:
         ld = parsed["layers"][ln]
         segs = ld["segs"]
+        vmap = _layer_view_index_map(segs)
         for i in range(1, len(segs)):
             a, b = segs[i - 1], segs[i]
             if a[SEG_OBJ] != b[SEG_OBJ]:
@@ -511,6 +537,11 @@ def _check_speed_jumps(parsed, min_ratio=4.0, min_high_speed=120.0):
                     if key in seen:
                         continue
                     seen.add(key)
+                    # Collect exact transition + immediate contiguous fast wall ribbon so the cliff is clearly visible
+                    s_idxs = []
+                    for j in range(max(0, i - 2), min(len(segs), i + 5)):
+                        if segs[j][SEG_OBJ] == b[SEG_OBJ] and j in vmap:
+                            s_idxs.append(vmap[j])
                     findings.append({
                         "severity": "warn",
                         "category": "SPEED_JUMP",
@@ -519,6 +550,7 @@ def _check_speed_jumps(parsed, min_ratio=4.0, min_high_speed=120.0):
                         "z": ld["z"],
                         "bbox": (round(b[SEG_X0] - 2, 2), round(b[SEG_Y0] - 2, 2),
                                  round(b[SEG_X0] + 2, 2), round(b[SEG_Y0] + 2, 2)),
+                        "seg_indices": s_idxs,
                         "speed_before": round(a[SEG_SPEED], 1),
                         "speed_after": round(b[SEG_SPEED], 1),
                         "summary": "Layer %d (z=%.2f) %s -> %s speed cliff %.0f -> %.0f mm/s (%.1fx)"

@@ -1085,6 +1085,14 @@ function renderPlateList() {
   }
 }
 
+function clearFindingHighlight(sync = true) {
+  if (state?.selection) state.selection.finding_id = null;
+  printView.setHighlightedFinding(null);
+  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+  renderFindingList();
+  if (sync) pushState({ selection: { finding_id: null } });
+}
+
 function renderFindingList() {
   const list = $('finding-list');
   const findings = sliceMeta?.lint?.findings || [];
@@ -1104,6 +1112,11 @@ function renderFindingList() {
     if (state?.selection?.finding_id === f.id) el.classList.add('selected');
     el.innerHTML = `<div class="finding-meta">${f.id} · ${f.category} · L${f.layer} (z=${f.z})</div><div>${f.summary}</div>`;
     el.onclick = async () => {
+      if (state?.selection?.finding_id === f.id) {
+        clearFindingHighlight(true);
+        return;
+      }
+      if (state?.selection) state.selection.finding_id = f.id;
       const idx = sliceMeta.layers.indexOf(f.layer);
       if (isIn2DLayer()) {
         const mode = f.category === 'AIR_PRINT' ? 'support' : (f.category === 'SPEED_JUMP' ? 'speed' : 'feature');
@@ -1118,6 +1131,7 @@ function renderFindingList() {
         const cm3d = f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature');
         $('slice-3d-color').value = cm3d;
         printView.setSlice3DColorMode(cm3d);
+        printView.setHighlightedFinding(f);
         paintProgMinimap();
         updateSliceLegend();
         if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
@@ -1614,6 +1628,7 @@ async function switchWorld(world, sync = true) {
   $('assembly-host').classList.toggle('hidden', !inAsm);
 
   const hasContent = inAsm ? !!state.has_assembly_world : !!state.has_print_world;
+  $('canvas-top-left-hud').classList.toggle('hidden', !hasContent);
   $('canvas-hud').classList.toggle('hidden', !hasContent);
   $('empty-state').classList.toggle('hidden', hasContent);
 
@@ -2258,6 +2273,10 @@ window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
     if (pendingPin) { closePinPopover(); return; }
     if (activePop) { closePopover(); return; }
+    if (state?.world === 'print' && printView.highlightedFinding) {
+      clearFindingHighlight(true);
+      return;
+    }
     if (state?.mode === 'assembly' && asmView.selectedIds.size > 0) {
       asmView.selectParts([]);
       renderColorGroups();
@@ -2307,13 +2326,9 @@ window.addEventListener('keydown', async (e) => {
     active3DView().frameSelection(true);
     return;
   }
-  if (state?.world === 'print' && printView.slice3d && (e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) {
+  if (state?.world === 'print' && printView.slice3d && printMeta && (e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
-    if (e.shiftKey) {
-      if (printMeta) setPlateView(state.plate_view === 'overlay' ? '3d_model' : 'overlay', true);
-    } else if (printMeta) {
-      setPlateView(state.plate_view === '3d_model' ? '3d_sliced' : '3d_model', true);
-    }
+    setPlateView(state.plate_view === '3d_model' ? '3d_sliced' : '3d_model', true);
     return;
   }
   if (state?.world === 'print' && state?.has_print_world && e.key === '2' && !e.metaKey && !e.ctrlKey) {
