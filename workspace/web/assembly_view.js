@@ -269,37 +269,31 @@ export class AssemblyView {
     );
   }
 
-  _closestPointOnMeshesToRay(ray, recs) {
-    // Find the point on candidate visible geometry closest to the cursor ray
+  _closestVertexOnScreen(ndc, recs) {
+    // Project sampled actual mesh vertices into screen NDC space so we ALWAYS snap to a real point
+    // on the 3D model visually closest to the mouse cursor (never an empty bounding-box corner!).
     let bestPt = null;
-    let bestDistSq = Infinity;
-    const tmp = new THREE.Vector3();
-    const closestOnRay = new THREE.Vector3();
-    const box = new THREE.Box3();
-    const clamped = new THREE.Vector3();
+    let bestScore = Infinity;
+    const worldV = new THREE.Vector3();
+    const projV = new THREE.Vector3();
 
     for (const rec of recs) {
       if (!rec || !rec.mesh.visible) continue;
-      box.setFromObject(rec.mesh);
-      box.getCenter(tmp);
-      ray.closestPointToPoint(tmp, closestOnRay);
-      box.clampPoint(closestOnRay, clamped);
-      const dSq = clamped.distanceToSquared(closestOnRay);
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
-        bestPt = clamped.clone();
-      }
       const posAttr = rec.mesh.geometry?.attributes?.position;
-      if (posAttr && dSq < bestDistSq * 2.5 + 400) {
-        const step = Math.max(1, Math.floor(posAttr.count / 400));
-        const mat = rec.mesh.matrixWorld;
-        for (let i = 0; i < posAttr.count; i += step) {
-          tmp.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
-          const vDistSq = ray.distanceSqToPoint(tmp);
-          if (vDistSq < bestDistSq) {
-            bestDistSq = vDistSq;
-            bestPt = tmp.clone();
-          }
+      if (!posAttr || posAttr.count === 0) continue;
+      rec.mesh.updateMatrixWorld();
+      const mat = rec.mesh.matrixWorld;
+      const step = Math.max(1, Math.floor(posAttr.count / 600));
+      for (let i = 0; i < posAttr.count; i += step) {
+        worldV.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
+        projV.copy(worldV).project(this.camera);
+        if (projV.z < -1 || projV.z > 1) continue; // behind camera or clipped
+        const dx = projV.x - ndc.x;
+        const dy = projV.y - ndc.y;
+        const score = dx * dx + dy * dy;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPt = worldV.clone();
         }
       }
     }
@@ -308,9 +302,10 @@ export class AssemblyView {
 
   _smartPivotPoint(e) {
     // Blended Selection + Cursor pivot:
-    // - If parts are selected: raycast or closest point on the SELECTED part(s) to the cursor.
-    // - If nothing is selected: raycast or closest point on the WHOLE assembly to the cursor.
-    this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
+    // - If parts are selected: hit point or visually closest vertex on the SELECTED part(s) to the cursor.
+    // - If nothing is selected: hit point or visually closest vertex on the WHOLE assembly to the cursor.
+    const ndc = this._ndcFromEvent(e);
+    this._raycaster.setFromCamera(ndc, this.camera);
     let recs = [];
     if (this.selectedIds.size > 0) {
       for (const id of this.selectedIds) {
@@ -324,7 +319,7 @@ export class AssemblyView {
     const meshes = recs.map((r) => r.mesh);
     const hits = this._raycaster.intersectObjects(meshes, false);
     if (hits.length > 0) return hits[0].point.clone();
-    const nearest = this._closestPointOnMeshesToRay(this._raycaster.ray, recs);
+    const nearest = this._closestVertexOnScreen(ndc, recs);
     if (nearest) return nearest;
     return this._selectionOrModelCenter();
   }
