@@ -1932,11 +1932,17 @@ export class AssemblyView {
         const ux = dx / len, uz = dz / len;
         const px = -uz, pz = ux;
         const d2 = i * 2;
+        const isScarf = (dims[d2] & 0x8000) !== 0;
         const w = Math.max(0.15, (dims[d2] & 0x7fff) / 100.0);
-        const physH = Math.max(0.02, (dims[d2 + 1] || 40) / 200.0);
-        const yMid = (lay.z - physH * 0.5) - cz;
-        const hy = physH * 1.04;
-        const lCap = len + w * 0.42;
+        const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
+        const layH = lay.height || 0.2;
+        // Scarf start ramps (dz > 0) sit on the layer FLOOR ramping up; closing tapers (dz == 0) meet the layer CEILING.
+        // Stacking floor-up vs ceiling-down eliminates bead collision & Z-fighting along scarf seams!
+        const yMid = isScarf
+          ? ((lay.z - layH) + physH * 0.5) - cz
+          : (lay.z - physH * 0.5) - cz;
+        const hy = isScarf ? (physH * 0.96) : (physH * 1.02);
+        const lCap = len + w * (isScarf ? 0.16 : 0.42);
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
@@ -2007,13 +2013,13 @@ export class AssemblyView {
       }
     }
 
-    // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.34mm) & open gaps (red, 0.46mm).
+    // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.32mm) & true open gaps (red, 0.44mm).
     // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
     let seamMesh = null;
     let topSeamMesh = null;
     if (seamN > 0) {
-      const sGeo = new THREE.SphereGeometry(0.34, 12, 12);
-      const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
+      const sGeo = new THREE.SphereGeometry(0.32, 12, 12);
+      const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.34, metalness: 0.05 });
       seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
       seamMesh.frustumCulled = false;
       const smArr = seamMesh.instanceMatrix.array;
@@ -2025,9 +2031,9 @@ export class AssemblyView {
         const sz = -((seams[s4 + 1] + ady) - cy);
         const sy = seams[s4 + 2] - cz;
         const flags = Math.round(seams[s4 + 3]);
-        const isOpen = (flags & 2) !== 0;
         const isScarf = (flags & 1) !== 0 || (flags & 4) !== 0;
-        const sc = isOpen ? 1.35 : (isScarf ? 0.0 : 1.0);
+        const isOpen = !isScarf && (flags & 2) !== 0;
+        const sc = isScarf ? 0.0 : (isOpen ? 1.35 : 1.0);
         const m16 = i * 16;
         if (sc <= 0) {
           smArr.fill(0, m16, m16 + 16);
@@ -2419,10 +2425,11 @@ export class AssemblyView {
     const fallbackRgb = [0.62, 0.65, 0.70];
     const seamOuterRgb = (() => { tmp.set('#6d788c'); return [tmp.r, tmp.g, tmp.b]; })();
     const dimRgb = (() => { tmp.set('#3b414d'); return [tmp.r, tmp.g, tmp.b]; })();
-    // Scarf seam gradient stops: Start = Mint-Cyan (#20e3d5) -> Mid = Violet-Blue (#6884ff) -> End = Orchid-Magenta (#d946ef)
-    const scStart = new THREE.Color('#20e3d5');
-    const scMid = new THREE.Color('#6884ff');
-    const scEnd = new THREE.Color('#d946ef');
+    // Harmonious scarf seam gradient (complements warm amber outer walls):
+    // Start = Frost White (#eef2f6) -> Mid = Glacier Steel (#7baed6) -> End = Deep Slate-Indigo (#3f569c)
+    const scStart = new THREE.Color('#eef2f6');
+    const scMid = new THREE.Color('#7baed6');
+    const scEnd = new THREE.Color('#3f569c');
     const scarfGrad = (t) => {
       const u = Math.max(0, Math.min(1, t));
       if (u <= 0.5) tmp.copy(scStart).lerp(scMid, u * 2);

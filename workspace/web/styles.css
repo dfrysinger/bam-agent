@@ -672,7 +672,7 @@ body.hud-hidden .canvas-hud {
 }
 .legend-bar.scarf-grad {
   width: 68px;
-  background: linear-gradient(90deg, #20e3d5, #6884ff, #d946ef);
+  background: linear-gradient(90deg, #eef2f6, #7baed6, #3f569c);
 }
 .legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; vertical-align: middle; margin-right: 3px; }
 
