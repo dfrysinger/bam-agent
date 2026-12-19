@@ -298,16 +298,31 @@
           <div class="gcode-title-row">
             <strong>G-code</strong>
             <span id="gcode-layer-badge" class="badge">L1</span>
-            <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
+            <div id="gcode-mode-seg" class="gc-mode-seg" title="Switch between Plain English chapters and Raw G-code">
+              <button data-gcmode="plain" class="gc-mode-btn active">Plain</button>
+              <button data-gcmode="raw" class="gc-mode-btn">Raw</button>
+            </div>
             <button id="btn-gcode-close" class="mini right-auto" title="Close G-code (G)">×</button>
+          </div>
+          <!-- Live Printer Telemetry Dashboard for the active nozzle move -->
+          <div id="gcode-dash" class="gcode-dash">
+            <span class="gc-pill" data-metric="speed" title="Print speed"><i class="gc-plbl">Speed</i><b id="gd-speed">--</b></span>
+            <span class="gc-pill" data-metric="flow" title="Volumetric flow rate"><i class="gc-plbl">Flow</i><b id="gd-flow">--</b></span>
+            <span class="gc-pill" data-metric="width" title="Extrusion line width"><i class="gc-plbl">Width</i><b id="gd-width">--</b></span>
+            <span class="gc-pill" data-metric="temp" title="Nozzle temperature"><i class="gc-plbl">Nozzle</i><b id="gd-temp">--</b></span>
+            <span class="gc-pill" data-metric="fan" title="Part cooling fan"><i class="gc-plbl">Fan</i><b id="gd-fan">--</b></span>
+            <span class="gc-pill" data-metric="accel" title="Motion acceleration"><i class="gc-plbl">Accel</i><b id="gd-accel">--</b></span>
           </div>
           <div class="gcode-ctrl-row">
             <button id="btn-gcode-prev" class="mini" title="Previous extrusion move (←)">▲ Prev</button>
             <button id="btn-gcode-next" class="mini" title="Next extrusion move (→)">▼ Next</button>
-            <label class="chk right-auto"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
+            <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
+            <button id="btn-gcode-expand-all" class="mini right-auto" title="Expand or collapse all chapters">Expand all</button>
+            <label id="lbl-gcode-moves" class="chk right-auto hidden"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
           </div>
+          <div id="gcode-raw-gloss" class="gcode-raw-gloss hidden"></div>
         </div>
-        <div id="gcode-list" class="gcode-list mono"></div>
+        <div id="gcode-list" class="gcode-list"></div>
       </aside>
     </main>
 

@@ -537,29 +537,46 @@ def build_layer_gcode_index(path, plate=None):
     abs_xy = True
     abs_e = False
     last_e = 0.0
-    x = y = 0.0
+    x = y = z_cur = 0.0
     have_xy = False
     feat = ""
+    speed = 0.0
+    line_w = 0.42
+    accel = 0.0
+    nozzle_temp = 0.0
+    bed_temp = 0.0
+    fan_pct = 0.0
 
     def close_span(end_idx):
         if layer_num > 0 and cur_start is not None and layer_num not in spans:
             spans[layer_num] = (cur_start, end_idx, span_init)
 
-    span_init = (0.0, 0.0, False, True, False, 0.0, "")
+    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0)
     for i, raw in enumerate(all_lines):
         if raw.startswith("; CHANGE_LAYER"):
             close_span(i)
             layer_num += 1
             cur_start = i
-            span_init = (x, y, have_xy, abs_xy, abs_e, last_e, feat)
+            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct)
             continue
-        if raw.startswith("; Z_HEIGHT:") and layer_num == 0:
-            layer_num = 1
-            cur_start = i
-            span_init = (x, y, have_xy, abs_xy, abs_e, last_e, feat)
+        if raw.startswith("; Z_HEIGHT:"):
+            try:
+                z_cur = float(raw.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+            if layer_num == 0:
+                layer_num = 1
+                cur_start = i
+                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct)
             continue
         if raw.startswith("; FEATURE:"):
             feat = raw.split(":", 1)[1].strip()
+            continue
+        if raw.startswith("; LINE_WIDTH:"):
+            try:
+                line_w = float(raw.split(":", 1)[1].strip())
+            except ValueError:
+                pass
             continue
         if not raw or raw[0] == ";":
             continue
@@ -581,9 +598,24 @@ def build_layer_gcode_index(path, plate=None):
                     v = float(tok[1:])
                     y = v if abs_xy else (y + v)
                     have_xy = True
+                elif t0 == "Z":
+                    v = float(tok[1:])
+                    z_cur = v if abs_xy else (z_cur + v)
                 elif t0 == "E":
                     ev = float(tok[1:])
                     last_e = ev if abs_e else (last_e + ev)
+                elif t0 == "F":
+                    try:
+                        speed = float(tok[1:]) / 60.0
+                    except ValueError:
+                        pass
+        elif cmd == "M204":
+            for tok in parts[1:]:
+                if len(tok) > 1 and tok[0] in ("S", "P"):
+                    try:
+                        accel = float(tok[1:])
+                    except ValueError:
+                        pass
         elif cmd in ("M104", "M109"):
             for tok in parts[1:]:
                 if tok.startswith("S") and len(tok) > 1:
@@ -591,6 +623,15 @@ def build_layer_gcode_index(path, plate=None):
                         tv = float(tok[1:])
                         if tv > 0:
                             nozzle_temp = tv
+                    except ValueError:
+                        pass
+        elif cmd in ("M140", "M190"):
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                        if tv > 0:
+                            bed_temp = tv
                     except ValueError:
                         pass
         elif cmd == "M106":
@@ -635,16 +676,41 @@ def build_layer_gcode_index(path, plate=None):
     return {"plate": pid, "lines": all_lines, "spans": spans}
 
 
+def _accel_feel(accel):
+    if accel <= 0:
+        return ""
+    if accel <= 3000:
+        return "gentle"
+    if accel <= 7500:
+        return "medium"
+    return "fast"
+
+
 def extract_layer_gcode(gcode_index, target_layer):
-    """Return annotated G-code lines for `target_layer` with exact segment index alignment."""
+    """Return annotated G-code lines for `target_layer` with segment alignment, modal telemetry, and plain-English gloss."""
     span = gcode_index["spans"].get(target_layer)
     if not span:
         return {"layer": target_layer, "seg_count": 0, "lines": []}
     start_i, end_i, init_st = span
-    x, y, have_xy, abs_xy, abs_e, last_e, feat = init_st
+    (
+        x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat,
+        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct,
+    ) = init_st
     seg_idx = 0
     skip_feats = ("Prime tower", "Wipe tower", "Custom")
+    in_wipe = False
+    last_flow = 0.0
     out = []
+
+    def snap(fl=None):
+        return [
+            round(speed, 1),
+            round(last_flow if fl is None else fl, 1),
+            round(line_w, 2),
+            round(nozzle_temp, 0),
+            round(fan_pct, 0),
+            round(accel, 0),
+        ]
 
     for i in range(start_i, end_i):
         raw = gcode_index["lines"][i]
@@ -652,88 +718,257 @@ def extract_layer_gcode(gcode_index, target_layer):
             continue
         if raw[0] == ";":
             kind = "comment"
+            tag = "meta"
+            plain = ""
+            sub = ""
+            changed = []
             if raw.startswith("; FEATURE:"):
                 feat = raw.split(":", 1)[1].strip()
                 kind = "feature"
-            out.append({"ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat})
+                tag = "feature"
+                plain = "Start %s" % feat
+            elif raw.startswith("; LINE_WIDTH:"):
+                try:
+                    nw = float(raw.split(":", 1)[1].strip())
+                    if abs(nw - line_w) > 1e-3:
+                        changed.append("width")
+                    line_w = nw
+                    tag = "width"
+                    plain = "Line width → %.2f mm" % line_w
+                except ValueError:
+                    pass
+            elif raw.startswith("; Z_HEIGHT:"):
+                try:
+                    z_cur = float(raw.split(":", 1)[1].strip())
+                    plain = "Layer height Z = %.2f mm" % z_cur
+                except ValueError:
+                    pass
+            elif raw.startswith("; WIPE_START"):
+                in_wipe = True
+                tag = "wipe"
+                plain = "Start nozzle wipe"
+                sub = "wiping across wall to prevent stringing"
+            elif raw.startswith("; WIPE_END"):
+                in_wipe = False
+                tag = "wipe"
+                plain = "Finish nozzle wipe"
+            elif raw.startswith("; CHANGE_LAYER"):
+                plain = "Begin Layer %d" % target_layer
+            out.append({
+                "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat,
+                "tag": tag, "plain": plain, "sub": sub, "len": 0.0, "dz": 0.0,
+                "st": snap(), "changed": changed,
+            })
             continue
+
         code = raw.split(";", 1)[0].strip() if ";" in raw else raw.strip()
         if not code:
             continue
         parts = code.split()
         cmd = parts[0]
         kind = "cmd"
+        tag = "meta"
+        plain = ""
+        sub = ""
+        seg_len = 0.0
+        dz = 0.0
+        flow_here = last_flow
+        changed = []
+
         if cmd in ("G0", "G1"):
-            nx, ny = x, y
+            nx, ny, nz = x, y, z_cur
             de = 0.0
             has_e = False
             moved = False
+            has_z = False
+            has_f = False
             for tok in parts[1:]:
                 if len(tok) < 2:
                     continue
                 t0 = tok[0]
+                try:
+                    val = float(tok[1:])
+                except ValueError:
+                    continue
                 if t0 == "X":
-                    v = float(tok[1:])
-                    nx = v if abs_xy else (x + v)
+                    nx = val if abs_xy else (x + val)
                     moved = True
                 elif t0 == "Y":
-                    v = float(tok[1:])
-                    ny = v if abs_xy else (y + v)
+                    ny = val if abs_xy else (y + val)
                     moved = True
+                elif t0 == "Z":
+                    nz = val if abs_xy else (z_cur + val)
+                    has_z = True
                 elif t0 == "E":
-                    ev = float(tok[1:])
-                    de = (ev - last_e) if abs_e else ev
-                    last_e = ev if abs_e else (last_e + ev)
+                    de = (val - last_e) if abs_e else val
+                    last_e = val if abs_e else (last_e + val)
                     has_e = True
-            if have_xy and moved and (nx != x or ny != y):
+                elif t0 == "F":
+                    new_sp = val / 60.0
+                    if abs(new_sp - speed) >= 1.0:
+                        changed.append("speed")
+                    speed = new_sp
+                    has_f = True
+            dz = nz - z_cur if has_z else 0.0
+            seg_len = math.hypot(nx - x, ny - y) if (have_xy and moved) else 0.0
+
+            if have_xy and moved and seg_len > 1e-4:
                 if has_e and de > 1e-7:
                     kind = "extrude"
                     if feat not in skip_feats:
                         seg_idx += 1
+                    flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
+                    last_flow = flow_here
+                    if abs(dz) > 1e-4:
+                        tag = "scarf"
+                        plain = "Scarf ramp %s · %.2f mm" % ("up" if dz > 0 else "down", seg_len)
+                        sub = "%+.3f mm Z · %.1f mm³/s · %.0f mm/s" % (dz, flow_here, speed)
+                    else:
+                        tag = "extrude"
+                        plain = "Print %s · %.2f mm" % (feat or "bead", seg_len)
+                        sub = "%.0f mm/s · %.1f mm³/s · %.2f mm wide" % (speed, flow_here, line_w)
+                elif has_e and de < -1e-6:
+                    kind = "travel"
+                    tag = "wipe" if in_wipe else "retract"
+                    plain = "Wipe & retract %.2f mm" % abs(de) if in_wipe else "Retract %.2f mm while moving" % abs(de)
+                    sub = "%.1f mm wipe · prevents stringing" % seg_len
                 else:
                     kind = "travel"
+                    if dz > 0.05:
+                        tag = "zhop"
+                        plain = "Z-hop +%.2f mm & travel %.1f mm" % (dz, seg_len)
+                        sub = "no extrusion · clears printed walls"
+                    elif seg_len < 1.2:
+                        tag = "step"
+                        plain = "Step over %.2f mm" % seg_len
+                        sub = "no extrusion · align next line"
+                    else:
+                        tag = "travel"
+                        plain = "Travel %.1f mm" % seg_len
+                        sub = "no extrusion · %.0f mm/s" % speed
+            elif has_e and abs(de) > 1e-6:
+                if de < 0:
+                    tag = "retract"
+                    plain = "Retract filament %.2f mm" % abs(de)
+                    sub = "pull plastic back before travel"
+                else:
+                    tag = "prime"
+                    plain = "Prime filament +%.2f mm" % de
+                    sub = "push plastic back into nozzle"
+            elif has_z and abs(dz) > 1e-4:
+                tag = "zhop"
+                if dz > 0:
+                    plain = "Lift nozzle +%.2f mm (Z-hop)" % dz
+                    sub = "to Z %.2f mm" % nz
+                else:
+                    plain = "Lower nozzle to Z %.2f mm" % nz
+            elif has_f:
+                tag = "speed"
+                plain = "Set speed → %.0f mm/s" % speed
+                sub = "applies to following moves"
             x, y, have_xy = nx, ny, (have_xy or moved)
+            z_cur = nz
+
         elif cmd in ("G2", "G3"):
-            nx, ny = x, y
+            nx, ny, nz = x, y, z_cur
             i_off = j_off = 0.0
             de = 0.0
             has_e = False
+            has_z = False
             for tok in parts[1:]:
                 if len(tok) < 2:
                     continue
                 t0 = tok[0]
+                try:
+                    val = float(tok[1:])
+                except ValueError:
+                    continue
                 if t0 == "X":
-                    v = float(tok[1:])
-                    nx = v if abs_xy else (x + v)
+                    nx = val if abs_xy else (x + val)
                 elif t0 == "Y":
-                    v = float(tok[1:])
-                    ny = v if abs_xy else (y + v)
+                    ny = val if abs_xy else (y + val)
+                elif t0 == "Z":
+                    nz = val if abs_xy else (z_cur + val)
+                    has_z = True
                 elif t0 == "I":
-                    i_off = float(tok[1:])
+                    i_off = val
                 elif t0 == "J":
-                    j_off = float(tok[1:])
+                    j_off = val
                 elif t0 == "E":
-                    ev = float(tok[1:])
-                    de = (ev - last_e) if abs_e else ev
-                    last_e = ev if abs_e else (last_e + ev)
+                    de = (val - last_e) if abs_e else val
+                    last_e = val if abs_e else (last_e + val)
                     has_e = True
+                elif t0 == "F":
+                    new_sp = val / 60.0
+                    if abs(new_sp - speed) >= 1.0:
+                        changed.append("speed")
+                    speed = new_sp
+            dz = nz - z_cur if has_z else 0.0
+            pts = _linearize_arc(cmd, x, y, nx, ny, i_off, j_off)
+            if pts:
+                px, py = x, y
+                for ax, ay in pts:
+                    seg_len += math.hypot(ax - px, ay - py)
+                    px, py = ax, ay
             if have_xy and has_e and de > 1e-7:
                 kind = "extrude"
-                pts = _linearize_arc(cmd, x, y, nx, ny, i_off, j_off)
                 if feat not in skip_feats:
                     seg_idx += len(pts)
+                flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
+                last_flow = flow_here
+                tag = "scarf" if abs(dz) > 1e-4 else "extrude"
+                plain = "Print curved %s · %.2f mm" % (feat or "arc", seg_len)
+                sub = "%s arc · %.0f mm/s · %.1f mm³/s" % ("CW" if cmd == "G2" else "CCW", speed, flow_here)
             else:
                 kind = "travel"
+                tag = "travel"
+                plain = "Curved travel · %.1f mm" % seg_len
             x, y, have_xy = nx, ny, True
+            z_cur = nz
+
+        elif cmd == "M204":
+            for tok in parts[1:]:
+                if len(tok) > 1 and tok[0] in ("S", "P"):
+                    try:
+                        na = float(tok[1:])
+                        if abs(na - accel) >= 50:
+                            changed.append("accel")
+                        accel = na
+                    except ValueError:
+                        pass
+            tag = "accel"
+            feel = _accel_feel(accel)
+            plain = "Acceleration → %s mm/s²" % ("{:,}".format(int(round(accel))))
+            sub = ("%s cornering" % feel) if feel else ""
+
         elif cmd in ("M104", "M109"):
+            tv = None
             for tok in parts[1:]:
                 if tok.startswith("S") and len(tok) > 1:
                     try:
                         tv = float(tok[1:])
-                        if tv > 0:
-                            nozzle_temp = tv
                     except ValueError:
                         pass
+            if tv is not None and tv > 0:
+                if abs(tv - nozzle_temp) >= 0.5:
+                    changed.append("temp")
+                nozzle_temp = tv
+                tag = "temp"
+                plain = ("Wait for nozzle → %.0f °C" if cmd == "M109" else "Nozzle temp → %.0f °C") % tv
+
+        elif cmd in ("M140", "M190"):
+            tv = None
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                    except ValueError:
+                        pass
+            if tv is not None and tv > 0:
+                bed_temp = tv
+                tag = "temp"
+                plain = ("Wait for bed → %.0f °C" if cmd == "M190" else "Bed temp → %.0f °C") % tv
+
         elif cmd == "M106":
             p_idx = 1
             s_val = None
@@ -748,8 +983,18 @@ def extract_layer_gcode(gcode_index, target_layer):
                         s_val = float(tok[1:])
                     except ValueError:
                         pass
-            if p_idx == 1 and s_val is not None:
-                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+            if s_val is not None:
+                pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+                fan_names = {1: "Part fan", 2: "Aux fan", 3: "Chamber fan"}
+                fname = fan_names.get(p_idx, "Fan P%d" % p_idx)
+                if p_idx == 1:
+                    if abs(pct - fan_pct) >= 1.0:
+                        changed.append("fan")
+                    fan_pct = pct
+                tag = "fan"
+                plain = "%s → %.0f%%" % (fname, pct)
+                sub = "cooling freshly printed plastic" if pct > 0 else "cooling off"
+
         elif cmd == "M107":
             p_idx = 1
             for tok in parts[1:]:
@@ -759,19 +1004,44 @@ def extract_layer_gcode(gcode_index, target_layer):
                     except ValueError:
                         pass
             if p_idx == 1:
+                if fan_pct > 0:
+                    changed.append("fan")
                 fan_pct = 0.0
+            tag = "fan"
+            plain = "Part cooling fan → Off" if p_idx == 1 else "Fan P%d → Off" % p_idx
+
+        elif cmd == "M900":
+            tag = "meta"
+            plain = "Pressure advance calibration"
+            sub = "tunes corner flow consistency"
         elif cmd == "M82":
             abs_e = True
+            plain = "Extruder absolute mode"
         elif cmd == "M83":
             abs_e = False
+            plain = "Extruder relative mode"
         elif cmd == "G90":
             abs_xy = True
+            plain = "Absolute positioning"
         elif cmd == "G91":
             abs_xy = False
+            plain = "Relative positioning"
         elif cmd == "G92":
             for tok in parts[1:]:
                 if tok.startswith("E"):
-                    last_e = float(tok[1:])
-        out.append({"ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat})
+                    try:
+                        last_e = float(tok[1:])
+                    except ValueError:
+                        pass
+            plain = "Reset extruder counter"
+        else:
+            plain = code
+
+        out.append({
+            "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat,
+            "tag": tag, "plain": plain, "sub": sub,
+            "len": round(seg_len, 2), "dz": round(dz, 4),
+            "st": snap(flow_here), "changed": changed,
+        })
 
     return {"layer": target_layer, "seg_count": seg_idx, "lines": out}
