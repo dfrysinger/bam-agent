@@ -321,6 +321,7 @@ const printView = new AssemblyView($('print-host'), {
   onPartsDiscovered: () => {},
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print' }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onTop2DChange: (isTop) => handleTop2DChanged(isTop),
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== activeLayerIdx) {
       await setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
@@ -1117,6 +1118,9 @@ function renderFindingList() {
         const cm3d = f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature');
         $('slice-3d-color').value = cm3d;
         printView.setSlice3DColorMode(cm3d);
+        paintProgMinimap();
+        updateSliceLegend();
+        if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
         pushState({ layer: f.layer, color_mode: cm3d, selection: { finding_id: f.id } });
       }
       renderFindingList();
@@ -1201,6 +1205,7 @@ function updateLayerReadouts() {
 // Apple-style Vertical Drag-Up Gear Scrubbing state (full 0..N range always accessible; drag UP for fine gears!)
 const progScrub = {
   dragging: false,
+  hovering: false,
   fineVal: 0,
   lastX: 0,
   anchorY: 0,
@@ -1224,9 +1229,6 @@ function renderProgTrack() {
   const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerProg / max) * 100));
   $('prog-unplayed').style.width = `${Math.max(0, 100 - pct).toFixed(3)}%`;
   $('prog-thumb').style.left = `${pct.toFixed(3)}%`;
-  $('prog-min-lbl').textContent = '0';
-  $('prog-max-lbl').textContent = String(max);
-  $('slice-prog-label').textContent = `${activeLayerProg}/${max}`;
   const isFine = progScrub.dragging && progScrub.liftPx >= 24;
   $('slice-prog-bar').classList.toggle('is-zoomed', isFine);
 
@@ -1237,9 +1239,15 @@ function renderProgTrack() {
     tether.style.left = `${pct.toFixed(3)}%`;
     tether.style.height = `${Math.round(clampedLift)}px`;
     tether.classList.remove('hidden');
-    badge.textContent = `${progScrub.gearLabel} · #${activeLayerProg}`;
-    badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
+    badge.textContent = `${progScrub.gearLabel} · ${activeLayerProg} / ${max}`;
+    badge.style.left = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
     badge.style.bottom = `${Math.round(clampedLift + 16)}px`;
+    badge.classList.remove('hidden');
+  } else if (progScrub.dragging || progScrub.hovering) {
+    tether.classList.add('hidden');
+    badge.textContent = `${activeLayerProg} / ${max}`;
+    badge.style.left = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
+    badge.style.bottom = '24px';
     badge.classList.remove('hidden');
   } else {
     tether.classList.add('hidden');
@@ -1379,15 +1387,14 @@ async function setActiveLayerIndex(idx, opts = {}) {
 }
 
 function setGcodeOpen(open) {
-  const canOpen = !!(state?.world === 'print' && sliceMeta && state?.plate_view !== '3d_model');
+  const canOpen = !!(state?.world === 'print' && sliceMeta);
   gcodeOpen = !!open && canOpen;
   $('gcode-panel').classList.toggle('hidden', !gcodeOpen);
+  $('stage').classList.toggle('gcode-open', gcodeOpen);
   $('btn-gcode-toggle').classList.toggle('active', gcodeOpen);
   if (gcodeOpen) loadGcodeForActiveLayer();
-  requestAnimationFrame(() => {
-    if (isIn2DLayer()) sliceView.draw();
-    else active3DView().resize();
-  });
+  // Floating overlay never resizes WebGL canvas — only repaint timeline minimap after bar width transition
+  setTimeout(() => { if (state?.world === 'print' && printView.slice3d) paintProgMinimap(); }, 180);
 }
 
 function updateWorldPip() {
@@ -1421,6 +1428,35 @@ const BELOW_MODES = [
   { id: 'single', icon: '━', label: 'Single layer only' },
 ];
 let belowModeIdx = 0;
+let belowModeBeforeTop2D = null;
+
+function handleTop2DChanged(isTop) {
+  const btn = $('btn-top-2d');
+  if (btn) btn.classList.toggle('active', !!isTop);
+  if (isTop) {
+    if (BELOW_MODES[belowModeIdx].id === 'solid') {
+      belowModeBeforeTop2D = 'solid';
+      setBelowLayerMode('ghost', false);
+    }
+  } else if (belowModeBeforeTop2D) {
+    const restore = belowModeBeforeTop2D;
+    belowModeBeforeTop2D = null;
+    if (BELOW_MODES[belowModeIdx].id === 'ghost') {
+      setBelowLayerMode(restore, false);
+    }
+  }
+}
+
+function toggleTop2D() {
+  if (state?.world !== 'print' || !state?.has_print_world) return;
+  if (isIn2DLayer()) {
+    setPlateView(printView.slice3d ? '3d_sliced' : '3d_model', true).then(() => {
+      printView.setTop2DMode(true, true);
+    });
+    return;
+  }
+  printView.setTop2DMode(!printView.isTop2D, true);
+}
 
 function updateSliceLegend() {
   const el = $('slice-legend');
@@ -1482,27 +1518,32 @@ function updatePlateViewControls() {
   const hasSlice = !!printView.slice3d;
   $('plate-view-switcher').classList.toggle('hidden', !inPrint);
   const pv = state?.plate_view || (hasSlice ? '3d_sliced' : '3d_model');
-  document.querySelectorAll('#plate-view-switcher .v3d-btn').forEach((btn) => {
+  document.querySelectorAll('#plate-view-switcher .v3d-btn[data-pview]').forEach((btn) => {
     const m = btn.dataset.pview;
     btn.disabled = ((m === '3d_model' || m === 'overlay') && !hasMesh)
-      || ((m === '3d_sliced' || m === 'overlay' || m === '2d') && !hasSlice);
+      || ((m === '3d_sliced' || m === 'overlay') && !hasSlice);
     btn.classList.toggle('active', pv === m);
   });
+  const top2dBtn = $('btn-top-2d');
+  if (top2dBtn) {
+    top2dBtn.disabled = !inPrint;
+    top2dBtn.classList.toggle('active', !!printView.isTop2D && !isIn2DLayer());
+  }
   const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
+  const showSlice3DCtrls = showSlicerRails && pv !== '2d';
+  $('v3d-slice-sep').classList.toggle('hidden', !showSlice3DCtrls);
+  $('slice-3d-color').classList.toggle('hidden', !showSlice3DCtrls);
+  $('lbl-3d-seams').classList.toggle('hidden', !showSlice3DCtrls);
   $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('wide-2d', pv === '2d');
-  $('slice-3d-color').classList.toggle('hidden', pv === '2d');
-  $('lbl-3d-seams').classList.toggle('hidden', pv === '2d');
   $('btn-below-mode').classList.toggle('hidden', pv === '2d');
   updateSliceLegend();
-  if (!showSlicerRails && gcodeOpen) {
-    $('gcode-panel').classList.add('hidden');
-    $('btn-gcode-toggle').classList.remove('active');
-  } else if (showSlicerRails && gcodeOpen) {
-    $('gcode-panel').classList.remove('hidden');
-    $('btn-gcode-toggle').classList.add('active');
-  }
+  // Keep G-code drawer persistent across Model / Sliced / Overlay / 2D Top (never auto-close on view switch!)
+  const showGcode = inPrint && !!sliceMeta && gcodeOpen;
+  $('gcode-panel').classList.toggle('hidden', !showGcode);
+  $('stage').classList.toggle('gcode-open', showGcode);
+  $('btn-gcode-toggle').classList.toggle('active', showGcode);
 }
 
 async function setPlateView(pv, sync = true) {
@@ -1585,6 +1626,7 @@ async function switchWorld(world, sync = true) {
     $('slice-prog-bar').classList.add('hidden');
     $('slice-legend').classList.add('hidden');
     $('gcode-panel').classList.add('hidden');
+    $('stage').classList.remove('gcode-open');
     $('btn-hud-backdrop').classList.remove('hidden');
     $('viewcube-scene').classList.remove('hidden');
     asmView.viewCubeEl = $('viewcube');
@@ -1772,23 +1814,27 @@ $('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print'
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;
 
-// Print Plate view switcher + Right Vertical Layer Rail + Bottom Progression Scrubber + G-code Drawer
-document.querySelectorAll('#plate-view-switcher .v3d-btn').forEach((btn) => {
+// Print Plate view switcher + Smooth 2D Top + Right Vertical Layer Rail + Bottom Progression Scrubber + G-code Drawer
+document.querySelectorAll('#plate-view-switcher .v3d-btn[data-pview]').forEach((btn) => {
   btn.onclick = () => {
     if (btn.disabled) return;
     setPlateView(btn.dataset.pview, true);
   };
 });
+$('btn-top-2d').onclick = () => toggleTop2D();
 $('slice-layer-slider').oninput = () => setActiveLayerIndex(+$('slice-layer-slider').value);
 $('btn-layer-up').onclick = () => setActiveLayerIndex(activeLayerIdx + 1);
 $('btn-layer-down').onclick = () => setActiveLayerIndex(activeLayerIdx - 1);
 $('btn-below-mode').onclick = () => {
+  belowModeBeforeTop2D = null;
   const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
   setBelowLayerMode(next.id, true);
 };
 
 // Apple iOS / QuickTime Vertical Drag-Up Gear Scrubbing (always full-range end-to-end, never boxes you in!)
 const progTrackEl = $('prog-track');
+progTrackEl.addEventListener('pointerenter', () => { progScrub.hovering = true; renderProgTrack(); });
+progTrackEl.addEventListener('pointerleave', () => { progScrub.hovering = false; renderProgTrack(); });
 
 progTrackEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || activeLayerSegMax <= 0) return;
@@ -2270,20 +2316,20 @@ window.addEventListener('keydown', async (e) => {
     }
     return;
   }
-  if (state?.world === 'print' && sliceMeta && e.key === '2' && !e.metaKey && !e.ctrlKey) {
+  if (state?.world === 'print' && state?.has_print_world && e.key === '2' && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
-    setPlateView(state.plate_view === '2d' ? '3d_sliced' : '2d', true);
+    toggleTop2D();
     return;
   }
   if (state?.world === 'print' && sliceMeta && (e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
-    if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
     setGcodeOpen(!gcodeOpen);
     return;
   }
   if (state?.world === 'print' && printView.slice3d && !isIn2DLayer() && state.plate_view !== '3d_model'
       && (e.key === 'l' || e.key === 'L') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
+    belowModeBeforeTop2D = null;
     const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
     setBelowLayerMode(next.id, true);
     return;

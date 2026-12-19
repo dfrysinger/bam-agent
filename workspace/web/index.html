@@ -116,12 +116,26 @@
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
-        <!-- Floating Print Plate View Switcher (3D Model / 3D Sliced / Overlay share locked camera; 2D Layer syncs layer) -->
-        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the 3D camera (V: Model/Sliced, Shift+V: Overlay, 2: 2D Layer)">
-          <button data-pview="3d_model" class="v3d-btn">3D Model</button>
-          <button data-pview="3d_sliced" class="v3d-btn active">3D Sliced</button>
+        <!-- Floating Print Plate Top Bar: Geometry Mode + Smooth 2D Top + Debug View + Seams -->
+        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the camera (V: Model/Sliced, Shift+V: Overlay, 2: 2D Top)">
+          <button data-pview="3d_model" class="v3d-btn">Model</button>
+          <button data-pview="3d_sliced" class="v3d-btn active">Sliced</button>
           <button data-pview="overlay" class="v3d-btn">Overlay</button>
-          <button data-pview="2d" class="v3d-btn">2D Layer</button>
+          <span class="v3d-sep"></span>
+          <button id="btn-top-2d" class="v3d-btn" title="Smoothly animate to flat Top-Down 2D view (2)">2D Top</button>
+          <span id="v3d-slice-sep" class="v3d-sep"></span>
+          <select id="slice-3d-color" title="Toolpath debug color view">
+            <option value="feature">Feature</option>
+            <option value="filament">Filament</option>
+            <option value="speed">Speed</option>
+            <option value="flow">Flow</option>
+            <option value="temp">Temperature</option>
+            <option value="fan">Fan Speed</option>
+            <option value="height">Layer Height</option>
+            <option value="width">Line Width</option>
+            <option value="seam">Seam</option>
+          </select>
+          <label id="lbl-3d-seams" class="chk v3d-chk" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, magenta = scarf end, red = open gap)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>
         </div>
 
         <!-- Top-Right Square World Portal (100% thumbnail; title & details slide out below on hover!) -->
@@ -148,16 +162,14 @@
           </div>
           <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
           <button id="btn-below-mode" class="v-mode-btn" title="Layers below active layer: Solid (click or press L to cycle Solid / Ghost / Single)">■</button>
-          <button id="btn-gcode-toggle" class="v-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
         </div>
 
         <!-- Compact Live Color Legend (shown above progression bar for heatmap / seam views) -->
         <div id="slice-legend" class="slice-legend hidden"></div>
 
-        <!-- Bottom Full-Width Precision Layer Progression Scrubber (Apple-style drag-up vertical gear scrubbing + feature minimap!) -->
+        <!-- Bottom Full-Width Precision Layer Progression Scrubber (Apple-style drag-up vertical gear scrubbing + feature minimap) -->
         <div id="slice-prog-bar" class="slice-prog-bar hidden">
           <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (←)">‹</button>
-          <span id="prog-min-lbl" class="prog-bound mono">0</span>
           <div id="prog-track" class="prog-track" title="Drag along bar for full speed · Drag UP while holding for fine/1-move scrubbing · Click any filament bead on the model to jump here · Scroll wheel for 1-move steps">
             <canvas id="prog-minimap" class="prog-minimap"></canvas>
             <div id="prog-unplayed" class="prog-unplayed"></div>
@@ -165,21 +177,8 @@
             <div id="prog-tether" class="prog-tether hidden"></div>
             <div id="prog-zoom-badge" class="prog-zoom-badge hidden"></div>
           </div>
-          <span id="prog-max-lbl" class="prog-bound mono">0</span>
           <button id="btn-prog-next" class="prog-step-btn" title="Next move (→)">›</button>
-          <span id="slice-prog-label" class="mono">0/0</span>
-          <select id="slice-3d-color" title="3D toolpath debug view">
-            <option value="feature">Feature</option>
-            <option value="filament">Filament</option>
-            <option value="speed">Speed</option>
-            <option value="flow">Flow</option>
-            <option value="temp">Temperature</option>
-            <option value="fan">Fan Speed</option>
-            <option value="height">Layer Height</option>
-            <option value="width">Line Width</option>
-            <option value="seam">Seam</option>
-          </select>
-          <label id="lbl-3d-seams" class="chk" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, magenta = scarf end, red = open gap)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>
+          <button id="btn-gcode-toggle" class="prog-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
         </div>
 
         <!-- Bottom-Left Floating Canvas HUD: Pin + Backdrop icons + Interactive 3D ViewCube -->
@@ -234,25 +233,25 @@
         </div>
         <div id="toast" class="toast hidden"></div>
       </div>
-    </main>
 
-    <!-- Right panel (Print Plates): Collapsible G-code Stepper Column (closed by default) -->
-    <aside id="gcode-panel" class="gcode-panel hidden">
-      <div class="gcode-header">
-        <div class="gcode-title-row">
-          <strong>G-code</strong>
-          <span id="gcode-layer-badge" class="badge">L1</span>
-          <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
-          <button id="btn-gcode-close" class="mini right-auto" title="Close G-code (G)">×</button>
+      <!-- Floating Right-Side G-code Overlay Drawer (overlays stage so opening never resizes or shifts 3D camera!) -->
+      <aside id="gcode-panel" class="gcode-panel hidden">
+        <div class="gcode-header">
+          <div class="gcode-title-row">
+            <strong>G-code</strong>
+            <span id="gcode-layer-badge" class="badge">L1</span>
+            <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
+            <button id="btn-gcode-close" class="mini right-auto" title="Close G-code (G)">×</button>
+          </div>
+          <div class="gcode-ctrl-row">
+            <button id="btn-gcode-prev" class="mini" title="Previous extrusion move (←)">▲ Prev</button>
+            <button id="btn-gcode-next" class="mini" title="Next extrusion move (→)">▼ Next</button>
+            <label class="chk right-auto"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
+          </div>
         </div>
-        <div class="gcode-ctrl-row">
-          <button id="btn-gcode-prev" class="mini" title="Previous extrusion move (←)">▲ Prev</button>
-          <button id="btn-gcode-next" class="mini" title="Next extrusion move (→)">▼ Next</button>
-          <label class="chk right-auto"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
-        </div>
-      </div>
-      <div id="gcode-list" class="gcode-list mono"></div>
-    </aside>
+        <div id="gcode-list" class="gcode-list mono"></div>
+      </aside>
+    </main>
 
     <!-- Right panel: Filament Studio (visible in Assembly mode) -->
     <aside id="right-panel" class="hidden">

@@ -773,11 +773,48 @@ class WorkspaceHub:
             for si, (sx, sy, sz, sflags) in enumerate(seams_all):
                 pack_f4(seam_buf, si * 16, sx, sy, sz, sflags)
 
+            # Compute exact XY alignment offset between sliced G-code and 3MF plate meshes
+            # (e.g. Bambu P1S/X1C G-code has an exact -2.0 mm Y bed-origin shift relative to 3MF build-plate coords)
+            align_dx, align_dy = 0.0, 0.0
+            if self.print_loaded_mesh and self.print_loaded_mesh.get("bbox"):
+                ow_x0, ow_x1 = 1e9, -1e9
+                ow_y0, ow_y1 = 1e9, -1e9
+                for _, segs in filtered_layers:
+                    for s in segs:
+                        if s[SEG_FEAT] == "Outer wall":
+                            x0, y0, x1, y1 = s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1]
+                            if x0 < ow_x0:
+                                ow_x0 = x0
+                            if x1 < ow_x0:
+                                ow_x0 = x1
+                            if x0 > ow_x1:
+                                ow_x1 = x0
+                            if x1 > ow_x1:
+                                ow_x1 = x1
+                            if y0 < ow_y0:
+                                ow_y0 = y0
+                            if y1 < ow_y0:
+                                ow_y0 = y1
+                            if y0 > ow_y1:
+                                ow_y1 = y0
+                            if y1 > ow_y1:
+                                ow_y1 = y1
+                if ow_x0 < ow_x1 and ow_y0 < ow_y1:
+                    ab = self.print_loaded_mesh["bbox"]
+                    raw_dx = ((ab[0] + ab[3]) * 0.5) - ((ow_x0 + ow_x1) * 0.5)
+                    raw_dy = ((ab[1] + ab[4]) * 0.5) - ((ow_y0 + ow_y1) * 0.5)
+                    # Snap near half-millimeter printer origin offsets (e.g. 1.978 -> 2.000) to avoid overhang bias
+                    snap_dx = round(raw_dx * 2.0) / 2.0
+                    snap_dy = round(raw_dy * 2.0) / 2.0
+                    align_dx = snap_dx if abs(raw_dx - snap_dx) <= 0.12 else round(raw_dx, 3)
+                    align_dy = snap_dy if abs(raw_dy - snap_dy) <= 0.12 else round(raw_dy, 3)
+
             hdr = {
                 "layers": layers_meta,
                 "seg_total": seg_total,
                 "seam_total": len(seams_all),
                 "bbox": [round(v, 2) for v in p["bbox"]],
+                "align_offset": [align_dx, align_dy],
                 "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
                 "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
                 "temp_range": [round(t_lo, 1), round(t_hi, 1)],

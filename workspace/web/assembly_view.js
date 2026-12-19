@@ -243,6 +243,9 @@ export class AssemblyView {
     this.slice3d = null;             // { hdr, coords, attrs, widths, mesh, bboxBox, colorMode, layerIdx }
     this.view3dMode = 'model';       // 'model' | 'sliced' | 'overlay'
     this.originOffset = { cx: 0, cy: 0, cz: 0 };
+    this.sliceAlign = { dx: 0, dy: 0 };
+    this.isTop2D = false;
+    this._saved3DCam = null;
     this._ghostMat = new THREE.MeshPhysicalMaterial({
       color: 0xb8d4ff, roughness: 0.42, metalness: 0.0,
       transparent: true, opacity: 0.22, depthWrite: false, side: THREE.FrontSide,
@@ -633,7 +636,8 @@ export class AssemblyView {
       const delta = Math.max(-160, Math.min(160, e.deltaY));
       const k = Math.pow(1.0018, delta);
       const curDist = this.camera.position.distanceTo(pt);
-      const nextDist = THREE.MathUtils.clamp(curDist * k, 6, 2200);
+      const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+      const nextDist = THREE.MathUtils.clamp(curDist * k, 6 * fovScale, 2400 * fovScale);
       const ratio = nextDist / Math.max(1e-4, curDist);
 
       // P' = H + (P - H) * ratio, T' = H + (T - H) * ratio -> preserves gaze direction & screen pixel of H!
@@ -659,8 +663,8 @@ export class AssemblyView {
       if (e.button !== 0) return;
       this._anim = null;
       this._pointerDown = [e.clientX, e.clientY];
-      if (e.shiftKey) {
-        // Shift + Left-Drag pans smoothly (great for macOS trackpads)
+      if (e.shiftKey || this.isTop2D) {
+        // Shift + Left-Drag (or plain Left-Drag in 2D Top mode) pans smoothly!
         this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY };
         dom.setPointerCapture(e.pointerId);
         return;
@@ -778,9 +782,25 @@ export class AssemblyView {
       const a = this._anim;
       const t = Math.min(1, (performance.now() - a.t0) / a.dur);
       const ease = 1 - Math.pow(1 - t, 3);
-      this.camera.position.lerpVectors(a.p0, a.p1, ease);
-      this.controls.target.lerpVectors(a.c0, a.c1, ease);
-      this.camera.lookAt(this.controls.target);
+      if (a.dolly) {
+        const fov = THREE.MathUtils.lerp(a.fov0, a.fov1, ease);
+        const hVis = THREE.MathUtils.lerp(a.hVis0, a.hVis1, ease);
+        const dist = hVis / Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(fov / 2)));
+        const dir = a.dir0.clone().lerp(a.dir1, ease);
+        if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0.002);
+        dir.normalize();
+        this.controls.target.lerpVectors(a.c0, a.c1, ease);
+        this.camera.position.copy(this.controls.target).addScaledVector(dir, dist);
+        this.camera.fov = fov;
+        this.camera.near = Math.max(0.2, dist * 0.015);
+        this.camera.far = Math.max(8000, dist * 4.5);
+        this.camera.updateProjectionMatrix();
+        this.camera.lookAt(this.controls.target);
+      } else {
+        this.camera.position.lerpVectors(a.p0, a.p1, ease);
+        this.controls.target.lerpVectors(a.c0, a.c1, ease);
+        this.camera.lookAt(this.controls.target);
+      }
       if (t >= 1) {
         const done = a.onDone;
         this._anim = null;
@@ -811,8 +831,94 @@ export class AssemblyView {
   }
 
   orbitByDelta(dxPx, dyPx) {
+    if (this.isTop2D) this.setTop2DMode(false, false);
     this._anim = null;
     this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
+  }
+
+  setTop2DMode(enable, animate = true) {
+    const want = !!enable;
+    if (want === this.isTop2D && !animate) return;
+    const curTarget = this.controls.target.clone();
+    const curOff = this.camera.position.clone().sub(curTarget);
+    const curDist = Math.max(5, curOff.length());
+    const curDir = curOff.clone().normalize();
+    const curFov = this.camera.fov;
+    const hVis0 = curDist * Math.tan(THREE.MathUtils.degToRad(curFov / 2));
+
+    if (want) {
+      if (!this.isTop2D) {
+        this._saved3DCam = {
+          dir: curDir.clone(),
+          target: curTarget.clone(),
+          hVis: hVis0,
+          fov: 38,
+        };
+      }
+      this.isTop2D = true;
+      const dir1 = new THREE.Vector3(0, 1, 0.002).normalize();
+      if (!animate) {
+        const dist1 = hVis0 / Math.tan(THREE.MathUtils.degToRad(3.5));
+        this.camera.fov = 7;
+        this.camera.near = Math.max(0.2, dist1 * 0.015);
+        this.camera.far = Math.max(8000, dist1 * 4.5);
+        this.camera.updateProjectionMatrix();
+        this.camera.position.copy(curTarget).addScaledVector(dir1, dist1);
+        this.camera.lookAt(curTarget);
+        this.controls.update();
+      } else {
+        this._anim = {
+          dolly: true, t0: performance.now(), dur: 320,
+          fov0: curFov, fov1: 7,
+          hVis0, hVis1: hVis0,
+          dir0: curDir, dir1,
+          c0: curTarget, c1: curTarget.clone(),
+        };
+      }
+    } else {
+      this.isTop2D = false;
+      const saved = this._saved3DCam;
+      const dir1 = saved ? saved.dir.clone() : new THREE.Vector3(0.75, 0.58, 0.85).normalize();
+      const target1 = curTarget.clone();
+      const fov1 = 38;
+      if (!animate) {
+        const dist1 = hVis0 / Math.tan(THREE.MathUtils.degToRad(fov1 / 2));
+        this.camera.fov = fov1;
+        this.camera.near = 0.2;
+        this.camera.far = Math.max(5000, dist1 * 6);
+        this.camera.updateProjectionMatrix();
+        this.camera.position.copy(target1).addScaledVector(dir1, dist1);
+        this.camera.lookAt(target1);
+        this.controls.update();
+      } else {
+        this._anim = {
+          dolly: true, t0: performance.now(), dur: 300,
+          fov0: curFov, fov1,
+          hVis0, hVis1: hVis0,
+          dir0: curDir, dir1,
+          c0: curTarget, c1: target1,
+        };
+      }
+    }
+    if (this.cb.onTop2DChange) this.cb.onTop2DChange(this.isTop2D);
+  }
+
+  focusCadBbox(bbox, zMm = 0, animate = true) {
+    if (!bbox || bbox.length !== 4) return;
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const midX = ((bbox[0] + bbox[2]) * 0.5 + adx) - cx;
+    const midZ = -(((bbox[1] + bbox[3]) * 0.5 + ady) - cy);
+    const midY = zMm - cz;
+    const span = Math.max(12, Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.4);
+    const target = new THREE.Vector3(midX, midY, midZ);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-4) dir.set(0.6, 0.9, 0.6);
+    dir.normalize();
+    const dist = (span * 0.5) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) * 1.35;
+    this._animateTo(target.clone().addScaledVector(dir, dist), target, animate);
+    this._showPivotDot(target, 650);
   }
 
   resize() {
@@ -1053,6 +1159,10 @@ export class AssemblyView {
       };
     }
     const { cx, cy, cz } = this.originOffset;
+    const al = hdr.align_offset || [0, 0];
+    this.sliceAlign = { dx: al[0] || 0, dy: al[1] || 0 };
+    const adx = this.sliceAlign.dx;
+    const ady = this.sliceAlign.dy;
 
     const beadGeo = makeBeadGeometry();
     const beadMat = new THREE.MeshStandardMaterial({
@@ -1073,10 +1183,10 @@ export class AssemblyView {
       const end = lay.start + lay.count;
       for (let i = lay.start; i < end; i++) {
         const c4 = i * 4;
-        const x0 = coords[c4] - cx;
-        const z0 = -(coords[c4 + 1] - cy);
-        const x1 = coords[c4 + 2] - cx;
-        const z1 = -(coords[c4 + 3] - cy);
+        const x0 = (coords[c4] + adx) - cx;
+        const z0 = -((coords[c4 + 1] + ady) - cy);
+        const x1 = (coords[c4 + 2] + adx) - cx;
+        const z1 = -((coords[c4 + 3] + ady) - cy);
         const dx = x1 - x0;
         const dz = z1 - z0;
         const len = Math.hypot(dx, dz);
@@ -1145,8 +1255,8 @@ export class AssemblyView {
       const tmp = new THREE.Color();
       for (let i = 0; i < seamN; i++) {
         const s4 = i * 4;
-        const sx = seams[s4] - cx;
-        const sz = -(seams[s4 + 1] - cy);
+        const sx = (seams[s4] + adx) - cx;
+        const sz = -((seams[s4 + 1] + ady) - cy);
         const sy = seams[s4 + 2] - cz;
         const flags = Math.round(seams[s4 + 3]);
         const isOpen = (flags & 2) !== 0;
@@ -1294,8 +1404,8 @@ export class AssemblyView {
         const yPlane = (lay.z - (lay.height || 0.2) * 0.5) - cz;
         const t = (yPlane - O.y) / D.y;
         if (t <= 0 || t >= bestT) continue;
-        const cadX = (O.x + D.x * t) + cx;
-        const cadY = cy - (O.z + D.z * t);
+        const cadX = ((O.x + D.x * t) + cx) - (this.sliceAlign?.dx || 0);
+        const cadY = (cy - (O.z + D.z * t)) - (this.sliceAlign?.dy || 0);
         if (cadX < bbox[0] - 2.5 || cadX > bbox[2] + 2.5 || cadY < bbox[1] - 2.5 || cadY > bbox[3] + 2.5) continue;
 
         let layBestD2 = tolSq;
@@ -1390,9 +1500,11 @@ export class AssemblyView {
       return;
     }
     const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
     const c4 = segAbs * 4;
-    const x = (segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) - cx;
-    const z = -((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) - cy);
+    const x = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
+    const z = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
     const y = lay.z - cz;
     this.nozzleGroup.position.set(x, y, z);
     this.nozzleGroup.visible = true;
@@ -1532,6 +1644,30 @@ export class AssemblyView {
     const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
     if (dir.lengthSq() < 1e-6) dir.set(0.75, 0.58, 0.85);
     dir.normalize();
+    // Clicking a non-Top face/corner from 2D Top smoothly dolly-zooms back to 38 deg perspective at the exact same screen scale!
+    const isTopDir = Math.abs(dirArr[0]) < 0.05 && dirArr[1] > 0.9 && Math.abs(dirArr[2]) < 0.05;
+    if (this.isTop2D && !isTopDir && !fitToScreen) {
+      const curTarget = this.controls.target.clone();
+      const curOff = this.camera.position.clone().sub(curTarget);
+      const hVis0 = Math.max(5, curOff.length()) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+      this.isTop2D = false;
+      this._anim = {
+        dolly: true, t0: performance.now(), dur: 280,
+        fov0: this.camera.fov, fov1: 38,
+        hVis0, hVis1: hVis0,
+        dir0: curOff.normalize(), dir1: dir,
+        c0: curTarget, c1: curTarget.clone(),
+      };
+      if (this.cb.onTop2DChange) this.cb.onTop2DChange(false);
+      return;
+    }
+    if (this.isTop2D && !isTopDir) {
+      this.isTop2D = false;
+      this.camera.fov = 38;
+      this.camera.near = 0.2;
+      this.camera.updateProjectionMatrix();
+      if (this.cb.onTop2DChange) this.cb.onTop2DChange(false);
+    }
 
     if (fitToScreen) {
       // Fit selected part(s), or whole assembly if nothing selected, from this exact face/corner angle
