@@ -65,29 +65,7 @@
           <div id="part-list" class="scroll-list"></div>
         </div>
         <div class="section">
-          <div class="section-title">Assembly Controls</div>
           <label class="row-ctrl">Explode <input id="explode-slider" type="range" min="0" max="100" value="0" /> <span id="explode-val">0%</span></label>
-          <div class="btn-row">
-            <button id="btn-frame" class="mini" title="Frame selected parts or whole model (F)">Frame (F)</button>
-            <button data-cam="iso" class="mini">Iso</button>
-            <button data-cam="front" class="mini">Front</button>
-            <button data-cam="top" class="mini">Top</button>
-            <button data-cam="side" class="mini">Side</button>
-          </div>
-          <div class="row-ctrl">
-            <span>Pivot</span>
-            <div class="seg-group" id="pivot-mode" style="flex:1">
-              <button data-pivot="cursor" class="seg active" title="Orbit around the 3D surface (or closest point) under your cursor">Cursor</button>
-              <button data-pivot="selection" class="seg" title="Orbit around selected part(s) or assembly center">Selection</button>
-            </div>
-          </div>
-          <label class="row-ctrl">Backdrop
-            <select id="backdrop-select">
-              <option value="studio" selected>Studio Neutral</option>
-              <option value="light">Light Desk</option>
-              <option value="dark">Dark</option>
-            </select>
-          </label>
         </div>
       </div>
 
@@ -120,6 +98,27 @@
       <div id="viewport-wrap">
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
+        <!-- 3D Canvas Floating HUD: Interactive ViewCube + Frame Home + Backdrop Icon -->
+        <div id="canvas-hud" class="canvas-hud hidden">
+          <div class="hud-top-row">
+            <button id="btn-hud-home" class="hud-icon-btn" title="Frame selection or reset to Iso view (F)">⌂</button>
+            <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
+          </div>
+          <div class="viewcube-scene" id="viewcube-scene" title="Click a face or corner to snap view; drag to orbit">
+            <div class="viewcube" id="viewcube">
+              <div class="vc-face vc-front" data-view="front">FRONT</div>
+              <div class="vc-face vc-back" data-view="back">BACK</div>
+              <div class="vc-face vc-right" data-view="right">RIGHT</div>
+              <div class="vc-face vc-left" data-view="left">LEFT</div>
+              <div class="vc-face vc-top" data-view="top">TOP</div>
+              <div class="vc-face vc-bottom" data-view="bottom">BTM</div>
+            </div>
+          </div>
+          <div class="hud-iso-row">
+            <button class="hud-mini-btn" data-view="iso" title="Isometric 3/4 view">ISO</button>
+            <button class="hud-mini-btn" id="btn-hud-frame" title="Frame selected parts (F)">FIT</button>
+          </div>
+        </div>
         <div id="empty-state" class="empty-state">
           <h2>bam-agent Shared Workspace</h2>
           <p>Paste a path above to a <code>.gcode.3mf</code>, multi-object <code>.3mf</code>, <code>.stl</code> folder, or <code>.glb</code>, or ask your agent to call <code>workspace_open</code>.</p>

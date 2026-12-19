@@ -165,7 +165,7 @@ export class AssemblyView {
     });
     this.explodeAmt = 0;
     this.pinMode = false;
-    this.pivotMode = 'cursor';       // 'cursor' (default) | 'selection'
+    this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
     this.pinGroup = new THREE.Group();
     this._raycaster = new THREE.Raycaster();
     this._pointerDown = null;
@@ -269,8 +269,8 @@ export class AssemblyView {
     );
   }
 
-  _closestPointOnModelToRay(ray) {
-    // Find the point on visible geometry closest to the cursor ray (never pivots way off in empty space!)
+  _closestPointOnMeshesToRay(ray, recs) {
+    // Find the point on candidate visible geometry closest to the cursor ray
     let bestPt = null;
     let bestDistSq = Infinity;
     const tmp = new THREE.Vector3();
@@ -278,9 +278,8 @@ export class AssemblyView {
     const box = new THREE.Box3();
     const clamped = new THREE.Vector3();
 
-    for (const rec of this.partMeshes.values()) {
-      if (!rec.mesh.visible) continue;
-      // Fast coarse check against part bounding box
+    for (const rec of recs) {
+      if (!rec || !rec.mesh.visible) continue;
       box.setFromObject(rec.mesh);
       box.getCenter(tmp);
       ray.closestPointToPoint(tmp, closestOnRay);
@@ -290,7 +289,6 @@ export class AssemblyView {
         bestDistSq = dSq;
         bestPt = clamped.clone();
       }
-      // Refine on sampled vertices of nearby parts so pivot lands directly on the surface
       const posAttr = rec.mesh.geometry?.attributes?.position;
       if (posAttr && dSq < bestDistSq * 2.5 + 400) {
         const step = Math.max(1, Math.floor(posAttr.count / 400));
@@ -308,15 +306,27 @@ export class AssemblyView {
     return bestPt;
   }
 
-  _raycastPoint(e, fallbackPoint = null) {
+  _smartPivotPoint(e) {
+    // Blended Selection + Cursor pivot:
+    // - If parts are selected: raycast or closest point on the SELECTED part(s) to the cursor.
+    // - If nothing is selected: raycast or closest point on the WHOLE assembly to the cursor.
     this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
-    const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
+    let recs = [];
+    if (this.selectedIds.size > 0) {
+      for (const id of this.selectedIds) {
+        const r = this.partMeshes.get(id);
+        if (r && r.mesh.visible) recs.push(r);
+      }
+    }
+    if (!recs.length) {
+      recs = [...this.partMeshes.values()].filter((r) => r.mesh.visible);
+    }
+    const meshes = recs.map((r) => r.mesh);
     const hits = this._raycaster.intersectObjects(meshes, false);
-    if (hits.length > 0) return { point: hits[0].point.clone(), mesh: hits[0].object };
-    // Cursor over empty space: snap to the point on the model closest to the cursor ray!
-    const nearest = this._closestPointOnModelToRay(this._raycaster.ray);
-    if (nearest) return { point: nearest, mesh: null };
-    return { point: (fallbackPoint || this.controls.target).clone(), mesh: null };
+    if (hits.length > 0) return hits[0].point.clone();
+    const nearest = this._closestPointOnMeshesToRay(this._raycaster.ray, recs);
+    if (nearest) return nearest;
+    return this._selectionOrModelCenter();
   }
 
   _selectionOrModelCenter() {
@@ -399,12 +409,11 @@ export class AssemblyView {
   _bindEvents() {
     const dom = this.renderer.domElement;
 
-    // Raycast Zoom-to-Cursor: keeps the 3D point under the mouse locked at the exact same pixel
+    // Raycast Zoom-to-Cursor (blended with selection: closest point on selection, or assembly if none)
     dom.addEventListener('wheel', (e) => {
       e.preventDefault();
       this._anim = null;
-      const hit = this._raycastPoint(e, this._selectionOrModelCenter());
-      const pt = hit.point;
+      const pt = this._smartPivotPoint(e);
       const delta = Math.max(-160, Math.min(160, e.deltaY));
       const k = Math.pow(1.0018, delta);
       const curDist = this.camera.position.distanceTo(pt);
@@ -435,11 +444,7 @@ export class AssemblyView {
         return;
       }
       if (!this.pinMode) {
-        let pivot = this._selectionOrModelCenter();
-        if (this.pivotMode === 'cursor') {
-          const hit = this._raycastPoint(e, pivot);
-          pivot = hit.point;
-        }
+        const pivot = this._smartPivotPoint(e);
         this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
         dom.setPointerCapture(e.pointerId);
       }
@@ -545,7 +550,28 @@ export class AssemblyView {
     } else {
       this.controls.update();
     }
+    this._syncViewCube();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  _syncViewCube() {
+    if (!this.viewCubeEl) return;
+    // Camera inverse rotation with Y-axis flipped for CSS 3D (+Y down) -> exact synced cube orientation
+    this.camera.updateMatrixWorld();
+    const m = this.camera.matrixWorldInverse.elements;
+    // S_y * R^-1 * S_y (CSS matrix3d is column-major, same as Three.js Matrix4.elements)
+    const css = [
+       m[0], -m[1],  m[2], 0,
+      -m[4],  m[5], -m[6], 0,
+       m[8], -m[9], m[10], 0,
+       0,     0,     0,    1,
+    ];
+    this.viewCubeEl.style.transform = `matrix3d(${css.map((v) => v.toFixed(5)).join(',')})`;
+  }
+
+  orbitByDelta(dxPx, dyPx) {
+    this._anim = null;
+    this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
   }
 
   resize() {
@@ -694,10 +720,6 @@ export class AssemblyView {
     this.scene.add(this.grid);
   }
 
-  setPivotMode(mode) {
-    this.pivotMode = mode === 'cursor' ? 'cursor' : 'selection';
-  }
-
   _animateTo(pos, target, animate = true) {
     if (!animate) {
       this._anim = null;
@@ -730,7 +752,6 @@ export class AssemblyView {
     const center = box.getCenter(new THREE.Vector3());
     const radius = Math.max(8, size.length() * 0.5);
     const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.25;
-    // Keep current camera viewing angle when framing a selection!
     const dir = this.camera.position.clone().sub(this.controls.target);
     if (dir.lengthSq() < 1e-4) dir.set(0.75, 0.58, 0.85);
     dir.normalize().multiplyScalar(dist);
@@ -740,7 +761,10 @@ export class AssemblyView {
 
   fitCamera(preset = 'iso', animate = false) {
     this.resize();
-    const box = new THREE.Box3().setFromObject(this.modelRoot);
+    const box = new THREE.Box3();
+    // If snapping to a preset while parts are selected, keep framing around selection if requested,
+    // otherwise frame the whole assembly cleanly.
+    box.setFromObject(this.modelRoot);
     if (box.isEmpty()) return;
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -750,9 +774,12 @@ export class AssemblyView {
     const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.15;
 
     let offset = new THREE.Vector3(0.75, 0.58, 0.85);
-    if (preset === 'front') offset = new THREE.Vector3(0, 0.18, 1);
+    if (preset === 'front') offset = new THREE.Vector3(0, 0.02, 1);
+    else if (preset === 'back') offset = new THREE.Vector3(0, 0.02, -1);
+    else if (preset === 'right' || preset === 'side') offset = new THREE.Vector3(1, 0.02, 0);
+    else if (preset === 'left') offset = new THREE.Vector3(-1, 0.02, 0);
     else if (preset === 'top') offset = new THREE.Vector3(0, 1, 0.02);
-    else if (preset === 'side') offset = new THREE.Vector3(1, 0.18, 0);
+    else if (preset === 'bottom') offset = new THREE.Vector3(0, -1, 0.02);
     offset.normalize().multiplyScalar(dist);
 
     this.camera.near = Math.max(0.1, dist / 400);

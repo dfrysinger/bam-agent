@@ -617,9 +617,8 @@ function renderPartList() {
     if (hidden.has(p.id)) row.classList.add('hidden-part');
     row.innerHTML = `
       ${isSub ? '' : '<span class="part-exp"></span>'}
-      <input type="checkbox" class="part-chk" ${isSel ? 'checked' : ''} title="Toggle part selection" />
       <button class="part-swatch-btn" style="background:${info.hex}" title="Change filament (${info.label})"></button>
-      <span class="part-name" title="${p.name} — ${info.label}">${p.name}</span>
+      <span class="part-name" title="${p.name} — ${info.label} (Cmd-click to multi-select, double-click to frame)">${p.name}</span>
       <button class="part-eye" title="Hide / Show">${hidden.has(p.id) ? '○' : '●'}</button>
     `;
     const toggleId = (id) => {
@@ -631,7 +630,6 @@ function renderPartList() {
       renderSelectedPartControls();
       pushState({ selection: { part_id: asmView.selectedPartId } });
     };
-    row.querySelector('.part-chk').onclick = (e) => { e.stopPropagation(); toggleId(p.id); };
     row.querySelector('.part-swatch-btn').onclick = (e) => {
       e.stopPropagation();
       const aKey = `part:${p.id}`;
@@ -652,7 +650,7 @@ function renderPartList() {
       });
     };
     row.onclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn')) return;
+      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
       if (e.metaKey || e.ctrlKey || e.shiftKey) { toggleId(p.id); return; }
       asmView.selectParts([p.id]);
       renderColorGroups();
@@ -661,7 +659,7 @@ function renderPartList() {
       pushState({ selection: { part_id: asmView.selectedPartId } });
     };
     row.ondblclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn')) return;
+      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
       asmView.selectParts([p.id]);
       renderColorGroups();
       renderPartList();
@@ -698,29 +696,16 @@ function renderPartList() {
     const bg = allSame ? infos[0].hex : 'linear-gradient(135deg,#888,#3da5ff)';
     row.innerHTML = `
       <button class="part-exp" title="Expand individual parts">${isExp ? '▾' : '▸'}</button>
-      <input type="checkbox" class="part-chk" ${allSel ? 'checked' : ''} title="Toggle all ${ids.length} ${fam.name}" />
       <button class="part-swatch-btn" style="background:${bg}" title="Change filament for all ${ids.length} ${fam.name}"></button>
-      <span class="part-name" title="${fam.name} (${ids.length} parts)">${fam.name}</span>
+      <span class="part-name" title="${fam.name} (${ids.length} parts) — click to select all, Cmd-click to add">${fam.name}</span>
       <span class="badge">${ids.length}</span>
       <button class="part-eye" title="Hide / Show group">${allHid ? '○' : '●'}</button>
     `;
-    const chk = row.querySelector('.part-chk');
-    chk.indeterminate = selCount > 0 && !allSel;
 
     row.querySelector('.part-exp').onclick = (e) => {
       e.stopPropagation();
       if (isExp) expandedFamilies.delete(fam.name); else expandedFamilies.add(fam.name);
       renderPartList();
-    };
-    chk.onclick = (e) => {
-      e.stopPropagation();
-      const next = new Set(asmView.selectedIds);
-      for (const id of ids) { if (allSel) next.delete(id); else next.add(id); }
-      asmView.selectParts([...next]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      pushState({ selection: { part_id: asmView.selectedPartId } });
     };
     row.querySelector('.part-swatch-btn').onclick = (e) => {
       e.stopPropagation();
@@ -739,7 +724,7 @@ function renderPartList() {
       });
     };
     row.onclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
+      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
       if (e.metaKey || e.ctrlKey || e.shiftKey) {
         const next = new Set(asmView.selectedIds);
         for (const id of ids) { if (allSel) next.delete(id); else next.add(id); }
@@ -753,7 +738,7 @@ function renderPartList() {
       pushState({ selection: { part_id: asmView.selectedPartId } });
     };
     row.ondblclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-chk') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
+      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
       asmView.selectParts(ids);
       renderColorGroups();
       renderPartList();
@@ -882,6 +867,7 @@ async function switchMode(mode) {
   $('slice-canvas').classList.toggle('hidden', mode !== 'slice');
   $('assembly-sidebar').classList.toggle('hidden', mode !== 'assembly');
   $('assembly-host').classList.toggle('hidden', mode !== 'assembly');
+  $('canvas-hud').classList.toggle('hidden', mode !== 'assembly' || !state.file);
   $('right-panel').classList.toggle('hidden', mode !== 'assembly');
   $('empty-state').classList.toggle('hidden', !!state.file);
   if (mode === 'slice' && sliceMeta) {
@@ -1064,17 +1050,56 @@ $('explode-slider').oninput = () => {
   asmView.setExplode(frac);
   pushStateDebounced({ explode: frac });
 };
-$('btn-frame').onclick = () => asmView.frameSelection(true);
-document.querySelectorAll('[data-cam]').forEach((btn) => {
-  btn.onclick = () => asmView.fitCamera(btn.dataset.cam, true);
+
+// Interactive 3D ViewCube + Floating Canvas HUD (Home, Fit, Backdrop cycle)
+asmView.viewCubeEl = $('viewcube');
+let vcDrag = null;
+const vcScene = $('viewcube-scene');
+vcScene.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const view = e.target.closest('[data-view]')?.dataset.view || null;
+  vcDrag = { x: e.clientX, y: e.clientY, moved: false, view };
+  vcScene.setPointerCapture(e.pointerId);
 });
-document.querySelectorAll('#pivot-mode .seg').forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll('#pivot-mode .seg').forEach((b) => b.classList.toggle('active', b === btn));
-    asmView.setPivotMode(btn.dataset.pivot);
-  };
+vcScene.addEventListener('pointermove', (e) => {
+  if (!vcDrag) return;
+  const dx = e.clientX - vcDrag.x, dy = e.clientY - vcDrag.y;
+  if (!vcDrag.moved && Math.hypot(dx, dy) < 3) return;
+  vcDrag.moved = true;
+  vcDrag.x = e.clientX; vcDrag.y = e.clientY;
+  asmView.orbitByDelta(dx * 2.2, dy * 2.2);
 });
-$('backdrop-select').onchange = () => asmView.setBackdrop($('backdrop-select').value);
+vcScene.addEventListener('pointerup', (e) => {
+  if (!vcDrag) return;
+  const { moved, view } = vcDrag;
+  vcDrag = null;
+  asmView._hidePivotDot();
+  try { vcScene.releasePointerCapture(e.pointerId); } catch (_) {}
+  if (!moved && view) {
+    asmView.fitCamera(view, true);
+  }
+});
+document.querySelectorAll('#canvas-hud [data-view]').forEach((el) => {
+  if (el.classList.contains('vc-face')) return; // handled by viewcube pointerup
+  el.onclick = () => asmView.fitCamera(el.dataset.view, true);
+});
+$('btn-hud-home').onclick = () => asmView.fitCamera('iso', true);
+$('btn-hud-frame').onclick = () => asmView.frameSelection(true);
+
+const BACKDROP_CYCLE = [
+  { id: 'studio', icon: '◐', label: 'Studio Neutral' },
+  { id: 'light',  icon: '☀', label: 'Light Desk' },
+  { id: 'dark',   icon: '☾', label: 'Dark' },
+];
+let backdropIdx = 0;
+$('btn-hud-backdrop').onclick = () => {
+  backdropIdx = (backdropIdx + 1) % BACKDROP_CYCLE.length;
+  const b = BACKDROP_CYCLE[backdropIdx];
+  asmView.setBackdrop(b.id);
+  $('btn-hud-backdrop').textContent = b.icon;
+  $('btn-hud-backdrop').title = `Backdrop: ${b.label} (click to cycle)`;
+  toast(`Backdrop: ${b.label}`, 1200);
+};
 
 document.querySelectorAll('#part-cat-tabs .seg').forEach((btn) => {
   btn.onclick = () => setPartCategory(btn.dataset.pcat);
