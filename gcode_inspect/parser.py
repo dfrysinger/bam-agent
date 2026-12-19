@@ -546,18 +546,19 @@ def build_layer_gcode_index(path, plate=None):
     nozzle_temp = 0.0
     bed_temp = 0.0
     fan_pct = 0.0
+    retracted = False
 
     def close_span(end_idx):
         if layer_num > 0 and cur_start is not None and layer_num not in spans:
             spans[layer_num] = (cur_start, end_idx, span_init)
 
-    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0)
+    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0, False)
     for i, raw in enumerate(all_lines):
         if raw.startswith("; CHANGE_LAYER"):
             close_span(i)
             layer_num += 1
             cur_start = i
-            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct)
+            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted)
             continue
         if raw.startswith("; Z_HEIGHT:"):
             try:
@@ -567,7 +568,7 @@ def build_layer_gcode_index(path, plate=None):
             if layer_num == 0:
                 layer_num = 1
                 cur_start = i
-                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct)
+                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted)
             continue
         if raw.startswith("; FEATURE:"):
             feat = raw.split(":", 1)[1].strip()
@@ -603,6 +604,11 @@ def build_layer_gcode_index(path, plate=None):
                     z_cur = v if abs_xy else (z_cur + v)
                 elif t0 == "E":
                     ev = float(tok[1:])
+                    de_idx = (ev - last_e) if abs_e else ev
+                    if de_idx < -1e-6:
+                        retracted = True
+                    elif de_idx > 1e-6:
+                        retracted = False
                     last_e = ev if abs_e else (last_e + ev)
                 elif t0 == "F":
                     try:
@@ -694,7 +700,7 @@ def extract_layer_gcode(gcode_index, target_layer):
     start_i, end_i, init_st = span
     (
         x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat,
-        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct,
+        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted,
     ) = init_st
     seg_idx = 0
     skip_feats = ("Prime tower", "Wipe tower", "Custom")
@@ -758,6 +764,8 @@ def extract_layer_gcode(gcode_index, target_layer):
                 "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat,
                 "tag": tag, "plain": plain, "sub": sub, "len": 0.0, "dz": 0.0,
                 "st": snap(), "changed": changed,
+                "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
+                "ret": 1 if retracted else 0,
             })
             continue
 
@@ -815,6 +823,7 @@ def extract_layer_gcode(gcode_index, target_layer):
             if have_xy and moved and seg_len > 1e-4:
                 if has_e and de > 1e-7:
                     kind = "extrude"
+                    retracted = False
                     if feat not in skip_feats:
                         seg_idx += 1
                     flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
@@ -829,12 +838,14 @@ def extract_layer_gcode(gcode_index, target_layer):
                         sub = "%.0f mm/s · %.1f mm³/s · %.2f mm wide" % (speed, flow_here, line_w)
                 elif has_e and de < -1e-6:
                     kind = "travel"
+                    retracted = True
                     tag = "wipe" if in_wipe else "retract"
                     plain = "Wipe & retract %.2f mm" % abs(de) if in_wipe else "Retract %.2f mm while moving" % abs(de)
                     sub = "%.1f mm wipe · prevents stringing" % seg_len
                 else:
                     kind = "travel"
                     if dz > 0.05:
+                        retracted = True
                         tag = "zhop"
                         plain = "Z-hop +%.2f mm & travel %.1f mm" % (dz, seg_len)
                         sub = "no extrusion · clears printed walls"
@@ -843,21 +854,25 @@ def extract_layer_gcode(gcode_index, target_layer):
                         plain = "Step over %.2f mm" % seg_len
                         sub = "no extrusion · align next line"
                     else:
+                        retracted = True
                         tag = "travel"
                         plain = "Travel %.1f mm" % seg_len
                         sub = "no extrusion · %.0f mm/s" % speed
             elif has_e and abs(de) > 1e-6:
                 if de < 0:
+                    retracted = True
                     tag = "retract"
                     plain = "Retract filament %.2f mm" % abs(de)
                     sub = "pull plastic back before travel"
                 else:
+                    retracted = False
                     tag = "prime"
                     plain = "Prime filament +%.2f mm" % de
                     sub = "push plastic back into nozzle"
             elif has_z and abs(dz) > 1e-4:
                 tag = "zhop"
                 if dz > 0:
+                    retracted = True
                     plain = "Lift nozzle +%.2f mm (Z-hop)" % dz
                     sub = "to Z %.2f mm" % nz
                 else:
@@ -912,6 +927,7 @@ def extract_layer_gcode(gcode_index, target_layer):
                     px, py = ax, ay
             if have_xy and has_e and de > 1e-7:
                 kind = "extrude"
+                retracted = False
                 if feat not in skip_feats:
                     seg_idx += len(pts)
                 flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
@@ -921,6 +937,7 @@ def extract_layer_gcode(gcode_index, target_layer):
                 sub = "%s arc · %.0f mm/s · %.1f mm³/s" % ("CW" if cmd == "G2" else "CCW", speed, flow_here)
             else:
                 kind = "travel"
+                retracted = True
                 tag = "travel"
                 plain = "Curved travel · %.1f mm" % seg_len
             x, y, have_xy = nx, ny, True
@@ -1042,6 +1059,8 @@ def extract_layer_gcode(gcode_index, target_layer):
             "tag": tag, "plain": plain, "sub": sub,
             "len": round(seg_len, 2), "dz": round(dz, 4),
             "st": snap(flow_here), "changed": changed,
+            "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
+            "ret": 1 if retracted else 0,
         })
 
     return {"layer": target_layer, "seg_count": seg_idx, "lines": out}

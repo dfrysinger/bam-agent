@@ -24,7 +24,11 @@ let gcodeCache = new Map(); // `${plateKey}|${layerNum}` -> payload
 let gcodeCurrentData = null;
 let gcodeChapters = [];
 let gcodeExpandedChapters = new Set();
+let gcodeAutoOpenedChapterId = null;
 let gcodeActiveRowEl = null;
+let activeGcodeLineLn = null;
+let gcodeGlossDismissed = false;
+let loadingProgressTimer = null;
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pendingPin = null;
 let partCategory = 'printed'; // 'printed' | 'hardware'
@@ -246,14 +250,31 @@ function showLoading(title, pct = null, sub = '') {
   const ov = $('loading-overlay');
   if (!ov) return;
   $('empty-state')?.classList.add('hidden');
+  const wasHidden = ov.classList.contains('hidden');
   ov.classList.remove('hidden');
-  if (title != null) $('loading-title').textContent = title;
+  if (wasHidden) ov.classList.remove('show-progress');
+  if (!loadingProgressTimer && !ov.classList.contains('show-progress')) {
+    loadingProgressTimer = setTimeout(() => {
+      loadingProgressTimer = null;
+      if (!ov.classList.contains('hidden')) ov.classList.add('show-progress');
+    }, 1400);
+  }
+  if (title != null) {
+    $('loading-title').textContent = title;
+    const sp = $('loading-spin-label');
+    if (sp) sp.textContent = title;
+  }
   if (pct != null) $('loading-bar-fill').style.width = `${Math.max(4, Math.min(100, Math.round(pct)))}%`;
   if (sub != null) $('loading-sub').textContent = sub;
 }
 
 function hideLoading() {
-  $('loading-overlay')?.classList.add('hidden');
+  clearTimeout(loadingProgressTimer);
+  loadingProgressTimer = null;
+  const ov = $('loading-overlay');
+  if (!ov) return;
+  ov.classList.add('hidden');
+  ov.classList.remove('show-progress');
 }
 
 function toast(msg, ms = 2400) {
@@ -2043,13 +2064,15 @@ function explainGcodeToken(tok, cmd, item) {
 function renderGcodeRawGloss(item, tokInfo = null) {
   const gloss = $('gcode-raw-gloss');
   if (!gloss) return;
-  if (gcodeMode !== 'raw' || (!item?.plain && !tokInfo)) {
+  if (gcodeMode !== 'raw' || gcodeGlossDismissed || (!item?.plain && !tokInfo)) {
     gloss.classList.add('hidden');
     return;
   }
   const lineSummary = item?.plain ? (item.sub ? `${item.plain} · ${item.sub}` : item.plain) : '';
+  const closeBtn = '<button type="button" class="gc-gloss-close" title="Close explanation" aria-label="Close">×</button>';
   if (tokInfo) {
     gloss.innerHTML = `
+      ${closeBtn}
       <div class="gc-gloss-top">
         <span class="gc-gloss-tok">${escHtml(tokInfo.tok)}</span>
         <span class="gc-gloss-title">${escHtml(tokInfo.title)}</span>
@@ -2059,9 +2082,22 @@ function renderGcodeRawGloss(item, tokInfo = null) {
     `;
   } else {
     gloss.innerHTML = `
+      ${closeBtn}
       <div class="gc-gloss-desc">${escHtml(lineSummary)}</div>
       <div class="gc-gloss-sub">Tap any code token below to see what it means</div>
     `;
+  }
+  const btn = gloss.querySelector('.gc-gloss-close');
+  if (btn) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      gcodeGlossDismissed = true;
+      if (gcodeSelectedTokEl) {
+        gcodeSelectedTokEl.classList.remove('selected');
+        gcodeSelectedTokEl = null;
+      }
+      gloss.classList.add('hidden');
+    };
   }
   gloss.classList.remove('hidden');
 }
@@ -2229,25 +2265,33 @@ function findLineForSeg(segVal) {
   return match || lines[0] || null;
 }
 
-function highlightGcodeForSeg(segVal, scrollIntoView = true) {
+function highlightGcodeForSeg(segVal, scrollIntoView = true, targetLn = null) {
   if (!gcodeOpen || !gcodeCurrentData) return;
-  const activeItem = findLineForSeg(segVal);
-  if (gcodeSelectedTokEl) {
+  const lnWanted = targetLn != null ? targetLn : activeGcodeLineLn;
+  const activeItem = (lnWanted != null ? gcodeCurrentData.lines?.find((l) => l.ln === lnWanted) : null) || findLineForSeg(segVal);
+  if (gcodeSelectedTokEl && targetLn == null) {
     gcodeSelectedTokEl.classList.remove('selected');
     gcodeSelectedTokEl = null;
   }
-  updateGcodeDashboard(activeItem);
+  if (targetLn == null) updateGcodeDashboard(activeItem);
 
   const list = $('gcode-list');
   if (gcodeMode === 'raw') {
     const rows = list.children;
     if (!rows.length) return;
     let match = null;
-    for (let i = 0; i < rows.length; i++) {
-      const s = +rows[i].dataset.seg;
-      if (s === segVal && rows[i].dataset.kind === 'extrude') { match = rows[i]; break; }
-      if (s <= segVal) match = rows[i];
-      else break;
+    if (lnWanted != null) {
+      for (let i = 0; i < rows.length; i++) {
+        if (+rows[i].dataset.ln === lnWanted) { match = rows[i]; break; }
+      }
+    }
+    if (!match) {
+      for (let i = 0; i < rows.length; i++) {
+        const s = +rows[i].dataset.seg;
+        if (s === segVal && rows[i].dataset.kind === 'extrude') { match = rows[i]; break; }
+        if (s <= segVal) match = rows[i];
+        else break;
+      }
     }
     if (!match) match = rows[0];
     if (gcodeActiveRowEl && gcodeActiveRowEl !== match) gcodeActiveRowEl.classList.remove('active');
@@ -2259,17 +2303,29 @@ function highlightGcodeForSeg(segVal, scrollIntoView = true) {
     return;
   }
 
-  // Plain English mode: highlight the active chapter AND (if expanded) the exact active move step inside it!
+  // Plain English mode: match exact line number first (so wipe/retract/Z-hop/travel highlight cleanly!), then segVal
   const chEls = list.querySelectorAll('.gc-chapter');
   let activeChEl = null;
-  for (const el of chEls) {
-    const s0 = +el.dataset.segStart;
-    const s1 = +el.dataset.segEnd;
-    if (segVal >= s0 && segVal <= s1) {
-      activeChEl = el;
-      if (el.dataset.type === 'stroke') break;
-    } else if (s0 <= segVal) {
-      activeChEl = el;
+  let exactStepEl = null;
+  if (lnWanted != null) {
+    exactStepEl = list.querySelector(`.gc-step[data-ln="${lnWanted}"]`);
+    if (exactStepEl) {
+      activeChEl = exactStepEl.closest('.gc-chapter');
+    } else {
+      const chMatch = gcodeChapters.find((c) => c.items.some((it) => it.ln === lnWanted));
+      if (chMatch) activeChEl = list.querySelector(`.gc-chapter[data-cid="${chMatch.id}"]`);
+    }
+  }
+  if (!activeChEl) {
+    for (const el of chEls) {
+      const s0 = +el.dataset.segStart;
+      const s1 = +el.dataset.segEnd;
+      if (segVal >= s0 && segVal <= s1) {
+        activeChEl = el;
+        if (el.dataset.type === 'stroke') break;
+      } else if (s0 <= segVal) {
+        activeChEl = el;
+      }
     }
   }
   if (!activeChEl && chEls.length) activeChEl = chEls[0];
@@ -2278,17 +2334,22 @@ function highlightGcodeForSeg(segVal, scrollIntoView = true) {
   let scrollTarget = activeChEl;
   if (activeChEl) {
     activeChEl.classList.add('active');
-    const steps = activeChEl.querySelectorAll('.gc-step');
-    if (steps.length) {
-      let bestStep = null;
-      for (const stEl of steps) {
-        const s = +stEl.dataset.seg;
-        if (s === segVal && stEl.dataset.kind === 'extrude') { bestStep = stEl; break; }
-        if (s <= segVal) bestStep = stEl;
-      }
-      if (bestStep) {
-        bestStep.classList.add('active');
-        scrollTarget = bestStep;
+    if (exactStepEl) {
+      exactStepEl.classList.add('active');
+      scrollTarget = exactStepEl;
+    } else {
+      const steps = activeChEl.querySelectorAll('.gc-step');
+      if (steps.length) {
+        let bestStep = null;
+        for (const stEl of steps) {
+          const s = +stEl.dataset.seg;
+          if (s === segVal && stEl.dataset.kind === 'extrude') { bestStep = stEl; break; }
+          if (s <= segVal) bestStep = stEl;
+        }
+        if (bestStep) {
+          bestStep.classList.add('active');
+          scrollTarget = bestStep;
+        }
       }
     }
   }
@@ -2343,6 +2404,7 @@ function renderGcodeLines(opts = {}) {
       if (gcodeMovesOnly && item.kind !== 'extrude' && item.kind !== 'feature') continue;
       const row = document.createElement('div');
       row.className = `gc-line kind-${item.kind}`;
+      row.dataset.ln = String(item.ln);
       row.dataset.seg = String(item.seg);
       row.dataset.kind = item.kind;
       row.dataset.feat = item.feat || '';
@@ -2359,6 +2421,16 @@ function renderGcodeLines(opts = {}) {
         tokEl.textContent = t.text;
         tokEl.onclick = (e) => {
           e.stopPropagation();
+          // Second tap on the already-selected token closes its explanation cleanly
+          if (gcodeSelectedTokEl === tokEl && !gcodeGlossDismissed) {
+            tokEl.classList.remove('selected');
+            gcodeSelectedTokEl = null;
+            gcodeGlossDismissed = true;
+            $('gcode-raw-gloss')?.classList.add('hidden');
+            return;
+          }
+          gcodeGlossDismissed = false;
+          activeGcodeLineLn = item.ln;
           if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
           gcodeActiveRowEl = row;
           row.classList.add('active');
@@ -2367,7 +2439,7 @@ function renderGcodeLines(opts = {}) {
           tokEl.classList.add('selected');
           const info = explainGcodeToken(t.text, t.cmd, item);
           updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
-          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
+          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
         };
         txtSpan.appendChild(tokEl);
       }
@@ -2375,6 +2447,14 @@ function renderGcodeLines(opts = {}) {
       row.appendChild(lnSpan);
       row.appendChild(txtSpan);
       row.onclick = () => {
+        // Second tap on the active row (with no token selected) toggles the gloss box closed
+        if (gcodeActiveRowEl === row && !gcodeSelectedTokEl && !gcodeGlossDismissed) {
+          gcodeGlossDismissed = true;
+          $('gcode-raw-gloss')?.classList.add('hidden');
+          return;
+        }
+        gcodeGlossDismissed = false;
+        activeGcodeLineLn = item.ln;
         if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
         gcodeActiveRowEl = row;
         row.classList.add('active');
@@ -2383,7 +2463,7 @@ function renderGcodeLines(opts = {}) {
           gcodeSelectedTokEl = null;
         }
         updateGcodeDashboard(item, null);
-        setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
+        setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
       };
       frag.appendChild(row);
     }
@@ -2457,15 +2537,39 @@ function renderGcodeLines(opts = {}) {
     }
 
     head.onclick = (e) => {
-      if (ch.type !== 'setting' && (e.target.closest('.gc-ch-chev') || (activeLayerProg >= ch.segStart && activeLayerProg <= ch.segEnd))) {
-        if (gcodeExpandedChapters.has(ch.id)) gcodeExpandedChapters.delete(ch.id);
-        else gcodeExpandedChapters.add(ch.id);
+      // Clicking the disclosure chevron directly toggles the drawer in-place without jumping scroll
+      if (ch.type !== 'setting' && e.target.closest('.gc-ch-chev')) {
+        if (gcodeExpandedChapters.has(ch.id)) {
+          gcodeExpandedChapters.delete(ch.id);
+          if (gcodeAutoOpenedChapterId === ch.id) gcodeAutoOpenedChapterId = null;
+        } else {
+          gcodeExpandedChapters.add(ch.id);
+        }
         renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
         return;
       }
-      if (ch.segStart > 0 || ch.type === 'stroke') {
-        setLayerProgression(ch.segStart, { fromGcodeClick: true, trackNozzle: 'center' });
-        highlightGcodeForSeg(ch.segStart, false);
+      // Clicking the chapter body ALWAYS moves the nozzle & timeline to the start of this chapter!
+      const firstItem = ch.items.find((it) => it.plain) || ch.items[0];
+      if (!firstItem) return;
+      const alreadyOnThisCh = activeGcodeLineLn != null && ch.items.some((it) => it.ln === activeGcodeLineLn);
+      if (ch.type !== 'setting' && alreadyOnThisCh && gcodeExpandedChapters.has(ch.id)) {
+        gcodeExpandedChapters.delete(ch.id);
+        if (gcodeAutoOpenedChapterId === ch.id) gcodeAutoOpenedChapterId = null;
+        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
+        return;
+      }
+      activeGcodeLineLn = firstItem.ln;
+      updateGcodeDashboard(firstItem);
+      setLayerProgression(firstItem.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: firstItem });
+      if (ch.type !== 'setting' && !gcodeExpandedChapters.has(ch.id)) {
+        if (gcodeAutoOpenedChapterId && gcodeAutoOpenedChapterId !== ch.id) {
+          gcodeExpandedChapters.delete(gcodeAutoOpenedChapterId);
+        }
+        gcodeExpandedChapters.add(ch.id);
+        gcodeAutoOpenedChapterId = ch.id;
+        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
+      } else {
+        highlightGcodeForSeg(firstItem.seg, false, firstItem.ln);
       }
     };
     chEl.appendChild(head);
@@ -2477,6 +2581,7 @@ function renderGcodeLines(opts = {}) {
         if (!item.plain) continue;
         const stEl = document.createElement('div');
         stEl.className = `gc-step tag-${item.tag || item.kind}`;
+        stEl.dataset.ln = String(item.ln);
         stEl.dataset.seg = String(item.seg);
         stEl.dataset.kind = item.kind;
         stEl.innerHTML = `
@@ -2491,9 +2596,10 @@ function renderGcodeLines(opts = {}) {
           e.stopPropagation();
           const rawEl = stEl.querySelector('.gc-step-raw');
           if (rawEl) rawEl.classList.toggle('hidden');
+          activeGcodeLineLn = item.ln;
           updateGcodeDashboard(item);
-          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
-          highlightGcodeForSeg(item.seg, false);
+          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
+          highlightGcodeForSeg(item.seg, false, item.ln);
         };
         body.appendChild(stEl);
       }
@@ -2526,6 +2632,8 @@ async function loadGcodeForActiveLayer() {
   if (!lay) return;
   const ck = `${loadedPlateKey}|${lay.layer}`;
   gcodeExpandedChapters.clear();
+  gcodeAutoOpenedChapterId = null;
+  activeGcodeLineLn = null;
   if (gcodeCache.has(ck)) {
     gcodeCurrentData = gcodeCache.get(ck);
     renderGcodeLines();
@@ -2543,6 +2651,113 @@ async function loadGcodeForActiveLayer() {
   if (getLayerList()[activeLayerIdx]?.layer !== lay.layer) return;
   gcodeCurrentData = data;
   renderGcodeLines();
+}
+
+function getSteppableGcodeItems() {
+  if (!gcodeCurrentData?.lines?.length) return [];
+  if (gcodeMode === 'raw') {
+    return gcodeCurrentData.lines
+      .filter((it) => !gcodeMovesOnly || it.kind === 'extrude' || it.kind === 'feature')
+      .map((item) => ({ item, ch: null }));
+  }
+  if (!gcodeChapters.length) gcodeChapters = buildGcodeChapters(gcodeCurrentData.lines);
+  const out = [];
+  for (const ch of gcodeChapters) {
+    for (const item of ch.items) {
+      if (item.plain) out.push({ item, ch });
+    }
+  }
+  return out;
+}
+
+async function stepGcode(delta) {
+  if (!gcodeOpen) {
+    setLayerProgression(activeLayerProg + delta, { trackNozzle: true });
+    return;
+  }
+  if (!gcodeCurrentData) await loadGcodeForActiveLayer();
+  const steps = getSteppableGcodeItems();
+  const layers = getLayerList();
+  if (!steps.length) return;
+
+  let curIdx = -1;
+  if (activeGcodeLineLn != null) {
+    curIdx = steps.findIndex((s) => s.item.ln === activeGcodeLineLn);
+  }
+  if (curIdx < 0) {
+    const matched = findLineForSeg(activeLayerProg);
+    if (matched) curIdx = steps.findIndex((s) => s.item.ln === matched.ln);
+    if (curIdx < 0) {
+      curIdx = steps.findIndex((s) => s.item.seg >= activeLayerProg);
+      if (curIdx < 0) curIdx = steps.length - 1;
+    }
+  }
+
+  const nextIdx = curIdx + (delta >= 0 ? 1 : -1);
+  // Seamless cross-layer stepping when stepping past the end or before the start of a layer!
+  if (nextIdx >= steps.length) {
+    if (activeLayerIdx + 1 < layers.length) {
+      await setActiveLayerIndex(activeLayerIdx + 1, { prog: 0 });
+      await loadGcodeForActiveLayer();
+      const nextSteps = getSteppableGcodeItems();
+      if (nextSteps.length) {
+        const first = nextSteps[0];
+        activeGcodeLineLn = first.item.ln;
+        if (gcodeMode === 'plain' && first.ch && first.ch.type !== 'setting') {
+          gcodeExpandedChapters.add(first.ch.id);
+          gcodeAutoOpenedChapterId = first.ch.id;
+          renderGcodeLines();
+        }
+        updateGcodeDashboard(first.item);
+        setLayerProgression(first.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: first.item });
+        highlightGcodeForSeg(first.item.seg, true, first.item.ln);
+      }
+      toast(`Layer ${layers[activeLayerIdx].layer}`, 1100);
+    } else {
+      toast('End of print', 1100);
+    }
+    return;
+  }
+  if (nextIdx < 0) {
+    if (activeLayerIdx > 0) {
+      await setActiveLayerIndex(activeLayerIdx - 1);
+      await loadGcodeForActiveLayer();
+      const prevSteps = getSteppableGcodeItems();
+      if (prevSteps.length) {
+        const last = prevSteps[prevSteps.length - 1];
+        activeGcodeLineLn = last.item.ln;
+        if (gcodeMode === 'plain' && last.ch && last.ch.type !== 'setting') {
+          gcodeExpandedChapters.add(last.ch.id);
+          gcodeAutoOpenedChapterId = last.ch.id;
+          renderGcodeLines();
+        }
+        updateGcodeDashboard(last.item);
+        setLayerProgression(last.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: last.item });
+        highlightGcodeForSeg(last.item.seg, true, last.item.ln);
+      }
+      toast(`Layer ${layers[activeLayerIdx].layer}`, 1100);
+    } else {
+      toast('Start of print', 1100);
+    }
+    return;
+  }
+
+  const target = steps[nextIdx];
+  activeGcodeLineLn = target.item.ln;
+  gcodeGlossDismissed = false;
+  if (gcodeMode === 'plain' && target.ch && target.ch.type !== 'setting') {
+    if (!gcodeExpandedChapters.has(target.ch.id)) {
+      if (gcodeAutoOpenedChapterId && gcodeAutoOpenedChapterId !== target.ch.id) {
+        gcodeExpandedChapters.delete(gcodeAutoOpenedChapterId);
+      }
+      gcodeExpandedChapters.add(target.ch.id);
+      gcodeAutoOpenedChapterId = target.ch.id;
+      renderGcodeLines({ preserveScroll: true });
+    }
+  }
+  updateGcodeDashboard(target.item);
+  setLayerProgression(target.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: target.item });
+  highlightGcodeForSeg(target.item.seg, true, target.item.ln);
 }
 
 function visibleSliceCanvasInsets() {
@@ -2567,13 +2782,25 @@ function visibleSliceCanvasInsets() {
 function setLayerProgression(segVal, opts = {}) {
   const prevProg = activeLayerProg;
   activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
+  if (!opts.fromGcodeClick) activeGcodeLineLn = null;
   renderProgTrack();
   if (printView.slice3d) {
+    const ni = opts.nozzleItem || null;
+    if (ni) {
+      printView._nozzlePoseOverride = {
+        pos: ni.pos || null,
+        retracted: !!ni.ret,
+        forceVisible: true,
+      };
+    } else {
+      printView._nozzlePoseOverride = null;
+    }
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
     if (opts.trackNozzle) {
       const dirSign = activeLayerProg < prevProg ? -1 : 1;
       printView.panToNozzle(activeLayerIdx, activeLayerProg, {
         dirSign,
+        overridePosMm: ni?.pos || null,
         insets: visibleSliceCanvasInsets(),
       });
     }
@@ -2726,6 +2953,8 @@ function setGcodeOpen(open, sync = true) {
   $('gcode-panel').classList.toggle('hidden', !gcodeOpen);
   $('stage').classList.toggle('gcode-open', gcodeOpen);
   $('btn-gcode-toggle').classList.toggle('active', gcodeOpen);
+  printView.setNozzleKeepVisibleAtEnd(gcodeOpen);
+  if (!gcodeOpen) printView.setNozzlePose(null);
   if (gcodeOpen) loadGcodeForActiveLayer();
   if (sync) pushState({ gcode_open: gcodeOpen });
   // Floating overlay never resizes WebGL canvas — only repaint timeline minimap after bar width transition
@@ -3633,8 +3862,8 @@ $('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1, { 
 $('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1, { trackNozzle: 'soft' }); flashProgTooltip(); };
 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
-$('btn-gcode-prev').onclick = () => setLayerProgression(activeLayerProg - 1, { trackNozzle: 'soft' });
-$('btn-gcode-next').onclick = () => setLayerProgression(activeLayerProg + 1, { trackNozzle: 'soft' });
+$('btn-gcode-prev').onclick = () => stepGcode(-1);
+$('btn-gcode-next').onclick = () => stepGcode(+1);
 document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
   btn.onclick = () => {
     const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';

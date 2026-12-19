@@ -359,6 +359,8 @@ export class AssemblyView {
     this._longPressFired = false;
     this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
+    this._nozzleKeepVisibleAtEnd = false;
+    this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
@@ -1790,7 +1792,10 @@ export class AssemblyView {
       const z = -(((useEnd ? coords[c4 + 3] : coords[c4 + 1]) + ady) - cy);
       return new THREE.Vector3(x, lay.z - cz, z);
     };
-    const P = segPt(segAbs, segN > 0);
+    const ov = opts.overridePosMm;
+    const P = (Array.isArray(ov) && ov.length >= 3)
+      ? new THREE.Vector3((ov[0] + adx) - cx, ov[2] - cz, -((ov[1] + ady) - cy))
+      : segPt(segAbs, segN > 0);
 
     const w = this.host.clientWidth || 800;
     const h = this.host.clientHeight || 600;
@@ -2802,12 +2807,30 @@ export class AssemblyView {
     this._updateNozzleMarker(lay, segN);
   }
 
+  setNozzleKeepVisibleAtEnd(keep) {
+    this._nozzleKeepVisibleAtEnd = !!keep;
+    if (this.slice3d) {
+      const lay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
+      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay.count);
+    }
+  }
+
+  setNozzlePose(pose = null) {
+    this._nozzlePoseOverride = pose;
+    if (this.slice3d) {
+      const lay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
+      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay.count);
+    }
+  }
+
   _updateNozzleMarker(lay, segN) {
-    if (!this.slice3d || !lay || this.view3dMode === 'model' || segN >= lay.count) {
+    const pose = this._nozzlePoseOverride;
+    const keepAtEnd = this._nozzleKeepVisibleAtEnd || !!(pose && pose.forceVisible);
+    if (!this.slice3d || !lay || this.view3dMode === 'model' || (segN >= lay.count && !keepAtEnd)) {
       this.nozzleGroup.visible = false;
       return;
     }
-    const segAbs = segN > 0 ? (lay.start + segN - 1) : lay.start;
+    const segAbs = segN > 0 ? Math.min(lay.start + lay.count - 1, lay.start + segN - 1) : lay.start;
     if (segAbs >= (this.slice3d.hdr.seg_total || 0)) {
       this.nozzleGroup.visible = false;
       return;
@@ -2815,12 +2838,20 @@ export class AssemblyView {
     const { cx, cy, cz } = this.originOffset;
     const adx = this.sliceAlign?.dx || 0;
     const ady = this.sliceAlign?.dy || 0;
-    const c4 = segAbs * 4;
-    const x = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
-    const z = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
-    const y = lay.z - cz;
+    let x, y, z;
+    if (pose && Array.isArray(pose.pos) && pose.pos.length >= 3) {
+      x = (pose.pos[0] + adx) - cx;
+      y = pose.pos[2] - cz;
+      z = -((pose.pos[1] + ady) - cy);
+    } else {
+      const c4 = segAbs * 4;
+      x = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
+      z = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
+      y = lay.z - cz;
+    }
     this.nozzleGroup.position.set(x, y, z);
-    // Match the molten filament cone color & width dynamically to the active extruded bead in the current color mode!
+    const isRetracted = !!(pose && pose.retracted);
+    // Match the molten filament cone color & width dynamically to the active extruded bead — and hide cleanly when retracted!
     if (this._nozFilamentMat && this.slice3d.mesh?.instanceColor) {
       const colArr = this.slice3d.mesh.instanceColor.array;
       const c3 = segAbs * 3;
@@ -2830,10 +2861,13 @@ export class AssemblyView {
       this._nozFilamentMat.color.setRGB(r, g, b);
       this._nozFilamentMat.emissive.setRGB(r, g, b);
     }
-    if (this._nozFilamentMesh && this.slice3d.dims) {
-      const wMm = Math.max(0.15, (this.slice3d.dims[segAbs * 2] & 0x3fff) / 100.0);
-      const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.65);
-      this._nozFilamentMesh.scale.set(ws, 1, ws);
+    if (this._nozFilamentMesh) {
+      this._nozFilamentMesh.visible = !isRetracted;
+      if (!isRetracted && this.slice3d.dims) {
+        const wMm = Math.max(0.15, (this.slice3d.dims[segAbs * 2] & 0x3fff) / 100.0);
+        const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.65);
+        this._nozFilamentMesh.scale.set(ws, 1, ws);
+      }
     }
     this.nozzleGroup.visible = true;
   }
