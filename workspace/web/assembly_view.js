@@ -454,19 +454,15 @@ export class AssemblyView {
     // molten color-matched filament cone emerging from a 0.36mm machined brass tip, topped by brass hex collar,
     // translucent dark silicone sock, and airy brushed-aluminum heatsink fins!
     this.nozzleGroup = new THREE.Group();
-    const filPts = [
-      new THREE.Vector2(0.00, -0.02),
-      new THREE.Vector2(0.24,  0.02), // molten fillet meeting the active extruded bead
-      new THREE.Vector2(0.19,  0.16), // smooth concave melt meniscus
-      new THREE.Vector2(0.16,  0.46), // emerging cleanly from the brass nozzle orifice
-      new THREE.Vector2(0.00,  0.46),
-    ];
+    // Clean straight open-ended molten filament cylinder (no bottom cap -> zero black downward-normal ring, no elephant's foot!)
+    const filGeo = new THREE.CylinderGeometry(0.16, 0.175, 0.49, 24, 1, true);
+    filGeo.translate(0, 0.205, 0); // spans y = -0.04 (tucked smoothly into bead crown) up to y = +0.45 (inside nozzle orifice)
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, roughness: 0.14, metalness: 0.02,
-      clearcoat: 0.90, clearcoatRoughness: 0.08,
-      emissive: 0xffffff, emissiveIntensity: 0.14,
+      color: 0xffffff, roughness: 0.22, metalness: 0.02,
+      clearcoat: 0.55, clearcoatRoughness: 0.18,
+      emissive: 0xffffff, emissiveIntensity: 0.10,
     });
-    this._nozFilamentMesh = new THREE.Mesh(new THREE.LatheGeometry(filPts, 18), this._nozFilamentMat);
+    this._nozFilamentMesh = new THREE.Mesh(filGeo, this._nozFilamentMat);
     const brassMat = new THREE.MeshStandardMaterial({
       color: 0xe6ad3e, roughness: 0.22, metalness: 0.88,
       envMap: this._pinEnvMap, envMapIntensity: 1.4,
