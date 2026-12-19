@@ -683,7 +683,7 @@ body.hud-hidden .canvas-hud {
 
 /* Full-Width Bottom Precision Layer Progression Scrubber (Apple-style vertical drag-up gear scrubbing + feature minimap) */
 .slice-prog-bar {
-  position: absolute; bottom: 16px; left: 120px; right: 16px; z-index: 16;
+  position: absolute; bottom: 16px; left: 120px; right: 16px; z-index: 26;
   display: flex; align-items: center; gap: 8px; padding: 6px 10px;
   background: rgba(24, 28, 35, 0.88); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px;

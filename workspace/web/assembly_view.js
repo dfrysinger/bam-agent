@@ -449,19 +449,45 @@ export class AssemblyView {
     this.previewPinMesh.visible = false;
     this.scene.add(this.previewPinMesh);
 
-    // 3D Nozzle head indicator shown when scrubbing layer progression or stepping G-code
-    // (sleek translucent brass cone hovered cleanly above the extruded bead so it never obscures the active line or overlaps pins!)
+    // Realistic miniature Bambu-style hotend nozzle shown when scrubbing layer progression or stepping G-code:
+    // razor-clear 0.4mm machined brass tip hovered cleanly above the active bead, topped by brass hex collar,
+    // translucent matte-dark silicone sock, and airy brushed-aluminum heatsink fins fading gracefully upward!
     this.nozzleGroup = new THREE.Group();
-    const nozCone = new THREE.Mesh(
-      new THREE.ConeGeometry(1.05, 3.6, 16),
-      new THREE.MeshStandardMaterial({
-        color: 0xf0a830, roughness: 0.30, metalness: 0.68,
-        transparent: true, opacity: 0.80,
-      })
-    );
-    nozCone.rotation.x = Math.PI;
-    nozCone.position.y = 2.15; // tip sits at y=+0.35 cleanly above the active filament crown
-    this.nozzleGroup.add(nozCone);
+    const brassMat = new THREE.MeshStandardMaterial({
+      color: 0xe6ad3e, roughness: 0.22, metalness: 0.88,
+      envMap: this._pinEnvMap, envMapIntensity: 1.4,
+    });
+    const tipPts = [
+      new THREE.Vector2(0.00, 0.20),
+      new THREE.Vector2(0.18, 0.20), // crisp 0.36mm nozzle flat hovered 0.20mm above bead crown
+      new THREE.Vector2(0.24, 0.34),
+      new THREE.Vector2(0.86, 1.42), // tapered brass nozzle cone
+      new THREE.Vector2(0.86, 1.54),
+      new THREE.Vector2(0.00, 1.54),
+    ];
+    const nozTipCone = new THREE.Mesh(new THREE.LatheGeometry(tipPts, 20), brassMat);
+    const nozHex = new THREE.Mesh(new THREE.CylinderGeometry(1.12, 1.12, 0.62, 6), brassMat);
+    nozHex.position.y = 1.82;
+    const sockMat = new THREE.MeshStandardMaterial({
+      color: 0x262c36, roughness: 0.72, metalness: 0.08,
+      transparent: true, opacity: 0.74,
+    });
+    const heaterSock = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.55, 2.2), sockMat);
+    heaterSock.position.y = 2.90;
+    const alumMat = new THREE.MeshStandardMaterial({
+      color: 0xd0d8e4, roughness: 0.28, metalness: 0.84,
+      envMap: this._pinEnvMap, envMapIntensity: 1.2,
+      transparent: true, opacity: 0.50,
+    });
+    const heatbreak = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 2.45, 14), alumMat);
+    heatbreak.position.y = 4.90;
+    this.nozzleGroup.add(nozTipCone, nozHex, heaterSock, heatbreak);
+    const finGeo = new THREE.CylinderGeometry(1.32, 1.32, 0.16, 18);
+    for (let fi = 0; fi < 4; fi++) {
+      const fin = new THREE.Mesh(finGeo, alumMat);
+      fin.position.y = 4.25 + fi * 0.56;
+      this.nozzleGroup.add(fin);
+    }
     this.nozzleGroup.visible = false;
     this.scene.add(this.nozzleGroup);
 
@@ -2863,22 +2889,28 @@ export class AssemblyView {
     const box = this._allContentBox();
     if (box.isEmpty()) return null;
     try {
-      const sz = 192;
+      const rawSz = 256;
+      const outSz = 192;
       const prevPos = this.camera.position.clone();
       const prevTgt = this.controls.target.clone();
       const prevFov = this.camera.fov;
       const prevAspect = this.camera.aspect;
       const prevNear = this.camera.near;
       const prevFar = this.camera.far;
+      const prevBg = this.scene.background;
+      const prevExp = this.renderer.toneMappingExposure;
+      const prevKeyInt = this.keyLight ? this.keyLight.intensity : null;
       const prevPivotVis = this.pivotDot.visible;
       const prevSelVis = this.selectionHelpers.visible;
       const prevNozVis = this.nozzleGroup.visible;
       const prevPrevPinVis = this.previewPinMesh.visible;
       const prevGridVis = this.grid.visible;
+      const prevGroundVis = this.ground.visible;
       const prevW = this.host.clientWidth || 800;
       const prevH = this.host.clientHeight || 600;
 
-      // Frame model tightly edge-to-edge inside a 1:1 square hero thumbnail!
+      // Render hero shot cleanly against a solid chroma key backdrop, then auto-crop exact pixel bounds
+      // and composite onto a high-contrast studio spotlight so tiny mobile portals read crisply!
       const center = box.getCenter(new THREE.Vector3());
       const dir = new THREE.Vector3(0.76, 0.64, 0.82).normalize();
       const tmpCam = new THREE.PerspectiveCamera(34, 1.0, 0.2, 5000);
@@ -2905,13 +2937,17 @@ export class AssemblyView {
         maxDepth = Math.max(maxDepth, Math.abs(rel.dot(dir)));
       }
       const tanHalf = Math.tan(THREE.MathUtils.degToRad(34 / 2));
-      const dist = (maxExtent / tanHalf) * 1.08 + maxDepth * 0.45;
+      const dist = (maxExtent / tanHalf) * 1.05 + maxDepth * 0.35;
 
       this.pivotDot.visible = false;
       this.selectionHelpers.visible = false;
       this.nozzleGroup.visible = false;
       this.previewPinMesh.visible = false;
       this.grid.visible = false;
+      this.ground.visible = false;
+      this.scene.background = new THREE.Color(0x090b10);
+      this.renderer.toneMappingExposure = 1.26;
+      if (this.keyLight) this.keyLight.intensity = prevKeyInt * 1.32;
 
       this.camera.fov = 34;
       this.camera.aspect = 1.0;
@@ -2920,11 +2956,68 @@ export class AssemblyView {
       this.camera.position.copy(center).addScaledVector(dir, dist);
       this.camera.lookAt(center);
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(sz, sz, false);
+      this.renderer.setSize(rawSz, rawSz, false);
       this.renderer.render(this.scene, this.camera);
-      const url = this.renderer.domElement.toDataURL('image/png');
+
+      // Copy into 2D canvas, compute exact non-background pixel bounds, key out backdrop, and boost studio contrast!
+      const rawC = document.createElement('canvas');
+      rawC.width = rawSz; rawC.height = rawSz;
+      const rawCtx = rawC.getContext('2d');
+      rawCtx.drawImage(this.renderer.domElement, 0, 0, rawSz, rawSz);
+      const img = rawCtx.getImageData(0, 0, rawSz, rawSz);
+      const px = img.data;
+      const bgR = px[0], bgG = px[1], bgB = px[2];
+      let minX = rawSz, minY = rawSz, maxX = -1, maxY = -1;
+      for (let y = 0; y < rawSz; y++) {
+        for (let x = 0; x < rawSz; x++) {
+          const o = (y * rawSz + x) * 4;
+          const diff = Math.abs(px[o] - bgR) + Math.abs(px[o + 1] - bgG) + Math.abs(px[o + 2] - bgB);
+          if (diff <= 14) {
+            px[o + 3] = 0;
+          } else {
+            if (diff < 28) px[o + 3] = Math.round(((diff - 14) / 14) * 255);
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      rawCtx.putImageData(img, 0, 0);
+
+      const outC = document.createElement('canvas');
+      outC.width = outSz; outC.height = outSz;
+      const outCtx = outC.getContext('2d');
+      // High-contrast studio radial spotlight backdrop so dark & light models both read clearly at 64px!
+      const grad = outCtx.createRadialGradient(outSz * 0.5, outSz * 0.46, outSz * 0.06, outSz * 0.5, outSz * 0.5, outSz * 0.74);
+      grad.addColorStop(0, '#4a576e');
+      grad.addColorStop(0.65, '#2b3343');
+      grad.addColorStop(1, '#181e29');
+      outCtx.fillStyle = grad;
+      outCtx.fillRect(0, 0, outSz, outSz);
+
+      outCtx.filter = 'contrast(1.24) saturate(1.28) brightness(1.10) drop-shadow(0px 4px 7px rgba(0,0,0,0.62))';
+      if (maxX > minX && maxY > minY) {
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        const side = Math.max(bw, bh);
+        const pad = Math.round(outSz * 0.065);
+        const avail = outSz - pad * 2;
+        const scale = avail / side;
+        const dw = bw * scale;
+        const dh = bh * scale;
+        const dx = (outSz - dw) * 0.5;
+        const dy = (outSz - dh) * 0.5;
+        outCtx.drawImage(rawC, minX, minY, bw, bh, dx, dy, dw, dh);
+      } else {
+        outCtx.drawImage(rawC, 0, 0, rawSz, rawSz, 0, 0, outSz, outSz);
+      }
+      const url = outC.toDataURL('image/png');
 
       // Restore live camera & viewport cleanly without visual flicker
+      this.scene.background = prevBg;
+      this.renderer.toneMappingExposure = prevExp;
+      if (this.keyLight && prevKeyInt != null) this.keyLight.intensity = prevKeyInt;
       this.camera.position.copy(prevPos);
       this.controls.target.copy(prevTgt);
       this.camera.fov = prevFov;
@@ -2938,6 +3031,7 @@ export class AssemblyView {
       this.nozzleGroup.visible = prevNozVis;
       this.previewPinMesh.visible = prevPrevPinVis;
       this.grid.visible = prevGridVis;
+      this.ground.visible = prevGroundVis;
       if (!wasHidden) {
         this.renderer.setSize(prevW, prevH, true);
         this.renderer.render(this.scene, this.camera);

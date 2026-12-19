@@ -1661,6 +1661,11 @@ function renderProgTrack() {
   const badge = $('prog-zoom-badge');
   const isMob = isMobileViewport();
   const baseBottom = isMob ? 62 : 24;
+  // In 3D Sliced mode < 100%, the contextual toolbar already displays the live feature & move counter —
+  // suppress the redundant flat tooltip so they never collide, while keeping the precision gear tether + pill on top!
+  const toolbarShowsMove = state?.world === 'print' && state?.plate_view !== '3d_model'
+    && !isIn2DLayer() && !!printView.slice3d && !printView.highlightedFinding
+    && max > 0 && activeLayerProg < max;
   if (isFine) {
     const clampedLift = Math.min(180, progScrub.liftPx);
     tether.style.left = `${pct.toFixed(3)}%`;
@@ -1670,7 +1675,7 @@ function renderProgTrack() {
     badge.style.left = `${Math.max(12, Math.min(88, pct)).toFixed(2)}%`;
     badge.style.bottom = `${Math.round(clampedLift + (isMob ? 50 : 18))}px`;
     badge.classList.remove('hidden');
-  } else if (progScrub.dragging || progScrub.flash || (!isMob && progScrub.hovering)) {
+  } else if (!toolbarShowsMove && (progScrub.dragging || progScrub.flash || (!isMob && progScrub.hovering))) {
     tether.classList.add('hidden');
     badge.textContent = `${activeLayerProg} / ${max}`;
     badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
