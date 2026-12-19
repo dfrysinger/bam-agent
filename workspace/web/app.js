@@ -420,7 +420,7 @@ const printView = new AssemblyView($('print-host'), {
   onTop2DChange: (isTop) => handleTop2DChanged(isTop),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
-  canTouchJumpSlice: () => !hudHidden && activeLayerSegMax > 0 && activeLayerProg < activeLayerSegMax,
+  canTouchJumpSlice: () => !hudHidden && activeLayerSegMax > 0,
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== activeLayerIdx) {
       await setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
@@ -2239,7 +2239,7 @@ function renderGcodeLines(opts = {}) {
           tokEl.classList.add('selected');
           const info = explainGcodeToken(t.text, t.cmd, item);
           updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
-          setLayerProgression(item.seg, { fromGcodeClick: true });
+          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
         };
         txtSpan.appendChild(tokEl);
       }
@@ -2255,7 +2255,7 @@ function renderGcodeLines(opts = {}) {
           gcodeSelectedTokEl = null;
         }
         updateGcodeDashboard(item, null);
-        setLayerProgression(item.seg, { fromGcodeClick: true });
+        setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
       };
       frag.appendChild(row);
     }
@@ -2336,7 +2336,7 @@ function renderGcodeLines(opts = {}) {
         return;
       }
       if (ch.segStart > 0 || ch.type === 'stroke') {
-        setLayerProgression(ch.segStart, { fromGcodeClick: true });
+        setLayerProgression(ch.segStart, { fromGcodeClick: true, trackNozzle: 'center' });
         highlightGcodeForSeg(ch.segStart, false);
       }
     };
@@ -2364,7 +2364,7 @@ function renderGcodeLines(opts = {}) {
           const rawEl = stEl.querySelector('.gc-step-raw');
           if (rawEl) rawEl.classList.toggle('hidden');
           updateGcodeDashboard(item);
-          setLayerProgression(item.seg, { fromGcodeClick: true });
+          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: 'center' });
           highlightGcodeForSeg(item.seg, false);
         };
         body.appendChild(stEl);
@@ -2417,11 +2417,36 @@ async function loadGcodeForActiveLayer() {
   renderGcodeLines();
 }
 
+function visibleSliceCanvasInsets() {
+  const isMob = window.innerWidth <= 900;
+  let right = 58;
+  let bottom = 78;
+  const top = 62;
+  const left = 14;
+  if (gcodeOpen) {
+    const gp = $('gcode-panel');
+    if (isMob) {
+      const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.42;
+      bottom = Math.round(gh + 74);
+    } else {
+      const gw = gp ? gp.getBoundingClientRect().width : 330;
+      right = Math.round(gw + 62);
+    }
+  }
+  return { left, right, top, bottom };
+}
+
 function setLayerProgression(segVal, opts = {}) {
   activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
   renderProgTrack();
   if (printView.slice3d) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+    if (opts.trackNozzle) {
+      printView.panToNozzle(activeLayerIdx, activeLayerProg, {
+        mode: opts.trackNozzle,
+        insets: visibleSliceCanvasInsets(),
+      });
+    }
   }
   if (isIn2DLayer()) {
     sliceView.setLayerProgress(activeLayerProg >= activeLayerSegMax ? null : activeLayerProg);
@@ -3376,7 +3401,7 @@ progTrackEl.addEventListener('pointermove', (e) => {
   progScrub.gearLabel = gear.label;
   const dSeg = dx * gear.stepsPerPx;
   progScrub.fineVal = Math.max(0, Math.min(activeLayerSegMax, progScrub.fineVal + dSeg));
-  setLayerProgression(Math.round(progScrub.fineVal));
+  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: gear.isFine ? 'glide' : false });
 });
 
 const endProgDrag = (e) => {
@@ -3395,15 +3420,15 @@ $('slice-prog-bar').addEventListener('wheel', (e) => {
   e.preventDefault();
   const step = e.shiftKey ? 10 : 1;
   const dir = (e.deltaY > 0 || e.deltaX > 0) ? -1 : 1;
-  setLayerProgression(activeLayerProg + dir * step);
+  setLayerProgression(activeLayerProg + dir * step, { trackNozzle: 'soft' });
 }, { passive: false });
 
-$('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1); flashProgTooltip(); };
-$('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1); flashProgTooltip(); };
+$('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1, { trackNozzle: 'soft' }); flashProgTooltip(); };
+$('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1, { trackNozzle: 'soft' }); flashProgTooltip(); };
 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
-$('btn-gcode-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
-$('btn-gcode-next').onclick = () => setLayerProgression(activeLayerProg + 1);
+$('btn-gcode-prev').onclick = () => setLayerProgression(activeLayerProg - 1, { trackNozzle: 'soft' });
+$('btn-gcode-next').onclick = () => setLayerProgression(activeLayerProg + 1, { trackNozzle: 'soft' });
 document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
   btn.onclick = () => {
     const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';
@@ -3924,7 +3949,7 @@ window.addEventListener('keydown', async (e) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
-      setLayerProgression(activeLayerProg + (e.key === 'ArrowRight' ? step : -step));
+      setLayerProgression(activeLayerProg + (e.key === 'ArrowRight' ? step : -step), { trackNozzle: 'soft' });
       return;
     }
   }

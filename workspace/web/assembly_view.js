@@ -359,6 +359,8 @@ export class AssemblyView {
     this._longPressFired = false;
     this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
+    this._glideTarget = null;        // gentle continuous nozzle-follow pan target (cancelled on any user gesture)
+    this._lastFrameTs = performance.now();
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
@@ -1182,6 +1184,7 @@ export class AssemblyView {
     dom.addEventListener('wheel', (e) => {
       e.preventDefault();
       this._anim = null;
+      this._glideTarget = null;
       const pt = this._smartPivotPoint(e);
       const delta = Math.max(-160, Math.min(160, e.deltaY));
       this._zoomAboutPoint(pt, Math.pow(1.0018, delta));
@@ -1233,6 +1236,7 @@ export class AssemblyView {
     };
 
     dom.addEventListener('pointerdown', (e) => {
+      this._glideTarget = null;
       if (e.pointerType === 'touch') {
         this._anim = null;
         this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1552,9 +1556,12 @@ export class AssemblyView {
     requestAnimationFrame(() => this._animate());
     if (this.host.classList.contains('hidden')) return;
     this.resize();
+    const nowTs = performance.now();
+    const dtMs = Math.min(50, Math.max(4, nowTs - (this._lastFrameTs || nowTs)));
+    this._lastFrameTs = nowTs;
     if (this._anim) {
       const a = this._anim;
-      const t = Math.min(1, (performance.now() - a.t0) / a.dur);
+      const t = Math.min(1, (nowTs - a.t0) / a.dur);
       const ease = 1 - Math.pow(1 - t, 3);
       if (a.spherical) {
         const az = a.az0 + a.dAz * ease;
@@ -1582,6 +1589,21 @@ export class AssemblyView {
         this._anim = null;
         this.cb.onCameraChange(this.getCameraState());
         if (done) done();
+      }
+    } else if (this._glideTarget) {
+      const delta = this._glideTarget.clone().sub(this.controls.target);
+      if (delta.lengthSq() < 0.0025) {
+        this.controls.target.add(delta);
+        this.camera.position.add(delta);
+        this.camera.lookAt(this.controls.target);
+        this._glideTarget = null;
+        this.cb.onCameraChange(this.getCameraState());
+      } else {
+        const alpha = 1 - Math.exp(-0.011 * dtMs);
+        delta.multiplyScalar(alpha);
+        this.controls.target.add(delta);
+        this.camera.position.add(delta);
+        this.camera.lookAt(this.controls.target);
       }
     } else {
       this.controls.update();
@@ -1634,10 +1656,12 @@ export class AssemblyView {
   orbitByDelta(dxPx, dyPx) {
     if (this.isTop2D) this.setTop2DMode(false, false);
     this._anim = null;
+    this._glideTarget = null;
     this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
   }
 
   _startSphericalAnim({ target1, dir1, fov1, hVis1 = null, dur = 300, animate = true, onDone = null }) {
+    this._glideTarget = null;
     const c0 = this.controls.target.clone();
     const curOff = this.camera.position.clone().sub(c0);
     const curDist = Math.max(5, curOff.length());
@@ -1763,6 +1787,80 @@ export class AssemblyView {
     const mx = (this.slice3d.coords[c4] + this.slice3d.coords[c4 + 2]) * 0.5;
     const my = (this.slice3d.coords[c4 + 1] + this.slice3d.coords[c4 + 3]) * 0.5;
     this.focusCadPoint(mx, my, lay.z, spanMm, null, animate);
+    return true;
+  }
+
+  // Smooth pan-only nozzle framing (preserves current zoom & orbit angle, accounts for open drawers/bars!).
+  // mode:
+  //   'center' -> G-code click: smoothly pan to center nozzle in visible canvas if outside inner 34%
+  //   'soft'   -> Stepper arrows: stay rock-steady inside inner 62% safe zone, gently pan when nearing edge
+  //   'glide'  -> Fine-Zoom drag: damped gimbal glide when nozzle drifts outside inner 62% safe zone
+  panToNozzle(layerIdx, segInLayer, opts = {}) {
+    if (!this.slice3d || this.view3dMode === 'model') return false;
+    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    if (!lay || !lay.count) return false;
+    const segN = Math.max(0, Math.min(lay.count, Math.round(segInLayer)));
+    const segAbs = segN > 0 ? (lay.start + segN - 1) : lay.start;
+    if (segAbs >= (this.slice3d.hdr.seg_total || 0)) return false;
+
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const c4 = segAbs * 4;
+    const wx = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
+    const wz = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
+    const wy = lay.z - cz;
+    const P = new THREE.Vector3(wx, wy, wz);
+
+    const w = this.host.clientWidth || 800;
+    const h = this.host.clientHeight || 600;
+    const ins = opts.insets || {};
+    const visL = Math.max(0, Math.min(0.45, (ins.left || 0) / w));
+    const visR = Math.max(visL + 0.15, Math.min(1, 1 - (ins.right || 0) / w));
+    const visT = Math.max(0, Math.min(0.45, (ins.top || 0) / h));
+    const visB = Math.max(visT + 0.15, Math.min(1, 1 - (ins.bottom || 0) / h));
+    const vCx = (visL + visR) * 0.5;
+    const vCy = (visT + visB) * 0.5;
+    const vW = visR - visL;
+    const vH = visB - visT;
+
+    this.camera.updateMatrixWorld();
+    const proj = P.clone().project(this.camera);
+    const sx = (proj.x + 1) * 0.5;
+    const sy = (1 - proj.y) * 0.5;
+    const mode = opts.mode || 'soft';
+    const halfSafeW = vW * (mode === 'center' ? 0.17 : 0.31);
+    const halfSafeH = vH * (mode === 'center' ? 0.17 : 0.31);
+    const inFront = proj.z >= -1 && proj.z <= 1;
+    if (inFront && Math.abs(sx - vCx) <= halfSafeW && Math.abs(sy - vCy) <= halfSafeH) {
+      return false;
+    }
+
+    // Universal pan target placing P cleanly at unobstructed visible center (vCx, vCy)
+    const ndcX = vCx * 2 - 1;
+    const ndcY = 1 - vCy * 2;
+    const curOff = this.camera.position.clone().sub(this.controls.target);
+    const dist = Math.max(5, curOff.length());
+    const halfH = dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const halfW = halfH * this.camera.aspect;
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+    const target1 = P.clone()
+      .addScaledVector(right, -ndcX * halfW)
+      .addScaledVector(up, -ndcY * halfH);
+
+    if (mode === 'glide') {
+      this._anim = null;
+      this._glideTarget = target1;
+      return true;
+    }
+    this._startSphericalAnim({
+      target1,
+      dir1: curOff.normalize(),
+      fov1: this.camera.fov,
+      dur: mode === 'center' ? 250 : 210,
+      animate: true,
+    });
     return true;
   }
 
@@ -2552,7 +2650,13 @@ export class AssemblyView {
 
     let bestT = Infinity;
     let bestHit = null;
-    const tol = onlyCur ? 6.0 : 1.2;
+    // Screen-space consistent pick tolerance (~18px touch / ~12px mouse) so tapping beads works at every zoom
+    // while tapping clear empty air beside the model cleanly toggles the HUD!
+    const distCam = this.camera.position.distanceTo(this.controls.target);
+    const worldH = 2 * distCam * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const mmPerPx = worldH / Math.max(1, rect.height);
+    const pxTol = onlyCur ? 18 : 11;
+    const tol = THREE.MathUtils.clamp(mmPerPx * pxTol, 0.55, onlyCur ? 4.5 : 2.2);
     const tolSq = tol * tol;
 
     if (Math.abs(D.y) > 1e-4) {
