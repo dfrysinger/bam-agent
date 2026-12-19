@@ -282,6 +282,23 @@ class WorkspaceHub:
         self.broadcast("state", st)
         return pin
 
+    def update_pin(self, pin_id, patch):
+        with self.lock:
+            target = None
+            for p in self.state["pins"]:
+                if p["id"] == pin_id:
+                    target = p
+                    break
+            if target is None:
+                return None, self.snapshot_state()
+            for k in ("title", "note", "side", "part_name"):
+                if k in patch:
+                    target[k] = str(patch[k] or "")
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        return dict(target), st
+
     def delete_pin(self, pin_id):
         with self.lock:
             before = len(self.state["pins"])
@@ -614,6 +631,15 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 pin = HUB.add_pin(body)
                 self._send_json(200, {"ok": True, "pin": pin, "state": HUB.snapshot_state()})
+                return
+            if p.startswith("/api/pins/"):
+                pid = urllib.parse.unquote(p.rsplit("/", 1)[-1])
+                body = self._read_json()
+                pin, st = HUB.update_pin(pid, body)
+                if pin is None:
+                    self._send_json(404, {"ok": False, "error": "pin not found"})
+                    return
+                self._send_json(200, {"ok": True, "pin": pin, "state": st})
                 return
             if p == "/api/snapshot":
                 cid = self.headers.get("X-Capture-Id") or (qs.get("id", [""])[0])

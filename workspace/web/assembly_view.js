@@ -166,6 +166,8 @@ export class AssemblyView {
     this.explodeAmt = 0;
     this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
     this.pinGroup = new THREE.Group();
+    this._activePinId = null;
+    this._hoverPinId = null;
     this._raycaster = new THREE.Raycaster();
     this._pointerDown = null;
     this._rightDown = null;
@@ -553,7 +555,15 @@ export class AssemblyView {
     });
 
     dom.addEventListener('pointermove', (e) => {
-      if (!this._orbitDrag) return;
+      if (!this._orbitDrag) {
+        const hit = this._hitPinAtClient(e.clientX, e.clientY);
+        const hid = hit ? hit.pin.id : null;
+        if (hid !== this._hoverPinId) {
+          this._hoverPinId = hid;
+          dom.style.cursor = hid ? 'pointer' : '';
+        }
+        return;
+      }
       const dx = e.clientX - this._orbitDrag.x;
       const dy = e.clientY - this._orbitDrag.y;
       if (!this._orbitDrag.moved && Math.hypot(dx, dy) < 3) return;
@@ -586,6 +596,11 @@ export class AssemblyView {
         return;
       }
       if (dist > 5) return;
+      const pinHit = this._hitPinAtClient(e.clientX, e.clientY);
+      if (pinHit && this.cb.onSelectPin) {
+        this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
+        return;
+      }
       this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
       const hits = this._raycaster.intersectObjects(meshes, false);
@@ -644,12 +659,15 @@ export class AssemblyView {
       this.controls.target.lerpVectors(a.c0, a.c1, ease);
       this.camera.lookAt(this.controls.target);
       if (t >= 1) {
+        const done = a.onDone;
         this._anim = null;
         this.cb.onCameraChange(this.getCameraState());
+        if (done) done();
       }
     } else {
       this.controls.update();
     }
+    this._updatePinScales();
     this._syncViewCube();
     this.renderer.render(this.scene, this.camera);
   }
@@ -1007,15 +1025,116 @@ export class AssemblyView {
     }
   }
 
+  _pinWorldPos(pin) {
+    return new THREE.Vector3(pin.x, pin.z, -pin.y);
+  }
+
+  projectPinToClient(pin) {
+    if (!pin || pin.x == null || pin.y == null || pin.z == null) return null;
+    this.camera.updateMatrixWorld();
+    const v = this._pinWorldPos(pin).project(this.camera);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const screenX = rect.left + (v.x * 0.5 + 0.5) * rect.width;
+    const screenY = rect.top + (-v.y * 0.5 + 0.5) * rect.height;
+    const inView = v.z >= -1 && v.z <= 1
+      && screenX >= rect.left + 24 && screenX <= rect.right - 24
+      && screenY >= rect.top + 24 && screenY <= rect.bottom - 24;
+    return { screenX, screenY, inView, ndcZ: v.z };
+  }
+
+  _hitPinAtClient(clientX, clientY, maxPx = 16) {
+    if (!this.pinGroup.children.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+    this.camera.updateMatrixWorld();
+    let best = null;
+    let bestScore = Infinity;
+    const v = new THREE.Vector3();
+    for (const m of this.pinGroup.children) {
+      const pin = m.userData?.pin;
+      if (!pin) continue;
+      v.copy(m.position).project(this.camera);
+      if (v.z < -1 || v.z > 1) continue;
+      const sx = rect.left + (v.x * 0.5 + 0.5) * rect.width;
+      const sy = rect.top + (-v.y * 0.5 + 0.5) * rect.height;
+      const pxDist = Math.hypot(sx - clientX, sy - clientY);
+      if (pxDist <= maxPx) {
+        // Prefer closer to camera, breaking ties by screen proximity
+        const camDist = this.camera.position.distanceTo(m.position);
+        const score = pxDist * 0.25 + camDist * 0.01;
+        if (score < bestScore) {
+          bestScore = score;
+          best = { pin, screenX: sx, screenY: sy };
+        }
+      }
+    }
+    return best;
+  }
+
+  _updatePinScales() {
+    for (const m of this.pinGroup.children) {
+      const pin = m.userData?.pin;
+      const dist = this.camera.position.distanceTo(m.position);
+      const base = THREE.MathUtils.clamp(dist * 0.0085, 0.35, 1.85);
+      const boost = (pin && (pin.id === this._activePinId || pin.id === this._hoverPinId)) ? 1.38 : 1.0;
+      m.scale.setScalar(base * boost);
+      if (m.userData.ring) {
+        m.userData.ring.visible = !!(pin && (pin.id === this._activePinId || pin.id === this._hoverPinId));
+      }
+    }
+  }
+
+  setActivePin(pinId) {
+    this._activePinId = pinId || null;
+  }
+
+  focusPin(pin, onDone) {
+    if (!pin || pin.x == null || pin.y == null || pin.z == null) {
+      if (onDone) onDone(null);
+      return;
+    }
+    const proj = this.projectPinToClient(pin);
+    if (proj && proj.inView) {
+      if (onDone) onDone(proj);
+      return;
+    }
+    const target = this._pinWorldPos(pin);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1) dir.set(1, 0.8, 1);
+    const dist = THREE.MathUtils.clamp(dir.length(), 45, 220);
+    dir.normalize();
+    const nextPos = target.clone().addScaledVector(dir, dist);
+    this._anim = {
+      t0: performance.now(), dur: 260,
+      p0: this.camera.position.clone(), p1: nextPos,
+      c0: this.controls.target.clone(), c1: target,
+      onDone: () => { if (onDone) onDone(this.projectPinToClient(pin)); },
+    };
+  }
+
   setPins(pins) {
     this.pinGroup.clear();
-    const geo = new THREE.SphereGeometry(2.2, 16, 16);
+    const geo = new THREE.SphereGeometry(2.0, 18, 18);
+    const ringGeo = new THREE.SphereGeometry(2.75, 18, 18);
     for (const pin of pins || []) {
       if (pin.mode !== 'assembly' || pin.x == null || pin.y == null || pin.z == null) continue;
-      const mat = new THREE.MeshBasicMaterial({ color: pin.author === 'agent' ? 0x38d37b : 0x3da5ff });
+      const mat = new THREE.MeshBasicMaterial({
+        color: pin.author === 'agent' ? 0x38d37b : 0x3da5ff,
+        depthTest: false,
+      });
       const m = new THREE.Mesh(geo, mat);
+      m.renderOrder = 990;
       // Pin coords stored in CAD Z-up -> Three Y-up
       m.position.set(pin.x, pin.z, -pin.y);
+      const ring = new THREE.Mesh(
+        ringGeo,
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45, depthTest: false })
+      );
+      ring.renderOrder = 989;
+      ring.visible = false;
+      m.add(ring);
+      m.userData.pin = pin;
+      m.userData.ring = ring;
       this.pinGroup.add(m);
     }
   }

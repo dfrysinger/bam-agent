@@ -30,6 +30,7 @@ export class SliceView {
     this.highlightBbox = null;
     this.pins = [];
     this.previewPin = null;
+    this.activePinId = null;
     this._dragging = false;
     this._dragStart = null;
     this._dragBbox = null;
@@ -77,6 +78,16 @@ export class SliceView {
           const info = this.pickPinAtClient(e.clientX, e.clientY);
           if (info) this.cb.onDropPin(info);
         }
+        return;
+      }
+      if (e.button === 0 && this._dragStart) {
+        const dist = Math.hypot(e.clientX - this._dragStart[0], e.clientY - this._dragStart[1]);
+        if (dist <= 5) {
+          const hit = this._hitPinAtClient(e.clientX, e.clientY);
+          if (hit && this.cb.onSelectPin) {
+            this.cb.onSelectPin(hit.pin, hit.screenX, hit.screenY);
+          }
+        }
       }
     });
 
@@ -87,6 +98,9 @@ export class SliceView {
       if (this._lastTransform && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
         const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
         this.cb.onHoverCoords(wx, wy);
+        if (!this._dragging) {
+          cv.style.cursor = this._hitPinAtClient(e.clientX, e.clientY) ? 'pointer' : '';
+        }
       }
       if (!this._dragging || !this._lastTransform) return;
       const dxPx = e.clientX - this._dragStart[0];
@@ -162,6 +176,35 @@ export class SliceView {
     const t = this._lastTransform;
     if (!t) return [0, 0];
     return [t.x0 + (sx - t.ox) / t.scale, t.y1 - (sy - t.oy) / t.scale];
+  }
+
+  projectPinToClient(pin) {
+    const t = this._lastTransform;
+    if (!t || !pin || pin.x == null || pin.y == null) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      screenX: rect.left + t.ox + (pin.x - t.x0) * t.scale,
+      screenY: rect.top + t.oy + (t.y1 - pin.y) * t.scale,
+      inView: true,
+    };
+  }
+
+  _hitPinAtClient(clientX, clientY, maxPx = 14) {
+    if (!this._lastTransform) return null;
+    let best = null, bestD = maxPx;
+    for (const pin of this.pins || []) {
+      if (pin.mode !== 'slice' || pin.layer !== this.currentLayer || pin.x == null || pin.y == null) continue;
+      const p = this.projectPinToClient(pin);
+      if (!p) continue;
+      const d = Math.hypot(p.screenX - clientX, p.screenY - clientY);
+      if (d <= bestD) { bestD = d; best = { pin, screenX: p.screenX, screenY: p.screenY }; }
+    }
+    return best;
+  }
+
+  setActivePin(pinId) {
+    this.activePinId = pinId || null;
+    this.draw();
   }
 
   _pinInfoAtClient(clientX, clientY) {
@@ -341,10 +384,10 @@ export class SliceView {
       if (pin.mode !== 'slice' || pin.layer !== this.currentLayer || pin.x == null || pin.y == null) continue;
       const sx = px(pin.x), sy = py(pin.y);
       ctx.fillStyle = pin.author === 'agent' ? '#38d37b' : '#3da5ff';
-      ctx.strokeStyle = '#000';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = pin.id === this.activePinId ? '#ffffff' : '#000';
+      ctx.lineWidth = pin.id === this.activePinId ? 2.5 : 1.5;
       ctx.beginPath();
-      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.arc(sx, sy, pin.id === this.activePinId ? 7.5 : 6, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#e6ebf2';

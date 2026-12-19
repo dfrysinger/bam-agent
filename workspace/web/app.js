@@ -249,6 +249,7 @@ const sliceView = new SliceView($('slice-canvas'), {
   onViewportChange: (bbox) => pushStateDebounced({ viewport_2d: { bbox: bbox.map((v) => +v.toFixed(2)) } }),
   onHoverCoords: (x, y) => { $('slice-coords').textContent = `X=${x.toFixed(1)}  Y=${y.toFixed(1)} mm`; },
   onDropPin: (pin) => openPinPopover(pin),
+  onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
 });
 
 const asmView = new AssemblyView($('assembly-host'), {
@@ -291,27 +292,52 @@ const asmView = new AssemblyView($('assembly-host'), {
     pushState({ palette: pal });
   },
   onDropPin: (pin) => openPinPopover(pin),
+  onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
 });
 
 function closePinPopover() {
   pendingPin = null;
   $('pin-popover').classList.add('hidden');
   asmView.clearPinPreview();
+  asmView.setActivePin(null);
   sliceView.clearPinPreview();
+  sliceView.setActivePin(null);
+  renderPins();
 }
 
 function openPinPopover(pin) {
+  // Toggle closed when clicking the same existing pin a second time
+  if (pendingPin && pendingPin.id && pin.id && pendingPin.id === pin.id) {
+    closePinPopover();
+    return;
+  }
   closePopover();
   pendingPin = pin;
+  const isExisting = !!pin.id;
   const pop = $('pin-popover');
-  $('pin-title-input').value = pin.title || '';
-  $('pin-note-input').value = '';
+  const dot = $('pin-pop-dot');
+  dot.classList.toggle('agent', pin.author === 'agent');
+  const idBadge = $('pin-pop-id');
+  idBadge.textContent = pin.id || '';
+  idBadge.classList.toggle('hidden', !isExisting);
+  $('pin-pop-delete').classList.toggle('hidden', !isExisting);
+  $('pin-pop-save').textContent = isExisting ? 'Save' : 'Save Pin';
+  $('pin-title-input').value = pin.title || pin.part_name || '';
+  $('pin-note-input').value = pin.note || '';
   $('pin-coords').textContent = pin.mode === 'slice'
     ? `L${pin.layer} · (${pin.x}, ${pin.y})`
     : `(${pin.x}, ${pin.y}, ${pin.z})`;
   pop.classList.remove('hidden');
 
-  const popW = 310, popH = 185;
+  if (isExisting) {
+    asmView.clearPinPreview();
+    sliceView.clearPinPreview();
+    asmView.setActivePin(pin.id);
+    sliceView.setActivePin(pin.id);
+    renderPins();
+  }
+
+  const popW = 310, popH = 190;
   const sx = pin.screenX ?? (window.innerWidth / 2);
   const sy = pin.screenY ?? (window.innerHeight / 2);
   let left = sx + 16;
@@ -330,6 +356,17 @@ async function savePendingPin() {
   if (!pendingPin) return;
   const title = $('pin-title-input').value.trim() || pendingPin.title || 'Pin';
   const note = $('pin-note-input').value.trim();
+  const editId = pendingPin.id || null;
+  if (editId) {
+    closePinPopover();
+    const r = await fetch(`/api/pins/${encodeURIComponent(editId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, note }),
+    });
+    if (r.ok) toast(`Updated ${editId}`, 1500);
+    return;
+  }
   const payload = {
     mode: pendingPin.mode,
     layer: pendingPin.layer,
@@ -350,6 +387,14 @@ async function savePendingPin() {
     body: JSON.stringify(payload),
   });
   if (r.ok) toast(`Pinned: ${title}`, 1800);
+}
+
+async function deletePendingPin() {
+  if (!pendingPin?.id) return;
+  const delId = pendingPin.id;
+  closePinPopover();
+  const r = await fetch(`/api/pins/${encodeURIComponent(delId)}`, { method: 'DELETE' });
+  if (r.ok) toast(`Deleted ${delId}`, 1500);
 }
 
 // --- Universal Filament Picker Popover ---
@@ -960,6 +1005,7 @@ function renderPins() {
   for (const pin of pins) {
     const el = document.createElement('div');
     el.className = `pin-row ${pin.author}`;
+    if (pendingPin?.id === pin.id) el.classList.add('active-pin');
     const loc = pin.mode === 'slice' ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
     const heading = pin.title || pin.part_name || pin.part_id || loc;
     el.innerHTML = `
@@ -972,19 +1018,28 @@ function renderPins() {
     `;
     el.onclick = async (e) => {
       if (e.target.closest('.pin-del')) return;
+      if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if (pin.mode === 'slice' && sliceMeta) {
-        await switchMode('slice');
+        if (state?.mode !== 'slice') await switchMode('slice');
         const idx = sliceMeta.layers.indexOf(pin.layer);
         if (idx >= 0) $('layer-slider').value = String(idx);
         await sliceView.setLayer(pin.layer);
         if (pin.x != null && pin.y != null) sliceView.zoomToBbox([pin.x - 4, pin.y - 4, pin.x + 4, pin.y + 4]);
         updateLayerLabel();
+        const proj = sliceView.projectPinToClient(pin);
+        openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
       } else if (pin.mode === 'assembly' && asmMeta) {
-        await switchMode('assembly');
+        if (state?.mode !== 'assembly') await switchMode('assembly');
         if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
+        asmView.focusPin(pin, (proj) => {
+          openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+        });
       }
     };
-    el.querySelector('.pin-del').onclick = () => fetch(`/api/pins/${encodeURIComponent(pin.id)}`, { method: 'DELETE' });
+    el.querySelector('.pin-del').onclick = () => {
+      if (pendingPin?.id === pin.id) closePinPopover();
+      fetch(`/api/pins/${encodeURIComponent(pin.id)}`, { method: 'DELETE' });
+    };
     list.appendChild(el);
   }
 }
@@ -1140,6 +1195,7 @@ $('btn-undo').onclick = doUndo;
 $('pin-pop-close').onclick = closePinPopover;
 $('pin-pop-cancel').onclick = closePinPopover;
 $('pin-pop-save').onclick = savePendingPin;
+$('pin-pop-delete').onclick = deletePendingPin;
 $('pin-title-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); $('pin-note-input').focus(); }
   else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
@@ -1388,8 +1444,10 @@ document.addEventListener('mousedown', (e) => {
     }
   }
   const pp = $('pin-popover');
-  if (!pp.classList.contains('hidden') && !pp.contains(e.target)) {
-    closePinPopover();
+  if (!pp.classList.contains('hidden') && !pp.contains(e.target) && !e.target.closest('.pin-row')) {
+    const overPin = (state?.mode === 'slice' && sliceView._hitPinAtClient(e.clientX, e.clientY))
+      || (state?.mode === 'assembly' && asmView._hitPinAtClient(e.clientX, e.clientY));
+    if (!overPin) closePinPopover();
   }
 });
 

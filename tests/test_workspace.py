@@ -243,6 +243,8 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         assert pin_r["pin"]["id"] == "P1"
         assert pin_r["pin"]["title"] == "Right side of base slot borders"
         assert pin_r["pin"]["side"] == "Right side"
+        upd_r = post("/api/pins/P1", {"title": "Updated pin title", "note": "Need 0.3mm gap"})
+        assert upd_r["ok"] is True and upd_r["pin"]["note"] == "Need 0.3mm gap"
         asm_meta = get_json("/api/assembly/meta")
         pid0 = asm_meta["parts"][0]["id"]
         st_r = post("/api/state", {"mode": "assembly", "palette": {pid0: {"hex": "#FF6A13", "finish": "gloss", "color_name": "Orange", "type_label": "PLA Basic"}}})
