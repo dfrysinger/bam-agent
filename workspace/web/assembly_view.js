@@ -162,45 +162,6 @@ function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35, edgeDeg = 28) {
         else { outNorm[o] = fnx; outNorm[o + 1] = fny; outNorm[o + 2] = fnz; }
       }
     }
-
-    // Fast integer-keyed feature edge extraction (no string allocations!)
-    const stride = nVerts + 1;
-    const edgeSeen = new Map();
-    const edgeCoords = [];
-    const pushEdge = (a, b) => {
-      edgeCoords.push(
-        posArr[a * 3], posArr[a * 3 + 1], posArr[a * 3 + 2],
-        posArr[b * 3], posArr[b * 3 + 1], posArr[b * 3 + 2]
-      );
-    };
-    for (let t = 0; t < nTris; t++) {
-      const a = idxArr[t * 3], b = idxArr[t * 3 + 1], c = idxArr[t * 3 + 2];
-      const pairs = [[a, b], [b, c], [c, a]];
-      for (let p = 0; p < 3; p++) {
-        const u = pairs[p][0] < pairs[p][1] ? pairs[p][0] : pairs[p][1];
-        const v = pairs[p][0] < pairs[p][1] ? pairs[p][1] : pairs[p][0];
-        const key = u * stride + v;
-        const prevT = edgeSeen.get(key);
-        if (prevT === undefined) {
-          edgeSeen.set(key, t);
-        } else if (prevT >= 0) {
-          const dot = fNormals[t * 3] * fNormals[prevT * 3]
-            + fNormals[t * 3 + 1] * fNormals[prevT * 3 + 1]
-            + fNormals[t * 3 + 2] * fNormals[prevT * 3 + 2];
-          if (dot < cosEdge) pushEdge(u, v);
-          edgeSeen.set(key, -1);
-        }
-      }
-    }
-    for (const [key, prevT] of edgeSeen.entries()) {
-      if (prevT >= 0) {
-        const u = Math.floor(key / stride);
-        const v = key - u * stride;
-        pushEdge(u, v);
-      }
-    }
-    edgesGeo = new THREE.BufferGeometry();
-    edgesGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgeCoords, 3));
   } else {
     // Non-indexed STL/OBJ: flat face normals keep CAD edges crisp
     outPos.set(posArr);
@@ -232,8 +193,39 @@ export class AssemblyView {
     this.selectedPartId = null;
     this.selectedIds = new Set();
     this.selectionHelpers = new THREE.Group();
-    this._selEdgeMat = new THREE.LineBasicMaterial({
-      color: 0x52b8ff, transparent: true, opacity: 0.95, depthWrite: false,
+    // Shapr3D-style Fresnel silhouette glow + subtle surface sheen (works cleanly on curved fillets & dark bases, zero mesh spiderwebs!)
+    this._selRimMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0x4cb8ff) },
+      },
+      vertexShader: `
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalV = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        void main() {
+          float ndotv = abs(dot(normalize(vNormalV), normalize(vViewDir)));
+          float rim = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.0);
+          float alpha = clamp(0.16 + rim * 0.78, 0.0, 0.90);
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      side: THREE.DoubleSide,
     });
     this.explodeAmt = 0;
     this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
@@ -706,6 +698,9 @@ export class AssemblyView {
   _bindEvents() {
     const dom = this.renderer.domElement;
     dom.style.touchAction = 'none';
+    // Suppress iOS Safari magnifying loupe, callout menu, and pinch-page zoom on tap+tap-hold+drag
+    dom.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+    dom.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
 
     // Raycast Zoom-to-Cursor (blended with selection: closest point on selection, or assembly if none)
     dom.addEventListener('wheel', (e) => {
@@ -1308,11 +1303,12 @@ export class AssemblyView {
     return mat;
   }
 
-  async loadAssembly(meta, palette) {
+  async loadAssembly(meta, palette, onProgress = null) {
     this._clearModel();
     this.meta = meta;
     if (meta.format === 'gltf') {
       await this._loadGltf(palette);
+      if (onProgress) onProgress(1, 1);
       return;
     }
 
@@ -1323,6 +1319,8 @@ export class AssemblyView {
     const cz = this.buildPlateMode ? 0.0 : minz;
     this.originOffset = { cx, cy, cz };
     const asmCenterYUp = new THREE.Vector3(0, (maxz - cz) / 2, 0);
+    const totalParts = Math.max(1, meta.parts.length);
+    let doneParts = 0;
 
     const loadOnePart = async (p) => {
       let ab = null;
@@ -1336,6 +1334,8 @@ export class AssemblyView {
         } catch (_) {}
         await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
       }
+      doneParts += 1;
+      if (onProgress) onProgress(doneParts, totalParts);
       if (!ab || ab.byteLength < 8) return;
       const dv = new DataView(ab);
       const nVerts = dv.getUint32(0, true);
@@ -2216,16 +2216,13 @@ export class AssemblyView {
     for (const id of this.selectedIds) {
       const rec = this.partMeshes.get(id);
       if (!rec || !rec.mesh.visible) continue;
-      // Crisp CAD feature-edge outline tracing the exact object shape (cached per part)
-      if (!rec.edgesGeo) {
-        rec.edgesGeo = new THREE.EdgesGeometry(rec.mesh.geometry, 28);
-      }
-      const lines = new THREE.LineSegments(rec.edgesGeo, this._selEdgeMat);
-      lines.position.copy(rec.mesh.position);
-      lines.quaternion.copy(rec.mesh.quaternion);
-      lines.scale.copy(rec.mesh.scale);
-      lines.renderOrder = 200;
-      this.selectionHelpers.add(lines);
+      // Smooth Fresnel silhouette rim + translucent blue sheen (unmistakable on curved arms & dark bases, zero mesh spiderwebs!)
+      const hl = new THREE.Mesh(rec.mesh.geometry, this._selRimMat);
+      hl.position.copy(rec.mesh.position);
+      hl.quaternion.copy(rec.mesh.quaternion);
+      hl.scale.copy(rec.mesh.scale);
+      hl.renderOrder = 200;
+      this.selectionHelpers.add(hl);
     }
   }
 

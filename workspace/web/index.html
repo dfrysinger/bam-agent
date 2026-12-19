@@ -62,7 +62,7 @@
         <div class="section plates-section">
           <div class="section-title">
             Plates <span id="plate-list-badge" class="badge">0</span>
-            <span class="muted right-auto" style="font-weight:400;text-transform:none;font-size:10px">drop file to add</span>
+            <button id="btn-add-plate" class="mini right-auto" title="Open a .gcode.3mf or .3mf file">+ Open File</button>
           </div>
           <div id="plate-list" class="scroll-list"></div>
         </div>
@@ -252,10 +252,19 @@
             </div>
           </div>
         </div>
-        <div id="empty-state" class="empty-state">
-          <h2>bam-agent Shared Workspace</h2>
-          <p>Drag and drop a <code>.gcode.3mf</code>, multi-object <code>.3mf</code>, <code>.stl</code>, <code>.obj</code>, or <code>.glb</code> anywhere here — or ask your agent to call <code>workspace_open</code>.</p>
+        <div id="empty-state" class="empty-state hidden">
+          <h2>bam-agent Workspace</h2>
+          <button id="btn-empty-open" class="primary-open-btn">Open Model or Slice File</button>
+          <p class="desktop-only-hint">or drag &amp; drop a <code>.gcode.3mf</code>, <code>.3mf</code>, <code>.stl</code>, <code>.obj</code>, or <code>.glb</code> anywhere</p>
         </div>
+        <div id="loading-overlay" class="loading-overlay">
+          <div class="loading-card">
+            <div id="loading-title" class="loading-title">Connecting…</div>
+            <div class="loading-bar"><div id="loading-bar-fill" class="loading-bar-fill"></div></div>
+            <div id="loading-sub" class="loading-sub muted mono">Starting workspace</div>
+          </div>
+        </div>
+        <input id="file-picker-input" type="file" accept=".3mf,.stl,.obj,.glb,.gltf,.gcode" class="hidden" />
         <div id="gesture-pill" class="gesture-pill hidden"></div>
         <div id="toast" class="toast hidden"></div>
       </div>
@@ -380,7 +389,9 @@
     </div>
   </div>
 
-  <!-- Floating Pin Ghost while dragging from the HUD -->
+  <!-- Floating Pin Ghost + Touch Target Reticle & Tether while dragging from the HUD -->
+  <div id="pin-drag-reticle" class="pin-drag-reticle hidden"></div>
+  <div id="pin-drag-tether" class="pin-drag-tether hidden"></div>
   <div id="pin-drag-ghost" class="pin-drag-ghost hidden">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/>

@@ -76,6 +76,20 @@ const FINISH_LABELS = {
   metal: 'Metal', sparkle: 'Sparkle', wood: 'Wood', translucent: 'Translucent', tpu: 'TPU',
 };
 
+function showLoading(title, pct = null, sub = '') {
+  const ov = $('loading-overlay');
+  if (!ov) return;
+  $('empty-state')?.classList.add('hidden');
+  ov.classList.remove('hidden');
+  if (title != null) $('loading-title').textContent = title;
+  if (pct != null) $('loading-bar-fill').style.width = `${Math.max(4, Math.min(100, Math.round(pct)))}%`;
+  if (sub != null) $('loading-sub').textContent = sub;
+}
+
+function hideLoading() {
+  $('loading-overlay')?.classList.add('hidden');
+}
+
 function toast(msg, ms = 2400) {
   const el = $('toast');
   el.textContent = msg;
@@ -1819,8 +1833,15 @@ async function handleLoaded(st) {
   closeColorMenu();
   state = st;
 
+  const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
+  const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}` : null;
+  const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
+  if (needAsm || needPrint) {
+    showLoading(needAsm ? 'Loading Assembly…' : 'Loading Print Plate…', 6, 'Fetching metadata');
+  }
+
   // 1. Load Assembled World only if assembly_file changed (keeps Assembly camera & palette intact while browsing Print Plates!)
-  if (st.has_assembly_world && st.assembly_file !== loadedAsmFile) {
+  if (needAsm) {
     undoStack = [];
     redoStack = [];
     updateUndoRedoBtns();
@@ -1828,7 +1849,10 @@ async function handleLoaded(st) {
     if (r.ok) {
       asmMeta = await r.json();
       loadedAsmFile = st.assembly_file;
-      await asmView.loadAssembly(asmMeta, st.palette);
+      await asmView.loadAssembly(asmMeta, st.palette, (done, total) => {
+        const pct = needPrint ? (8 + (done / total) * 44) : (8 + (done / total) * 88);
+        showLoading('Loading Assembly…', pct, `${done} / ${total} parts`);
+      });
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
@@ -1839,27 +1863,33 @@ async function handleLoaded(st) {
   }
 
   // 2. Load active Print Plate only if active plate changed (keeps Print camera intact while browsing Assembly!)
-  const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}` : null;
-  if (st.has_print_world && plateKey !== loadedPlateKey) {
+  if (needPrint) {
     loadedPlateKey = plateKey;
     sliceMeta = null;
     printMeta = null;
     printView.clearSlice3D();
     worldThumbs.print = null;
+    showLoading('Loading Print Plate…', needAsm ? 58 : 20, 'Fetching plate geometry');
 
     const pmRes = await fetch('/api/print/meta');
     if (pmRes.ok) {
       printMeta = await pmRes.json();
-      await printView.loadAssembly(printMeta, null);
+      await printView.loadAssembly(printMeta, null, (done, total) => {
+        const base = needAsm ? 58 : 20;
+        const span = st.has_slice ? 18 : 74;
+        showLoading('Loading Print Plate…', base + (done / total) * span, `${done} / ${total} parts`);
+      });
     }
     if (st.has_slice) {
       gcodeCurrentData = null;
+      showLoading('Loading Sliced Toolpaths…', 80, 'Downloading 3D layers');
       const [mr, br] = await Promise.all([fetch('/api/slice/meta'), fetch('/api/slice/3d')]);
       if (mr.ok) {
         sliceMeta = await mr.json();
         sliceView.setMeta(sliceMeta);
       }
       if (br.ok) {
+        showLoading('Building 3D Layers…', 92, 'Generating filament beads');
         const ab = await br.arrayBuffer();
         const hdr = printView.loadSlice3D(ab);
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
@@ -1890,6 +1920,7 @@ async function handleLoaded(st) {
   renderPlateList();
   await switchWorld(st.world || (st.has_assembly_world ? 'assembly' : 'print'), false);
   renderPins();
+  hideLoading();
   if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
     await applyRemoteFocus(st.focus, st);
   }
@@ -2293,19 +2324,29 @@ $('pin-note-input').addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
 });
 
-// Draggable Pin icon in the canvas HUD (drag onto 3D model or 2D slice; or right-click model directly)
+// Draggable Pin icon in the canvas HUD (touch offsets target 76px ABOVE fingertip with crosshair + tether so finger never occludes!)
 const hudPinBtn = $('btn-hud-pin');
 const pinGhost = $('pin-drag-ghost');
 const pinGhostLabel = $('pin-drag-label');
+const pinReticle = $('pin-drag-reticle');
+const pinTether = $('pin-drag-tether');
 let pinDrag = null;
+
+function hidePinDragVisuals() {
+  hudPinBtn.classList.remove('dragging');
+  pinGhost.classList.add('hidden');
+  pinReticle?.classList.add('hidden');
+  pinTether?.classList.add('hidden');
+}
 
 hudPinBtn.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || !state?.file) return;
   e.preventDefault();
   closePopover();
   closePinPopover();
-  pinDrag = { x0: e.clientX, y0: e.clientY, active: false };
-  hudPinBtn.setPointerCapture(e.pointerId);
+  const isTouch = e.pointerType === 'touch';
+  pinDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 76 : 0, active: false };
+  try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
 });
 hudPinBtn.addEventListener('pointermove', (e) => {
   if (!pinDrag) return;
@@ -2314,38 +2355,95 @@ hudPinBtn.addEventListener('pointermove', (e) => {
     pinDrag.active = true;
     hudPinBtn.classList.add('dragging');
     pinGhost.classList.remove('hidden');
+    if (pinDrag.isTouch) {
+      if (navigator.vibrate) navigator.vibrate(12);
+      pinReticle?.classList.remove('hidden');
+      pinTether?.classList.remove('hidden');
+    }
   }
-  pinGhost.style.left = `${e.clientX}px`;
-  pinGhost.style.top = `${e.clientY}px`;
+  const tx = e.clientX;
+  const ty = Math.max(28, e.clientY - pinDrag.offsetY);
+  pinGhost.style.left = `${tx}px`;
+  pinGhost.style.top = `${ty - (pinDrag.isTouch ? 22 : 12)}px`;
+  if (pinDrag.isTouch && pinReticle && pinTether) {
+    pinReticle.style.left = `${tx}px`;
+    pinReticle.style.top = `${ty}px`;
+    const tetherTop = ty + 13;
+    const tetherH = Math.max(0, (e.clientY - 10) - tetherTop);
+    pinTether.style.left = `${tx}px`;
+    pinTether.style.top = `${tetherTop}px`;
+    pinTether.style.height = `${Math.round(tetherH)}px`;
+  }
   const hit = isIn2DLayer()
-    ? sliceView.previewPinAtClient(e.clientX, e.clientY)
-    : active3DView().previewPinAtClient(e.clientX, e.clientY);
+    ? sliceView.previewPinAtClient(tx, ty)
+    : active3DView().previewPinAtClient(tx, ty);
   pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
 });
 hudPinBtn.addEventListener('pointerup', (e) => {
   if (!pinDrag) return;
-  const wasActive = pinDrag.active;
+  const { active: wasActive, offsetY } = pinDrag;
   pinDrag = null;
-  hudPinBtn.classList.remove('dragging');
-  pinGhost.classList.add('hidden');
+  hidePinDragVisuals();
   try { hudPinBtn.releasePointerCapture(e.pointerId); } catch (_) {}
   if (!wasActive) {
-    toast('Drag this pin onto the model, or right-click anywhere on the model to drop a pin', 2800);
+    toast(e.pointerType === 'touch'
+      ? 'Drag this pin onto the model, or tap & hold anywhere on the model'
+      : 'Drag this pin onto the model, or right-click anywhere on the model', 2800);
     return;
   }
+  const tx = e.clientX;
+  const ty = Math.max(28, e.clientY - offsetY);
   const hit = isIn2DLayer()
-    ? sliceView.pickPinAtClient(e.clientX, e.clientY)
-    : active3DView().pickPinAtClient(e.clientX, e.clientY);
+    ? sliceView.pickPinAtClient(tx, ty)
+    : active3DView().pickPinAtClient(tx, ty);
   if (hit) openPinPopover({ ...hit, mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly') });
   else { asmView.clearPinPreview(); printView.clearPinPreview(); sliceView.clearPinPreview(); }
 });
 hudPinBtn.addEventListener('pointercancel', () => {
   pinDrag = null;
-  hudPinBtn.classList.remove('dragging');
-  pinGhost.classList.add('hidden');
+  hidePinDragVisuals();
   asmView.clearPinPreview();
   printView.clearPinPreview();
   sliceView.clearPinPreview();
+});
+
+// Unified File Upload helper (shared by Drag-and-Drop AND Mobile/Desktop File Picker!)
+async function uploadModelFile(file) {
+  if (!file) return;
+  const isPrintWorld = state?.world === 'print';
+  const looksSliced = file.name.toLowerCase().endsWith('.gcode.3mf');
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-Filename': encodeURIComponent(file.name),
+  };
+  if (isPrintWorld || looksSliced) {
+    headers['X-World'] = 'print';
+    if (isPrintWorld && (state?.plates?.length || 0) > 0) headers['X-Append-Plate'] = '1';
+  }
+  setMobDrawer(null);
+  showLoading(`Uploading ${file.name}…`, 18, `${(file.size / 1048576).toFixed(1)} MB`);
+  try {
+    const r = await fetch('/api/upload', { method: 'POST', headers, body: file });
+    const d = await r.json();
+    if (!r.ok) {
+      hideLoading();
+      toast(`Load error: ${d.error}`, 3500);
+    } else {
+      toast(headers['X-Append-Plate'] ? `Added plate: ${file.name}` : `Opened ${file.name}`, 1800);
+    }
+  } catch (err) {
+    hideLoading();
+    toast(`Upload failed: ${err.message}`, 3500);
+  }
+}
+
+const filePickerInput = $('file-picker-input');
+$('btn-empty-open')?.addEventListener('click', () => filePickerInput?.click());
+$('btn-add-plate')?.addEventListener('click', () => filePickerInput?.click());
+filePickerInput?.addEventListener('change', async () => {
+  const f = filePickerInput.files?.[0];
+  filePickerInput.value = '';
+  if (f) await uploadModelFile(f);
 });
 
 // Full-Window Drag-and-Drop File Loader (.3mf, .gcode.3mf, .stl, .obj, .glb)
@@ -2375,26 +2473,7 @@ window.addEventListener('drop', async (e) => {
   dropDepth = 0;
   dropOverlay.classList.add('hidden');
   const file = e.dataTransfer?.files?.[0];
-  if (!file) return;
-  const isPrintWorld = state?.world === 'print';
-  const looksSliced = file.name.toLowerCase().endsWith('.gcode.3mf');
-  const headers = {
-    'Content-Type': 'application/octet-stream',
-    'X-Filename': encodeURIComponent(file.name),
-  };
-  if (isPrintWorld || looksSliced) {
-    headers['X-World'] = 'print';
-    if (isPrintWorld && (state?.plates?.length || 0) > 0) headers['X-Append-Plate'] = '1';
-  }
-  toast(`Loading ${file.name}...`, 4000);
-  try {
-    const r = await fetch('/api/upload', { method: 'POST', headers, body: file });
-    const d = await r.json();
-    if (!r.ok) toast(`Load error: ${d.error}`, 3500);
-    else toast(headers['X-Append-Plate'] ? `Added plate: ${file.name}` : `Opened ${file.name}`, 1800);
-  } catch (err) {
-    toast(`Upload failed: ${err.message}`, 3500);
-  }
+  if (file) await uploadModelFile(file);
 });
 
 $('color-mode').onchange = async () => {
