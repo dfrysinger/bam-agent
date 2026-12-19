@@ -24,6 +24,13 @@
   </script>
 </head>
 <body>
+  <div id="loading-overlay" class="loading-overlay">
+    <div class="loading-card">
+      <div id="loading-title" class="loading-title">Connecting…</div>
+      <div class="loading-bar"><div id="loading-bar-fill" class="loading-bar-fill"></div></div>
+      <div id="loading-sub" class="loading-sub muted mono">Starting workspace</div>
+    </div>
+  </div>
   <header id="topbar">
     <button id="btn-mob-left" class="mob-only mob-nav-btn" title="Plates / Parts / Findings / Pins" aria-label="Open panel">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
@@ -267,13 +274,6 @@
           <h2>bam-agent Workspace</h2>
           <button id="btn-empty-open" class="primary-open-btn">Open Model or Slice File</button>
           <p class="desktop-only-hint">or drag &amp; drop a <code>.gcode.3mf</code>, <code>.3mf</code>, <code>.stl</code>, <code>.obj</code>, or <code>.glb</code> anywhere</p>
-        </div>
-        <div id="loading-overlay" class="loading-overlay">
-          <div class="loading-card">
-            <div id="loading-title" class="loading-title">Connecting…</div>
-            <div class="loading-bar"><div id="loading-bar-fill" class="loading-bar-fill"></div></div>
-            <div id="loading-sub" class="loading-sub muted mono">Starting workspace</div>
-          </div>
         </div>
         <input id="file-picker-input" type="file" accept=".3mf,.stl,.obj,.glb,.gltf,.gcode" class="hidden" />
         <div id="sel-float-chip" class="sel-float-chip hidden">

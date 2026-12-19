@@ -287,10 +287,23 @@ class WorkspaceHub:
             for q in dead:
                 self.clients.discard(q)
 
+    @staticmethod
+    def _file_sig(path):
+        if not path:
+            return ""
+        try:
+            sr = os.stat(path)
+            return f"{os.path.basename(path)}:{sr.st_size}:{sr.st_mtime_ns}"
+        except OSError:
+            return ""
+
     def snapshot_state(self):
         with self.lock:
             st = json.loads(json.dumps(self.state))
             st["clients"] = len(self.clients)
+            st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
+            p_sig = self._file_sig(st.get("print_file"))
+            st["print_sig"] = f"{st.get('active_plate_id') or ''}:{p_sig}" if p_sig else ""
             return st
 
     def _public_plates(self):

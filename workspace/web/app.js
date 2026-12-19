@@ -37,6 +37,134 @@ let lastAppliedFocusSeq = 0;
 let mobDrawer = null; // 'left' | 'right' | null
 let hudHidden = false;
 let printHiddenParts = new Set();
+let bgWorldPromise = null;
+let bgWorldName = null;
+
+// Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
+// Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
+const CACHE_SCHEMA_VER = 'v2';
+const blobCache = (() => {
+  let dbPromise = null;
+  const open = () => {
+    if (dbPromise) return dbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    dbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open('bam_workspace_blobs', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  };
+  return {
+    async get(key) {
+      if (!key) return null;
+      const db = await open();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').get(key);
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+    },
+    async set(key, val) {
+      if (!key || val == null) return;
+      const db = await open();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('blobs', 'readwrite');
+          tx.objectStore('blobs').put(val, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) { resolve(); }
+      });
+    },
+    async prune(keepTokens = []) {
+      const db = await open();
+      if (!db) return;
+      const tokens = keepTokens.filter(Boolean);
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('blobs', 'readwrite');
+          const store = tx.objectStore('blobs');
+          const req = store.getAllKeys();
+          req.onsuccess = () => {
+            const keys = req.result || [];
+            if (keys.length > 220) {
+              for (const k of keys) {
+                const ks = String(k);
+                if (!tokens.some((tok) => ks.includes(tok))) store.delete(k);
+              }
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) { resolve(); }
+      });
+    },
+  };
+})();
+
+async function cachedJson(cacheKey, url) {
+  if (cacheKey) {
+    const hit = await blobCache.get(cacheKey);
+    if (hit) return hit;
+  }
+  const r = await fetch(url);
+  if (!r.ok) return null;
+  const data = await r.json();
+  if (cacheKey) blobCache.set(cacheKey, data);
+  return data;
+}
+
+async function cachedBuffer(cacheKey, url) {
+  if (cacheKey) {
+    const hit = await blobCache.get(cacheKey);
+    if (hit && hit.byteLength > 0) return hit;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const ab = await r.arrayBuffer();
+        if (cacheKey && ab.byteLength > 0) blobCache.set(cacheKey, ab);
+        return ab;
+      }
+    } catch (_) {}
+    await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
+  }
+  return null;
+}
+
+function loadCachedThumb(kind, sig) {
+  if (!sig) return null;
+  try {
+    const raw = localStorage.getItem(`bam_thumb_${kind}`);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return (obj && obj.sig === sig && obj.url) ? obj.url : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveCachedThumb(kind, sig, url) {
+  if (!sig || !url) return;
+  try {
+    localStorage.setItem(`bam_thumb_${kind}`, JSON.stringify({ sig, url }));
+  } catch (_) {}
+}
 
 // Adaptive precision scrub gears capped by the track's real pixels-per-step ratio!
 // Never creates a gear slower than `finePxPerStep`, and disables zoom gears completely when 1:1 is already fine enough.
@@ -2857,12 +2985,23 @@ async function setPlateView(pv, sync = true) {
 
 async function switchWorld(world, sync = true) {
   if (!state) return;
+  if (bgWorldPromise && bgWorldName === world) {
+    showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
+    try { await bgWorldPromise; } catch (_) {}
+    hideLoading();
+  }
   if (state.world === 'assembly' && world === 'print' && asmMeta) {
     const t = asmView.captureThumbDataUrl();
-    if (t) worldThumbs.assembly = t;
+    if (t) {
+      worldThumbs.assembly = t;
+      saveCachedThumb('assembly', state.assembly_sig, t);
+    }
   } else if (state.world === 'print' && world === 'assembly' && !isIn2DLayer()) {
     const t = printView.captureThumbDataUrl();
-    if (t) worldThumbs.print = t;
+    if (t) {
+      worldThumbs.print = t;
+      saveCachedThumb('print', state.print_sig, t);
+    }
   }
 
   closePopover();
@@ -2916,6 +3055,121 @@ async function switchWorld(world, sync = true) {
   if (sync) pushState({ world, plate_view: state.plate_view });
 }
 
+async function loadAssemblyWorld(st, { showUi = true } = {}) {
+  undoStack = [];
+  redoStack = [];
+  updateUndoRedoBtns();
+  const sig = st.assembly_sig || '';
+  const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
+  const data = await cachedJson(metaKey, '/api/assembly/meta');
+  if (!data) return;
+  asmMeta = data;
+  loadedAsmFile = st.assembly_file;
+  const fetchPart = (pid) => {
+    const pk = sig ? `asm_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
+    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`);
+  };
+  await asmView.loadAssembly(asmMeta, st.palette, (done, total) => {
+    if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
+  }, fetchPart);
+  if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
+  if (typeof st.explode === 'number' && st.explode > 0) {
+    $('explode-slider').value = String(Math.round(st.explode * 100));
+    $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
+    asmView.setExplode(st.explode);
+  }
+  const savedAsmCam = st.camera_assembly?.pos ? st.camera_assembly : (st.world === 'assembly' && st.camera_3d?.pos ? st.camera_3d : null);
+  if (savedAsmCam) asmView.setCameraState(savedAsmCam);
+  const preThumb = asmView.captureThumbDataUrl(true);
+  if (preThumb) {
+    worldThumbs.assembly = preThumb;
+    saveCachedThumb('assembly', sig, preThumb);
+  }
+  renderColorGroups();
+  renderPartList();
+  renderSelectedPartControls();
+}
+
+async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
+  loadedPlateKey = plateKey;
+  sliceMeta = null;
+  printMeta = null;
+  printHiddenParts.clear();
+  printView.clearSlice3D();
+  const sig = st.print_sig || '';
+  const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
+  const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
+  if (showUi) showLoading(plTitle, 14, 'Fetching plate geometry');
+
+  const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
+  const pm = await cachedJson(pmKey, '/api/print/meta');
+  if (pm) {
+    printMeta = pm;
+    const fetchPart = (pid) => {
+      const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
+      return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`);
+    };
+    await printView.loadAssembly(printMeta, null, (done, total) => {
+      if (showUi) {
+        const span = st.has_slice ? 26 : 78;
+        showLoading(plTitle, 16 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
+      }
+    }, fetchPart);
+  }
+  if (st.has_slice) {
+    gcodeCurrentData = null;
+    if (showUi) showLoading('Loading Sliced Toolpaths…', 52, 'Reading 3D layers');
+    const smKey = sig ? `slice_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
+    const s3Key = sig ? `slice_3d:${CACHE_SCHEMA_VER}:${sig}` : '';
+    const [smData, ab] = await Promise.all([
+      cachedJson(smKey, '/api/slice/meta'),
+      cachedBuffer(s3Key, '/api/slice/3d'),
+    ]);
+    if (smData) {
+      sliceMeta = smData;
+      sliceView.setMeta(sliceMeta);
+    }
+    if (ab) {
+      if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
+      const hdr = printView.loadSlice3D(ab);
+      const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
+      const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
+      activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
+      const curLay = hdr.layers?.[activeLayerIdx];
+      activeLayerSegMax = curLay?.count || 0;
+      activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
+        ? st.seg_in_layer : activeLayerSegMax;
+      setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
+      setSliceColorMode(st.color_mode || 'feature', false);
+      setBelowLayerMode(st.below_mode || 'ghost', false, false);
+      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+      resetProgZoom();
+      resetVLayerZoom();
+      updateLayerReadouts();
+      renderVLayerTrack();
+      requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
+      if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
+      else if (gcodeOpen) loadGcodeForActiveLayer();
+    }
+  }
+  const savedPrintCam = st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null);
+  if (savedPrintCam) {
+    printView.setCameraState(savedPrintCam);
+    printView.isTop2D = !!st.top_2d;
+    const topBtn = $('btn-top-2d');
+    if (topBtn) {
+      topBtn.classList.toggle('active', printView.isTop2D);
+      topBtn.textContent = printView.isTop2D ? '2D' : '3D';
+    }
+  }
+  const prePrintThumb = printView.captureThumbDataUrl(true);
+  if (prePrintThumb) {
+    worldThumbs.print = prePrintThumb;
+    saveCachedThumb('print', sig, prePrintThumb);
+  }
+  renderFindingList();
+}
+
 async function handleLoaded(st) {
   suppressPush = true;
   closePopover();
@@ -2926,111 +3180,23 @@ async function handleLoaded(st) {
   const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
   const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}` : null;
   const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
-  if (needAsm || needPrint) {
-    showLoading(needAsm ? 'Loading Assembly…' : 'Loading Print Plate…', 6, 'Fetching metadata');
+  const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
+
+  // Seed instant portal thumbnails from localStorage so both world squares look crisp on frame 1!
+  if (!worldThumbs.assembly && st.assembly_sig) {
+    const cachedT = loadCachedThumb('assembly', st.assembly_sig);
+    if (cachedT) worldThumbs.assembly = cachedT;
+  }
+  if (!worldThumbs.print && st.print_sig) {
+    const cachedT = loadCachedThumb('print', st.print_sig);
+    if (cachedT) worldThumbs.print = cachedT;
   }
 
-  // 1. Load Assembled World only if assembly_file changed (keeps Assembly camera & palette intact while browsing Print Plates!)
-  if (needAsm) {
-    undoStack = [];
-    redoStack = [];
-    updateUndoRedoBtns();
-    const r = await fetch('/api/assembly/meta');
-    if (r.ok) {
-      asmMeta = await r.json();
-      loadedAsmFile = st.assembly_file;
-      await asmView.loadAssembly(asmMeta, st.palette, (done, total) => {
-        const pct = needPrint ? (8 + (done / total) * 44) : (8 + (done / total) * 88);
-        showLoading('Loading Assembly…', pct, `${done} / ${total} parts`);
-      });
-      if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
-      if (typeof st.explode === 'number' && st.explode > 0) {
-        $('explode-slider').value = String(Math.round(st.explode * 100));
-        $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
-        asmView.setExplode(st.explode);
-      }
-      const savedAsmCam = st.camera_assembly?.pos ? st.camera_assembly : (st.world === 'assembly' && st.camera_3d?.pos ? st.camera_3d : null);
-      if (savedAsmCam) asmView.setCameraState(savedAsmCam);
-      // Pre-render Assembly portal thumbnail immediately so the portal shows a crisp preview from frame 1!
-      const preThumb = asmView.captureThumbDataUrl(true);
-      if (preThumb) worldThumbs.assembly = preThumb;
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-    }
-  } else if (!st.has_assembly_world) {
+  if (!st.has_assembly_world) {
     asmMeta = null;
     loadedAsmFile = null;
   }
-
-  // 2. Load active Print Plate only if active plate changed (keeps Print camera intact while browsing Assembly!)
-  if (needPrint) {
-    loadedPlateKey = plateKey;
-    sliceMeta = null;
-    printMeta = null;
-    printHiddenParts.clear();
-    printView.clearSlice3D();
-    worldThumbs.print = null;
-    const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
-    const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
-    showLoading(plTitle, needAsm ? 58 : 20, 'Fetching plate geometry');
-
-    const pmRes = await fetch('/api/print/meta');
-    if (pmRes.ok) {
-      printMeta = await pmRes.json();
-      await printView.loadAssembly(printMeta, null, (done, total) => {
-        const base = needAsm ? 58 : 20;
-        const span = st.has_slice ? 18 : 74;
-        showLoading(plTitle, base + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
-      });
-    }
-    if (st.has_slice) {
-      gcodeCurrentData = null;
-      showLoading('Loading Sliced Toolpaths…', 80, 'Downloading 3D layers');
-      const [mr, br] = await Promise.all([fetch('/api/slice/meta'), fetch('/api/slice/3d')]);
-      if (mr.ok) {
-        sliceMeta = await mr.json();
-        sliceView.setMeta(sliceMeta);
-      }
-      if (br.ok) {
-        showLoading('Building 3D Layers…', 92, 'Generating filament beads');
-        const ab = await br.arrayBuffer();
-        const hdr = printView.loadSlice3D(ab);
-        const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
-        const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
-        activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
-        const curLay = hdr.layers?.[activeLayerIdx];
-        activeLayerSegMax = curLay?.count || 0;
-        activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
-          ? st.seg_in_layer : activeLayerSegMax;
-        setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
-        setSliceColorMode(st.color_mode || 'feature', false);
-        setBelowLayerMode(st.below_mode || 'ghost', false, false);
-        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-        resetProgZoom();
-        resetVLayerZoom();
-        updateLayerReadouts();
-        renderVLayerTrack();
-        requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
-        if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
-        else if (gcodeOpen) loadGcodeForActiveLayer();
-      }
-    }
-    const savedPrintCam = st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null);
-    if (savedPrintCam) {
-      printView.setCameraState(savedPrintCam);
-      printView.isTop2D = !!st.top_2d;
-      const topBtn = $('btn-top-2d');
-      if (topBtn) {
-        topBtn.classList.toggle('active', printView.isTop2D);
-        topBtn.textContent = printView.isTop2D ? '2D' : '3D';
-      }
-    }
-    // Pre-render tight edge-to-edge Print Plate portal thumbnail immediately so both worlds fill their square!
-    const prePrintThumb = printView.captureThumbDataUrl(true);
-    if (prePrintThumb) worldThumbs.print = prePrintThumb;
-    renderFindingList();
-  } else if (!st.has_print_world) {
+  if (!st.has_print_world) {
     loadedPlateKey = null;
     sliceMeta = null;
     printMeta = null;
@@ -3038,10 +3204,48 @@ async function handleLoaded(st) {
     renderFindingList();
   }
 
+  // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,
+  // then warm the inactive world quietly in the background!
+  const loadPrintFirst = targetWorld === 'print' && needPrint;
+  const loadAsmFirst = targetWorld === 'assembly' && needAsm;
+
+  if (loadPrintFirst) {
+    showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+    await loadPrintWorld(st, plateKey, { showUi: true });
+  } else if (loadAsmFirst) {
+    showLoading('Loading Assembly…', 8, 'Restoring workspace');
+    await loadAssemblyWorld(st, { showUi: true });
+  } else if (needPrint) {
+    showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+    await loadPrintWorld(st, plateKey, { showUi: true });
+  } else if (needAsm) {
+    showLoading('Loading Assembly…', 8, 'Restoring workspace');
+    await loadAssemblyWorld(st, { showUi: true });
+  }
+
   renderPlateList();
-  await switchWorld(st.world || (st.has_assembly_world ? 'assembly' : 'print'), false);
+  await switchWorld(targetWorld, false);
   renderPins();
   hideLoading();
+
+  // Warm the inactive world silently in the background (cached in IndexedDB for near-instant future loads!)
+  if (loadPrintFirst && needAsm) {
+    bgWorldName = 'assembly';
+    bgWorldPromise = loadAssemblyWorld(st, { showUi: false })
+      .then(() => { updateWorldPip(); })
+      .catch(() => {})
+      .finally(() => { bgWorldPromise = null; bgWorldName = null; });
+  } else if (loadAsmFirst && needPrint) {
+    bgWorldName = 'print';
+    bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false })
+      .then(() => { updateWorldPip(); renderPlateList(); })
+      .catch(() => {})
+      .finally(() => { bgWorldPromise = null; bgWorldName = null; });
+  }
+
+  // Keep IndexedDB tidy in the background (retains current assembly & active plate)
+  blobCache.prune([st.assembly_sig, st.print_sig]).catch(() => {});
+
   if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
     await applyRemoteFocus(st.focus, st);
   }

@@ -1935,7 +1935,7 @@ export class AssemblyView {
     return mat;
   }
 
-  async loadAssembly(meta, palette, onProgress = null) {
+  async loadAssembly(meta, palette, onProgress = null, fetchPartBuffer = null) {
     this._clearModel();
     this.meta = meta;
     if (meta.format === 'gltf') {
@@ -1956,15 +1956,20 @@ export class AssemblyView {
 
     const loadOnePart = async (p) => {
       let ab = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
-          if (r.ok) {
-            ab = await r.arrayBuffer();
-            break;
-          }
-        } catch (_) {}
-        await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
+      if (fetchPartBuffer) {
+        try { ab = await fetchPartBuffer(p.id); } catch (_) { ab = null; }
+      }
+      if (!ab) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
+            if (r.ok) {
+              ab = await r.arrayBuffer();
+              break;
+            }
+          } catch (_) {}
+          await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
+        }
       }
       doneParts += 1;
       if (onProgress) onProgress(doneParts, totalParts);
