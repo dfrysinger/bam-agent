@@ -472,15 +472,15 @@ export class AssemblyView {
 
   _placePreviewPin(worldPt) {
     const dist = this.camera.position.distanceTo(worldPt);
-    const s = THREE.MathUtils.clamp(dist * 0.009, 0.35, 1.8);
+    const s = THREE.MathUtils.clamp(dist * 0.0055, 0.25, 1.1);
     this.previewPinMesh.position.copy(worldPt);
     this.previewPinMesh.scale.setScalar(s);
     this.previewPinMesh.visible = true;
   }
 
-  previewPinAtClient(clientX, clientY) {
+  previewPinAtClient(clientX, clientY, showMesh = false) {
     const info = this._raycastPinAtClient(clientX, clientY);
-    if (info) this._placePreviewPin(info.worldPoint);
+    if (info && showMesh) this._placePreviewPin(info.worldPoint);
     else this.previewPinMesh.visible = false;
     return info;
   }
@@ -934,15 +934,16 @@ export class AssemblyView {
             this.cb.onCameraChange(this.getCameraState());
             return;
           }
-          // Quick second tap without drag = Double-Tap -> frame tapped part (or fit whole model)!
+          // Quick second tap without drag = Double-Tap -> smoothly zoom right onto the tapped 3D point!
           if (!cancelled) {
-            const pid = pickAssemblyPartAt(e.clientX, e.clientY);
-            if (pid) {
-              if (!this.selectedIds.has(pid)) this.cb.onSelectPart(pid, false);
-              this.frameSelection(true);
-            } else {
-              this.fitCamera('iso', true);
-            }
+            const pt = this._smartPivotPoint(e);
+            const curOff = this.camera.position.clone().sub(this.controls.target);
+            const curDir = curOff.lengthSq() > 1e-4 ? curOff.clone().normalize() : new THREE.Vector3(0.6, 0.8, 0.6).normalize();
+            const curDist = Math.max(8, this.camera.position.distanceTo(pt));
+            const tanCur = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+            const hVis1 = Math.max(3.5, curDist * tanCur * 0.45);
+            this._startSphericalAnim({ target1: pt, dir1: curDir, fov1: this.camera.fov, hVis1, dur: 280, animate: true });
+            this._showPivotDot(pt, 600);
           }
           return;
         }
@@ -1655,8 +1656,8 @@ export class AssemblyView {
     this.slice3d = {
       hdr, coords, attrs, dims, env, mesh, topMesh, seamMesh, topSeamMesh, bboxBox,
       colorMode: 'feature',
-      showSeams: false,
-      belowMode: 'solid', // 'solid' | 'ghost' | 'single'
+      showSeams: true,
+      belowMode: 'ghost', // 'solid' | 'ghost' | 'single'
       layerIdx: topIdx,
       segInLayer: hdr.layers[topIdx]?.count || 0,
       _copiedTopIdx: -1,

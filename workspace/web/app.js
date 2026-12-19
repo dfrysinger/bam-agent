@@ -1304,20 +1304,22 @@ function renderProgTrack() {
 
   const tether = $('prog-tether');
   const badge = $('prog-zoom-badge');
+  const isMob = isMobileViewport();
+  const baseBottom = isMob ? 62 : 24;
   if (isFine) {
     const clampedLift = Math.min(180, progScrub.liftPx);
     tether.style.left = `${pct.toFixed(3)}%`;
     tether.style.height = `${Math.round(clampedLift)}px`;
     tether.classList.remove('hidden');
     badge.textContent = `${progScrub.gearLabel} · ${activeLayerProg} / ${max}`;
-    badge.style.left = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
-    badge.style.bottom = `${Math.round(clampedLift + 16)}px`;
+    badge.style.left = `${Math.max(12, Math.min(88, pct)).toFixed(2)}%`;
+    badge.style.bottom = `${Math.round(clampedLift + (isMob ? 50 : 18))}px`;
     badge.classList.remove('hidden');
-  } else if (progScrub.dragging || progScrub.hovering) {
+  } else if (progScrub.dragging || (!isMob && progScrub.hovering)) {
     tether.classList.add('hidden');
     badge.textContent = `${activeLayerProg} / ${max}`;
-    badge.style.left = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
-    badge.style.bottom = '24px';
+    badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
+    badge.style.bottom = `${baseBottom}px`;
     badge.classList.remove('hidden');
   } else {
     tether.classList.add('hidden');
@@ -1461,6 +1463,7 @@ function renderVLayerTrack() {
   const last = layers[maxIdx];
   const lbl = lay ? `L${lay.layer} / ${last?.layer ?? layers.length}` : 'L1';
 
+  const isMob = isMobileViewport();
   if (isFine) {
     const clampedPull = Math.min(170, vLayerScrub.pullPx);
     tether.style.bottom = `${pct.toFixed(3)}%`;
@@ -1468,13 +1471,13 @@ function renderVLayerTrack() {
     tether.classList.remove('hidden');
     badge.textContent = `${vLayerScrub.gearLabel} · ${lbl}`;
     badge.style.bottom = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
-    badge.style.right = `${Math.round(clampedPull + 24)}px`;
+    badge.style.right = `${Math.round(clampedPull + (isMob ? 58 : 24))}px`;
     badge.classList.remove('hidden');
-  } else if (vLayerScrub.dragging || vLayerScrub.hovering) {
+  } else if (vLayerScrub.dragging || (!isMob && vLayerScrub.hovering)) {
     tether.classList.add('hidden');
     badge.textContent = lbl;
     badge.style.bottom = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
-    badge.style.right = '';
+    badge.style.right = isMob ? '66px' : '';
     badge.classList.remove('hidden');
   } else {
     tether.classList.add('hidden');
@@ -1894,7 +1897,7 @@ async function handleLoaded(st) {
         const hdr = printView.loadSlice3D(ab);
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
         setSliceColorMode('feature', false);
-        setSeamsVisible(false);
+        setSeamsVisible(true);
         setBelowLayerMode('ghost', false);
         activeLayerIdx = maxIdx;
         const topLay = hdr.layers?.[maxIdx];
@@ -2234,10 +2237,11 @@ progTrackEl.addEventListener('pointerdown', (e) => {
   const rect = progTrackEl.getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
   const clickSeg = frac * activeLayerSegMax;
-  // Clicking near the thumb grabs without jumping; clicking elsewhere jumps immediately to that feature spot
+  // Clicking/touching near the thumb grabs without jumping; elsewhere jumps immediately to that feature spot
   const thumbX = rect.left + (activeLayerProg / Math.max(1, activeLayerSegMax)) * rect.width;
+  const grabSlop = e.pointerType === 'touch' ? 30 : 14;
   progScrub.dragging = true;
-  progScrub.fineVal = Math.abs(e.clientX - thumbX) <= 12 ? activeLayerProg : clickSeg;
+  progScrub.fineVal = Math.abs(e.clientX - thumbX) <= grabSlop ? activeLayerProg : clickSeg;
   progScrub.lastX = e.clientX;
   progScrub.anchorY = rect.top + rect.height * 0.5;
   progScrub.liftPx = 0;
@@ -2324,19 +2328,24 @@ $('pin-note-input').addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
 });
 
-// Draggable Pin icon in the canvas HUD (touch offsets target 76px ABOVE fingertip with crosshair + tether so finger never occludes!)
+// Jaunty Animated Mapping-Style Pin Drag (touch offsets target 78px ABOVE fingertip with crisp hairline crosshair, no giant circle, no tether!)
 const hudPinBtn = $('btn-hud-pin');
 const pinGhost = $('pin-drag-ghost');
 const pinGhostLabel = $('pin-drag-label');
-const pinReticle = $('pin-drag-reticle');
-const pinTether = $('pin-drag-tether');
+const pinCrosshair = $('pin-drop-crosshair');
+const pinMarker = $('pin-drop-marker');
 let pinDrag = null;
+let pinDropHideTimer = null;
 
-function hidePinDragVisuals() {
+function hidePinDragVisuals(keepDropping = false) {
   hudPinBtn.classList.remove('dragging');
   pinGhost.classList.add('hidden');
-  pinReticle?.classList.add('hidden');
-  pinTether?.classList.add('hidden');
+  pinCrosshair?.classList.add('hidden');
+  if (!keepDropping && pinMarker) {
+    clearTimeout(pinDropHideTimer);
+    pinMarker.classList.remove('floating', 'dropping');
+    pinMarker.classList.add('hidden');
+  }
 }
 
 hudPinBtn.addEventListener('pointerdown', (e) => {
@@ -2344,8 +2353,9 @@ hudPinBtn.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   closePopover();
   closePinPopover();
+  clearTimeout(pinDropHideTimer);
   const isTouch = e.pointerType === 'touch';
-  pinDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 76 : 0, active: false };
+  pinDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
   try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
 });
 hudPinBtn.addEventListener('pointermove', (e) => {
@@ -2355,53 +2365,70 @@ hudPinBtn.addEventListener('pointermove', (e) => {
     pinDrag.active = true;
     hudPinBtn.classList.add('dragging');
     pinGhost.classList.remove('hidden');
-    if (pinDrag.isTouch) {
-      if (navigator.vibrate) navigator.vibrate(12);
-      pinReticle?.classList.remove('hidden');
-      pinTether?.classList.remove('hidden');
+    pinCrosshair?.classList.remove('hidden');
+    if (pinMarker) {
+      pinMarker.classList.remove('hidden', 'dropping');
+      pinMarker.classList.add('floating');
     }
+    if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
   }
   const tx = e.clientX;
-  const ty = Math.max(28, e.clientY - pinDrag.offsetY);
-  pinGhost.style.left = `${tx}px`;
-  pinGhost.style.top = `${ty - (pinDrag.isTouch ? 22 : 12)}px`;
-  if (pinDrag.isTouch && pinReticle && pinTether) {
-    pinReticle.style.left = `${tx}px`;
-    pinReticle.style.top = `${ty}px`;
-    const tetherTop = ty + 13;
-    const tetherH = Math.max(0, (e.clientY - 10) - tetherTop);
-    pinTether.style.left = `${tx}px`;
-    pinTether.style.top = `${tetherTop}px`;
-    pinTether.style.height = `${Math.round(tetherH)}px`;
+  const ty = Math.max(56, e.clientY - pinDrag.offsetY);
+  if (pinCrosshair) {
+    pinCrosshair.style.left = `${tx}px`;
+    pinCrosshair.style.top = `${ty}px`;
   }
+  if (pinMarker) {
+    pinMarker.style.left = `${tx}px`;
+    pinMarker.style.top = `${ty}px`;
+  }
+  pinGhost.style.left = `${tx}px`;
+  pinGhost.style.top = `${Math.max(12, ty - 62)}px`;
   const hit = isIn2DLayer()
     ? sliceView.previewPinAtClient(tx, ty)
-    : active3DView().previewPinAtClient(tx, ty);
+    : active3DView().previewPinAtClient(tx, ty, false);
   pinGhostLabel.textContent = hit ? hit.title : 'Drop on model';
 });
 hudPinBtn.addEventListener('pointerup', (e) => {
   if (!pinDrag) return;
   const { active: wasActive, offsetY } = pinDrag;
   pinDrag = null;
-  hidePinDragVisuals();
   try { hudPinBtn.releasePointerCapture(e.pointerId); } catch (_) {}
   if (!wasActive) {
+    hidePinDragVisuals(false);
     toast(e.pointerType === 'touch'
       ? 'Drag this pin onto the model, or tap & hold anywhere on the model'
       : 'Drag this pin onto the model, or right-click anywhere on the model', 2800);
     return;
   }
   const tx = e.clientX;
-  const ty = Math.max(28, e.clientY - offsetY);
+  const ty = Math.max(56, e.clientY - offsetY);
   const hit = isIn2DLayer()
     ? sliceView.pickPinAtClient(tx, ty)
     : active3DView().pickPinAtClient(tx, ty);
-  if (hit) openPinPopover({ ...hit, mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly') });
-  else { asmView.clearPinPreview(); printView.clearPinPreview(); sliceView.clearPinPreview(); }
+  if (hit) {
+    // Animate jaunty pin springing down right onto the crosshair before fading out into the 3D pin!
+    hidePinDragVisuals(true);
+    if (pinMarker) {
+      pinMarker.style.left = `${tx}px`;
+      pinMarker.style.top = `${ty}px`;
+      pinMarker.classList.remove('floating');
+      void pinMarker.offsetWidth;
+      pinMarker.classList.add('dropping');
+      pinDropHideTimer = setTimeout(() => {
+        pinMarker.classList.remove('dropping');
+        pinMarker.classList.add('hidden');
+      }, 280);
+    }
+    openPinPopover({ ...hit, mode: isIn2DLayer() ? 'slice' : (state?.world === 'print' ? 'print' : 'assembly') });
+  } else {
+    hidePinDragVisuals(false);
+    asmView.clearPinPreview(); printView.clearPinPreview(); sliceView.clearPinPreview();
+  }
 });
 hudPinBtn.addEventListener('pointercancel', () => {
   pinDrag = null;
-  hidePinDragVisuals();
+  hidePinDragVisuals(false);
   asmView.clearPinPreview();
   printView.clearPinPreview();
   sliceView.clearPinPreview();
