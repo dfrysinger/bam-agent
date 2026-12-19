@@ -31,9 +31,9 @@
       <strong>bam-agent</strong>
       <span id="file-label" class="muted">No file loaded</span>
     </div>
-    <div class="tabs">
-      <button id="tab-assembly" class="tab">Assembly</button>
-      <button id="tab-print" class="tab">Print Plates <span id="plates-count" class="badge hidden">0</span></button>
+    <div id="top-plate-mode" class="tabs hidden" title="Switch between 3D Model and Sliced toolpaths (V)">
+      <button data-pview="3d_model" class="tab v3d-top-btn">Model</button>
+      <button data-pview="3d_sliced" class="tab v3d-top-btn active">Sliced</button>
     </div>
     <div class="top-actions">
       <div class="icon-pill-group">
@@ -126,40 +126,8 @@
         <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
-        <!-- Top-Left Floating Canvas Tools: Draggable Pin + Backdrop Switcher -->
-        <div id="canvas-top-left-hud" class="canvas-top-left-hud hidden">
-          <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click model)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
-              <circle cx="12" cy="10" r="2.3"/>
-            </svg>
-          </button>
-          <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
-        </div>
-
-        <!-- Floating Print Plate Top Bar: Model / Sliced + Smooth 2D Top + Debug View + Seams -->
-        <div id="plate-view-switcher" class="view-3d-switcher hidden" title="Switch Print Plate view without moving the camera (V: Model/Sliced, 2: 2D Top)">
-          <button data-pview="3d_model" class="v3d-btn">Model</button>
-          <button data-pview="3d_sliced" class="v3d-btn active">Sliced</button>
-          <span class="v3d-sep"></span>
-          <button id="btn-top-2d" class="v3d-btn" title="Smoothly animate to flat Top-Down 2D view (2)">2D Top</button>
-          <span id="v3d-slice-sep" class="v3d-sep"></span>
-          <select id="slice-3d-color" title="Toolpath debug color view">
-            <option value="feature">Feature</option>
-            <option value="filament">Filament</option>
-            <option value="speed">Speed</option>
-            <option value="flow">Flow</option>
-            <option value="temp">Temperature</option>
-            <option value="fan">Fan Speed</option>
-            <option value="height">Layer Height</option>
-            <option value="width">Line Width</option>
-            <option value="seam">Seam</option>
-          </select>
-          <label id="lbl-3d-seams" class="chk v3d-chk" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, red = scarf end / open gap)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>
-        </div>
-
-        <!-- Top-Right Square World Portal (100% thumbnail; title & details slide out below on hover!) -->
-        <button id="world-pip" class="world-pip hidden" title="Click to switch worlds">
+        <!-- Top-Left Square World Portal (Assembly <-> Print Plates switcher; details slide out on hover) -->
+        <button id="world-pip" class="world-pip hidden" title="Click to switch between Assembly and Print Plates">
           <div class="pip-square">
             <img id="world-pip-img" alt="" class="hidden" />
             <div id="world-pip-placeholder" class="pip-placeholder">3D</div>
@@ -170,18 +138,64 @@
           </div>
         </button>
 
-        <!-- Right-Edge Vertical Layer Rail (Bambu Studio style: Layer N at top -> Layer 1 at bottom + G-code toggle) -->
+        <!-- Floating Print Plate Top Bar: 2D/3D Toggle + Color View & Seams Menu -->
+        <div id="plate-view-switcher" class="view-3d-switcher hidden">
+          <button id="btn-top-2d" class="v3d-btn" title="Toggle 2D Top / 3D Perspective (2)">3D</button>
+          <span id="v3d-slice-sep" class="v3d-sep"></span>
+          <button id="btn-color-menu" class="v3d-btn v3d-menu-btn" title="Color view & seam markers">
+            <span id="color-menu-label">Feature</span>
+            <span id="seam-active-dot" class="seam-dot hidden" title="Seams shown"></span>
+            <span class="caret">▾</span>
+          </button>
+        </div>
+
+        <!-- Color View & Seams Floating Menu -->
+        <div id="color-menu-pop" class="color-menu-pop hidden">
+          <div class="cmenu-list">
+            <button class="cmenu-opt active" data-cm="feature">Feature</button>
+            <button class="cmenu-opt" data-cm="filament">Filament</button>
+            <button class="cmenu-opt" data-cm="speed">Speed</button>
+            <button class="cmenu-opt" data-cm="flow">Flow</button>
+            <button class="cmenu-opt" data-cm="temp">Temperature</button>
+            <button class="cmenu-opt" data-cm="fan">Fan Speed</button>
+            <button class="cmenu-opt" data-cm="height">Layer Height</button>
+            <button class="cmenu-opt" data-cm="width">Line Width</button>
+            <button class="cmenu-opt" data-cm="seam">Seam</button>
+          </div>
+          <div class="cmenu-divider"></div>
+          <label id="lbl-3d-seams" class="cmenu-seam-row" title="Toggle 3D seam dots (white = Z-seam, cyan = scarf start, red = scarf end / open gap)">
+            <input id="chk-3d-seams" type="checkbox" />
+            <span>Show Seams</span>
+          </label>
+        </div>
+
+        <!-- Top-Right Floating Canvas Tools: Draggable Pin + Backdrop Switcher -->
+        <div id="canvas-top-left-hud" class="canvas-top-left-hud hidden">
+          <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click / hold model)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
+              <circle cx="12" cy="10" r="2.3"/>
+            </svg>
+          </button>
+          <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
+        </div>
+
+        <!-- Right-Edge Precision Vertical Layer Rail (drag UP/DOWN full speed · drag LEFT for fine/1-layer gear scrubbing!) -->
         <div id="slice-v-rail" class="slice-v-rail hidden">
           <div class="v-rail-readout">
             <strong id="v-layer-num" class="mono">L1</strong>
             <span id="v-layer-z" class="muted mono">0.2mm</span>
           </div>
           <button id="btn-layer-up" class="v-step-btn" title="Next layer (↑ or ])">▲</button>
-          <div class="v-slider-wrap">
-            <input id="slice-layer-slider" type="range" min="0" max="0" value="0" aria-label="Layer" />
+          <div id="v-layer-track" class="v-layer-track" title="Drag up/down for full speed · Drag LEFT while holding for fine/1-layer scrubbing · Scroll wheel for 1-layer steps">
+            <div class="v-layer-rail-bg"></div>
+            <div id="v-layer-fill" class="v-layer-fill"></div>
+            <div id="v-layer-thumb" class="v-layer-thumb"></div>
+            <div id="v-layer-tether" class="v-layer-tether hidden"></div>
+            <div id="v-layer-badge" class="v-layer-badge hidden"></div>
           </div>
           <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
-          <button id="btn-below-mode" class="v-mode-btn" title="Layers below active layer: Solid (click or press L to cycle Solid / Ghost / Single)">■</button>
+          <button id="btn-below-mode" class="v-mode-btn active" title="Layers below active layer: Ghost (click or press L to cycle Solid / Ghost / Single)">◫</button>
         </div>
 
         <!-- Compact Live Color Legend (shown above progression bar for heatmap / seam views) -->

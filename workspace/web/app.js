@@ -1072,9 +1072,6 @@ function renderPlateList() {
   const list = $('plate-list');
   const plates = state?.plates || [];
   $('plate-list-badge').textContent = String(plates.length);
-  const topBadge = $('plates-count');
-  topBadge.textContent = String(plates.length);
-  topBadge.classList.toggle('hidden', plates.length <= 1);
   list.innerHTML = '';
   if (!plates.length) {
     list.innerHTML = '<div class="muted" style="padding:6px">Drop a .gcode.3mf or multi-plate .3mf here to add print plates.</div>';
@@ -1174,8 +1171,7 @@ function renderFindingList() {
         if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
         if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
         const cm3d = f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature');
-        $('slice-3d-color').value = cm3d;
-        printView.setSlice3DColorMode(cm3d);
+        setSliceColorMode(cm3d, false);
         printView.setHighlightedFinding(f);
         paintProgMinimap();
         updateSliceLegend();
@@ -1416,13 +1412,69 @@ function setLayerProgression(segVal, opts = {}) {
   if (!opts.fromGcodeClick) highlightGcodeForSeg(activeLayerProg, true);
 }
 
+// Precision Vertical Layer Scrubber (matches horizontal timeline + drag LEFT for fine/1-layer gear scrubbing!)
+const vLayerScrub = {
+  dragging: false,
+  hovering: false,
+  fineVal: 0,
+  lastY: 0,
+  anchorX: 0,
+  pullPx: 0,
+  gearLabel: '',
+};
+
+function resetVLayerZoom() {
+  vLayerScrub.pullPx = 0;
+  vLayerScrub.gearLabel = '';
+}
+
+function renderVLayerTrack() {
+  const layers = getLayerList();
+  const maxIdx = Math.max(0, layers.length - 1);
+  const pct = maxIdx <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerIdx / maxIdx) * 100));
+  const fill = $('v-layer-fill');
+  const thumb = $('v-layer-thumb');
+  if (fill) fill.style.height = `${pct.toFixed(3)}%`;
+  if (thumb) thumb.style.bottom = `${pct.toFixed(3)}%`;
+
+  const isFine = vLayerScrub.dragging && vLayerScrub.pullPx >= 24;
+  $('slice-v-rail')?.classList.toggle('is-zoomed', isFine);
+
+  const tether = $('v-layer-tether');
+  const badge = $('v-layer-badge');
+  if (!tether || !badge) return;
+  const lay = layers[activeLayerIdx];
+  const last = layers[maxIdx];
+  const lbl = lay ? `L${lay.layer} / ${last?.layer ?? layers.length}` : 'L1';
+
+  if (isFine) {
+    const clampedPull = Math.min(170, vLayerScrub.pullPx);
+    tether.style.bottom = `${pct.toFixed(3)}%`;
+    tether.style.width = `${Math.round(clampedPull)}px`;
+    tether.classList.remove('hidden');
+    badge.textContent = `${vLayerScrub.gearLabel} · ${lbl}`;
+    badge.style.bottom = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
+    badge.style.right = `${Math.round(clampedPull + 24)}px`;
+    badge.classList.remove('hidden');
+  } else if (vLayerScrub.dragging || vLayerScrub.hovering) {
+    tether.classList.add('hidden');
+    badge.textContent = lbl;
+    badge.style.bottom = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
+    badge.style.right = '';
+    badge.classList.remove('hidden');
+  } else {
+    tether.classList.add('hidden');
+    badge.classList.add('hidden');
+  }
+}
+
 async function setActiveLayerIndex(idx, opts = {}) {
   const layers = getLayerList();
   if (!layers.length) return;
   activeLayerIdx = Math.max(0, Math.min(layers.length - 1, idx));
   const lay = layers[activeLayerIdx];
-  $('slice-layer-slider').value = String(activeLayerIdx);
   updateLayerReadouts();
+  renderVLayerTrack();
 
   activeLayerSegMax = lay.count || 0;
   activeLayerProg = opts.prog != null ? Math.max(0, Math.min(activeLayerSegMax, opts.prog)) : activeLayerSegMax;
@@ -1487,12 +1539,58 @@ const BELOW_MODES = [
   { id: 'ghost',  icon: '◫', label: 'Ghost (layers below translucent)' },
   { id: 'single', icon: '━', label: 'Single layer only' },
 ];
-let belowModeIdx = 0;
+let belowModeIdx = 1; // Default: Ghost
 let belowModeBeforeTop2D = null;
+
+const COLOR_VIEW_LABELS = {
+  feature: 'Feature',
+  filament: 'Filament',
+  speed: 'Speed',
+  flow: 'Flow',
+  temp: 'Temp',
+  fan: 'Fan',
+  height: 'Height',
+  width: 'Width',
+  seam: 'Seam',
+};
+let activeColorMode = 'feature';
+
+function closeColorMenu() {
+  $('color-menu-pop')?.classList.add('hidden');
+  $('btn-color-menu')?.classList.remove('active');
+}
+
+function setSeamsVisible(show) {
+  const on = !!show;
+  const chk = $('chk-3d-seams');
+  if (chk) chk.checked = on;
+  $('seam-active-dot')?.classList.toggle('hidden', !on);
+  printView.setShowSeams3D(on);
+}
+
+function setSliceColorMode(cm, sync = true) {
+  const next = COLOR_VIEW_LABELS[cm] ? cm : 'feature';
+  activeColorMode = next;
+  const lbl = $('color-menu-label');
+  if (lbl) lbl.textContent = COLOR_VIEW_LABELS[next];
+  document.querySelectorAll('#color-menu-pop .cmenu-opt').forEach((b) => {
+    b.classList.toggle('active', b.dataset.cm === next);
+  });
+  if (printView.slice3d) {
+    printView.setSlice3DColorMode(next);
+    paintProgMinimap();
+    if (next === 'seam') setSeamsVisible(true);
+    updateSliceLegend();
+  }
+  if (sync) pushState({ color_mode: next });
+}
 
 function handleTop2DChanged(isTop) {
   const btn = $('btn-top-2d');
-  if (btn) btn.classList.toggle('active', !!isTop);
+  if (btn) {
+    btn.classList.toggle('active', !!isTop);
+    btn.textContent = isTop ? '2D' : '3D';
+  }
   if (isTop) {
     if (BELOW_MODES[belowModeIdx].id === 'solid') {
       belowModeBeforeTop2D = 'solid';
@@ -1576,9 +1674,10 @@ function updatePlateViewControls() {
   const inPrint = state?.world === 'print' && state?.has_print_world;
   const hasMesh = !!printMeta;
   const hasSlice = !!printView.slice3d;
+  $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
   $('plate-view-switcher').classList.toggle('hidden', !inPrint);
   const pv = state?.plate_view || (hasSlice ? '3d_sliced' : '3d_model');
-  document.querySelectorAll('#plate-view-switcher .v3d-btn[data-pview]').forEach((btn) => {
+  document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
     const m = btn.dataset.pview;
     btn.disabled = ((m === '3d_model' || m === 'overlay') && !hasMesh)
       || ((m === '3d_sliced' || m === 'overlay') && !hasSlice);
@@ -1586,20 +1685,23 @@ function updatePlateViewControls() {
   });
   const top2dBtn = $('btn-top-2d');
   if (top2dBtn) {
+    const isTop = !!printView.isTop2D && !isIn2DLayer();
     top2dBtn.disabled = !inPrint;
-    top2dBtn.classList.toggle('active', !!printView.isTop2D && !isIn2DLayer());
+    top2dBtn.classList.toggle('active', isTop);
+    top2dBtn.textContent = isTop ? '2D' : '3D';
   }
   const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
   const showSlice3DCtrls = showSlicerRails && pv !== '2d';
   $('v3d-slice-sep').classList.toggle('hidden', !showSlice3DCtrls);
-  $('slice-3d-color').classList.toggle('hidden', !showSlice3DCtrls);
-  $('lbl-3d-seams').classList.toggle('hidden', !showSlice3DCtrls);
+  $('btn-color-menu').classList.toggle('hidden', !showSlice3DCtrls);
+  if (!showSlice3DCtrls) closeColorMenu();
   $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('wide-2d', pv === '2d');
+  $('stage').classList.toggle('slicer-rails-active', showSlicerRails);
   $('btn-below-mode').classList.toggle('hidden', pv === '2d');
   updateSliceLegend();
-  // Keep G-code drawer persistent across Model / Sliced / Overlay / 2D Top (never auto-close on view switch!)
+  // Keep G-code drawer persistent across Model / Sliced / 2D Top (never auto-close on view switch!)
   const showGcode = inPrint && !!sliceMeta && gcodeOpen;
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
@@ -1662,13 +1764,13 @@ async function switchWorld(world, sync = true) {
 
   closePopover();
   closePinPopover();
+  closeColorMenu();
   setMobDrawer(null);
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
 
-  $('tab-assembly').classList.toggle('active', inAsm);
-  $('tab-print').classList.toggle('active', inPrint);
+  $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
   $('assembly-sidebar').classList.toggle('hidden', !inAsm);
   $('print-sidebar').classList.toggle('hidden', !inPrint);
   $('right-panel').classList.toggle('hidden', !inAsm);
@@ -1690,6 +1792,7 @@ async function switchWorld(world, sync = true) {
     $('slice-legend').classList.add('hidden');
     $('gcode-panel').classList.add('hidden');
     $('stage').classList.remove('gcode-open');
+    $('stage').classList.remove('slicer-rails-active');
     $('btn-hud-backdrop').classList.remove('hidden');
     $('viewcube-scene').classList.remove('hidden');
     asmView.viewCubeEl = $('viewcube');
@@ -1713,9 +1816,8 @@ async function handleLoaded(st) {
   suppressPush = true;
   closePopover();
   closePinPopover();
+  closeColorMenu();
   state = st;
-  $('tab-assembly').disabled = !st.has_assembly_world;
-  $('tab-print').disabled = !st.has_print_world;
 
   // 1. Load Assembled World only if assembly_file changed (keeps Assembly camera & palette intact while browsing Print Plates!)
   if (st.has_assembly_world && st.assembly_file !== loadedAsmFile) {
@@ -1761,17 +1863,17 @@ async function handleLoaded(st) {
         const ab = await br.arrayBuffer();
         const hdr = printView.loadSlice3D(ab);
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
-        $('slice-layer-slider').max = String(maxIdx);
-        $('slice-layer-slider').value = String(maxIdx);
-        $('slice-3d-color').value = 'feature';
-        $('chk-3d-seams').checked = false;
-        setBelowLayerMode('solid', false);
+        setSliceColorMode('feature', false);
+        setSeamsVisible(false);
+        setBelowLayerMode('ghost', false);
         activeLayerIdx = maxIdx;
         const topLay = hdr.layers?.[maxIdx];
         activeLayerSegMax = topLay?.count || 0;
         activeLayerProg = activeLayerSegMax;
         resetProgZoom();
+        resetVLayerZoom();
         updateLayerReadouts();
+        renderVLayerTrack();
         requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
         if (gcodeOpen) loadGcodeForActiveLayer();
       }
@@ -1805,8 +1907,7 @@ async function applyRemoteFocus(focus, st) {
       if (state.plate_view === '3d_model') await setPlateView('3d_sliced', false);
       if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
       const cm3d = st?.color_mode || (f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature'));
-      $('slice-3d-color').value = cm3d;
-      printView.setSlice3DColorMode(cm3d);
+      setSliceColorMode(cm3d, false);
       printView.setHighlightedFinding(f);
       paintProgMinimap();
       updateSliceLegend();
@@ -1842,8 +1943,7 @@ async function applyRemoteFocus(focus, st) {
       return;
     }
     if (focus.seam) {
-      $('chk-3d-seams').checked = true;
-      printView.setShowSeams3D(true);
+      setSeamsVisible(true);
       printView.focusSliceSeam(activeLayerIdx, focus.seam_index || 0, focus.radius || 12, true);
       return;
     }
@@ -1884,7 +1984,7 @@ async function applyRemoteState(st) {
     const idx = sliceMeta.layers.indexOf(st.layer);
     if (idx >= 0) {
       activeLayerIdx = idx;
-      $('slice-layer-slider').value = String(idx);
+      renderVLayerTrack();
     }
     await sliceView.setLayer(st.layer, {
       colorMode: st.color_mode,
@@ -1905,15 +2005,11 @@ async function applyRemoteState(st) {
     } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
       setLayerProgression(st.seg_in_layer);
     }
-    if (st.color_mode && $('slice-3d-color').value !== st.color_mode) {
-      $('slice-3d-color').value = st.color_mode;
-      printView.setSlice3DColorMode(st.color_mode);
-      paintProgMinimap();
-      updateSliceLegend();
+    if (st.color_mode && activeColorMode !== st.color_mode) {
+      setSliceColorMode(st.color_mode, false);
     }
     if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
-      $('chk-3d-seams').checked = st.show_seams;
-      printView.setShowSeams3D(st.show_seams);
+      setSeamsVisible(st.show_seams);
     }
     if (st.below_mode && BELOW_MODES[belowModeIdx]?.id !== st.below_mode) {
       setBelowLayerMode(st.below_mode, false);
@@ -1986,8 +2082,6 @@ function connectSSE() {
 
 // --- UI Event Bindings ---
 
-$('tab-assembly').onclick = () => switchWorld('assembly', true);
-$('tab-print').onclick = () => switchWorld('print', true);
 $('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print' : 'assembly', true);
 $('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'left');
 $('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
@@ -1995,15 +2089,100 @@ $('mob-scrim').onclick = () => setMobDrawer(null);
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;
 
-// Print Plate view switcher + Smooth 2D Top + Right Vertical Layer Rail + Bottom Progression Scrubber + G-code Drawer
-document.querySelectorAll('#plate-view-switcher .v3d-btn[data-pview]').forEach((btn) => {
+// Top Bar Model/Sliced toggle + Floating 2D/3D Toggle + Color/Seams Menu + Vertical Layer Precision Scrubber
+document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
   btn.onclick = () => {
     if (btn.disabled) return;
     setPlateView(btn.dataset.pview, true);
   };
 });
 $('btn-top-2d').onclick = () => toggleTop2D();
-$('slice-layer-slider').oninput = () => setActiveLayerIndex(+$('slice-layer-slider').value);
+$('btn-color-menu').onclick = (e) => {
+  e.stopPropagation();
+  const pop = $('color-menu-pop');
+  const open = pop.classList.contains('hidden');
+  pop.classList.toggle('hidden', !open);
+  $('btn-color-menu').classList.toggle('active', open);
+};
+document.querySelectorAll('#color-menu-pop .cmenu-opt').forEach((btn) => {
+  btn.onclick = () => {
+    setSliceColorMode(btn.dataset.cm, true);
+    closeColorMenu();
+  };
+});
+
+// Vertical Layer Precision Gear Scrubbing (drag UP/DOWN = full speed; drag LEFT while holding = Fine / 1-Layer gear!)
+const vLayerTrackEl = $('v-layer-track');
+vLayerTrackEl.addEventListener('pointerenter', () => { vLayerScrub.hovering = true; renderVLayerTrack(); });
+vLayerTrackEl.addEventListener('pointerleave', () => { vLayerScrub.hovering = false; renderVLayerTrack(); });
+
+vLayerTrackEl.addEventListener('pointerdown', (e) => {
+  const maxIdx = Math.max(0, getLayerList().length - 1);
+  if (e.button !== 0 || maxIdx <= 0) return;
+  e.preventDefault();
+  vLayerTrackEl.setPointerCapture(e.pointerId);
+  const rect = vLayerTrackEl.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / Math.max(1, rect.height)));
+  const clickIdx = frac * maxIdx;
+  const thumbY = rect.bottom - (activeLayerIdx / maxIdx) * rect.height;
+  vLayerScrub.dragging = true;
+  vLayerScrub.fineVal = Math.abs(e.clientY - thumbY) <= 16 ? activeLayerIdx : clickIdx;
+  vLayerScrub.lastY = e.clientY;
+  vLayerScrub.anchorX = rect.left + rect.width * 0.5;
+  vLayerScrub.pullPx = 0;
+  vLayerScrub.gearLabel = 'Hi-Speed';
+  setActiveLayerIndex(Math.round(vLayerScrub.fineVal));
+});
+
+vLayerTrackEl.addEventListener('pointermove', (e) => {
+  const maxIdx = Math.max(0, getLayerList().length - 1);
+  if (!vLayerScrub.dragging || maxIdx <= 0) return;
+  const rect = vLayerTrackEl.getBoundingClientRect();
+  const dy = vLayerScrub.lastY - e.clientY; // positive when dragging UP (higher layer)
+  vLayerScrub.lastY = e.clientY;
+
+  // Horizontal distance pulled LEFT away from vertical rail selects precision gear smoothly!
+  const pull = Math.max(0, vLayerScrub.anchorX - e.clientX);
+  vLayerScrub.pullPx = pull;
+
+  let dLay;
+  if (pull < 24) {
+    vLayerScrub.gearLabel = 'Hi-Speed';
+    dLay = (dy / Math.max(1, rect.height)) * maxIdx;
+  } else if (pull < 68) {
+    vLayerScrub.gearLabel = 'Half-Speed';
+    dLay = (dy / Math.max(1, rect.height)) * maxIdx * 0.28;
+  } else if (pull < 122) {
+    vLayerScrub.gearLabel = 'Fine Scrubbing';
+    dLay = (dy / Math.max(1, rect.height)) * maxIdx * 0.08;
+  } else {
+    vLayerScrub.gearLabel = '1-Layer Scrubbing';
+    dLay = dy / 10.0;
+  }
+  vLayerScrub.fineVal = Math.max(0, Math.min(maxIdx, vLayerScrub.fineVal + dLay));
+  const rounded = Math.round(vLayerScrub.fineVal);
+  if (rounded !== activeLayerIdx) setActiveLayerIndex(rounded);
+  else renderVLayerTrack();
+});
+
+const endVLayerDrag = (e) => {
+  if (!vLayerScrub.dragging) return;
+  vLayerScrub.dragging = false;
+  try { vLayerTrackEl.releasePointerCapture(e.pointerId); } catch (_) {}
+  resetVLayerZoom();
+  renderVLayerTrack();
+};
+vLayerTrackEl.addEventListener('pointerup', endVLayerDrag);
+vLayerTrackEl.addEventListener('pointercancel', endVLayerDrag);
+
+$('slice-v-rail').addEventListener('wheel', (e) => {
+  if (!getLayerList().length) return;
+  e.preventDefault();
+  const step = e.shiftKey ? 5 : 1;
+  const dir = e.deltaY > 0 ? -1 : 1;
+  setActiveLayerIndex(activeLayerIdx + dir * step);
+}, { passive: false });
+
 $('btn-layer-up').onclick = () => setActiveLayerIndex(activeLayerIdx + 1);
 $('btn-layer-down').onclick = () => setActiveLayerIndex(activeLayerIdx - 1);
 $('btn-below-mode').onclick = () => {
@@ -2096,19 +2275,8 @@ $('chk-gcode-moves').onchange = () => {
   renderGcodeLines();
 };
 
-$('slice-3d-color').onchange = () => {
-  const cm = $('slice-3d-color').value;
-  printView.setSlice3DColorMode(cm);
-  paintProgMinimap();
-  if (cm === 'seam') {
-    $('chk-3d-seams').checked = true;
-    printView.setShowSeams3D(true);
-  }
-  updateSliceLegend();
-  pushState({ color_mode: cm });
-};
 $('chk-3d-seams').onchange = () => {
-  printView.setShowSeams3D($('chk-3d-seams').checked);
+  setSeamsVisible($('chk-3d-seams').checked);
 };
 
 // Inline Pin Popover bindings
@@ -2360,6 +2528,10 @@ document.addEventListener('mousedown', (e) => {
     if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament')) {
       closePopover();
     }
+  }
+  const cmPop = $('color-menu-pop');
+  if (cmPop && !cmPop.classList.contains('hidden') && !cmPop.contains(e.target) && !e.target.closest('#btn-color-menu')) {
+    closeColorMenu();
   }
   const pp = $('pin-popover');
   if (!pp.classList.contains('hidden') && !pp.contains(e.target) && !e.target.closest('.pin-row')) {

@@ -999,18 +999,16 @@ export class AssemblyView {
         clearSingleTap();
         this._singleTapTimer = setTimeout(() => {
           this._singleTapTimer = null;
-          // In Sliced mode: tap on bead jumps print head ONLY when HUD is up & timeline < 100%; tapping air toggles HUD!
+          // In Sliced mode: when HUD is up & timeline < 100%, tapping ONLY moves the print head
+          // on the CURRENT active layer as close to the tap point as possible (never changes layers)!
           if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d) {
-            const mv = this.pickSliceMoveAtClient(cx, cy);
-            if (mv && this.cb.canTouchJumpSlice && this.cb.canTouchJumpSlice() && this.cb.onPickSliceMove) {
-              this.cb.onPickSliceMove(mv);
-              return;
+            if (this.cb.canTouchJumpSlice && this.cb.canTouchJumpSlice() && this.cb.onPickSliceMove) {
+              const mv = this.pickSliceMoveAtClient(cx, cy, { currentLayerOnly: true });
+              if (mv) {
+                this.cb.onPickSliceMove(mv);
+                return;
+              }
             }
-            if (!mv && this.cb.onToggleHud) {
-              this.cb.onToggleHud();
-              return;
-            }
-            // Tapped on bead while timeline is at 100% (or HUD hidden): toggle HUD cleanly!
             if (this.cb.onToggleHud) this.cb.onToggleHud();
             return;
           }
@@ -1029,7 +1027,9 @@ export class AssemblyView {
 
       // Desktop mouse single-click (immediate, zero delay)
       if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && this.cb.onPickSliceMove) {
-        const mv = this.pickSliceMoveAtClient(cx, cy);
+        const curLay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
+        const partial = curLay && (this.slice3d.segInLayer ?? curLay.count) < curLay.count;
+        const mv = this.pickSliceMoveAtClient(cx, cy, { currentLayerOnly: partial });
         if (mv) {
           this.cb.onPickSliceMove(mv);
           return;
@@ -1662,7 +1662,7 @@ export class AssemblyView {
       _copiedTopIdx: -1,
     };
     this.setSlice3DColorMode('feature');
-    this.setBelowLayerMode('solid');
+    this.setBelowLayerMode('ghost');
     this.setSlice3DLayerIndex(topIdx);
     this.setView3DMode(this.view3dMode);
     if (this.partMeshes.size === 0 && bboxBox) {
@@ -1849,9 +1849,11 @@ export class AssemblyView {
     this._refreshSeamVisibility();
   }
 
-  // Ultra-fast (<3ms) analytical ray-plane + 2D segment hit-test across all visible sliced layers
-  // so clicking ANY filament bead jumps the layer slider & timeline scrubber right to that exact move!
-  pickSliceMoveAtClient(clientX, clientY) {
+  // Ultra-fast (<3ms) analytical ray-plane + 2D segment hit-test across visible sliced layers.
+  // When opts.currentLayerOnly is true (e.g. timeline < 100%), intersects ONLY the active layer
+  // across ALL segments 0..lay.count so tapping positions the print head as closely as possible
+  // without ever switching layers!
+  pickSliceMoveAtClient(clientX, clientY, opts = {}) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
@@ -1861,23 +1863,25 @@ export class AssemblyView {
     const layers = hdr.layers;
     const { cx, cy, cz } = this.originOffset;
     const bbox = hdr.bbox || [0, 0, 256, 256];
-    const minIdx = belowMode === 'single' ? layerIdx : 0;
+    const onlyCur = !!opts.currentLayerOnly;
+    const minIdx = (onlyCur || belowMode === 'single') ? layerIdx : 0;
 
     let bestT = Infinity;
     let bestHit = null;
-    const tolSq = 1.2 * 1.2;
+    const tol = onlyCur ? 6.0 : 1.2;
+    const tolSq = tol * tol;
 
     if (Math.abs(D.y) > 1e-4) {
       for (let li = layerIdx; li >= minIdx; li--) {
         const lay = layers[li];
-        const segLimit = li === layerIdx ? Math.max(0, segInLayer ?? lay.count) : lay.count;
+        const segLimit = (!onlyCur && li === layerIdx) ? Math.max(0, segInLayer ?? lay.count) : lay.count;
         if (segLimit <= 0) continue;
         const yPlane = (lay.z - (lay.height || 0.2) * 0.5) - cz;
         const t = (yPlane - O.y) / D.y;
         if (t <= 0 || t >= bestT) continue;
         const cadX = ((O.x + D.x * t) + cx) - (this.sliceAlign?.dx || 0);
         const cadY = (cy - (O.z + D.z * t)) - (this.sliceAlign?.dy || 0);
-        if (cadX < bbox[0] - 2.5 || cadX > bbox[2] + 2.5 || cadY < bbox[1] - 2.5 || cadY > bbox[3] + 2.5) continue;
+        if (cadX < bbox[0] - tol - 1 || cadX > bbox[2] + tol + 1 || cadY < bbox[1] - tol - 1 || cadY > bbox[3] + tol + 1) continue;
 
         let layBestD2 = tolSq;
         let layBestSeg = -1;
@@ -1885,11 +1889,10 @@ export class AssemblyView {
         for (let s = 0; s < segLimit; s++) {
           const c4 = (start + s) * 4;
           const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
-          // Quick bounding check before exact distance
           const minX = x0 < x1 ? x0 : x1, maxX = x0 > x1 ? x0 : x1;
-          if (cadX < minX - 1.25 || cadX > maxX + 1.25) continue;
+          if (cadX < minX - tol - 0.1 || cadX > maxX + tol + 0.1) continue;
           const minY = y0 < y1 ? y0 : y1, maxY = y0 > y1 ? y0 : y1;
-          if (cadY < minY - 1.25 || cadY > maxY + 1.25) continue;
+          if (cadY < minY - tol - 0.1 || cadY > maxY + tol + 0.1) continue;
           const d2 = pointToSegDistSq2D(cadX, cadY, x0, y0, x1, y1);
           if (d2 < layBestD2) {
             layBestD2 = d2;
