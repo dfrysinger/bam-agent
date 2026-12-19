@@ -1505,7 +1505,7 @@ function updateSliceLegend() {
     el.innerHTML = `<span class="mono">${lo.toFixed(2)} mm</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(2)} mm</span>`;
     el.classList.remove('hidden');
   } else if (cm === 'seam') {
-    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#00f5ff"></i>Scarf Start</span><span><i class="legend-dot" style="background:#ff5ce6"></i>Scarf End</span><span><i class="legend-dot" style="background:#ff2e2e"></i>Open Gap</span>`;
+    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#00f5ff"></i>Scarf Start</span><span><i class="legend-dot" style="background:#ff3344"></i>Scarf End</span><span><i class="legend-dot" style="background:#ff1a24"></i>Open Gap</span>`;
     el.classList.remove('hidden');
   } else {
     el.classList.add('hidden');

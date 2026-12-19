@@ -1289,7 +1289,7 @@ export class AssemblyView {
         const m16 = i * 16;
         smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
         smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
-        tmp.set(isOpen ? '#ff2e2e' : (isScarfEnd ? '#ff5ce6' : (isScarfStart ? '#00f5ff' : '#ffffff')));
+        tmp.set(isOpen ? '#ff1a24' : (isScarfEnd ? '#ff3344' : (isScarfStart ? '#00f5ff' : '#ffffff')));
         scArr[i * 3] = tmp.r; scArr[i * 3 + 1] = tmp.g; scArr[i * 3 + 2] = tmp.b;
       }
       seamMesh.instanceMatrix.needsUpdate = true;
@@ -1397,7 +1397,7 @@ export class AssemblyView {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
     const mat = new THREE.LineBasicMaterial({
-      color: 0xff00ee, transparent: true, opacity: 0.95, depthTest: false,
+      color: 0xff2436, transparent: true, opacity: 0.95, depthTest: false,
     });
     const lines = new THREE.LineSegments(geo, mat);
     lines.renderOrder = 15;
@@ -1428,10 +1428,10 @@ export class AssemblyView {
         topCol.set(s.mesh.instanceColor.array.subarray(lay.start * 3, (lay.start + lay.count) * 3));
 
         // If a lint finding is active on this layer, dim non-problem beads and light up the exact offending
-        // extrusion segments in unmistakable electric neon magenta (#ff00ee) with proud cross-section!
+        // extrusion segments in unmistakable pure crimson red (#ff1f2d) with proud cross-section!
         const matched = this._matchedFindingSegSet(lay);
         if (matched && matched.size > 0) {
-          const hiCol = new THREE.Color('#ff00ee');
+          const hiCol = new THREE.Color('#ff1f2d');
           for (let si = 0; si < lay.count; si++) {
             const c3 = si * 3;
             if (matched.has(si)) {
@@ -1585,7 +1585,7 @@ export class AssemblyView {
       const si = Math.min(count - 1, Math.floor((x / w) * count));
       const o = x * 4;
       if (matched && matched.has(si)) {
-        data[o] = 255; data[o + 1] = 20; data[o + 2] = 238; data[o + 3] = 255;
+        data[o] = 255; data[o + 1] = 36; data[o + 2] = 54; data[o + 3] = 255;
       } else {
         const c3 = (start + si) * 3;
         // Convert linear RGB back to sRGB for crisp 2D canvas display

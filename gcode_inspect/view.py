@@ -40,22 +40,22 @@ TEXT_COL = (232, 236, 242)
 MUTED = (150, 158, 170)
 
 FEATURE_COLORS = {
-    "Outer wall": (255, 130, 35),
-    "Inner wall": (245, 210, 55),
+    "Outer wall": (245, 152, 42),
+    "Inner wall": (240, 212, 65),
     "Overhang wall": (45, 145, 255),
     "Bridge": (55, 220, 255),
-    "Top surface": (230, 65, 65),
-    "Bottom surface": (220, 100, 180),
-    "Internal solid infill": (185, 105, 240),
-    "Sparse infill": (140, 75, 165),
-    "Gap infill": (235, 235, 235),
-    "Ironing": (180, 210, 255),
-    "Support": (60, 195, 95),
-    "Support interface": (35, 145, 70),
-    "Support transition": (85, 165, 110),
-    "Brim": (115, 165, 130),
-    "Skirt": (110, 115, 125),
-    "Prime tower": (115, 100, 125),
+    "Top surface": (58, 210, 178),
+    "Bottom surface": (145, 140, 235),
+    "Internal solid infill": (175, 105, 235),
+    "Sparse infill": (128, 78, 162),
+    "Gap infill": (232, 235, 240),
+    "Ironing": (180, 215, 255),
+    "Support": (72, 195, 98),
+    "Support interface": (42, 145, 76),
+    "Support transition": (92, 168, 114),
+    "Brim": (118, 165, 135),
+    "Skirt": (112, 118, 128),
+    "Prime tower": (115, 105, 130),
 }
 
 
