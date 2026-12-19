@@ -3386,7 +3386,7 @@ progTrackEl.addEventListener('pointerdown', (e) => {
   progScrub.anchorY = rect.top + rect.height * 0.5;
   progScrub.liftPx = 0;
   progScrub.gearLabel = 'Hi-Speed';
-  setLayerProgression(Math.round(progScrub.fineVal));
+  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: true });
 });
 
 progTrackEl.addEventListener('pointermove', (e) => {
@@ -3403,7 +3403,7 @@ progTrackEl.addEventListener('pointermove', (e) => {
   progScrub.gearLabel = gear.label;
   const dSeg = dx * gear.stepsPerPx;
   progScrub.fineVal = Math.max(0, Math.min(activeLayerSegMax, progScrub.fineVal + dSeg));
-  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: gear.isFine ? 'glide' : false });
+  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: true });
 });
 
 const endProgDrag = (e) => {
