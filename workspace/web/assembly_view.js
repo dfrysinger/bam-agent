@@ -450,20 +450,18 @@ export class AssemblyView {
     this.scene.add(this.previewPinMesh);
 
     // 3D Nozzle head indicator shown when scrubbing layer progression or stepping G-code
+    // (sleek translucent brass cone hovered cleanly above the extruded bead so it never obscures the active line or overlaps pins!)
     this.nozzleGroup = new THREE.Group();
     const nozCone = new THREE.Mesh(
-      new THREE.ConeGeometry(1.5, 4.6, 14),
-      new THREE.MeshStandardMaterial({ color: 0xf0a830, roughness: 0.32, metalness: 0.65 })
+      new THREE.ConeGeometry(1.05, 3.6, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xf0a830, roughness: 0.30, metalness: 0.68,
+        transparent: true, opacity: 0.80,
+      })
     );
     nozCone.rotation.x = Math.PI;
-    nozCone.position.y = 2.3;
-    const nozTip = new THREE.Mesh(
-      new THREE.SphereGeometry(0.42, 12, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffe066, depthTest: false })
-    );
-    nozTip.renderOrder = 997;
+    nozCone.position.y = 2.15; // tip sits at y=+0.35 cleanly above the active filament crown
     this.nozzleGroup.add(nozCone);
-    this.nozzleGroup.add(nozTip);
     this.nozzleGroup.visible = false;
     this.scene.add(this.nozzleGroup);
 
@@ -2862,32 +2860,89 @@ export class AssemblyView {
   captureThumbDataUrl(allowHidden = true) {
     const wasHidden = this.host.classList.contains('hidden');
     if (wasHidden && !allowHidden) return null;
+    const box = this._allContentBox();
+    if (box.isEmpty()) return null;
     try {
       const sz = 192;
-      if (wasHidden) {
-        const prevAspect = this.camera.aspect;
-        this.renderer.setSize(sz, sz, false);
-        this.camera.aspect = 1.0;
-        this.camera.updateProjectionMatrix();
-        this.controls.update();
-        this.renderer.render(this.scene, this.camera);
-        const url = this.renderer.domElement.toDataURL('image/png');
-        this.camera.aspect = prevAspect || 1.0;
-        this.camera.updateProjectionMatrix();
-        return url;
+      const prevPos = this.camera.position.clone();
+      const prevTgt = this.controls.target.clone();
+      const prevFov = this.camera.fov;
+      const prevAspect = this.camera.aspect;
+      const prevNear = this.camera.near;
+      const prevFar = this.camera.far;
+      const prevPivotVis = this.pivotDot.visible;
+      const prevSelVis = this.selectionHelpers.visible;
+      const prevNozVis = this.nozzleGroup.visible;
+      const prevPrevPinVis = this.previewPinMesh.visible;
+      const prevGridVis = this.grid.visible;
+      const prevW = this.host.clientWidth || 800;
+      const prevH = this.host.clientHeight || 600;
+
+      // Frame model tightly edge-to-edge inside a 1:1 square hero thumbnail!
+      const center = box.getCenter(new THREE.Vector3());
+      const dir = new THREE.Vector3(0.76, 0.64, 0.82).normalize();
+      const tmpCam = new THREE.PerspectiveCamera(34, 1.0, 0.2, 5000);
+      tmpCam.position.copy(center).addScaledVector(dir, 500);
+      tmpCam.lookAt(center);
+      tmpCam.updateMatrixWorld();
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(tmpCam.quaternion);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(tmpCam.quaternion);
+      const corners = [
+        new THREE.Vector3(box.min.x, box.min.y, box.min.z),
+        new THREE.Vector3(box.min.x, box.min.y, box.max.z),
+        new THREE.Vector3(box.min.x, box.max.y, box.min.z),
+        new THREE.Vector3(box.min.x, box.max.y, box.max.z),
+        new THREE.Vector3(box.max.x, box.min.y, box.min.z),
+        new THREE.Vector3(box.max.x, box.min.y, box.max.z),
+        new THREE.Vector3(box.max.x, box.max.y, box.min.z),
+        new THREE.Vector3(box.max.x, box.max.y, box.max.z),
+      ];
+      let maxExtent = 4;
+      let maxDepth = 4;
+      for (const c of corners) {
+        const rel = c.sub(center);
+        maxExtent = Math.max(maxExtent, Math.abs(rel.dot(right)), Math.abs(rel.dot(up)));
+        maxDepth = Math.max(maxDepth, Math.abs(rel.dot(dir)));
       }
-      this.resize();
-      this.controls.update();
+      const tanHalf = Math.tan(THREE.MathUtils.degToRad(34 / 2));
+      const dist = (maxExtent / tanHalf) * 1.08 + maxDepth * 0.45;
+
+      this.pivotDot.visible = false;
+      this.selectionHelpers.visible = false;
+      this.nozzleGroup.visible = false;
+      this.previewPinMesh.visible = false;
+      this.grid.visible = false;
+
+      this.camera.fov = 34;
+      this.camera.aspect = 1.0;
+      this.camera.near = Math.max(0.1, dist / 200);
+      this.camera.far = Math.max(4000, dist * 8);
+      this.camera.position.copy(center).addScaledVector(dir, dist);
+      this.camera.lookAt(center);
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(sz, sz, false);
       this.renderer.render(this.scene, this.camera);
-      const src = this.renderer.domElement;
-      const side = Math.min(src.width, src.height);
-      const sx = Math.floor((src.width - side) * 0.5);
-      const sy = Math.floor((src.height - side) * 0.5);
-      const c = document.createElement('canvas');
-      c.width = sz; c.height = sz;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(src, sx, sy, side, side, 0, 0, sz, sz);
-      return c.toDataURL('image/png');
+      const url = this.renderer.domElement.toDataURL('image/png');
+
+      // Restore live camera & viewport cleanly without visual flicker
+      this.camera.position.copy(prevPos);
+      this.controls.target.copy(prevTgt);
+      this.camera.fov = prevFov;
+      this.camera.aspect = prevAspect || (prevW / Math.max(1, prevH));
+      this.camera.near = prevNear;
+      this.camera.far = prevFar;
+      this.camera.lookAt(prevTgt);
+      this.camera.updateProjectionMatrix();
+      this.pivotDot.visible = prevPivotVis;
+      this.selectionHelpers.visible = prevSelVis;
+      this.nozzleGroup.visible = prevNozVis;
+      this.previewPinMesh.visible = prevPrevPinVis;
+      this.grid.visible = prevGridVis;
+      if (!wasHidden) {
+        this.renderer.setSize(prevW, prevH, true);
+        this.renderer.render(this.scene, this.camera);
+      }
+      return url;
     } catch (_) {
       return null;
     }

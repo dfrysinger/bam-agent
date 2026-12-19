@@ -270,12 +270,14 @@
         </div>
         <input id="file-picker-input" type="file" accept=".3mf,.stl,.obj,.glb,.gltf,.gcode" class="hidden" />
         <div id="sel-float-chip" class="sel-float-chip hidden">
-          <button id="btn-chip-filament" class="chip-fil-btn" title="Change filament color">
+          <button id="btn-chip-swatch" class="chip-swatch-btn hidden" title="Change filament color">
             <span id="chip-swatch" class="swatch-chip"></span>
+          </button>
+          <button id="btn-chip-filament" class="chip-fil-btn" title="Tap to focus / frame">
+            <span id="chip-dot" class="swatch-chip hidden"></span>
             <span id="chip-name" class="chip-name">Part</span>
           </button>
           <span id="chip-sep" class="v3d-sep"></span>
-          <button id="btn-chip-frame" class="chip-act-btn" title="Zoom to fit (F)">Frame</button>
           <button id="btn-chip-hide" class="chip-act-btn" title="Hide (H)">Hide</button>
           <button id="btn-chip-clear" class="chip-close-btn" title="Deselect / Dismiss (Esc)" aria-label="Deselect">×</button>
         </div>

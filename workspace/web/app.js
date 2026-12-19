@@ -605,13 +605,29 @@ async function savePendingPin() {
     note,
     author: 'human',
   };
-  closePinPopover();
-  const r = await fetch('/api/pins', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (r.ok) toast(`Pinned: ${title}`, 1800);
+  // Keep the 3D preview pin visible in place while POST /api/pins completes so the pin NEVER disappears and flickers!
+  pendingPin = null;
+  $('pin-popover').classList.add('hidden');
+  try {
+    const r = await fetch('/api/pins', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (r.ok) {
+      const d = await r.json();
+      if (d.state?.pins && state) {
+        state.pins = d.state.pins;
+        renderPins();
+      }
+      toast(`Pinned: ${title}`, 1800);
+    }
+  } finally {
+    // Clear the preview pin only AFTER saved pin is rendered in the exact same synchronous frame!
+    asmView.clearPinPreview();
+    printView.clearPinPreview();
+    sliceView.clearPinPreview();
+  }
 }
 
 async function deletePendingPin() {
@@ -1171,42 +1187,47 @@ function renderPartList() {
 function renderContextChip() {
   const chip = $('sel-float-chip');
   if (!chip || !state) return;
-  const primBtn = $('btn-chip-filament');
+  const swBtn = $('btn-chip-swatch');
   const swatch = $('chip-swatch');
+  const primBtn = $('btn-chip-filament');
+  const dot = $('chip-dot');
   const nameEl = $('chip-name');
   const sep = $('chip-sep');
-  const act1 = $('btn-chip-frame');
-  const act2 = $('btn-chip-hide');
+  const actBtn = $('btn-chip-hide');
   const clearBtn = $('btn-chip-clear');
 
-  const showChip = ({ swatchBg = null, label = '', clickable = false, onPrimary = null, a1 = null, a2 = null, onClear = null }) => {
+  const showChip = ({
+    swatchBtnBg = null, onSwatch = null,
+    dotBg = null, label = '', onFocus = null, focusTitle = '',
+    act = null, onClear = null,
+  }) => {
     chip.classList.remove('hidden');
-    primBtn.classList.toggle('static', !clickable);
-    primBtn.onclick = clickable ? onPrimary : null;
-    primBtn.title = clickable ? 'Change filament color' : label;
-    if (swatchBg) {
-      swatch.style.background = swatchBg;
-      swatch.classList.remove('hidden');
+    if (swatchBtnBg && onSwatch) {
+      swatch.style.background = swatchBtnBg;
+      swBtn.onclick = onSwatch;
+      swBtn.classList.remove('hidden');
     } else {
-      swatch.classList.add('hidden');
+      swBtn.onclick = null;
+      swBtn.classList.add('hidden');
     }
+    if (dotBg) {
+      dot.style.background = dotBg;
+      dot.classList.remove('hidden');
+    } else {
+      dot.classList.add('hidden');
+    }
+    primBtn.classList.toggle('static', !onFocus);
+    primBtn.onclick = onFocus || null;
+    primBtn.title = onFocus ? (focusTitle || `Tap to focus on ${label}`) : label;
     nameEl.textContent = label;
-    sep.classList.toggle('hidden', !a1 && !a2 && !onClear);
-    if (a1) {
-      act1.textContent = a1.label;
-      act1.title = a1.title || a1.label;
-      act1.onclick = a1.onClick;
-      act1.classList.remove('hidden');
+    sep.classList.toggle('hidden', !act && !onClear);
+    if (act) {
+      actBtn.textContent = act.label;
+      actBtn.title = act.title || act.label;
+      actBtn.onclick = act.onClick;
+      actBtn.classList.remove('hidden');
     } else {
-      act1.classList.add('hidden');
-    }
-    if (a2) {
-      act2.textContent = a2.label;
-      act2.title = a2.title || a2.label;
-      act2.onclick = a2.onClick;
-      act2.classList.remove('hidden');
-    } else {
-      act2.classList.add('hidden');
+      actBtn.classList.add('hidden');
     }
     if (onClear) {
       clearBtn.onclick = onClear;
@@ -1216,7 +1237,7 @@ function renderContextChip() {
     }
   };
 
-  // 1. Assembly View: Filament swatch + Frame + Hide + Deselect (or Show All when parts are hidden)
+  // 1. Assembly View: [Swatch (pick color)] [Part Name (tap to Frame!)] | Hide | ×
   if (state.world === 'assembly') {
     const ids = [...asmView.selectedIds];
     if (ids.length > 0) {
@@ -1226,17 +1247,17 @@ function renderContextChip() {
       const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
       const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
-        swatchBg,
-        label: titleText,
-        clickable: true,
-        onPrimary: () => openFilamentPopover(primBtn, {
+        swatchBtnBg: swatchBg,
+        onSwatch: () => openFilamentPopover(swBtn, {
           anchorKey: 'selection',
           targetIds: ids,
           title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
           excludeKey: allSame ? first.key : null,
         }),
-        a1: { label: 'Frame', title: 'Zoom to fit selected part (F)', onClick: () => asmView.frameSelection(true) },
-        a2: {
+        label: titleText,
+        onFocus: () => asmView.frameSelection(true),
+        focusTitle: `Tap to frame ${titleText} (F)`,
+        act: {
           label: 'Hide',
           title: 'Hide selected part (H)',
           onClick: () => {
@@ -1266,7 +1287,7 @@ function renderContextChip() {
     if (hidCount > 0) {
       showChip({
         label: `${hidCount} hidden`,
-        a1: {
+        act: {
           label: 'Show All',
           title: 'Unhide all parts (Shift+H)',
           onClick: () => {
@@ -1284,17 +1305,18 @@ function renderContextChip() {
     return;
   }
 
-  // 2. Print World -> 3D Model View: Frame + Hide + Deselect (or Show All if plate parts hidden)
+  // 2. Print World -> 3D Model View: [Dot · Part Name (tap to Frame!)] | Hide | ×
   if (state.world === 'print' && state.plate_view === '3d_model') {
     const ids = [...printView.selectedIds];
     if (ids.length > 0) {
       const part0 = (printMeta?.parts || []).find((p) => p.id === ids[0]);
       const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
       showChip({
-        swatchBg: part0?.color_hex || '#8e9089',
+        dotBg: part0?.color_hex || '#8e9089',
         label: titleText,
-        a1: { label: 'Frame', title: 'Zoom to fit selected part (F)', onClick: () => printView.frameSelection(true) },
-        a2: {
+        onFocus: () => printView.frameSelection(true),
+        focusTitle: `Tap to frame ${titleText} (F)`,
+        act: {
           label: 'Hide',
           title: 'Temporarily hide this part on the plate',
           onClick: () => {
@@ -1314,7 +1336,7 @@ function renderContextChip() {
     if (printHiddenParts.size > 0) {
       showChip({
         label: `${printHiddenParts.size} hidden`,
-        a1: {
+        act: {
           label: 'Show All',
           title: 'Show all hidden plate parts',
           onClick: () => {
@@ -1330,24 +1352,16 @@ function renderContextChip() {
     return;
   }
 
-  // 3. Print World -> 3D Sliced View: Active Lint Finding OR Mid-Layer Nozzle Inspection!
+  // 3. Print World -> 3D Sliced View: [Dot · Label (tap to Focus!)] | × (clean, spacious, zero redundant buttons!)
   if (state.world === 'print' && state.plate_view !== '3d_model' && !isIn2DLayer() && printView.slice3d) {
     const f = printView.highlightedFinding;
     if (f) {
       const sevCol = f.severity === 'error' ? '#ff3344' : (f.severity === 'warn' ? '#e59a28' : '#3da5ff');
       showChip({
-        swatchBg: sevCol,
+        dotBg: sevCol,
         label: `${f.id} · ${f.category} L${f.layer}`,
-        a1: {
-          label: 'Focus',
-          title: 'Zoom to finding',
-          onClick: () => { if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true); },
-        },
-        a2: {
-          label: gcodeOpen ? 'Hide G-code' : 'G-code',
-          title: 'Toggle G-code inspector (G)',
-          onClick: () => { setGcodeOpen(!gcodeOpen); renderContextChip(); },
-        },
+        onFocus: () => { if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true); },
+        focusTitle: 'Tap to focus on finding',
         onClear: () => clearFindingHighlight(true),
       });
       return;
@@ -1355,18 +1369,10 @@ function renderContextChip() {
     if (activeLayerSegMax > 0 && activeLayerProg < activeLayerSegMax) {
       const mv = printView.getSliceMoveInfo(activeLayerIdx, Math.max(1, activeLayerProg));
       showChip({
-        swatchBg: mv?.hex || '#3da5ff',
+        dotBg: mv?.hex || '#3da5ff',
         label: mv ? `${mv.feature} · ${activeLayerProg}/${activeLayerSegMax}` : `Move ${activeLayerProg}/${activeLayerSegMax}`,
-        a1: {
-          label: 'Focus',
-          title: 'Zoom to nozzle position',
-          onClick: () => printView.focusSliceMove(activeLayerIdx, Math.max(1, activeLayerProg), 14, true),
-        },
-        a2: {
-          label: gcodeOpen ? 'Hide G-code' : 'G-code',
-          title: 'Toggle G-code inspector (G)',
-          onClick: () => { setGcodeOpen(!gcodeOpen); renderContextChip(); },
-        },
+        onFocus: () => printView.focusSliceMove(activeLayerIdx, Math.max(1, activeLayerProg), 14, true),
+        focusTitle: 'Tap to focus on nozzle position',
         onClear: () => setLayerProgression(activeLayerSegMax),
       });
       return;
@@ -2319,6 +2325,9 @@ async function handleLoaded(st) {
         topBtn.textContent = printView.isTop2D ? '2D' : '3D';
       }
     }
+    // Pre-render tight edge-to-edge Print Plate portal thumbnail immediately so both worlds fill their square!
+    const prePrintThumb = printView.captureThumbDataUrl(true);
+    if (prePrintThumb) worldThumbs.print = prePrintThumb;
     renderFindingList();
   } else if (!st.has_print_world) {
     loadedPlateKey = null;
@@ -3010,7 +3019,7 @@ $('pop-add-custom').onclick = () => {
 document.addEventListener('mousedown', (e) => {
   const pop = $('fil-popover');
   if (!pop.classList.contains('hidden')) {
-    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament') && !e.target.closest('#btn-chip-filament')) {
+    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament') && !e.target.closest('#btn-chip-swatch') && !e.target.closest('#btn-chip-filament')) {
       closePopover();
     }
   }
