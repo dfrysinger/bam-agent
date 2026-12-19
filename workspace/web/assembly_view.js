@@ -454,9 +454,10 @@ export class AssemblyView {
     // molten color-matched filament cone emerging from a 0.36mm machined brass tip, topped by brass hex collar,
     // translucent dark silicone sock, and airy brushed-aluminum heatsink fins!
     this.nozzleGroup = new THREE.Group();
-    // Clean straight open-ended molten filament cylinder (no bottom cap -> zero black downward-normal ring, no elephant's foot!)
-    const filGeo = new THREE.CylinderGeometry(0.16, 0.175, 0.49, 24, 1, true);
-    filGeo.translate(0, 0.205, 0); // spans y = -0.04 (tucked smoothly into bead crown) up to y = +0.45 (inside nozzle orifice)
+    // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
+    // central orifice, with the molten filament emerging narrower at the hole and gently expanding into the bead!
+    const filGeo = new THREE.CylinderGeometry(0.115, 0.175, 0.48, 24, 1, true);
+    filGeo.translate(0, 0.20, 0); // spans y = -0.04 (tucked smoothly into bead crown) up to y = +0.44 (inside center hole)
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, roughness: 0.22, metalness: 0.02,
       clearcoat: 0.55, clearcoatRoughness: 0.18,
@@ -467,15 +468,14 @@ export class AssemblyView {
       color: 0xe6ad3e, roughness: 0.22, metalness: 0.88,
       envMap: this._pinEnvMap, envMapIntensity: 1.4,
     });
-    const tipPts = [
-      new THREE.Vector2(0.00, 0.42),
-      new THREE.Vector2(0.18, 0.42), // crisp 0.36mm nozzle flat right above the molten strand
-      new THREE.Vector2(0.24, 0.56),
-      new THREE.Vector2(0.86, 1.64), // tapered brass nozzle cone
-      new THREE.Vector2(0.86, 1.76),
-      new THREE.Vector2(0.00, 1.76),
-    ];
-    const nozTipCone = new THREE.Mesh(new THREE.LatheGeometry(tipPts, 20), brassMat);
+    const nozTipCone = new THREE.Mesh(new THREE.CylinderGeometry(0.90, 0.34, 1.32, 24), brassMat);
+    nozTipCone.position.y = 1.08; // crisp 0.68mm machined brass flat at y = 0.42
+    const nozBore = new THREE.Mesh(
+      new THREE.CircleGeometry(0.145, 20),
+      new THREE.MeshBasicMaterial({ color: 0x1a140c })
+    );
+    nozBore.rotation.x = Math.PI / 2;
+    nozBore.position.y = 0.416;
     const nozHex = new THREE.Mesh(new THREE.CylinderGeometry(1.12, 1.12, 0.62, 6), brassMat);
     nozHex.position.y = 2.04;
     const sockMat = new THREE.MeshStandardMaterial({
@@ -491,7 +491,7 @@ export class AssemblyView {
     });
     const heatbreak = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 2.45, 14), alumMat);
     heatbreak.position.y = 5.12;
-    this.nozzleGroup.add(this._nozFilamentMesh, nozTipCone, nozHex, heaterSock, heatbreak);
+    this.nozzleGroup.add(this._nozFilamentMesh, nozTipCone, nozBore, nozHex, heaterSock, heatbreak);
     const finGeo = new THREE.CylinderGeometry(1.32, 1.32, 0.16, 18);
     for (let fi = 0; fi < 4; fi++) {
       const fin = new THREE.Mesh(finGeo, alumMat);
