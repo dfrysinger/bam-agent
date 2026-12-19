@@ -24,6 +24,8 @@ SEG_OBJ = 7
 SEG_FIL = 8         # 0-based filament index
 SEG_DZ = 9          # Z delta across this move (non-zero on scarf ramps)
 SEG_FLOW = 10       # volumetric flow mm^3/s computed from E, length, and feedrate
+SEG_TEMP = 11       # active nozzle temperature (deg C)
+SEG_FAN = 12        # active part-cooling fan speed (0..100%)
 
 FILAMENT_AREA_MM2 = math.pi * (1.75 / 2.0) ** 2
 
@@ -239,6 +241,12 @@ def parse(path, plate=None):
     obj_label = ""
     fil = 0
     speed = 50.0                # mm/s
+    try:
+        nt_cfg = cfg.get("nozzle_temperature")
+        nozzle_temp = float(nt_cfg[0] if isinstance(nt_cfg, list) and nt_cfg else (nt_cfg or 220.0))
+    except (TypeError, ValueError):
+        nozzle_temp = 220.0
+    fan_pct = 0.0               # part cooling fan 0..100%
     x = y = 0.0
     have_xy = False
     abs_xy = True
@@ -368,7 +376,7 @@ def parse(path, plate=None):
                         dz = nz - z_cur
                         seg_l = math.hypot(dx, dy)
                         flow = (de * FILAMENT_AREA_MM2 * speed / seg_l) if seg_l > 1e-5 else 0.0
-                        ld["segs"].append((x, y, nx, ny, line_w, speed, feat, obj_label, fil, dz, flow))
+                        ld["segs"].append((x, y, nx, ny, line_w, speed, feat, obj_label, fil, dz, flow, nozzle_temp, fan_pct))
                         if feat not in NON_MODEL_FEATURES and (not ld["filaments"] or ld["filaments"][-1] != fil):
                             if fil not in ld["filaments"]:
                                 ld["filaments"].append(fil)
@@ -416,12 +424,47 @@ def parse(path, plate=None):
                 flow = (de * FILAMENT_AREA_MM2 * speed / arc_len) if arc_len > 1e-5 else 0.0
                 px, py = x, y
                 for qx, qy in pts:
-                    ld["segs"].append((px, py, qx, qy, line_w, speed, feat, obj_label, fil, dz_step, flow))
+                    ld["segs"].append((px, py, qx, qy, line_w, speed, feat, obj_label, fil, dz_step, flow, nozzle_temp, fan_pct))
                     px, py = qx, qy
                 if feat not in NON_MODEL_FEATURES and fil not in ld["filaments"]:
                     ld["filaments"].append(fil)
             x, y, have_xy = nx, ny, True
             z_cur = nz
+        elif cmd in ("M104", "M109"):
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                        if tv > 0:
+                            nozzle_temp = tv
+                    except ValueError:
+                        pass
+        elif cmd == "M106":
+            p_idx = 1
+            s_val = None
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+                elif tok.startswith("S") and len(tok) > 1:
+                    try:
+                        s_val = float(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1 and s_val is not None:
+                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+        elif cmd == "M107":
+            p_idx = 1
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1:
+                fan_pct = 0.0
         elif cmd == "M82":
             abs_e = True
         elif cmd == "M83":
@@ -541,6 +584,41 @@ def build_layer_gcode_index(path, plate=None):
                 elif t0 == "E":
                     ev = float(tok[1:])
                     last_e = ev if abs_e else (last_e + ev)
+        elif cmd in ("M104", "M109"):
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                        if tv > 0:
+                            nozzle_temp = tv
+                    except ValueError:
+                        pass
+        elif cmd == "M106":
+            p_idx = 1
+            s_val = None
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+                elif tok.startswith("S") and len(tok) > 1:
+                    try:
+                        s_val = float(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1 and s_val is not None:
+                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+        elif cmd == "M107":
+            p_idx = 1
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1:
+                fan_pct = 0.0
         elif cmd == "M82":
             abs_e = True
         elif cmd == "M83":
@@ -647,6 +725,41 @@ def extract_layer_gcode(gcode_index, target_layer):
             else:
                 kind = "travel"
             x, y, have_xy = nx, ny, True
+        elif cmd in ("M104", "M109"):
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                        if tv > 0:
+                            nozzle_temp = tv
+                    except ValueError:
+                        pass
+        elif cmd == "M106":
+            p_idx = 1
+            s_val = None
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+                elif tok.startswith("S") and len(tok) > 1:
+                    try:
+                        s_val = float(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1 and s_val is not None:
+                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+        elif cmd == "M107":
+            p_idx = 1
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1:
+                fan_pct = 0.0
         elif cmd == "M82":
             abs_e = True
         elif cmd == "M83":

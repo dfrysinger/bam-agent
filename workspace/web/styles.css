@@ -426,14 +426,29 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   height: 100%; width: 22px; margin: 0;
   accent-color: var(--accent); cursor: pointer;
 }
-.v-gcode-btn {
+.v-gcode-btn, .v-mode-btn {
   width: 34px; height: 24px; padding: 0; border-radius: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 700;
   background: rgba(33, 38, 48, 0.9); border: 1px solid var(--border); color: var(--muted);
   display: grid; place-items: center;
 }
-.v-gcode-btn:hover { color: var(--text); border-color: var(--accent); }
-.v-gcode-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
+.v-mode-btn { font-size: 13px; color: var(--text); }
+.v-gcode-btn:hover, .v-mode-btn:hover { color: var(--text); border-color: var(--accent); }
+.v-gcode-btn.active, .v-mode-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
+
+/* Compact Live Heatmap / Seam Legend floating above the bottom progression bar */
+.slice-legend {
+  position: absolute; bottom: 58px; left: 50%; transform: translateX(-50%); z-index: 16;
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px;
+  background: rgba(20, 24, 32, 0.86); backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 7px;
+  font-size: 11px; color: var(--text); user-select: none; white-space: nowrap;
+}
+.legend-bar {
+  width: 96px; height: 7px; border-radius: 4px;
+  background: linear-gradient(90deg, rgb(40,95,245), rgb(30,215,235), rgb(65,220,95), rgb(245,215,45), rgb(245,55,45));
+}
+.legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; vertical-align: middle; margin-right: 3px; }
 
 /* Bottom-Center Horizontal Layer Progression (Move) Scrubber */
 .slice-prog-bar {

@@ -1355,6 +1355,67 @@ function updateWorldPip() {
   }
 }
 
+const BELOW_MODES = [
+  { id: 'solid',  icon: '■', label: 'Solid (all layers below solid)' },
+  { id: 'ghost',  icon: '◫', label: 'Ghost (layers below translucent)' },
+  { id: 'single', icon: '━', label: 'Single layer only' },
+];
+let belowModeIdx = 0;
+
+function updateSliceLegend() {
+  const el = $('slice-legend');
+  const show = state?.world === 'print' && !isIn2DLayer() && printView.slice3d && state?.plate_view !== '3d_model';
+  if (!show) { el.classList.add('hidden'); return; }
+  const cm = printView.slice3d.colorMode || 'feature';
+  const hdr = printView.slice3d.hdr;
+  if (cm === 'speed') {
+    const [lo, hi] = hdr.speed_range || [10, 200];
+    el.innerHTML = `<span class="mono">${lo.toFixed(0)}</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(0)} mm/s</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'flow') {
+    const [lo, hi] = hdr.flow_range || [1, 18];
+    el.innerHTML = `<span class="mono">${lo.toFixed(1)}</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(1)} mm³/s</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'temp') {
+    const [lo, hi] = hdr.temp_range || [190, 230];
+    el.innerHTML = (hi - lo < 0.5)
+      ? `<span class="mono">Constant ${lo.toFixed(0)} °C</span>`
+      : `<span class="mono">${lo.toFixed(0)} °C</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(0)} °C</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'fan') {
+    const [lo, hi] = hdr.fan_range || [0, 100];
+    el.innerHTML = `<span class="mono">Fan ${lo.toFixed(0)}%</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(0)}%</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'height') {
+    const [lo, hi] = hdr.height_range || [0.08, 0.24];
+    el.innerHTML = `<span class="mono">${lo.toFixed(2)} mm</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(2)} mm</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'width') {
+    const [lo, hi] = hdr.width_range || [0.35, 0.55];
+    el.innerHTML = `<span class="mono">${lo.toFixed(2)} mm</span><span class="legend-bar"></span><span class="mono">${hi.toFixed(2)} mm</span>`;
+    el.classList.remove('hidden');
+  } else if (cm === 'seam') {
+    el.innerHTML = `<span><i class="legend-dot" style="background:#fff"></i>Z-Seam</span><span><i class="legend-dot" style="background:#1ef0ff"></i>Scarf Ramp</span><span><i class="legend-dot" style="background:#ff3b3b"></i>Open Gap</span>`;
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+function setBelowLayerMode(modeId, announce = false) {
+  const idx = BELOW_MODES.findIndex((m) => m.id === modeId);
+  belowModeIdx = idx >= 0 ? idx : 0;
+  const m = BELOW_MODES[belowModeIdx];
+  printView.setBelowLayerMode(m.id);
+  const btn = $('btn-below-mode');
+  if (btn) {
+    btn.textContent = m.icon;
+    btn.title = `Layers below active layer: ${m.label} (click or press L to cycle)`;
+    btn.classList.toggle('active', m.id !== 'solid');
+  }
+  if (announce) toast(`Layers below: ${m.label}`, 1300);
+}
+
 function updatePlateViewControls() {
   const inPrint = state?.world === 'print' && state?.has_print_world;
   const hasMesh = !!printMeta;
@@ -1372,6 +1433,8 @@ function updatePlateViewControls() {
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
   $('slice-3d-color').classList.toggle('hidden', pv === '2d');
   $('lbl-3d-seams').classList.toggle('hidden', pv === '2d');
+  $('btn-below-mode').classList.toggle('hidden', pv === '2d');
+  updateSliceLegend();
   if (!showSlicerRails && gcodeOpen) {
     $('gcode-panel').classList.add('hidden');
     $('btn-gcode-toggle').classList.remove('active');
@@ -1459,6 +1522,7 @@ async function switchWorld(world, sync = true) {
     $('plate-view-switcher').classList.add('hidden');
     $('slice-v-rail').classList.add('hidden');
     $('slice-prog-bar').classList.add('hidden');
+    $('slice-legend').classList.add('hidden');
     $('gcode-panel').classList.add('hidden');
     $('btn-hud-backdrop').classList.remove('hidden');
     $('viewcube-scene').classList.remove('hidden');
@@ -1535,6 +1599,7 @@ async function handleLoaded(st) {
         $('slice-layer-slider').value = String(maxIdx);
         $('slice-3d-color').value = 'feature';
         $('chk-3d-seams').checked = false;
+        setBelowLayerMode('solid', false);
         activeLayerIdx = maxIdx;
         const topLay = hdr.layers?.[maxIdx];
         activeLayerSegMax = topLay?.count || 0;
@@ -1657,6 +1722,10 @@ document.querySelectorAll('#plate-view-switcher .v3d-btn').forEach((btn) => {
 $('slice-layer-slider').oninput = () => setActiveLayerIndex(+$('slice-layer-slider').value);
 $('btn-layer-up').onclick = () => setActiveLayerIndex(activeLayerIdx + 1);
 $('btn-layer-down').onclick = () => setActiveLayerIndex(activeLayerIdx - 1);
+$('btn-below-mode').onclick = () => {
+  const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
+  setBelowLayerMode(next.id, true);
+};
 
 $('slice-prog-slider').oninput = () => setLayerProgression(+$('slice-prog-slider').value);
 $('btn-prog-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
@@ -1675,6 +1744,7 @@ $('slice-3d-color').onchange = () => {
   const cm = $('slice-3d-color').value;
   printView.setSlice3DColorMode(cm);
   if (cm === 'seam') $('chk-3d-seams').checked = true;
+  updateSliceLegend();
   pushState({ color_mode: cm });
 };
 $('chk-3d-seams').onchange = () => {
@@ -2076,6 +2146,13 @@ window.addEventListener('keydown', async (e) => {
     e.preventDefault();
     if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
     setGcodeOpen(!gcodeOpen);
+    return;
+  }
+  if (state?.world === 'print' && printView.slice3d && !isIn2DLayer() && state.plate_view !== '3d_model'
+      && (e.key === 'l' || e.key === 'L') && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
+    setBelowLayerMode(next.id, true);
     return;
   }
   if (state?.world === 'print' && sliceMeta && state.plate_view !== '3d_model') {

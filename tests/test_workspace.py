@@ -203,7 +203,8 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         seg_n = hdr_3d["seg_total"]
         seam_n = hdr_3d["seam_total"]
         assert seg_n > 0 and len(hdr_3d["layers"]) == 2
-        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 4) + seam_n * 16
+        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 4 + 4) + seam_n * 16
+        assert "temp_range" in hdr_3d and "fan_range" in hdr_3d and "height_range" in hdr_3d
 
         # 1c. Per-layer G-code stepping endpoint aligns seg counter with layer segment count
         gc1 = get_json("/api/slice/layer/1/gcode")

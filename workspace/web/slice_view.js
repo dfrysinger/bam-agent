@@ -312,17 +312,23 @@ export class SliceView {
       ctx.stroke();
     }
 
-    // Speed/flow bounds
-    let spLo = 1e9, spHi = 0, flLo = 1e9, flHi = 0;
-    if (this.colorMode === 'speed' || this.colorMode === 'flow') {
+    // Heatmap bounds
+    let spLo = 1e9, spHi = 0, flLo = 1e9, flHi = 0, tmLo = 1e9, tmHi = 0, wLo = 1e9, wHi = 0;
+    if (this.colorMode === 'speed' || this.colorMode === 'flow' || this.colorMode === 'temp' || this.colorMode === 'width') {
       for (const s of ld.segs) {
         if (s[5] < spLo) spLo = s[5];
         if (s[5] > spHi) spHi = s[5];
         if (s[6] > 0 && s[6] < flLo) flLo = s[6];
         if (s[6] > flHi) flHi = s[6];
+        if (s[11] > 0 && s[11] < tmLo) tmLo = s[11];
+        if (s[11] > tmHi) tmHi = s[11];
+        if (s[4] > 0 && s[4] < wLo) wLo = s[4];
+        if (s[4] > wHi) wHi = s[4];
       }
       if (spLo > spHi) { spLo = 10; spHi = 200; }
       if (flLo > flHi) { flLo = 1; flHi = 18; }
+      if (tmLo > tmHi) { tmLo = 190; tmHi = 230; }
+      if (wLo > wHi) { wLo = 0.35; wHi = 0.55; }
     }
 
     const featCols = this.meta.feat_colors;
@@ -341,6 +347,12 @@ export class SliceView {
         col = heatColor(s[5], spLo, spHi);
       } else if (this.colorMode === 'flow') {
         col = heatColor(s[6], flLo, flHi);
+      } else if (this.colorMode === 'temp') {
+        col = heatColor(s[11] || 220, tmHi > tmLo + 0.5 ? tmLo : tmLo - 20, tmHi > tmLo + 0.5 ? tmHi : tmLo + 20);
+      } else if (this.colorMode === 'fan') {
+        col = heatColor(s[12] || 0, 0, 100);
+      } else if (this.colorMode === 'width') {
+        col = heatColor(s[4], wLo, wHi);
       } else if (this.colorMode === 'filament') {
         col = filCols[s[8]] || '#dcdcdc';
         if (col.toLowerCase() === '#000000' || col.toLowerCase() === '#161616') col = '#7a808d';
@@ -455,6 +467,9 @@ export class SliceView {
     if (this.colorMode === 'support') legend = 'Green >=70%  Yellow 30-70%  Red <30% (air)  Grey=L(N-1)';
     else if (this.colorMode === 'speed') legend = `Speed: ${spLo.toFixed(0)} (blue) .. ${spHi.toFixed(0)} mm/s (red)`;
     else if (this.colorMode === 'flow') legend = `Flow: ${flLo.toFixed(1)} (blue) .. ${flHi.toFixed(1)} mm3/s (red)`;
+    else if (this.colorMode === 'temp') legend = `Temp: ${tmLo.toFixed(0)} .. ${tmHi.toFixed(0)} °C`;
+    else if (this.colorMode === 'fan') legend = 'Part Fan: 0% (blue) .. 100% (red)';
+    else if (this.colorMode === 'width') legend = `Line Width: ${wLo.toFixed(2)} .. ${wHi.toFixed(2)} mm`;
     else if (this.colorMode === 'seam') legend = 'Green=start  Cyan=scarf ramp  Red X=open';
     else if (this.colorMode === 'filament') legend = `Filament order: [${(ld.filaments || []).join(', ')}]`;
     ctx.fillStyle = '#9aa5b8';

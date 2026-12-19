@@ -971,9 +971,15 @@ export class AssemblyView {
       this.slice3d.mesh.geometry?.dispose();
       this.slice3d.mesh.material?.dispose();
     }
+    if (this.slice3d?.topMesh) {
+      this.slice3d.topMesh.material?.dispose();
+    }
     if (this.slice3d?.seamMesh) {
       this.slice3d.seamMesh.geometry?.dispose();
       this.slice3d.seamMesh.material?.dispose();
+    }
+    if (this.slice3d?.topSeamMesh) {
+      this.slice3d.topSeamMesh.material?.dispose();
     }
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -987,9 +993,15 @@ export class AssemblyView {
       this.slice3d.mesh.geometry?.dispose();
       this.slice3d.mesh.material?.dispose();
     }
+    if (this.slice3d?.topMesh) {
+      this.slice3d.topMesh.material?.dispose();
+    }
     if (this.slice3d?.seamMesh) {
       this.slice3d.seamMesh.geometry?.dispose();
       this.slice3d.seamMesh.material?.dispose();
+    }
+    if (this.slice3d?.topSeamMesh) {
+      this.slice3d.topSeamMesh.material?.dispose();
     }
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -1003,10 +1015,12 @@ export class AssemblyView {
     const offCoords = 4 + hdrLen;
     const offAttrs = offCoords + n * 16;
     const offDims = offAttrs + n * 4;
-    const offSeams = offDims + n * 4;
+    const offEnv = offDims + n * 4;
+    const offSeams = offEnv + n * 4;
     const coords = new Float32Array(arrayBuffer, offCoords, n * 4);
     const attrs = new Uint8Array(arrayBuffer, offAttrs, n * 4);
     const dims = new Uint16Array(arrayBuffer, offDims, n * 2);
+    const env = new Uint16Array(arrayBuffer, offEnv, n * 2);
     const seams = seamN > 0 ? new Float32Array(arrayBuffer, offSeams, seamN * 4) : new Float32Array(0);
 
     if (this.buildPlateMode) {
@@ -1029,9 +1043,13 @@ export class AssemblyView {
     mesh.castShadow = false;
     mesh.receiveShadow = false;
 
+    let maxLaySegs = 1;
+    let maxLaySeams = 1;
     const matArr = mesh.instanceMatrix.array;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const lay of hdr.layers) {
+      if (lay.count > maxLaySegs) maxLaySegs = lay.count;
+      if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
       const end = lay.start + lay.count;
       for (let i = lay.start; i < end; i++) {
         const c4 = i * 4;
@@ -1052,7 +1070,7 @@ export class AssemblyView {
         const px = -uz, pz = ux;
         const d2 = i * 2;
         const w = Math.max(0.15, (dims[d2] & 0x7fff) / 100.0);
-        const physH = Math.max(0.06, (dims[d2 + 1] || 40) / 200.0);
+        const physH = Math.max(0.02, (dims[d2 + 1] || 40) / 200.0);
         const yMid = (lay.z - physH * 0.5) - cz;
         const hy = physH * 1.04;
         const lCap = len + w * 0.42;
@@ -1084,8 +1102,19 @@ export class AssemblyView {
     mesh.count = n;
     this.slice3dGroup.add(mesh);
 
+    // Dedicated opaque InstancedMesh for ONLY the active top layer (enables O(1) Solid / Ghost / Single below-layer modes!)
+    const topMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.40, metalness: 0.04 });
+    const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
+    topMesh.frustumCulled = false;
+    topMesh.castShadow = false;
+    topMesh.receiveShadow = false;
+    topMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 3), 3);
+    topMesh.count = 0;
+    this.slice3dGroup.add(topMesh);
+
     // 3D Outer-wall Seam markers (white = Z-seam, cyan = scarf seam, bright red = open seam gap)
     let seamMesh = null;
+    let topSeamMesh = null;
     if (seamN > 0) {
       const sGeo = new THREE.SphereGeometry(0.42, 10, 10);
       const sMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
@@ -1102,7 +1131,7 @@ export class AssemblyView {
         const flags = Math.round(seams[s4 + 3]);
         const isOpen = (flags & 2) !== 0;
         const isScarf = (flags & 1) !== 0;
-        const sc = isOpen ? 1.35 : 1.0;
+        const sc = isOpen ? 1.35 : (isScarf ? 1.15 : 1.0);
         const m16 = i * 16;
         smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
         smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
@@ -1114,19 +1143,33 @@ export class AssemblyView {
       seamMesh.count = seamN;
       seamMesh.visible = false;
       this.slice3dGroup.add(seamMesh);
+
+      const tsMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      topSeamMesh = new THREE.InstancedMesh(sGeo, tsMat, maxLaySeams);
+      topSeamMesh.frustumCulled = false;
+      topSeamMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySeams * 3), 3);
+      topSeamMesh.count = 0;
+      topSeamMesh.visible = false;
+      this.slice3dGroup.add(topSeamMesh);
     }
 
     const bboxBox = isFinite(minX)
       ? new THREE.Box3(new THREE.Vector3(minX, Math.max(0, minY - 0.5), minZ), new THREE.Vector3(maxX, maxY + 0.5, maxZ))
       : null;
 
+    const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, attrs, dims, mesh, seamMesh, bboxBox,
+      hdr, coords, attrs, dims, env, mesh, topMesh, seamMesh, topSeamMesh, bboxBox,
       colorMode: 'feature',
       showSeams: false,
-      layerIdx: Math.max(0, hdr.layers.length - 1),
+      belowMode: 'solid', // 'solid' | 'ghost' | 'single'
+      layerIdx: topIdx,
+      segInLayer: hdr.layers[topIdx]?.count || 0,
+      _copiedTopIdx: -1,
     };
     this.setSlice3DColorMode('feature');
+    this.setBelowLayerMode('solid');
+    this.setSlice3DLayerIndex(topIdx);
     this.setView3DMode(this.view3dMode);
     if (this.partMeshes.size === 0 && bboxBox) {
       this.fitCamera('iso', false);
@@ -1134,12 +1177,80 @@ export class AssemblyView {
     return hdr;
   }
 
+  _syncTopLayerBuffers(force = false) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
+    const s = this.slice3d;
+    const lay = s.hdr.layers[s.layerIdx];
+    if (!lay) return;
+    if (force || s._copiedTopIdx !== s.layerIdx) {
+      s._copiedTopIdx = s.layerIdx;
+      if (lay.count > 0) {
+        s.topMesh.instanceMatrix.array.set(
+          s.mesh.instanceMatrix.array.subarray(lay.start * 16, (lay.start + lay.count) * 16)
+        );
+        s.topMesh.instanceMatrix.needsUpdate = true;
+        s.topMesh.instanceColor.array.set(
+          s.mesh.instanceColor.array.subarray(lay.start * 3, (lay.start + lay.count) * 3)
+        );
+        s.topMesh.instanceColor.needsUpdate = true;
+      }
+      if (s.seamMesh && s.topSeamMesh && (lay.seam_count || 0) > 0) {
+        const ss = lay.seam_start || 0;
+        const sc = lay.seam_count || 0;
+        s.topSeamMesh.instanceMatrix.array.set(
+          s.seamMesh.instanceMatrix.array.subarray(ss * 16, (ss + sc) * 16)
+        );
+        s.topSeamMesh.instanceMatrix.needsUpdate = true;
+        s.topSeamMesh.instanceColor.array.set(
+          s.seamMesh.instanceColor.array.subarray(ss * 3, (ss + sc) * 3)
+        );
+        s.topSeamMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  _refreshSeamVisibility() {
+    if (!this.slice3d) return;
+    const s = this.slice3d;
+    const wantSeams = s.showSeams || s.colorMode === 'seam';
+    if (s.seamMesh) {
+      s.seamMesh.visible = wantSeams && s.belowMode !== 'single';
+      s.seamMesh.material.transparent = s.belowMode === 'ghost';
+      s.seamMesh.material.opacity = s.belowMode === 'ghost' ? 0.25 : 1.0;
+      s.seamMesh.material.needsUpdate = true;
+    }
+    if (s.topSeamMesh) {
+      s.topSeamMesh.visible = wantSeams;
+    }
+  }
+
+  setBelowLayerMode(mode) {
+    if (!this.slice3d) return;
+    const next = (mode === 'ghost' || mode === 'single') ? mode : 'solid';
+    this.slice3d.belowMode = next;
+    const mat = this.slice3d.mesh.material;
+    if (next === 'single') {
+      this.slice3d.mesh.visible = false;
+    } else if (next === 'ghost') {
+      this.slice3d.mesh.visible = true;
+      mat.transparent = true;
+      mat.opacity = 0.16;
+      mat.depthWrite = false;
+      mat.needsUpdate = true;
+    } else {
+      this.slice3d.mesh.visible = true;
+      mat.transparent = false;
+      mat.opacity = 1.0;
+      mat.depthWrite = true;
+      mat.needsUpdate = true;
+    }
+    this._refreshSeamVisibility();
+  }
+
   setShowSeams3D(show) {
     if (!this.slice3d) return;
     this.slice3d.showSeams = !!show;
-    if (this.slice3d.seamMesh) {
-      this.slice3d.seamMesh.visible = this.slice3d.showSeams || this.slice3d.colorMode === 'seam';
-    }
+    this._refreshSeamVisibility();
   }
 
   setSlice3DLayerIndex(idx, segInLayer = null) {
@@ -1150,9 +1261,15 @@ export class AssemblyView {
     const segN = segInLayer == null ? lay.count : Math.max(0, Math.min(lay.count, segInLayer));
     this.slice3d.layerIdx = clamped;
     this.slice3d.segInLayer = segN;
-    this.slice3d.mesh.count = lay.start + segN;
+    this._syncTopLayerBuffers(false);
+    // Below layers live in `mesh` [0..lay.start); active top layer lives in `topMesh` [0..segN)
+    this.slice3d.mesh.count = lay.start;
+    this.slice3d.topMesh.count = segN;
     if (this.slice3d.seamMesh) {
-      this.slice3d.seamMesh.count = (lay.seam_start || 0) + (segN > 0 ? (lay.seam_count || 0) : 0);
+      this.slice3d.seamMesh.count = lay.seam_start || 0;
+    }
+    if (this.slice3d.topSeamMesh) {
+      this.slice3d.topSeamMesh.count = segN > 0 ? (lay.seam_count || 0) : 0;
     }
     this._updateNozzleMarker(lay, segN);
   }
@@ -1179,7 +1296,7 @@ export class AssemblyView {
   setSlice3DColorMode(colorMode) {
     if (!this.slice3d) return;
     this.slice3d.colorMode = colorMode || 'feature';
-    const { hdr, attrs, dims, mesh, seamMesh } = this.slice3d;
+    const { hdr, attrs, dims, env, mesh } = this.slice3d;
     const n = hdr.seg_total || 0;
     const colArr = mesh.instanceColor.array;
     const tmp = new THREE.Color();
@@ -1191,9 +1308,17 @@ export class AssemblyView {
       return [tmp.r, tmp.g, tmp.b];
     });
     const fallbackRgb = [0.62, 0.65, 0.70];
-    const scarfRgb = (() => { tmp.set('#28ebf5'); return [tmp.r, tmp.g, tmp.b]; })();
+    const scarfRgb = (() => { tmp.set('#1ef0ff'); return [tmp.r, tmp.g, tmp.b]; })();
     const seamOuterRgb = (() => { tmp.set('#6d788c'); return [tmp.r, tmp.g, tmp.b]; })();
     const dimRgb = (() => { tmp.set('#3b414d'); return [tmp.r, tmp.g, tmp.b]; })();
+
+    const [tLo, tHi] = hdr.temp_range || [190, 230];
+    const tSpan = tHi > tLo + 0.5 ? (tHi - tLo) : 40;
+    const tBase = tHi > tLo + 0.5 ? tLo : (tLo - 20);
+    const [hLo, hHi] = hdr.height_range || [0.08, 0.24];
+    const hSpan = hHi > hLo + 0.005 ? (hHi - hLo) : 0.16;
+    const [wLo, wHi] = hdr.width_range || [0.35, 0.55];
+    const wSpan = wHi > wLo + 0.005 ? (wHi - wLo) : 0.20;
 
     for (let i = 0; i < n; i++) {
       const a4 = i * 4;
@@ -1212,6 +1337,26 @@ export class AssemblyView {
         const [r, g, b] = heatRgb(flU8 / 255);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'temp') {
+        const tempC = (env[i * 2] || 2200) / 10.0;
+        const [r, g, b] = heatRgb((tempC - tBase) / tSpan);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'fan') {
+        const fanPct = (env[i * 2 + 1] || 0) / 10.0;
+        const [r, g, b] = heatRgb(fanPct / 100.0);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'height') {
+        const physH = (dims[i * 2 + 1] || 40) / 200.0;
+        const [r, g, b] = heatRgb((physH - hLo) / hSpan);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
+      } else if (colorMode === 'width') {
+        const wMm = (dims[i * 2] & 0x7fff) / 100.0;
+        const [r, g, b] = heatRgb((wMm - wLo) / wSpan);
+        tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
+        rgb = [tmp.r, tmp.g, tmp.b];
       } else if (colorMode === 'seam') {
         const isScarf = (dims[i * 2] & 0x8000) !== 0;
         rgb = isScarf ? scarfRgb : (fi === 0 ? seamOuterRgb : dimRgb);
@@ -1224,9 +1369,8 @@ export class AssemblyView {
       colArr[c3 + 2] = rgb[2];
     }
     mesh.instanceColor.needsUpdate = true;
-    if (seamMesh) {
-      seamMesh.visible = this.slice3d.showSeams || this.slice3d.colorMode === 'seam';
-    }
+    this._syncTopLayerBuffers(true);
+    this._refreshSeamVisibility();
   }
 
   setView3DMode(mode) {

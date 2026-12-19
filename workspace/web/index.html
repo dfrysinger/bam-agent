@@ -100,6 +100,9 @@
           <option value="support">Support Overlap</option>
           <option value="speed">Speed</option>
           <option value="flow">Flow</option>
+          <option value="temp">Temperature</option>
+          <option value="fan">Fan Speed</option>
+          <option value="width">Line Width</option>
           <option value="filament">Filament</option>
           <option value="seam">Seam</option>
         </select>
@@ -144,8 +147,12 @@
             <input id="slice-layer-slider" type="range" min="0" max="0" value="0" aria-label="Layer" />
           </div>
           <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
+          <button id="btn-below-mode" class="v-mode-btn" title="Layers below active layer: Solid (click or press L to cycle Solid / Ghost / Single)">■</button>
           <button id="btn-gcode-toggle" class="v-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
         </div>
+
+        <!-- Compact Live Color Legend (shown above progression bar for heatmap / seam views) -->
+        <div id="slice-legend" class="slice-legend hidden"></div>
 
         <!-- Bottom-Center Horizontal Layer Progression (Move) Scrubber (Bambu Studio style) -->
         <div id="slice-prog-bar" class="slice-prog-bar hidden">
@@ -153,11 +160,15 @@
           <input id="slice-prog-slider" type="range" min="0" max="0" value="0" aria-label="Layer move progression" />
           <button id="btn-prog-next" class="prog-step-btn" title="Next move (→)">›</button>
           <span id="slice-prog-label" class="mono">0/0</span>
-          <select id="slice-3d-color" title="3D toolpath color mode">
+          <select id="slice-3d-color" title="3D toolpath debug view">
             <option value="feature">Feature</option>
             <option value="filament">Filament</option>
             <option value="speed">Speed</option>
             <option value="flow">Flow</option>
+            <option value="temp">Temperature</option>
+            <option value="fan">Fan Speed</option>
+            <option value="height">Layer Height</option>
+            <option value="width">Line Width</option>
             <option value="seam">Seam</option>
           </select>
           <label id="lbl-3d-seams" class="chk" title="Show white Z-seam dots (red = open seam gap, cyan = scarf)"><input id="chk-3d-seams" type="checkbox" /> Seams</label>

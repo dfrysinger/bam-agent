@@ -35,11 +35,13 @@ from gcode_inspect import lint as gc_lint, parser as gc_parser, view as gc_view
 from gcode_inspect.parser import (
     NON_MODEL_FEATURES,
     SEG_DZ,
+    SEG_FAN,
     SEG_FEAT,
     SEG_FIL,
     SEG_FLOW,
     SEG_OBJ,
     SEG_SPEED,
+    SEG_TEMP,
     SEG_W,
     SEG_X0,
     SEG_X1,
@@ -572,6 +574,7 @@ class WorkspaceHub:
                     round(s[SEG_X0], 2), round(s[SEG_Y0], 2), round(s[SEG_X1], 2), round(s[SEG_Y1], 2),
                     round(s[SEG_W], 2), round(s[SEG_SPEED], 1), round(s[SEG_FLOW], 1),
                     FEAT_INDEX.get(s[SEG_FEAT], -1), s[SEG_FIL], 1 if abs(s[SEG_DZ]) > 1e-4 else 0, supp,
+                    round(s[SEG_TEMP], 1), round(s[SEG_FAN], 1),
                 ])
             travels_out = [[round(a, 2), round(b, 2), round(c, 2), round(d, 2)] for a, b, c, d in ld["travels"]]
             # Seam start/end markers
@@ -630,6 +633,10 @@ class WorkspaceHub:
             seams_all = []  # (x, y, z, flags): bit0=scarf, bit1=open_gap
             sp_lo, sp_hi = 1e9, 0.0
             fl_lo, fl_hi = 1e9, 0.0
+            t_lo, t_hi = 1e9, 0.0
+            f_lo, f_hi = 1e9, 0.0
+            h_lo, h_hi = 1e9, 0.0
+            w_lo, w_hi = 1e9, 0.0
             seg_total = 0
 
             for ln in p["layer_nums"]:
@@ -662,6 +669,9 @@ class WorkspaceHub:
                 for s in segs:
                     sp = s[SEG_SPEED]
                     fl = s[SEG_FLOW]
+                    tm = s[SEG_TEMP]
+                    fn = s[SEG_FAN]
+                    wm = s[SEG_W] or 0.42
                     if sp > 0:
                         if sp < sp_lo:
                             sp_lo = sp
@@ -672,6 +682,19 @@ class WorkspaceHub:
                             fl_lo = fl
                         if fl > fl_hi:
                             fl_hi = fl
+                    if tm > 0:
+                        if tm < t_lo:
+                            t_lo = tm
+                        if tm > t_hi:
+                            t_hi = tm
+                    if fn < f_lo:
+                        f_lo = fn
+                    if fn > f_hi:
+                        f_hi = fn
+                    if wm < w_lo:
+                        w_lo = wm
+                    if wm > w_hi:
+                        w_hi = wm
                 filtered_layers.append((ld, segs))
                 seg_total += len(segs)
 
@@ -679,12 +702,19 @@ class WorkspaceHub:
                 sp_lo, sp_hi = 10.0, 200.0
             if fl_lo > fl_hi:
                 fl_lo, fl_hi = 1.0, 18.0
+            if t_lo > t_hi:
+                t_lo, t_hi = 190.0, 230.0
+            if f_lo > f_hi:
+                f_lo, f_hi = 0.0, 100.0
+            if w_lo > w_hi:
+                w_lo, w_hi = 0.35, 0.55
             sp_span = max(1e-3, sp_hi - sp_lo)
             fl_span = max(1e-3, fl_hi - fl_lo)
 
             coords = bytearray(seg_total * 16)
             attrs = bytearray(seg_total * 4)
             dims = bytearray(seg_total * 4)  # [uint16 w_code, uint16 h_x200]
+            env = bytearray(seg_total * 4)   # [uint16 temp_x10, uint16 fan_x10]
             seam_buf = bytearray(len(seams_all) * 16)
             pack_f4 = struct.Struct("<ffff").pack_into
             pack_u2u2 = struct.Struct("<HH").pack_into
@@ -704,18 +734,31 @@ class WorkspaceHub:
                     attrs[aoff + 2] = sp_u8
                     attrs[aoff + 3] = fl_u8
                     w_mm = s[SEG_W] or 0.42
+                    is_scarf = abs(s[SEG_DZ]) > 1e-4
                     w_code = max(1, min(32767, int(round(w_mm * 100.0))))
-                    if abs(s[SEG_DZ]) > 1e-4:
+                    if is_scarf:
                         w_code |= 0x8000
                     # True physical bead height from volumetric flow (fixes interleaved variable-layer-height Z deltas!)
                     denom = w_mm * s[SEG_SPEED]
+                    h_min = 0.02 if is_scarf else 0.06
                     if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                        phys_h = max(0.06, min(0.80, s[SEG_FLOW] / denom / 0.90))
+                        phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
                     else:
                         phys_h = max(0.06, min(0.80, lh_fallback))
+                    if not is_scarf:
+                        if phys_h < h_lo:
+                            h_lo = phys_h
+                        if phys_h > h_hi:
+                            h_hi = phys_h
                     h_code = max(1, min(65535, int(round(phys_h * 200.0))))
                     pack_u2u2(dims, idx * 4, w_code, h_code)
+                    t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
+                    f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
+                    pack_u2u2(env, idx * 4, t_code, f_code)
                     idx += 1
+
+            if h_lo > h_hi:
+                h_lo, h_hi = 0.08, 0.24
 
             for si, (sx, sy, sz, sflags) in enumerate(seams_all):
                 pack_f4(seam_buf, si * 16, sx, sy, sz, sflags)
@@ -727,6 +770,10 @@ class WorkspaceHub:
                 "bbox": [round(v, 2) for v in p["bbox"]],
                 "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
                 "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
+                "temp_range": [round(t_lo, 1), round(t_hi, 1)],
+                "fan_range": [round(f_lo, 1), round(f_hi, 1)],
+                "height_range": [round(h_lo, 3), round(h_hi, 3)],
+                "width_range": [round(w_lo, 2), round(w_hi, 2)],
                 "feat_names": FEAT_LIST,
                 "feat_colors": FEAT_HEX,
                 "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
@@ -740,6 +787,7 @@ class WorkspaceHub:
                 + bytes(coords)
                 + bytes(attrs)
                 + bytes(dims)
+                + bytes(env)
                 + bytes(seam_buf)
             )
             self._slice_3d_cache = blob
