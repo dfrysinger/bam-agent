@@ -371,8 +371,38 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .vc-top    { transform: rotateX(90deg) translateZ(32px); }
 .vc-bottom { transform: rotateX(-90deg) translateZ(32px); }
 
-#btn-hud-pin { cursor: grab; }
+#btn-hud-pin { cursor: grab; touch-action: none; }
 #btn-hud-pin:active, #btn-hud-pin.dragging { cursor: grabbing; border-color: var(--accent); color: var(--accent); }
+
+/* Smooth HUD hide/show toggle (tap empty air on touch, or Tab on desktop) */
+.view-3d-switcher,
+.canvas-top-left-hud,
+.world-pip,
+.slice-v-rail,
+.slice-prog-bar,
+.slice-legend,
+.canvas-hud {
+  transition: opacity 0.18s ease, right 0.16s ease, left 0.16s ease, border-color 0.15s ease;
+}
+body.hud-hidden .view-3d-switcher,
+body.hud-hidden .canvas-top-left-hud,
+body.hud-hidden .world-pip,
+body.hud-hidden .slice-v-rail,
+body.hud-hidden .slice-prog-bar,
+body.hud-hidden .slice-legend,
+body.hud-hidden .canvas-hud {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Subtle active 1-handed gesture badge (Zoom / Pan) */
+.gesture-pill {
+  position: absolute; top: 64px; left: 50%; transform: translateX(-50%); z-index: 35;
+  padding: 5px 12px; border-radius: 999px; pointer-events: none;
+  background: rgba(16, 22, 34, 0.92); border: 1px solid rgba(61, 165, 255, 0.7);
+  color: #cfe7ff; font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+}
 
 /* Floating Print Plate Top Bar (Model / Sliced / Overlay + 2D Top + Debug Color + Seams) */
 .view-3d-switcher {
@@ -661,24 +691,35 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   font-size: 15px;
 }
 
-/* ==================== Mobile & Tablet Responsive PWA Layout ==================== */
+/* ==================== Mobile & Tablet Responsive PWA Layout (Apple HIG >=44px targets) ==================== */
 @media (max-width: 900px) {
   .mob-only { display: inline-grid; place-items: center; }
   #topbar {
+    height: calc(54px + env(safe-area-inset-top));
     gap: 6px;
     padding: env(safe-area-inset-top) 8px 0 8px;
   }
+  #layout {
+    height: calc(100vh - 54px);
+    height: calc(100dvh - 54px - env(safe-area-inset-top));
+  }
+  .mob-nav-btn {
+    width: 44px; height: 44px; font-size: 20px; border-radius: 10px;
+  }
   .brand { gap: 5px; max-width: none; flex: none; }
   #file-label { display: none; }
-  .tabs { gap: 3px; }
-  .tab { padding: 5px 8px; font-size: 12px; }
+  .tabs { gap: 4px; }
+  .tab { min-height: 40px; padding: 0 12px; font-size: 13.5px; border-radius: 9px; }
+  .icon-pill-group { border-radius: 10px; padding: 2px; }
+  .icon-pill-btn { width: 40px; height: 40px; border-radius: 8px; }
+  .icon-pill-btn svg { width: 18px; height: 18px; }
 
   /* Slide-over drawers for Left (Plates/Parts/Findings/Pins) & Right (Filaments) panels */
   #left-panel, #right-panel {
     position: fixed;
-    top: calc(44px + env(safe-area-inset-top));
+    top: calc(54px + env(safe-area-inset-top));
     bottom: 0;
-    width: min(86vw, 330px);
+    width: min(88vw, 350px);
     z-index: 60;
     padding-bottom: env(safe-area-inset-bottom);
     box-shadow: 0 12px 42px rgba(0, 0, 0, 0.72);
@@ -689,62 +730,84 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   #right-panel { right: 0; transform: translateX(108%); }
   #right-panel.mob-open { transform: translateX(0); }
 
-  /* Floating Top Bar: single compact pill at top center */
+  /* HIG touch-friendly rows inside mobile drawers */
+  .plate-card, .finding-card, .part-row, .fil-group-row, .pop-item, .pin-row, .cat-item, .swatch-pill {
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 13.5px;
+  }
+  .part-swatch-btn { width: 26px; height: 26px; border-radius: 6px; }
+  .part-eye, .part-exp { min-width: 32px; min-height: 36px; font-size: 15px; }
+  .seg { min-height: 38px; font-size: 13px; }
+  .fil-trigger { min-height: 44px; font-size: 13.5px; }
+
+  /* Floating Top Bar: HIG 44px pill at top center */
   .view-3d-switcher {
-    top: 8px; left: 50%; transform: translateX(-50%);
+    top: 10px; left: 50%; transform: translateX(-50%);
     max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none;
-    gap: 2px; padding: 3px 4px;
+    min-height: 44px; gap: 3px; padding: 3px 5px; border-radius: 12px;
   }
   .view-3d-switcher::-webkit-scrollbar { display: none; }
-  .v3d-btn { padding: 4px 7px; font-size: 11px; }
-  .v3d-sep { margin: 0 1px; }
-  #slice-3d-color { font-size: 11px; padding: 3px 4px; max-width: 82px; }
-  .v3d-chk { font-size: 11px; padding: 0 3px 0 1px; }
+  .v3d-btn { min-height: 38px; padding: 0 11px; font-size: 13px; border-radius: 8px; }
+  .v3d-sep { height: 22px; margin: 0 2px; }
+  #slice-3d-color { min-height: 36px; font-size: 13px; padding: 0 7px; border-radius: 8px; }
+  .v3d-chk { min-height: 36px; font-size: 13px; padding: 0 6px 0 3px; gap: 6px; }
+  .v3d-chk input { width: 17px; height: 17px; }
 
-  /* Top-Left Pin & Backdrop tucked below top bar on mobile */
+  /* Pin & Backdrop moved AWAY from Safari's left-edge back-swipe zone (placed top-right beside World Portal!) */
   .canvas-top-left-hud {
-    top: 52px; left: 10px;
-    flex-direction: column; gap: 6px;
+    top: 64px; left: auto; right: 76px;
+    flex-direction: row; gap: 8px;
   }
-  .hud-icon-btn { width: 32px; height: 32px; font-size: 15px; }
+  .hud-icon-btn {
+    width: 44px; height: 44px; border-radius: 11px; font-size: 19px;
+  }
+  .hud-icon-btn svg { width: 19px; height: 19px; }
 
-  /* Compact World Portal below top bar on right */
-  .world-pip { top: 52px; right: 10px; }
-  .pip-square { width: 52px; height: 52px; border-radius: 9px; }
+  /* Compact World Portal top-right (aligned with Pin & Backdrop row) */
+  .world-pip { top: 64px; right: 10px; }
+  .pip-square { width: 56px; height: 56px; border-radius: 11px; }
   .pip-drawer { display: none; }
 
-  /* Vertical Layer Rail fits cleanly between World Portal & bottom scrubber */
+  /* Vertical Layer Rail: HIG 54px rail with 44px buttons + chunky thumb slider */
   .slice-v-rail {
-    right: 10px; top: 114px;
-    bottom: calc(68px + env(safe-area-inset-bottom));
-    width: 44px; padding: 6px 3px; gap: 5px;
+    right: 10px; top: 130px;
+    bottom: calc(80px + env(safe-area-inset-bottom));
+    width: 54px; padding: 8px 4px; gap: 6px; border-radius: 14px;
   }
-  .v-step-btn { width: 30px; height: 24px; }
-  .v-mode-btn { width: 32px; height: 26px; }
+  .v-rail-readout strong { font-size: 12px; }
+  .v-rail-readout span { font-size: 10px; }
+  .v-step-btn { width: 44px; height: 36px; font-size: 12px; border-radius: 9px; }
+  .v-mode-btn { width: 44px; height: 40px; font-size: 16px; border-radius: 9px; }
+  #slice-layer-slider { width: 34px; }
+  #slice-layer-slider::-webkit-slider-thumb { width: 26px; height: 26px; }
 
-  /* Scaled ViewCube seated cleanly above the full-width bottom timeline bar */
+  /* ViewCube cleanly above the full-width bottom timeline bar */
   .canvas-hud {
-    left: 8px;
-    bottom: calc(64px + env(safe-area-inset-bottom));
-    transform: scale(0.76);
+    left: 10px;
+    bottom: calc(82px + env(safe-area-inset-bottom));
+    transform: scale(0.84);
     transform-origin: bottom left;
   }
 
-  /* Full-width thumb-friendly bottom progression scrubber */
+  /* Full-width HIG 44px bottom progression scrubber */
   .slice-prog-bar, .slice-prog-bar.wide-2d {
     left: 10px; right: 10px;
     bottom: calc(10px + env(safe-area-inset-bottom));
-    padding: 6px 8px; gap: 6px;
+    min-height: 58px; padding: 6px 8px; gap: 6px; border-radius: 14px;
   }
-  .prog-step-btn { width: 30px; height: 30px; font-size: 16px; }
-  .prog-gcode-btn { height: 30px; padding: 0 9px; font-size: 12px; }
-  .prog-track { height: 30px; min-width: 80px; }
-  .prog-thumb { width: 18px; height: 18px; }
+  .prog-step-btn { width: 44px; height: 44px; font-size: 20px; border-radius: 10px; }
+  .prog-gcode-btn { height: 44px; min-width: 44px; padding: 0 10px; font-size: 13px; border-radius: 10px; }
+  .prog-track { height: 44px; min-width: 80px; }
+  .prog-minimap, .prog-unplayed { height: 12px; }
+  .prog-thumb { width: 26px; height: 26px; border-width: 2.5px; }
+  .slice-prog-bar.is-zoomed .prog-thumb { width: 28px; height: 28px; }
+  .prog-zoom-badge { font-size: 12px; padding: 4px 10px; }
   .slice-legend {
-    bottom: calc(58px + env(safe-area-inset-bottom));
-    font-size: 10px; padding: 3px 8px; gap: 6px;
+    bottom: calc(74px + env(safe-area-inset-bottom));
+    font-size: 11px; padding: 4px 10px; gap: 6px;
   }
-  .legend-bar { width: 64px; }
+  .legend-bar { width: 72px; }
 
   /* Bottom-sheet G-code drawer on mobile (keep 3D canvas visible in top half!) */
   .gcode-panel {
@@ -754,34 +817,37 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     padding-bottom: env(safe-area-inset-bottom);
     box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.55);
   }
+  .gcode-ctrl-row button { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
+  .gc-line { padding: 4px 10px; font-size: 12px; }
   #stage.gcode-open .world-pip,
   #stage.gcode-open .slice-v-rail { right: 10px; }
-  #stage.gcode-open .slice-v-rail { bottom: calc(42dvh + 56px); }
+  #stage.gcode-open .slice-v-rail { bottom: calc(42dvh + 72px); }
   #stage.gcode-open .slice-prog-bar {
     right: 10px;
     bottom: calc(42dvh + 8px);
   }
-  #stage.gcode-open .canvas-hud { bottom: calc(42dvh + 60px); }
+  #stage.gcode-open .canvas-hud { bottom: calc(42dvh + 74px); }
   #stage.gcode-open .view-3d-switcher,
   #stage.gcode-open .slice-legend { left: 50%; }
-  #stage.gcode-open .slice-legend { bottom: calc(42dvh + 54px); }
+  #stage.gcode-open .slice-legend { bottom: calc(42dvh + 70px); }
 
   /* Popovers fit cleanly inside narrow phone screens */
   .fil-popover, .pin-popover {
-    width: min(92vw, 330px);
+    width: min(92vw, 340px);
     max-height: 70dvh;
   }
   .toast {
-    bottom: calc(64px + env(safe-area-inset-bottom));
+    bottom: calc(78px + env(safe-area-inset-bottom));
     max-width: calc(100vw - 32px);
     text-align: center;
   }
+  .gesture-pill { top: 118px; }
 }
 
 @media (max-width: 540px) {
   .brand strong { display: none; }
-  .tab { padding: 5px 7px; font-size: 11.5px; }
-  .icon-pill-btn { width: 26px; height: 26px; }
+  .tab { padding: 0 10px; font-size: 13px; }
+  .icon-pill-btn { width: 36px; height: 36px; }
 }
 
 

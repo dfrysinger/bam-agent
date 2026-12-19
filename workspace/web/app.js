@@ -32,13 +32,35 @@ let suppressPush = false;
 let pushTimer = null;
 let lastAppliedFocusSeq = 0;
 let mobDrawer = null; // 'left' | 'right' | null
+let hudHidden = false;
 
 function isMobileViewport() {
   return window.innerWidth <= 900;
 }
 
+function setHudHidden(hidden) {
+  hudHidden = !!hidden;
+  document.body.classList.toggle('hud-hidden', hudHidden);
+}
+
+function toggleHud() {
+  setHudHidden(!hudHidden);
+}
+
+function showGesturePill(label) {
+  const el = $('gesture-pill');
+  if (!el) return;
+  if (label) {
+    el.textContent = label;
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
 function setMobDrawer(which) {
   mobDrawer = which || null;
+  if (mobDrawer && hudHidden) setHudHidden(false);
   $('left-panel').classList.toggle('mob-open', mobDrawer === 'left');
   $('right-panel').classList.toggle('mob-open', mobDrawer === 'right');
   $('mob-scrim').classList.toggle('hidden', !mobDrawer);
@@ -326,6 +348,8 @@ const asmView = new AssemblyView($('assembly-host'), {
   },
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly' }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onToggleHud: () => toggleHud(),
+  onGestureMode: (lbl) => showGesturePill(lbl),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
 const printView = new AssemblyView($('print-host'), {
@@ -337,6 +361,9 @@ const printView = new AssemblyView($('print-host'), {
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print' }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onTop2DChange: (isTop) => handleTop2DChanged(isTop),
+  onToggleHud: () => toggleHud(),
+  onGestureMode: (lbl) => showGesturePill(lbl),
+  canTouchJumpSlice: () => !hudHidden && activeLayerSegMax > 0 && activeLayerProg < activeLayerSegMax,
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== activeLayerIdx) {
       await setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
@@ -376,6 +403,7 @@ function closePinPopover() {
 }
 
 function openPinPopover(pin) {
+  if (hudHidden) setHudHidden(false);
   // Toggle closed when clicking the same existing pin a second time
   if (pendingPin && pendingPin.id && pin.id && pendingPin.id === pin.id) {
     closePinPopover();
@@ -2425,6 +2453,11 @@ window.addEventListener('keydown', async (e) => {
     return;
   }
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    toggleHud();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
     if (e.shiftKey) doRedo(); else doUndo();

@@ -261,6 +261,8 @@ export class AssemblyView {
     this._orbitDrag = null;
     this._touches = new Map();
     this._pinch = null;
+    this._tapHold = null;            // 1-handed tap + tap-and-drag (vertical = Zoom, horizontal-first = Pan)
+    this._singleTapTimer = null;
     this._longPressTimer = null;
     this._longPressFired = false;
     this._lastTap = { t: 0, x: 0, y: 0 };
@@ -724,6 +726,41 @@ export class AssemblyView {
         this._longPressTimer = null;
       }
     };
+    const clearSingleTap = () => {
+      if (this._singleTapTimer) {
+        clearTimeout(this._singleTapTimer);
+        this._singleTapTimer = null;
+      }
+    };
+    const setGestureBadge = (label) => {
+      if (this.cb.onGestureMode) this.cb.onGestureMode(label || '');
+    };
+    const pickAssemblyPartAt = (clientX, clientY) => {
+      if (!this.modelRoot.visible) return null;
+      this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+      const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
+      const hits = this._raycaster.intersectObjects(meshes, false);
+      if (!hits.length) return null;
+      const d0 = hits[0].distance;
+      const near = [];
+      const seenPids = new Set();
+      for (const h of hits) {
+        if (h.distance - d0 > 0.25) break;
+        const id = h.object.userData.partId;
+        if (!seenPids.has(id)) {
+          seenPids.add(id);
+          const sz = h.object.geometry?.boundingBox?.getSize(new THREE.Vector3());
+          const vol = sz ? (sz.x * sz.y * sz.z) : 1e9;
+          near.push({ hit: h, pid: id, vol });
+        }
+      }
+      near.sort((a, b) => a.vol - b.vol);
+      let chosen = near[0];
+      if (near.length > 1 && this.selectedIds.size === 1 && this.selectedIds.has(chosen.pid)) {
+        chosen = near[1];
+      }
+      return chosen.pid;
+    };
 
     dom.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'touch') {
@@ -732,6 +769,9 @@ export class AssemblyView {
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
         if (this._touches.size === 2) {
           clearLongPress();
+          clearSingleTap();
+          this._tapHold = null;
+          setGestureBadge('');
           this._orbitDrag = null;
           this._pointerDown = null;
           const [p1, p2] = [...this._touches.values()];
@@ -744,19 +784,44 @@ export class AssemblyView {
           return;
         }
         if (this._touches.size > 2) return;
+
+        // Check for Google-Maps-style "Tap + Tap-and-Hold-and-Drag" (within 320ms & 44px of previous quick tap!)
+        const now = performance.now();
+        const isSecondTap = (now - this._lastTap.t) < 320
+          && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 44;
+        if (isSecondTap) {
+          clearSingleTap();
+          clearLongPress();
+          this._lastTap = { t: 0, x: 0, y: 0 };
+          const pivot = this._smartPivotPoint(e);
+          this._tapHold = {
+            x0: e.clientX, y0: e.clientY,
+            lastX: e.clientX, lastY: e.clientY,
+            lock: null, // null -> 'zoom' (vertical first) | 'pan' (horizontal first, then free 2D pan!)
+            pivot,
+            moved: false,
+          };
+          this._pointerDown = [e.clientX, e.clientY];
+          return;
+        }
+
+        // First touch down: schedule 500ms Tap-and-Hold Pin Drop
         this._longPressFired = false;
         const sx = e.clientX, sy = e.clientY;
         clearLongPress();
         this._longPressTimer = setTimeout(() => {
           this._longPressTimer = null;
-          if (this._touches.size === 1 && !this._pinch && (!this._orbitDrag || !this._orbitDrag.moved)) {
+          if (this._touches.size === 1 && !this._pinch && !this._tapHold && (!this._orbitDrag || !this._orbitDrag.moved)) {
             this._longPressFired = true;
             this._orbitDrag = null;
             this._hidePivotDot();
             const info = this.pickPinAtClient(sx, sy);
-            if (info) this.cb.onDropPin(info);
+            if (info) {
+              if (navigator.vibrate) navigator.vibrate(15);
+              this.cb.onDropPin(info);
+            }
           }
-        }, 550);
+        }, 500);
       } else {
         if (e.button === 2) {
           this._rightDown = [e.clientX, e.clientY];
@@ -796,6 +861,35 @@ export class AssemblyView {
           this._showPivotDot(this._pinch.pivot, 0);
           return;
         }
+        // 1-Handed Tap + Tap-and-Drag (vertical first -> Google Maps Zoom; horizontal first -> free 2D Pan!)
+        if (this._tapHold) {
+          const th = this._tapHold;
+          const dx = e.clientX - th.lastX;
+          const dy = e.clientY - th.lastY;
+          if (!th.lock) {
+            const totalDx = e.clientX - th.x0;
+            const totalDy = e.clientY - th.y0;
+            if (Math.hypot(totalDx, totalDy) < 10) return;
+            th.moved = true;
+            if (Math.abs(totalDx) > Math.abs(totalDy)) {
+              th.lock = 'pan';
+              setGestureBadge('1-Hand Pan');
+            } else {
+              th.lock = 'zoom';
+              setGestureBadge('1-Hand Zoom');
+            }
+          }
+          th.lastX = e.clientX;
+          th.lastY = e.clientY;
+          if (th.lock === 'pan') {
+            this._panScreen(dx, dy);
+          } else {
+            // Google Maps convention: drag DOWN zooms IN, drag UP zooms OUT
+            this._zoomAboutPoint(th.pivot, Math.pow(1.0085, -dy));
+            this._showPivotDot(th.pivot, 0);
+          }
+          return;
+        }
       }
       if (!this._orbitDrag) {
         if (e.pointerType !== 'touch') {
@@ -810,7 +904,7 @@ export class AssemblyView {
       }
       const dx = e.clientX - this._orbitDrag.x;
       const dy = e.clientY - this._orbitDrag.y;
-      const thresh = e.pointerType === 'touch' ? 6 : 3;
+      const thresh = e.pointerType === 'touch' ? 7 : 3;
       if (!this._orbitDrag.moved && Math.hypot(dx, dy) < thresh) return;
       clearLongPress();
       this._orbitDrag.moved = true;
@@ -832,6 +926,28 @@ export class AssemblyView {
             this._pointerDown = null;
             this._hidePivotDot();
             this.cb.onCameraChange(this.getCameraState());
+          }
+          return;
+        }
+        if (this._tapHold) {
+          const th = this._tapHold;
+          this._tapHold = null;
+          this._pointerDown = null;
+          setGestureBadge('');
+          this._hidePivotDot();
+          if (th.moved) {
+            this.cb.onCameraChange(this.getCameraState());
+            return;
+          }
+          // Quick second tap without drag = Double-Tap -> frame tapped part (or fit whole model)!
+          if (!cancelled) {
+            const pid = pickAssemblyPartAt(e.clientX, e.clientY);
+            if (pid) {
+              if (!this.selectedIds.has(pid)) this.cb.onSelectPart(pid, false);
+              this.frameSelection(true);
+            } else {
+              this.fitCamera('iso', true);
+            }
           }
           return;
         }
@@ -868,58 +984,60 @@ export class AssemblyView {
         this.cb.onCameraChange(this.getCameraState());
         return;
       }
-      if (dist > (e.pointerType === 'touch' ? 10 : 5)) return;
+      if (dist > (e.pointerType === 'touch' ? 12 : 5)) return;
 
-      // Double-tap on touch frames tapped part (or fits whole model)
-      if (e.pointerType === 'touch') {
-        const now = performance.now();
-        if (now - this._lastTap.t < 330 && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 28) {
-          this._lastTap = { t: 0, x: 0, y: 0 };
-          this.frameSelection(true);
-          return;
-        }
-        this._lastTap = { t: now, x: e.clientX, y: e.clientY };
-      }
-
-      const pinHit = this._hitPinAtClient(e.clientX, e.clientY);
+      const cx = e.clientX, cy = e.clientY;
+      const pinHit = this._hitPinAtClient(cx, cy);
       if (pinHit && this.cb.onSelectPin) {
         this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
         return;
       }
+
+      if (e.pointerType === 'touch') {
+        // Record quick tap so a follow-up tap within 320ms triggers Double-Tap or 1-Hand Zoom/Pan
+        this._lastTap = { t: performance.now(), x: cx, y: cy };
+        clearSingleTap();
+        this._singleTapTimer = setTimeout(() => {
+          this._singleTapTimer = null;
+          // In Sliced mode: tap on bead jumps print head ONLY when HUD is up & timeline < 100%; tapping air toggles HUD!
+          if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d) {
+            const mv = this.pickSliceMoveAtClient(cx, cy);
+            if (mv && this.cb.canTouchJumpSlice && this.cb.canTouchJumpSlice() && this.cb.onPickSliceMove) {
+              this.cb.onPickSliceMove(mv);
+              return;
+            }
+            if (!mv && this.cb.onToggleHud) {
+              this.cb.onToggleHud();
+              return;
+            }
+            // Tapped on bead while timeline is at 100% (or HUD hidden): toggle HUD cleanly!
+            if (this.cb.onToggleHud) this.cb.onToggleHud();
+            return;
+          }
+          // In Assembly / Model mode: tap part selects it; tap empty air deselects or toggles HUD!
+          const pid = pickAssemblyPartAt(cx, cy);
+          if (pid) {
+            this.cb.onSelectPart(pid, false);
+          } else if (this.selectedIds.size > 0) {
+            this.cb.onSelectPart(null, false);
+          } else if (this.cb.onToggleHud) {
+            this.cb.onToggleHud();
+          }
+        }, 270);
+        return;
+      }
+
+      // Desktop mouse single-click (immediate, zero delay)
       if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && this.cb.onPickSliceMove) {
-        const mv = this.pickSliceMoveAtClient(e.clientX, e.clientY);
+        const mv = this.pickSliceMoveAtClient(cx, cy);
         if (mv) {
           this.cb.onPickSliceMove(mv);
           return;
         }
       }
-      if (!this.modelRoot.visible) return;
-      this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
-      const meshes = [...this.partMeshes.values()].map((x) => x.mesh).filter((m) => m.visible);
-      const hits = this._raycaster.intersectObjects(meshes, false);
-      if (hits.length > 0) {
-        const d0 = hits[0].distance;
-        const near = [];
-        const seenPids = new Set();
-        for (const h of hits) {
-          if (h.distance - d0 > 0.25) break;
-          const id = h.object.userData.partId;
-          if (!seenPids.has(id)) {
-            seenPids.add(id);
-            const sz = h.object.geometry?.boundingBox?.getSize(new THREE.Vector3());
-            const vol = sz ? (sz.x * sz.y * sz.z) : 1e9;
-            near.push({ hit: h, pid: id, vol });
-          }
-        }
-        near.sort((a, b) => a.vol - b.vol);
-        let chosen = near[0];
-        if (near.length > 1 && this.selectedIds.size === 1 && this.selectedIds.has(chosen.pid)) {
-          chosen = near[1];
-        }
-        this.cb.onSelectPart(chosen.pid, e.shiftKey || e.metaKey || e.ctrlKey);
-      } else {
-        this.cb.onSelectPart(null, false);
-      }
+      const pid = pickAssemblyPartAt(cx, cy);
+      if (pid) this.cb.onSelectPart(pid, e.shiftKey || e.metaKey || e.ctrlKey);
+      else this.cb.onSelectPart(null, false);
     };
 
     dom.addEventListener('pointerup', (e) => endTouchOrMouse(e, false));
