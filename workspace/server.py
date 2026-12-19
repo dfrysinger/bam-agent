@@ -611,7 +611,7 @@ class WorkspaceHub:
             return res
 
     def slice_3d_payload(self):
-        """Pack all sliced extrusion segments across all layers into a compact binary buffer for WebGL 3D viewing."""
+        """Pack all sliced extrusion segments and 3D seam markers across all layers into a compact binary buffer."""
         with self.lock:
             p = self.parsed_slice
             if not p:
@@ -619,9 +619,15 @@ class WorkspaceHub:
             if self._slice_3d_cache is not None:
                 return self._slice_3d_cache
 
-            # First pass: collect filtered segments and speed/flow ranges
+            try:
+                default_lh = float(p["config"].get("layer_height") or 0.2)
+            except (TypeError, ValueError):
+                default_lh = 0.2
+
+            # First pass: collect filtered segments, speed/flow ranges, and outer-wall seam positions
             layers_meta = []
             filtered_layers = []
+            seams_all = []  # (x, y, z, flags): bit0=scarf, bit1=open_gap
             sp_lo, sp_hi = 1e9, 0.0
             fl_lo, fl_hi = 1e9, 0.0
             seg_total = 0
@@ -629,12 +635,29 @@ class WorkspaceHub:
             for ln in p["layer_nums"]:
                 ld = p["layers"][ln]
                 segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
+                seam_start = len(seams_all)
+                # Extract outer wall seams (start of each outer wall chain + open-loop gap indicator)
+                for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
+                    sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
+                    ex, ey = ch[-1][SEG_X1], ch[-1][SEG_Y1]
+                    scarf = 1 if any(abs(s[SEG_DZ]) > 1e-4 for s in ch) else 0
+                    is_open = 2 if ((ex - sx) ** 2 + (ey - sy) ** 2) > 0.36 else 0
+                    # Estimate physical bead height for the first segment of the chain so the seam sits at bead mid-Z
+                    s0 = ch[0]
+                    denom0 = (s0[SEG_W] or 0.42) * s0[SEG_SPEED]
+                    bh0 = (s0[SEG_FLOW] / denom0 / 0.90) if (denom0 > 1e-4 and s0[SEG_FLOW] > 1e-4) else (ld["height"] or default_lh)
+                    bh0 = max(0.06, min(0.80, bh0))
+                    seams_all.append((sx, sy, ld["z"] - bh0 * 0.5, float(scarf | is_open)))
+                seam_count = len(seams_all) - seam_start
+
                 layers_meta.append({
                     "layer": ln,
                     "z": round(ld["z"], 3),
-                    "height": round(ld["height"] or 0.2, 3),
+                    "height": round(ld["height"] or default_lh, 3),
                     "start": seg_total,
                     "count": len(segs),
+                    "seam_start": seam_start,
+                    "seam_count": seam_count,
                 })
                 for s in segs:
                     sp = s[SEG_SPEED]
@@ -649,7 +672,7 @@ class WorkspaceHub:
                             fl_lo = fl
                         if fl > fl_hi:
                             fl_hi = fl
-                filtered_layers.append(segs)
+                filtered_layers.append((ld, segs))
                 seg_total += len(segs)
 
             if sp_lo > sp_hi:
@@ -661,12 +684,14 @@ class WorkspaceHub:
 
             coords = bytearray(seg_total * 16)
             attrs = bytearray(seg_total * 4)
-            widths = bytearray(seg_total * 2)
+            dims = bytearray(seg_total * 4)  # [uint16 w_code, uint16 h_x200]
+            seam_buf = bytearray(len(seams_all) * 16)
             pack_f4 = struct.Struct("<ffff").pack_into
-            pack_u2 = struct.Struct("<H").pack_into
+            pack_u2u2 = struct.Struct("<HH").pack_into
 
             idx = 0
-            for segs in filtered_layers:
+            for ld, segs in filtered_layers:
+                lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
                 for s in segs:
                     pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
                     fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
@@ -678,15 +703,27 @@ class WorkspaceHub:
                     attrs[aoff + 1] = fil
                     attrs[aoff + 2] = sp_u8
                     attrs[aoff + 3] = fl_u8
-                    w_code = max(1, min(32767, int(round((s[SEG_W] or 0.42) * 100.0))))
+                    w_mm = s[SEG_W] or 0.42
+                    w_code = max(1, min(32767, int(round(w_mm * 100.0))))
                     if abs(s[SEG_DZ]) > 1e-4:
                         w_code |= 0x8000
-                    pack_u2(widths, idx * 2, w_code)
+                    # True physical bead height from volumetric flow (fixes interleaved variable-layer-height Z deltas!)
+                    denom = w_mm * s[SEG_SPEED]
+                    if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
+                        phys_h = max(0.06, min(0.80, s[SEG_FLOW] / denom / 0.90))
+                    else:
+                        phys_h = max(0.06, min(0.80, lh_fallback))
+                    h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                    pack_u2u2(dims, idx * 4, w_code, h_code)
                     idx += 1
+
+            for si, (sx, sy, sz, sflags) in enumerate(seams_all):
+                pack_f4(seam_buf, si * 16, sx, sy, sz, sflags)
 
             hdr = {
                 "layers": layers_meta,
                 "seg_total": seg_total,
+                "seam_total": len(seams_all),
                 "bbox": [round(v, 2) for v in p["bbox"]],
                 "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
                 "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
@@ -697,7 +734,14 @@ class WorkspaceHub:
             hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
             pad = (-len(hdr_bytes)) & 3
             hdr_padded = hdr_bytes + (b" " * pad)
-            blob = struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(widths)
+            blob = (
+                struct.pack("<I", len(hdr_padded))
+                + hdr_padded
+                + bytes(coords)
+                + bytes(attrs)
+                + bytes(dims)
+                + bytes(seam_buf)
+            )
             self._slice_3d_cache = blob
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             if active_pl is not None:

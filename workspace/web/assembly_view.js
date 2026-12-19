@@ -38,28 +38,46 @@ function heatRgb(t) {
   ];
 }
 
-// Chamfered 6-sided filament bead prism (unit X length [-0.5..0.5], Y height [-0.5..0.5], Z width [-0.5..0.5])
+// Closed 3D extruded filament stadium bead (flat top/bottom weld + smooth rounded side walls + solid end caps)
+// Unit X length [-0.5..0.5], Y height [-0.5..0.5], Z width [-0.5..0.5]
 function makeBeadGeometry() {
-  const prof = [
-    [ 0.5, -0.36],
-    [ 0.5,  0.36],
-    [ 0.0,  0.50],
-    [-0.5,  0.36],
-    [-0.5, -0.36],
-    [ 0.0, -0.50],
-  ];
+  // Smooth side strip vertices [y, z, ny, nz]
   const pos = [];
-  for (let i = 0; i < 6; i++) {
-    const [y0, z0] = prof[i];
-    const [y1, z1] = prof[(i + 1) % 6];
-    pos.push(
-      -0.5, y0, z0,  -0.5, y1, z1,   0.5, y1, z1,
-      -0.5, y0, z0,   0.5, y1, z1,   0.5, y0, z0,
-    );
+  const norm = [];
+  const pushTri = (a, b, c, na, nb, nc) => {
+    pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    norm.push(na[0], na[1], na[2], nb[0], nb[1], nb[2], nc[0], nc[1], nc[2]);
+  };
+  const pushSideQuad = (y0, z0, n0, y1, z1, n1) => {
+    const a = [-0.5, y0, z0], b = [-0.5, y1, z1], c = [0.5, y1, z1], d = [0.5, y0, z0];
+    pushTri(a, b, c, n0, n1, n1);
+    pushTri(a, c, d, n0, n1, n0);
+  };
+
+  // Flat top (normal +Y)
+  pushSideQuad(0.50, -0.28, [0, 1, 0], 0.50, 0.28, [0, 1, 0]);
+  // Right rounded filament bulge (smoothly curved normals catch studio highlights & darken inter-layer creases!)
+  pushSideQuad( 0.50,  0.28, [0,  0.64,  0.77],  0.00,  0.50, [0,  0.00,  1.00]);
+  pushSideQuad( 0.00,  0.50, [0,  0.00,  1.00], -0.50,  0.28, [0, -0.64,  0.77]);
+  // Flat bottom (normal -Y)
+  pushSideQuad(-0.50, 0.28, [0, -1, 0], -0.50, -0.28, [0, -1, 0]);
+  // Left rounded filament bulge
+  pushSideQuad(-0.50, -0.28, [0, -0.64, -0.77],  0.00, -0.50, [0,  0.00, -1.00]);
+  pushSideQuad( 0.00, -0.50, [0,  0.00, -1.00],  0.50, -0.28, [0,  0.64, -0.77]);
+
+  // Solid closed end caps at x = -0.5 and x = +0.5
+  const cap = [[0.50, -0.28], [0.50, 0.28], [0.00, 0.50], [-0.50, 0.28], [-0.50, -0.28], [0.00, -0.50]];
+  for (let i = 1; i < cap.length - 1; i++) {
+    const p0 = cap[0], p1 = cap[i], p2 = cap[i + 1];
+    // +X cap (CCW looking from +X)
+    pushTri([0.5, p0[0], p0[1]], [0.5, p1[0], p1[1]], [0.5, p2[0], p2[1]], [1, 0, 0], [1, 0, 0], [1, 0, 0]);
+    // -X cap (CCW looking from -X)
+    pushTri([-0.5, p0[0], p0[1]], [-0.5, p2[0], p2[1]], [-0.5, p1[0], p1[1]], [-1, 0, 0], [-1, 0, 0], [-1, 0, 0]);
   }
+
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.computeVertexNormals();
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   return geo;
 }
 
@@ -953,6 +971,10 @@ export class AssemblyView {
       this.slice3d.mesh.geometry?.dispose();
       this.slice3d.mesh.material?.dispose();
     }
+    if (this.slice3d?.seamMesh) {
+      this.slice3d.seamMesh.geometry?.dispose();
+      this.slice3d.seamMesh.material?.dispose();
+    }
     this.slice3dGroup.clear();
     this.slice3d = null;
     this.slice3dGroup.visible = false;
@@ -965,6 +987,10 @@ export class AssemblyView {
       this.slice3d.mesh.geometry?.dispose();
       this.slice3d.mesh.material?.dispose();
     }
+    if (this.slice3d?.seamMesh) {
+      this.slice3d.seamMesh.geometry?.dispose();
+      this.slice3d.seamMesh.material?.dispose();
+    }
     this.slice3dGroup.clear();
     this.slice3d = null;
 
@@ -973,12 +999,15 @@ export class AssemblyView {
     const hdrText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 4, hdrLen));
     const hdr = JSON.parse(hdrText);
     const n = hdr.seg_total || 0;
+    const seamN = hdr.seam_total || 0;
     const offCoords = 4 + hdrLen;
     const offAttrs = offCoords + n * 16;
-    const offWidths = offAttrs + n * 4;
+    const offDims = offAttrs + n * 4;
+    const offSeams = offDims + n * 4;
     const coords = new Float32Array(arrayBuffer, offCoords, n * 4);
     const attrs = new Uint8Array(arrayBuffer, offAttrs, n * 4);
-    const widths = new Uint16Array(arrayBuffer, offWidths, n);
+    const dims = new Uint16Array(arrayBuffer, offDims, n * 2);
+    const seams = seamN > 0 ? new Float32Array(arrayBuffer, offSeams, seamN * 4) : new Float32Array(0);
 
     if (this.buildPlateMode) {
       this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
@@ -992,7 +1021,9 @@ export class AssemblyView {
     const { cx, cy, cz } = this.originOffset;
 
     const beadGeo = makeBeadGeometry();
-    const beadMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const beadMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.42, metalness: 0.04,
+    });
     const mesh = new THREE.InstancedMesh(beadGeo, beadMat, Math.max(1, n));
     mesh.frustumCulled = false;
     mesh.castShadow = false;
@@ -1001,9 +1032,6 @@ export class AssemblyView {
     const matArr = mesh.instanceMatrix.array;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const lay of hdr.layers) {
-      const h = Math.max(0.06, lay.height || 0.2);
-      const yMid = (lay.z - h * 0.5) - cz;
-      const hy = h * 0.94;
       const end = lay.start + lay.count;
       for (let i = lay.start; i < end; i++) {
         const c4 = i * 4;
@@ -1022,8 +1050,12 @@ export class AssemblyView {
         }
         const ux = dx / len, uz = dz / len;
         const px = -uz, pz = ux;
-        const w = Math.max(0.15, (widths[i] & 0x7fff) / 100.0);
-        const lCap = len + w * 0.28;
+        const d2 = i * 2;
+        const w = Math.max(0.15, (dims[d2] & 0x7fff) / 100.0);
+        const physH = Math.max(0.06, (dims[d2 + 1] || 40) / 200.0);
+        const yMid = (lay.z - physH * 0.5) - cz;
+        const hy = physH * 1.04;
+        const lCap = len + w * 0.42;
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
@@ -1052,13 +1084,46 @@ export class AssemblyView {
     mesh.count = n;
     this.slice3dGroup.add(mesh);
 
+    // 3D Outer-wall Seam markers (white = Z-seam, cyan = scarf seam, bright red = open seam gap)
+    let seamMesh = null;
+    if (seamN > 0) {
+      const sGeo = new THREE.SphereGeometry(0.42, 10, 10);
+      const sMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
+      seamMesh.frustumCulled = false;
+      const smArr = seamMesh.instanceMatrix.array;
+      const scArr = new Float32Array(seamN * 3);
+      const tmp = new THREE.Color();
+      for (let i = 0; i < seamN; i++) {
+        const s4 = i * 4;
+        const sx = seams[s4] - cx;
+        const sz = -(seams[s4 + 1] - cy);
+        const sy = seams[s4 + 2] - cz;
+        const flags = Math.round(seams[s4 + 3]);
+        const isOpen = (flags & 2) !== 0;
+        const isScarf = (flags & 1) !== 0;
+        const sc = isOpen ? 1.35 : 1.0;
+        const m16 = i * 16;
+        smArr[m16 + 0] = sc; smArr[m16 + 5] = sc; smArr[m16 + 10] = sc; smArr[m16 + 15] = 1;
+        smArr[m16 + 12] = sx; smArr[m16 + 13] = sy; smArr[m16 + 14] = sz;
+        tmp.set(isOpen ? '#ff3b3b' : (isScarf ? '#28f5ff' : '#ffffff'));
+        scArr[i * 3] = tmp.r; scArr[i * 3 + 1] = tmp.g; scArr[i * 3 + 2] = tmp.b;
+      }
+      seamMesh.instanceMatrix.needsUpdate = true;
+      seamMesh.instanceColor = new THREE.InstancedBufferAttribute(scArr, 3);
+      seamMesh.count = seamN;
+      seamMesh.visible = false;
+      this.slice3dGroup.add(seamMesh);
+    }
+
     const bboxBox = isFinite(minX)
       ? new THREE.Box3(new THREE.Vector3(minX, Math.max(0, minY - 0.5), minZ), new THREE.Vector3(maxX, maxY + 0.5, maxZ))
       : null;
 
     this.slice3d = {
-      hdr, coords, attrs, widths, mesh, bboxBox,
+      hdr, coords, attrs, dims, mesh, seamMesh, bboxBox,
       colorMode: 'feature',
+      showSeams: false,
       layerIdx: Math.max(0, hdr.layers.length - 1),
     };
     this.setSlice3DColorMode('feature');
@@ -1067,6 +1132,14 @@ export class AssemblyView {
       this.fitCamera('iso', false);
     }
     return hdr;
+  }
+
+  setShowSeams3D(show) {
+    if (!this.slice3d) return;
+    this.slice3d.showSeams = !!show;
+    if (this.slice3d.seamMesh) {
+      this.slice3d.seamMesh.visible = this.slice3d.showSeams || this.slice3d.colorMode === 'seam';
+    }
   }
 
   setSlice3DLayerIndex(idx, segInLayer = null) {
@@ -1078,6 +1151,9 @@ export class AssemblyView {
     this.slice3d.layerIdx = clamped;
     this.slice3d.segInLayer = segN;
     this.slice3d.mesh.count = lay.start + segN;
+    if (this.slice3d.seamMesh) {
+      this.slice3d.seamMesh.count = (lay.seam_start || 0) + (segN > 0 ? (lay.seam_count || 0) : 0);
+    }
     this._updateNozzleMarker(lay, segN);
   }
 
@@ -1103,7 +1179,7 @@ export class AssemblyView {
   setSlice3DColorMode(colorMode) {
     if (!this.slice3d) return;
     this.slice3d.colorMode = colorMode || 'feature';
-    const { hdr, attrs, widths, mesh } = this.slice3d;
+    const { hdr, attrs, dims, mesh, seamMesh } = this.slice3d;
     const n = hdr.seg_total || 0;
     const colArr = mesh.instanceColor.array;
     const tmp = new THREE.Color();
@@ -1116,8 +1192,8 @@ export class AssemblyView {
     });
     const fallbackRgb = [0.62, 0.65, 0.70];
     const scarfRgb = (() => { tmp.set('#28ebf5'); return [tmp.r, tmp.g, tmp.b]; })();
-    const outerRgb = (() => { tmp.set('#f09141'); return [tmp.r, tmp.g, tmp.b]; })();
-    const dimRgb = (() => { tmp.set('#4c525e'); return [tmp.r, tmp.g, tmp.b]; })();
+    const seamOuterRgb = (() => { tmp.set('#6d788c'); return [tmp.r, tmp.g, tmp.b]; })();
+    const dimRgb = (() => { tmp.set('#3b414d'); return [tmp.r, tmp.g, tmp.b]; })();
 
     for (let i = 0; i < n; i++) {
       const a4 = i * 4;
@@ -1137,8 +1213,8 @@ export class AssemblyView {
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         rgb = [tmp.r, tmp.g, tmp.b];
       } else if (colorMode === 'seam') {
-        const isScarf = (widths[i] & 0x8000) !== 0;
-        rgb = isScarf ? scarfRgb : (fi === 0 ? outerRgb : dimRgb);
+        const isScarf = (dims[i * 2] & 0x8000) !== 0;
+        rgb = isScarf ? scarfRgb : (fi === 0 ? seamOuterRgb : dimRgb);
       } else {
         rgb = featRgb[fi] || fallbackRgb;
       }
@@ -1148,6 +1224,9 @@ export class AssemblyView {
       colArr[c3 + 2] = rgb[2];
     }
     mesh.instanceColor.needsUpdate = true;
+    if (seamMesh) {
+      seamMesh.visible = this.slice3d.showSeams || this.slice3d.colorMode === 'seam';
+    }
   }
 
   setView3DMode(mode) {

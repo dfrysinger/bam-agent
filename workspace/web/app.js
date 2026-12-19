@@ -1371,6 +1371,7 @@ function updatePlateViewControls() {
   $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
   $('slice-3d-color').classList.toggle('hidden', pv === '2d');
+  $('lbl-3d-seams').classList.toggle('hidden', pv === '2d');
   if (!showSlicerRails && gcodeOpen) {
     $('gcode-panel').classList.add('hidden');
     $('btn-gcode-toggle').classList.remove('active');
@@ -1533,6 +1534,7 @@ async function handleLoaded(st) {
         $('slice-layer-slider').max = String(maxIdx);
         $('slice-layer-slider').value = String(maxIdx);
         $('slice-3d-color').value = 'feature';
+        $('chk-3d-seams').checked = false;
         activeLayerIdx = maxIdx;
         const topLay = hdr.layers?.[maxIdx];
         activeLayerSegMax = topLay?.count || 0;
@@ -1672,7 +1674,11 @@ $('chk-gcode-moves').onchange = () => {
 $('slice-3d-color').onchange = () => {
   const cm = $('slice-3d-color').value;
   printView.setSlice3DColorMode(cm);
+  if (cm === 'seam') $('chk-3d-seams').checked = true;
   pushState({ color_mode: cm });
+};
+$('chk-3d-seams').onchange = () => {
+  printView.setShowSeams3D($('chk-3d-seams').checked);
 };
 
 // Inline Pin Popover bindings

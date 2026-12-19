@@ -201,8 +201,9 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         hdr_len = struct.unpack_from("<I", raw_3d, 0)[0]
         hdr_3d = json.loads(raw_3d[4:4 + hdr_len].decode("utf-8"))
         seg_n = hdr_3d["seg_total"]
+        seam_n = hdr_3d["seam_total"]
         assert seg_n > 0 and len(hdr_3d["layers"]) == 2
-        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 2)
+        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 4) + seam_n * 16
 
         # 1c. Per-layer G-code stepping endpoint aligns seg counter with layer segment count
         gc1 = get_json("/api/slice/layer/1/gcode")
