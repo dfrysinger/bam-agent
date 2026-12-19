@@ -52,6 +52,9 @@ from workspace import assembly, filaments
 
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
+DEFAULT_SESSION_PATH = os.path.expanduser(
+    os.environ.get("BAM_WORKSPACE_SESSION") or "~/.bam-agent/workspace_session.json"
+)
 
 FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
 FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
@@ -87,8 +90,11 @@ def _detect_capabilities(path):
 class WorkspaceHub:
     """Thread-safe shared state, loaded slice/assembly cache, SSE broadcaster, and capture coordinator."""
 
-    def __init__(self):
+    def __init__(self, persist_path=None):
         self.lock = threading.RLock()
+        self._persist_path = persist_path
+        self._save_timer = None
+        self._restoring = False
         self.state = {
             "version": 1,
             "world": "assembly",            # "assembly" (Assembled World) | "print" (Print Plates World)
@@ -115,6 +121,8 @@ class WorkspaceHub:
             "gcode_open": False,
             "viewport_2d": {"bbox": None},
             "camera_3d": {"pos": None, "target": None, "fov": 38},
+            "camera_assembly": {"pos": None, "target": None, "fov": 38},
+            "camera_print": {"pos": None, "target": None, "fov": 38},
             "view_3d": "model",
             "explode": 0.0,
             "hidden_parts": [],
@@ -139,6 +147,118 @@ class WorkspaceHub:
         self._pin_seq = 0
         self._focus_seq = 0
         self._catalog_cache = None
+
+    def _schedule_save_session(self, immediate=False):
+        if not self._persist_path or self._restoring:
+            return
+        if immediate:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            self.save_session()
+            return
+        if self._save_timer is not None:
+            self._save_timer.cancel()
+        t = threading.Timer(0.45, self.save_session)
+        t.daemon = True
+        self._save_timer = t
+        t.start()
+
+    def save_session(self):
+        path = self._persist_path
+        if not path or self._restoring:
+            return
+        with self.lock:
+            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            data = {
+                "assembly_file": self.state.get("assembly_file"),
+                "plates": [{"file": pl["file"], "plate_num": pl["plate_num"]} for pl in self.plates],
+                "active_plate_file": active_pl["file"] if active_pl else None,
+                "active_plate_num": active_pl["plate_num"] if active_pl else None,
+                "world": self.state.get("world"),
+                "plate_view": self.state.get("plate_view"),
+                "layer": self.state.get("layer"),
+                "seg_in_layer": self.state.get("seg_in_layer"),
+                "color_mode": self.state.get("color_mode"),
+                "show_ghost": self.state.get("show_ghost"),
+                "show_seams": self.state.get("show_seams"),
+                "show_travels": self.state.get("show_travels"),
+                "below_mode": self.state.get("below_mode"),
+                "top_2d": self.state.get("top_2d"),
+                "gcode_open": self.state.get("gcode_open"),
+                "camera_3d": self.state.get("camera_3d"),
+                "camera_assembly": self.state.get("camera_assembly"),
+                "camera_print": self.state.get("camera_print"),
+                "explode": self.state.get("explode"),
+                "hidden_parts": self.state.get("hidden_parts"),
+                "palette": self.state.get("palette"),
+                "pins": self.state.get("pins"),
+                "pin_seq": self._pin_seq,
+            }
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def restore_session(self):
+        path = self._persist_path
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return False
+        self._restoring = True
+        try:
+            asm_file = data.get("assembly_file")
+            if asm_file and os.path.exists(asm_file):
+                try:
+                    self.open_file(asm_file, world="assembly")
+                except Exception:
+                    pass
+            plates = data.get("plates") or []
+            loaded_any_plate = False
+            for idx, pl in enumerate(plates):
+                pf = pl.get("file")
+                if pf and os.path.exists(pf):
+                    try:
+                        self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate)
+                        loaded_any_plate = True
+                    except Exception:
+                        pass
+            with self.lock:
+                act_file = data.get("active_plate_file")
+                act_num = data.get("active_plate_num")
+                if act_file and self.plates:
+                    match = next((x for x in self.plates if x["file"] == act_file and (act_num is None or x["plate_num"] == act_num)), None)
+                    if match and match["id"] != self.state.get("active_plate_id"):
+                        self._activate_plate_locked(match["id"], preferred_view=data.get("plate_view"))
+                for k in (
+                    "world", "plate_view", "layer", "seg_in_layer", "color_mode",
+                    "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
+                    "gcode_open", "camera_3d", "camera_assembly", "camera_print",
+                    "explode", "hidden_parts",
+                ):
+                    if k in data and data[k] is not None:
+                        self.state[k] = data[k]
+                if isinstance(data.get("palette"), dict) and data["palette"]:
+                    merged = dict(self.state["palette"])
+                    merged.update(data["palette"])
+                    self.state["palette"] = merged
+                if isinstance(data.get("pins"), list):
+                    self.state["pins"] = data["pins"]
+                if isinstance(data.get("pin_seq"), int):
+                    self._pin_seq = max(self._pin_seq, data["pin_seq"])
+                self._sync_active_world_fields()
+                self.state["version"] += 1
+        finally:
+            self._restoring = False
+        return True
 
     def get_catalog(self, refresh=False):
         if self._catalog_cache is None or refresh:
@@ -260,6 +380,7 @@ class WorkspaceHub:
             self.state["version"] += 1
             st = self.snapshot_state()
         self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
         return st
 
     def remove_plate(self, plate_id):
@@ -284,6 +405,7 @@ class WorkspaceHub:
             self.state["version"] += 1
             st = self.snapshot_state()
         self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
         return st
 
     def plate_thumb(self, plate_id):
@@ -337,6 +459,7 @@ class WorkspaceHub:
                 self.state["version"] += 1
                 st = self.snapshot_state()
             self.broadcast("loaded", st)
+            self._schedule_save_session(immediate=True)
             return st
 
         # Print Plates World (multi-plate Bambu .3mf OR single/appended .gcode.3mf / .3mf)
@@ -414,6 +537,7 @@ class WorkspaceHub:
             self.state["version"] += 1
             st = self.snapshot_state()
         self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
         return st
 
     def update_state(self, patch, source="agent"):
@@ -422,8 +546,8 @@ class WorkspaceHub:
             allowed = (
                 "world", "plate_view", "mode", "layer", "seg_in_layer", "color_mode",
                 "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d", "gcode_open",
-                "viewport_2d", "camera_3d", "view_3d", "explode", "hidden_parts",
-                "selection", "focus", "palette", "note",
+                "viewport_2d", "camera_3d", "camera_assembly", "camera_print", "view_3d",
+                "explode", "hidden_parts", "selection", "focus", "palette", "note",
             )
             changed = False
             req_plate = patch.get("plate_id")
@@ -463,10 +587,15 @@ class WorkspaceHub:
                     vp.update(patch[k])
                     self.state["viewport_2d"] = vp
                     changed = True
-                elif k == "camera_3d" and isinstance(patch[k], dict):
-                    cam = dict(self.state["camera_3d"])
+                elif k in ("camera_3d", "camera_assembly", "camera_print") and isinstance(patch[k], dict):
+                    cam = dict(self.state[k])
                     cam.update(patch[k])
-                    self.state["camera_3d"] = cam
+                    self.state[k] = cam
+                    if k == "camera_3d":
+                        wk = "camera_print" if self.state.get("world") == "print" else "camera_assembly"
+                        wcam = dict(self.state[wk])
+                        wcam.update(patch[k])
+                        self.state[wk] = wcam
                     changed = True
                 else:
                     self.state[k] = patch[k]
@@ -481,6 +610,8 @@ class WorkspaceHub:
                         self._sync_active_world_fields()
                 self.state["version"] += 1
             st = self.snapshot_state()
+        if changed:
+            self._schedule_save_session(immediate=False)
         if changed and source != "browser":
             self.broadcast("loaded" if plate_switched else "state", st)
         return st
@@ -522,7 +653,9 @@ class WorkspaceHub:
                 "id": "P%d" % self._pin_seq,
                 "author": pin_data.get("author") or "human",
                 "mode": pin_data.get("mode") or self.state["mode"],
+                "plate_id": pin_data.get("plate_id") or self.state.get("active_plate_id"),
                 "layer": pin_data.get("layer", self.state["layer"]),
+                "seg_in_layer": pin_data.get("seg_in_layer"),
                 "x": pin_data.get("x"),
                 "y": pin_data.get("y"),
                 "z": pin_data.get("z"),
@@ -539,6 +672,7 @@ class WorkspaceHub:
             self.state["pins"].append(pin)
             self.state["version"] += 1
             st = self.snapshot_state()
+        self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
         return pin
 
@@ -556,6 +690,7 @@ class WorkspaceHub:
                     target[k] = str(patch[k] or "")
             self.state["version"] += 1
             st = self.snapshot_state()
+        self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
         return dict(target), st
 
@@ -566,6 +701,7 @@ class WorkspaceHub:
             if len(self.state["pins"]) != before:
                 self.state["version"] += 1
             st = self.snapshot_state()
+        self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
         return st
 
@@ -692,8 +828,10 @@ class WorkspaceHub:
             w_lo, w_hi = 1e9, 0.0
             seg_total = 0
 
+            scarf_top_ids = set()
             for ln in p["layer_nums"]:
                 ld = p["layers"][ln]
+                lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
                 segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
                 seam_start = len(seams_all)
                 # Extract outer wall seams:
@@ -715,6 +853,22 @@ class WorkspaceHub:
                         seams_all.append((sc_sx, sc_sy, z_mid, 1.0))
                         if (sc_ex - sc_sx) ** 2 + (sc_ey - sc_sy) ** 2 > 0.04:
                             seams_all.append((sc_ex, sc_ey, z_mid, 4.0))
+                        # Also flag the matching ceiling-down closing taper segments at the tail of this scarf chain
+                        # so BOTH interlocking scarf wedges render with the start->end gradient (visible from above too!).
+                        sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
+                        for ts in reversed(ch):
+                            if abs(ts[SEG_DZ]) > 1e-4:
+                                break
+                            tw = ts[SEG_W] or 0.42
+                            td = tw * ts[SEG_SPEED]
+                            th = (ts[SEG_FLOW] / td / 0.90) if (td > 1e-4 and ts[SEG_FLOW] > 1e-4) else lh_est
+                            mx = (ts[SEG_X0] + ts[SEG_X1]) * 0.5
+                            my = (ts[SEG_Y0] + ts[SEG_Y1]) * 0.5
+                            near_floor = any((mx - fx) ** 2 + (my - fy) ** 2 <= 0.65 for fx, fy in sc_mids)
+                            if th < lh_est * 0.92 or near_floor:
+                                scarf_top_ids.add(id(ts))
+                            else:
+                                break
                     else:
                         seams_all.append((sx, sy, z_mid, 0.0))
                 seam_count = len(seams_all) - seam_start
@@ -797,9 +951,12 @@ class WorkspaceHub:
                     attrs[aoff + 3] = fl_u8
                     w_mm = s[SEG_W] or 0.42
                     is_scarf = abs(s[SEG_DZ]) > 1e-4
-                    w_code = max(1, min(32767, int(round(w_mm * 100.0))))
+                    is_scarf_top = (not is_scarf) and (id(s) in scarf_top_ids)
+                    w_code = max(1, min(16383, int(round(w_mm * 100.0))))
                     if is_scarf:
                         w_code |= 0x8000
+                    elif is_scarf_top:
+                        w_code |= 0x4000
                     # True physical bead height from volumetric flow (allows thin scarf start AND closing taper wedges!)
                     denom = w_mm * s[SEG_SPEED]
                     h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
@@ -1315,7 +1472,10 @@ class WorkspaceHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1"):
+def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1", persist_path=DEFAULT_SESSION_PATH):
+    if persist_path:
+        HUB._persist_path = persist_path
+        HUB.restore_session()
     if initial_file:
         HUB.open_file(initial_file, mode=initial_mode)
     srv = WorkspaceHTTPServer((host, port), Handler)

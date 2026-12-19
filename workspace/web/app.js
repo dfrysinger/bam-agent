@@ -359,7 +359,7 @@ const sliceView = new SliceView($('slice-canvas'), {
 });
 
 const asmView = new AssemblyView($('assembly-host'), {
-  onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam }, 200),
+  onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
   onSelectPart: (pid, additive = false) => {
     closePopover();
     if (!pid) {
@@ -399,12 +399,13 @@ const asmView = new AssemblyView($('assembly-host'), {
   },
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly', _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
 const printView = new AssemblyView($('print-host'), {
-  onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam }, 200),
+  onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200),
   onSelectPart: (pid) => {
     printView.selectParts(pid ? [pid] : []);
     renderContextChip();
@@ -412,6 +413,7 @@ const printView = new AssemblyView($('print-host'), {
   onPartsDiscovered: () => {},
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print', _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onTop2DChange: (isTop) => handleTop2DChanged(isTop),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
@@ -440,6 +442,40 @@ function formatDuration(sec) {
   const h = Math.floor(mins / 60);
   const m = mins % 60;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+async function zoomIntoPin(pin) {
+  if (!pin) return;
+  closePinPopover();
+  if (isMobileViewport()) setMobDrawer(null);
+  if (pin.mode === 'print' || pin.mode === 'slice') {
+    if (pin.plate_id && pin.plate_id !== state?.active_plate_id && (state?.plates || []).some((p) => p.id === pin.plate_id)) {
+      await fetch('/api/plates/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate_id: pin.plate_id }),
+      });
+    }
+    if (state?.world !== 'print' && state?.has_print_world) await switchWorld('print', true);
+    if (printView.slice3d && pin.layer != null) {
+      if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
+      const layers = getLayerList();
+      const idx = layers.findIndex((l) => l.layer === pin.layer);
+      if (idx >= 0) {
+        await setActiveLayerIndex(idx, {
+          prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
+        });
+      }
+      printView.zoomToPin(pin, 16, true);
+      const mvTxt = pin.seg_in_layer != null ? ` · move ${pin.seg_in_layer}` : '';
+      toast(`Zoomed to ${pin.id || 'pin'} (L${pin.layer}${mvTxt})`, 1600);
+    } else if (state?.has_print_world) {
+      printView.zoomToPin(pin, 22, true);
+    }
+  } else if (pin.mode === 'assembly' && asmMeta) {
+    if (state?.world !== 'assembly') await switchWorld('assembly', true);
+    asmView.zoomToPin(pin, 26, true);
+  }
 }
 
 function closePinPopover() {
@@ -553,7 +589,9 @@ async function savePendingPin() {
   }
   const payload = {
     mode: pendingPin.mode,
+    plate_id: pendingPin.plate_id || state?.active_plate_id || null,
     layer: pendingPin.layer,
+    seg_in_layer: pendingPin.seg_in_layer ?? (pendingPin.mode === 'print' && activeLayerProg < activeLayerSegMax ? activeLayerProg : null),
     x: pendingPin.x,
     y: pendingPin.y,
     z: pendingPin.z,
@@ -1540,6 +1578,10 @@ function renderPins() {
         });
       }
     };
+    el.ondblclick = (e) => {
+      if (e.target.closest('.pin-del')) return;
+      zoomIntoPin(pin);
+    };
     el.querySelector('.pin-del').onclick = () => {
       if (pendingPin?.id === pin.id) closePinPopover();
       fetch(`/api/pins/${encodeURIComponent(pin.id)}`, { method: 'DELETE' });
@@ -1734,6 +1776,9 @@ function setLayerProgression(segVal, opts = {}) {
   }
   if (!opts.fromGcodeClick) highlightGcodeForSeg(activeLayerProg, true);
   renderContextChip();
+  if (opts.sync !== false) {
+    pushStateDebounced({ seg_in_layer: activeLayerProg < activeLayerSegMax ? activeLayerProg : null }, 250);
+  }
 }
 
 // Precision Vertical Layer Scrubber (adaptive gears capped by pixels-per-layer ratio!)
@@ -1835,16 +1880,19 @@ async function setActiveLayerIndex(idx, opts = {}) {
   }
   if (gcodeOpen) loadGcodeForActiveLayer();
   renderContextChip();
-  if (opts.sync !== false) pushStateDebounced({ layer: lay.layer });
+  if (opts.sync !== false) {
+    pushStateDebounced({ layer: lay.layer, seg_in_layer: activeLayerProg < activeLayerSegMax ? activeLayerProg : null });
+  }
 }
 
-function setGcodeOpen(open) {
+function setGcodeOpen(open, sync = true) {
   const canOpen = !!(state?.world === 'print' && sliceMeta);
   gcodeOpen = !!open && canOpen;
   $('gcode-panel').classList.toggle('hidden', !gcodeOpen);
   $('stage').classList.toggle('gcode-open', gcodeOpen);
   $('btn-gcode-toggle').classList.toggle('active', gcodeOpen);
   if (gcodeOpen) loadGcodeForActiveLayer();
+  if (sync) pushState({ gcode_open: gcodeOpen });
   // Floating overlay never resizes WebGL canvas — only repaint timeline minimap after bar width transition
   setTimeout(() => { if (state?.world === 'print' && printView.slice3d) paintProgMinimap(); }, 180);
 }
@@ -1904,12 +1952,13 @@ function closeColorMenu() {
   $('btn-color-menu')?.classList.remove('active');
 }
 
-function setSeamsVisible(show) {
+function setSeamsVisible(show, sync = false) {
   const on = !!show;
   const chk = $('chk-3d-seams');
   if (chk) chk.checked = on;
   $('seam-active-dot')?.classList.toggle('hidden', !on);
   printView.setShowSeams3D(on);
+  if (sync) pushState({ show_seams: on });
 }
 
 function setSliceColorMode(cm, sync = true) {
@@ -1923,7 +1972,7 @@ function setSliceColorMode(cm, sync = true) {
   if (printView.slice3d) {
     printView.setSlice3DColorMode(next);
     paintProgMinimap();
-    if (next === 'seam') setSeamsVisible(true);
+    if (next === 'seam') setSeamsVisible(true, false);
     updateSliceLegend();
   }
   if (sync) pushState({ color_mode: next });
@@ -1938,15 +1987,16 @@ function handleTop2DChanged(isTop) {
   if (isTop) {
     if (BELOW_MODES[belowModeIdx].id === 'solid') {
       belowModeBeforeTop2D = 'solid';
-      setBelowLayerMode('ghost', false);
+      setBelowLayerMode('ghost', false, false);
     }
   } else if (belowModeBeforeTop2D) {
     const restore = belowModeBeforeTop2D;
     belowModeBeforeTop2D = null;
     if (BELOW_MODES[belowModeIdx].id === 'ghost') {
-      setBelowLayerMode(restore, false);
+      setBelowLayerMode(restore, false, false);
     }
   }
+  pushStateDebounced({ top_2d: !!isTop }, 120);
 }
 
 function toggleTop2D() {
@@ -2000,7 +2050,7 @@ function updateSliceLegend() {
   }
 }
 
-function setBelowLayerMode(modeId, announce = false) {
+function setBelowLayerMode(modeId, announce = false, sync = false) {
   const idx = BELOW_MODES.findIndex((m) => m.id === modeId);
   belowModeIdx = idx >= 0 ? idx : 0;
   const m = BELOW_MODES[belowModeIdx];
@@ -2011,6 +2061,7 @@ function setBelowLayerMode(modeId, announce = false) {
     btn.title = `Layers below active layer: ${m.label} (click or press L to cycle)`;
     btn.classList.toggle('active', m.id !== 'solid');
   }
+  if (sync) pushState({ below_mode: m.id });
   if (announce) toast(`Layers below: ${m.label}`, 1300);
 }
 
@@ -2185,6 +2236,14 @@ async function handleLoaded(st) {
         const pct = needPrint ? (8 + (done / total) * 44) : (8 + (done / total) * 88);
         showLoading('Loading Assembly…', pct, `${done} / ${total} parts`);
       });
+      if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
+      if (typeof st.explode === 'number' && st.explode > 0) {
+        $('explode-slider').value = String(Math.round(st.explode * 100));
+        $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
+        asmView.setExplode(st.explode);
+      }
+      const savedAsmCam = st.camera_assembly?.pos ? st.camera_assembly : (st.world === 'assembly' && st.camera_3d?.pos ? st.camera_3d : null);
+      if (savedAsmCam) asmView.setCameraState(savedAsmCam);
       // Pre-render Assembly portal thumbnail immediately so the portal shows a crisp preview from frame 1!
       const preThumb = asmView.captureThumbDataUrl(true);
       if (preThumb) worldThumbs.assembly = preThumb;
@@ -2231,19 +2290,33 @@ async function handleLoaded(st) {
         const ab = await br.arrayBuffer();
         const hdr = printView.loadSlice3D(ab);
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
-        setSliceColorMode('feature', false);
-        setSeamsVisible(true);
-        setBelowLayerMode('ghost', false);
-        activeLayerIdx = maxIdx;
-        const topLay = hdr.layers?.[maxIdx];
-        activeLayerSegMax = topLay?.count || 0;
-        activeLayerProg = activeLayerSegMax;
+        const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
+        activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
+        const curLay = hdr.layers?.[activeLayerIdx];
+        activeLayerSegMax = curLay?.count || 0;
+        activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
+          ? st.seg_in_layer : activeLayerSegMax;
+        setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
+        setSliceColorMode(st.color_mode || 'feature', false);
+        setBelowLayerMode(st.below_mode || 'ghost', false, false);
+        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
         resetProgZoom();
         resetVLayerZoom();
         updateLayerReadouts();
         renderVLayerTrack();
         requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
-        if (gcodeOpen) loadGcodeForActiveLayer();
+        if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
+        else if (gcodeOpen) loadGcodeForActiveLayer();
+      }
+    }
+    const savedPrintCam = st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null);
+    if (savedPrintCam) {
+      printView.setCameraState(savedPrintCam);
+      printView.isTop2D = !!st.top_2d;
+      const topBtn = $('btn-top-2d');
+      if (topBtn) {
+        topBtn.classList.toggle('active', printView.isTop2D);
+        topBtn.textContent = printView.isTop2D ? '2D' : '3D';
       }
     }
     renderFindingList();
@@ -2546,7 +2619,7 @@ $('btn-layer-down').onclick = () => { setActiveLayerIndex(activeLayerIdx - 1); f
 $('btn-below-mode').onclick = () => {
   belowModeBeforeTop2D = null;
   const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
-  setBelowLayerMode(next.id, true);
+  setBelowLayerMode(next.id, true, true);
 };
 
 // Apple iOS / QuickTime Vertical Drag-Up Gear Scrubbing (always full-range end-to-end, never boxes you in!)
@@ -2622,7 +2695,7 @@ $('chk-gcode-moves').onchange = () => {
 };
 
 $('chk-3d-seams').onchange = () => {
-  setSeamsVisible($('chk-3d-seams').checked);
+  setSeamsVisible($('chk-3d-seams').checked, true);
 };
 
 // Inline Pin Popover bindings
@@ -3106,7 +3179,7 @@ window.addEventListener('keydown', async (e) => {
     e.preventDefault();
     belowModeBeforeTop2D = null;
     const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
-    setBelowLayerMode(next.id, true);
+    setBelowLayerMode(next.id, true, true);
     return;
   }
   if (state?.world === 'print' && sliceMeta && state.plate_view !== '3d_model') {

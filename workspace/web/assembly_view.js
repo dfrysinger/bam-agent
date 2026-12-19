@@ -401,60 +401,50 @@ export class AssemblyView {
     this._pinEnvMap = pmrem.fromScene(envScene, 0.035).texture;
     pmrem.dispose();
 
-    // Shared geometries for classic glossy 3D pushpins (gleaming steel needle + LatheGeometry dome/waist/cap!)
+    // Shared geometries for sleek glossy round-ball map pins (gleaming chrome needle + glossy sphere head + surface crosshair!)
     const needlePts = [
       new THREE.Vector2(0.00, 0.00),
-      new THREE.Vector2(0.13, 0.34),
-      new THREE.Vector2(0.19, 0.58),
-      new THREE.Vector2(0.19, 2.08),
-      new THREE.Vector2(0.00, 2.08),
-    ];
-    const pushBodyPts = [
-      new THREE.Vector2(0.17, 1.92), // center underside around needle
-      new THREE.Vector2(1.42, 1.92), // flat underside of dome skirt
-      new THREE.Vector2(1.62, 1.98), // crisp molded bottom lip
-      new THREE.Vector2(1.68, 2.08), // outer rim peak
-      new THREE.Vector2(1.62, 2.20), // upper edge of lip
-      new THREE.Vector2(1.52, 2.52), // lower convex dome
-      new THREE.Vector2(1.26, 2.90), // upper convex dome
-      new THREE.Vector2(0.92, 3.18), // dome-to-waist fillet
-      new THREE.Vector2(0.84, 3.34), // neck base
-      new THREE.Vector2(0.76, 4.46), // sleek tapered waist
-      new THREE.Vector2(0.82, 4.62), // under-cap fillet
-      new THREE.Vector2(1.30, 4.74), // underside of top thumb cap
-      new THREE.Vector2(1.44, 4.88), // lower cap bevel
-      new THREE.Vector2(1.46, 5.14), // cap outer band
-      new THREE.Vector2(1.36, 5.34), // upper cap bevel
-      new THREE.Vector2(1.04, 5.49), // gently domed top
-      new THREE.Vector2(0.52, 5.56), // inner crown
-      new THREE.Vector2(0.00, 5.59), // top center
+      new THREE.Vector2(0.12, 0.34),
+      new THREE.Vector2(0.17, 0.56),
+      new THREE.Vector2(0.17, 2.80),
+      new THREE.Vector2(0.00, 2.80),
     ];
     const pinNeedleGeo = new THREE.LatheGeometry(needlePts, 20);
-    const pinBodyGeo = new THREE.LatheGeometry(pushBodyPts, 32);
-    const pinHaloGeo = new THREE.TorusGeometry(1.78, 0.14, 12, 32);
-    pinHaloGeo.rotateX(Math.PI / 2);
-    pinHaloGeo.translate(0, 5.02, 0);
-    const pinAnchorRingGeo = new THREE.RingGeometry(0.58, 0.96, 24);
-    pinAnchorRingGeo.rotateX(-Math.PI / 2);
-    pinAnchorRingGeo.translate(0, 0.05, 0);
-    const pinAnchorDotGeo = new THREE.CircleGeometry(0.38, 16);
-    pinAnchorDotGeo.rotateX(-Math.PI / 2);
-    pinAnchorDotGeo.translate(0, 0.06, 0);
-    const pinShadowGeo = new THREE.CircleGeometry(1.28, 20);
+    const pinHeadGeo = new THREE.SphereGeometry(1.52, 28, 22);
+    pinHeadGeo.translate(0, 4.05, 0);
+    const pinHaloGeo = new THREE.SphereGeometry(1.88, 22, 16);
+    pinHaloGeo.translate(0, 4.05, 0);
+
+    // Crisp 4-arm surface crosshair with center gap for the needle tip (depthTest: true so the 3D pin covers it!)
+    const chPos = [];
+    const pushQuadXZ = (x0, x1, z0, z1, y) => {
+      chPos.push(
+        x0, y, z0,  x1, y, z0,  x1, y, z1,
+        x0, y, z0,  x1, y, z1,  x0, y, z1
+      );
+    };
+    const cw = 0.075, gIn = 0.24, gOut = 1.12, cy0 = 0.06;
+    pushQuadXZ( gIn,  gOut, -cw,  cw, cy0); // +X arm
+    pushQuadXZ(-gOut, -gIn, -cw,  cw, cy0); // -X arm
+    pushQuadXZ(-cw,  cw,  gIn,  gOut, cy0); // +Z arm
+    pushQuadXZ(-cw,  cw, -gOut, -gIn, cy0); // -Z arm
+    const pinCrosshairGeo = new THREE.BufferGeometry();
+    pinCrosshairGeo.setAttribute('position', new THREE.Float32BufferAttribute(chPos, 3));
+
+    const pinShadowGeo = new THREE.CircleGeometry(1.18, 20);
     pinShadowGeo.rotateX(-Math.PI / 2);
     pinShadowGeo.translate(0, 0.03, 0);
     this._pinGeos = {
       needle: pinNeedleGeo,
-      body: pinBodyGeo,
+      head: pinHeadGeo,
       halo: pinHaloGeo,
-      anchorRing: pinAnchorRingGeo,
-      anchorDot: pinAnchorDotGeo,
+      crosshair: pinCrosshairGeo,
       shadow: pinShadowGeo,
     };
     this._pinUpVec = new THREE.Vector3(0, 1, 0);
     this._pinDropAnim = null;
 
-    // Live 3D pushpin shown continuously while dragging (even over air!), spring-dropping on release, and composing a note
+    // Live 3D map-pin shown continuously while dragging (even over air!), spring-dropping on release, and composing a note
     this.previewPinMesh = this._create3DPin(0xd92626, { isPreview: true });
     this.previewPinMesh.visible = false;
     this.scene.add(this.previewPinMesh);
@@ -508,30 +498,28 @@ export class AssemblyView {
 
     const shadow = new THREE.Mesh(
       g.shadow,
-      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.30, depthWrite: false, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide })
     );
     shadow.renderOrder = 988;
     root.add(shadow);
 
-    const anchorRing = new THREE.Mesh(
-      g.anchorRing,
+    // Surface crosshair uses depthTest: true so the 3D pin naturally covers it when standing in front!
+    const crosshair = new THREE.Mesh(
+      g.crosshair,
       new THREE.MeshBasicMaterial({
-        color: 0xffffff, transparent: true, opacity: isPreview ? 0.95 : 0.45,
-        depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+        color: 0xffffff,
+        transparent: true,
+        opacity: isPreview ? 0.92 : 0.42,
+        depthTest: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: THREE.DoubleSide,
       })
     );
-    anchorRing.renderOrder = 989;
-    root.add(anchorRing);
-
-    const anchorDot = new THREE.Mesh(
-      g.anchorDot,
-      new THREE.MeshBasicMaterial({
-        color: colorHex, transparent: true, opacity: isPreview ? 0.98 : 0.65,
-        depthTest: false, depthWrite: false, side: THREE.DoubleSide,
-      })
-    );
-    anchorDot.renderOrder = 990;
-    root.add(anchorDot);
+    crosshair.renderOrder = 989;
+    root.add(crosshair);
 
     const pinBody = new THREE.Group();
     const needleMat = new THREE.MeshStandardMaterial({
@@ -541,36 +529,35 @@ export class AssemblyView {
       envMap: this._pinEnvMap,
       envMapIntensity: 1.55,
     });
-    const bodyMat = new THREE.MeshPhysicalMaterial({
+    const headMat = new THREE.MeshPhysicalMaterial({
       color: colorHex,
-      roughness: 0.09,
+      roughness: 0.07,
       metalness: 0.04,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
+      clearcoatRoughness: 0.03,
       reflectivity: 1.0,
       envMap: this._pinEnvMap,
-      envMapIntensity: 1.35,
+      envMapIntensity: 1.45,
       emissive: colorHex,
       emissiveIntensity: 0.12,
     });
     const needle = new THREE.Mesh(g.needle, needleMat);
-    const body = new THREE.Mesh(g.body, bodyMat);
+    const head = new THREE.Mesh(g.head, headMat);
     const ring = new THREE.Mesh(
       g.halo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.88, depthTest: false, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.34, depthTest: true, depthWrite: false })
     );
     needle.renderOrder = 991;
-    body.renderOrder = 991;
-    ring.renderOrder = 993;
+    head.renderOrder = 991;
+    ring.renderOrder = 992;
     ring.visible = false;
-    pinBody.add(needle, body, ring);
+    pinBody.add(needle, head, ring);
     root.add(pinBody);
 
     root.userData = {
       pinBody,
       ring,
-      anchorRing,
-      anchorDot,
+      crosshair,
       shadow,
       normal: new THREE.Vector3(0, 1, 0),
     };
@@ -679,6 +666,7 @@ export class AssemblyView {
       return {
         mode: 'print',
         layer: mv.layer,
+        seg_in_layer: mv.segInLayer,
         part_id: null,
         part_name: featName,
         side: '',
@@ -752,8 +740,7 @@ export class AssemblyView {
       ud.pinBody.position.y = hoverLift;
       ud.pinBody.scale.set(1, 1, 1);
     }
-    if (ud.anchorRing) ud.anchorRing.visible = showSurfaceAnchor;
-    if (ud.anchorDot) ud.anchorDot.visible = showSurfaceAnchor;
+    if (ud.crosshair) ud.crosshair.visible = showSurfaceAnchor;
     if (ud.shadow) ud.shadow.visible = showSurfaceAnchor;
     this.previewPinMesh.visible = true;
     return s;
@@ -1278,8 +1265,13 @@ export class AssemblyView {
             this.cb.onCameraChange(this.getCameraState());
             return;
           }
-          // Quick second tap without drag = Double-Tap -> smoothly zoom right onto the tapped 3D point!
+          // Quick second tap without drag = Double-Tap -> zoom into pin (if tapped on a pin) or onto tapped 3D point!
           if (!cancelled) {
+            const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 28);
+            if (pinHit && this.cb.onDoubleClickPin) {
+              this.cb.onDoubleClickPin(pinHit.pin);
+              return;
+            }
             const pt = this._smartPivotPoint(e);
             const curOff = this.camera.position.clone().sub(this.controls.target);
             const curDir = curOff.lengthSq() > 1e-4 ? curOff.clone().normalize() : new THREE.Vector3(0.6, 0.8, 0.6).normalize();
@@ -1327,9 +1319,19 @@ export class AssemblyView {
       if (dist > (e.pointerType === 'touch' ? 12 : 5)) return;
 
       const cx = e.clientX, cy = e.clientY;
-      const pinHit = this._hitPinAtClient(cx, cy);
+      const pinHit = this._hitPinAtClient(cx, cy, e.pointerType === 'touch' ? 28 : 22);
       if (pinHit && this.cb.onSelectPin) {
-        this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
+        if (e.pointerType === 'touch') {
+          // Record quick tap on pin so a fast double-tap zooms straight into it instead of just opening the popover!
+          this._lastTap = { t: performance.now(), x: cx, y: cy };
+          clearSingleTap();
+          this._singleTapTimer = setTimeout(() => {
+            this._singleTapTimer = null;
+            this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
+          }, 260);
+        } else {
+          this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
+        }
         return;
       }
 
@@ -1383,8 +1385,13 @@ export class AssemblyView {
     dom.addEventListener('pointerup', (e) => endTouchOrMouse(e, false));
     dom.addEventListener('pointercancel', (e) => endTouchOrMouse(e, true));
 
-    // Double-click any part to smoothly frame it (or empty space to frame whole assembly)
+    // Double-click any pin to zoom into it (+ jump to its layer/timeline!), or double-click a part to frame it
     dom.addEventListener('dblclick', (e) => {
+      const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 24);
+      if (pinHit && this.cb.onDoubleClickPin) {
+        this.cb.onDoubleClickPin(pinHit.pin);
+        return;
+      }
       this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);
       const hits = this._raycastPartsFast();
       if (hits.length > 0) {
@@ -1932,17 +1939,20 @@ export class AssemblyView {
         const ux = dx / len, uz = dz / len;
         const px = -uz, pz = ux;
         const d2 = i * 2;
-        const isScarf = (dims[d2] & 0x8000) !== 0;
-        const w = Math.max(0.15, (dims[d2] & 0x7fff) / 100.0);
+        const isScarfFloor = (dims[d2] & 0x8000) !== 0;
+        const isScarfTop = (dims[d2] & 0x4000) !== 0;
+        const isScarfAny = isScarfFloor || isScarfTop;
+        const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
         const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
         const layH = lay.height || 0.2;
-        // Scarf start ramps (dz > 0) sit on the layer FLOOR ramping up; closing tapers (dz == 0) meet the layer CEILING.
+        // Scarf start ramps (0x8000, dz > 0) sit on the layer FLOOR ramping up;
+        // closing tapers (0x4000, dz == 0) & normal extrusions meet the layer CEILING.
         // Stacking floor-up vs ceiling-down eliminates bead collision & Z-fighting along scarf seams!
-        const yMid = isScarf
+        const yMid = isScarfFloor
           ? ((lay.z - layH) + physH * 0.5) - cz
           : (lay.z - physH * 0.5) - cz;
-        const hy = isScarf ? (physH * 0.96) : (physH * 1.02);
-        const lCap = len + w * (isScarf ? 0.16 : 0.42);
+        const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
+        const lCap = len + w * (isScarfAny ? 0.16 : 0.42);
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
@@ -1984,34 +1994,38 @@ export class AssemblyView {
     topMesh.count = 0;
     this.slice3dGroup.add(topMesh);
 
-    // Precompute normalized 0..1 arc-length progression along each contiguous scarf ramp run per layer
-    // so scarf seams render as a clean Start (cyan) -> End (magenta) gradient directly on the filament beads!
+    // Precompute normalized 0..1 arc-length progression along EACH scarf ramp run (both floor-up 0x8000 AND ceiling-down 0x4000!)
+    // so the Start (frost) -> End (slate-indigo) scarf gradient is crisp from top, 2D top, iso, AND side views!
     const scarfT = new Float32Array(n);
     scarfT.fill(-1);
-    for (const lay of hdr.layers) {
-      const end = lay.start + lay.count;
-      let i = lay.start;
-      while (i < end) {
-        if ((dims[i * 2] & 0x8000) === 0) { i += 1; continue; }
-        const run = [];
-        let cumLen = 0;
-        let prevX = null, prevY = null;
-        while (i < end && (dims[i * 2] & 0x8000) !== 0) {
-          const c4 = i * 4;
-          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
-          if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
-          const segLen = Math.hypot(x1 - x0, y1 - y0);
-          run.push({ idx: i, mid: cumLen + segLen * 0.5 });
-          cumLen += segLen;
-          prevX = x1; prevY = y1;
-          i += 1;
-        }
-        const denom = cumLen > 1e-4 ? cumLen : 1;
-        for (const item of run) {
-          scarfT[item.idx] = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+    const computeScarfRuns = (flagMask) => {
+      for (const lay of hdr.layers) {
+        const end = lay.start + lay.count;
+        let i = lay.start;
+        while (i < end) {
+          if ((dims[i * 2] & flagMask) === 0) { i += 1; continue; }
+          const run = [];
+          let cumLen = 0;
+          let prevX = null, prevY = null;
+          while (i < end && (dims[i * 2] & flagMask) !== 0) {
+            const c4 = i * 4;
+            const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+            if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
+            const segLen = Math.hypot(x1 - x0, y1 - y0);
+            run.push({ idx: i, mid: cumLen + segLen * 0.5 });
+            cumLen += segLen;
+            prevX = x1; prevY = y1;
+            i += 1;
+          }
+          const denom = cumLen > 1e-4 ? cumLen : 1;
+          for (const item of run) {
+            scarfT[item.idx] = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+          }
         }
       }
-    }
+    };
+    computeScarfRuns(0x8000);
+    computeScarfRuns(0x4000);
 
     // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.32mm) & true open gaps (red, 0.44mm).
     // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
@@ -2482,7 +2496,7 @@ export class AssemblyView {
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         rgb = [tmp.r, tmp.g, tmp.b];
       } else if (colorMode === 'width') {
-        const wMm = (dims[i * 2] & 0x7fff) / 100.0;
+        const wMm = (dims[i * 2] & 0x3fff) / 100.0;
         const [r, g, b] = heatRgb((wMm - wLo) / wSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         rgb = [tmp.r, tmp.g, tmp.b];
@@ -2783,6 +2797,17 @@ export class AssemblyView {
 
   setActivePin(pinId) {
     this._activePinId = pinId || null;
+  }
+
+  zoomToPin(pin, spanMm = 18, animate = true) {
+    if (!pin || pin.x == null || pin.y == null || pin.z == null) return;
+    const target = this._pinWorldPos(pin);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-4) dir.set(0.65, 0.72, 0.65);
+    dir.normalize();
+    const hVis1 = Math.max(5, spanMm) * 0.62;
+    this._startSphericalAnim({ target1: target, dir1: dir, fov1: this.camera.fov, hVis1, dur: 320, animate });
+    this._showPivotDot(target, 700);
   }
 
   focusPin(pin, onDone) {
