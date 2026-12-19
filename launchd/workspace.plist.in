@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- bam-agent Shared Workspace (3D Assembly Color Studio + Slicer Inspector + Mobile PWA) on 127.0.0.1:8012.
+     For remote phone access over Tailscale HTTPS:
+       tailscale serve --bg --https=8012 http://127.0.0.1:8012
+     Install: render @@...@@ placeholders to ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID <path> -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bam-agent.workspace</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@PYTHON@@</string>
+    <string>@@REPO@@/workspace/server.py</string>
+    <string>--port</string>
+    <string>8012</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key>
+    <string>@@REPO@@</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/Library/Logs/bam-workspace.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/Library/Logs/bam-workspace.log</string>
+</dict>
+</plist>
