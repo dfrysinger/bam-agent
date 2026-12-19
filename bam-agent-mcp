@@ -330,20 +330,31 @@ TOOLS = [
     },
     {
         "name": "workspace_point",
-        "description": "Navigate the user's open shared workspace to a specific layer, 2D zoom box, lint finding ID, 3D part selection, explode fraction, 3D camera pose, and/or drop an agent pin with a note.",
+        "description": "Direct the user's open shared workspace smoothly to any world, plate, layer, G-code move, seam, lint finding, CAD point/bbox, or 3D assembly part — with optional debug view, 2D Top mode, G-code drawer, pin, and toast note.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "world": {"type": "string", "enum": ["assembly", "print"]},
+                "plate_id": {"type": "string", "description": "Print Plate ID (e.g. 'pl_1') to activate."},
                 "mode": {"type": "string", "enum": ["slice", "assembly"]},
                 "layer": {"type": "integer", "minimum": 1},
-                "color_mode": {"type": "string", "enum": ["feature", "speed", "flow", "filament", "support", "seam"]},
+                "move": {"type": "integer", "minimum": 1, "description": "Extrusion move index within layer to scrub & auto-zoom to."},
+                "seam": {"type": "boolean", "description": "Enable 3D seams and zoom to seam marker on active layer."},
+                "seam_index": {"type": "integer", "minimum": 0},
+                "color_mode": {"type": "string", "enum": ["feature", "filament", "speed", "flow", "temp", "fan", "height", "width", "support", "seam"]},
+                "below": {"type": "string", "enum": ["solid", "ghost", "single"], "description": "Lower-layer display mode."},
+                "top_2d": {"type": "boolean", "description": "Smoothly animate into or out of flat 2D Top overhead view."},
+                "gcode": {"type": "boolean", "description": "Open or close the floating G-code inspector."},
+                "show_seams": {"type": "boolean", "description": "Toggle 3D seam markers."},
+                "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "Auto-zoom to CAD/bed [x, y] or [x, y, z] in mm."},
+                "radius": {"type": "number", "minimum": 2, "description": "Zoom framing span in mm (default 14)."},
                 "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
-                "part": {"type": "string", "description": "Part ID to highlight/select in Assembly Color Studio."},
-                "finding": {"type": "string", "description": "Lint finding ID (e.g. 'F001') to jump and zoom to."},
+                "part": {"type": "string", "description": "Part ID or part name to select & frame in Assembly."},
+                "finding": {"type": "string", "description": "Lint finding ID (e.g. 'F001') to highlight in red and zoom to."},
                 "explode": {"type": "number", "minimum": 0, "maximum": 1},
                 "camera_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "camera_target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "pin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "Drop an agent pin at [x, y] (slice) or [x, y, z] (3D assembly)."},
+                "pin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "Drop an agent pin at [x, y] (slice) or [x, y, z] (3D)."},
                 "note": {"type": "string", "description": "Toast/pin note shown in the workspace."},
             },
             "additionalProperties": False,
@@ -640,6 +651,10 @@ def build_argv(name, args):
         return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
     if name == "workspace_point":
         argv = ["workspace", "point"]
+        if args.get("world"):
+            argv += ["--world", str(args["world"])]
+        if args.get("plate_id"):
+            argv += ["--plate-id", str(args["plate_id"])]
         if args.get("mode"):
             argv += ["--mode", str(args["mode"])]
         if args.get("layer") is not None:
@@ -647,8 +662,32 @@ def build_argv(name, args):
             if isinstance(ln, bool) or not isinstance(ln, int) or ln < 1:
                 raise ValueError("layer must be a positive integer")
             argv += ["--layer", str(ln)]
+        if args.get("move") is not None:
+            mv = args["move"]
+            if isinstance(mv, bool) or not isinstance(mv, int) or mv < 1:
+                raise ValueError("move must be a positive integer")
+            argv += ["--move", str(mv)]
+        if args.get("seam"):
+            argv += ["--seam"]
+            if args.get("seam_index") is not None:
+                argv += ["--seam-index", str(int(args["seam_index"]))]
         if args.get("color_mode"):
             argv += ["--color-mode", str(args["color_mode"])]
+        if args.get("below"):
+            argv += ["--below", str(args["below"])]
+        if args.get("top_2d") is not None:
+            argv += ["--top-2d", "true" if args["top_2d"] else "false"]
+        if args.get("gcode") is not None:
+            argv += ["--gcode", "true" if args["gcode"] else "false"]
+        if args.get("show_seams") is not None:
+            argv += ["--show-seams", "true" if args["show_seams"] else "false"]
+        if args.get("point"):
+            pt = args["point"]
+            if not isinstance(pt, list) or len(pt) not in (2, 3):
+                raise ValueError("point must be [x, y] or [x, y, z]")
+            argv += ["--point", ",".join(str(v) for v in pt)]
+        if args.get("radius") is not None:
+            argv += ["--radius", str(float(args["radius"]))]
         if args.get("bbox"):
             box = args["bbox"]
             if not isinstance(box, list) or len(box) != 4:

@@ -353,12 +353,23 @@ def main():
     w.add_argument("--timeout", type=float, default=4.0)
     w.add_argument("--port", type=int)
     w = wsub.add_parser("point")
+    w.add_argument("--world", choices=["assembly", "print"])
+    w.add_argument("--plate-id", help="Print Plate ID (e.g. pl_1) to activate")
     w.add_argument("--mode", choices=["slice", "assembly"])
     w.add_argument("--layer", type=int)
-    w.add_argument("--color-mode", choices=["feature", "speed", "flow", "filament", "support", "seam"])
-    w.add_argument("--bbox", help="2D slice zoom box x0,y0,x1,y1")
-    w.add_argument("--part", help="3D part_id to select")
-    w.add_argument("--finding", help="finding ID (e.g. F001) to jump to")
+    w.add_argument("--move", type=int, help="Extrusion move index within layer to scrub & zoom to")
+    w.add_argument("--seam", action="store_true", help="Enable seams and zoom to seam on active layer")
+    w.add_argument("--seam-index", type=int, default=0, help="Seam marker index on active layer")
+    w.add_argument("--color-mode", choices=["feature", "filament", "speed", "flow", "temp", "fan", "height", "width", "support", "seam"])
+    w.add_argument("--below", choices=["solid", "ghost", "single"], help="Lower-layer display mode")
+    w.add_argument("--top-2d", choices=["true", "false"], help="Toggle smooth 2D Top overhead view")
+    w.add_argument("--gcode", choices=["true", "false"], help="Open or close the G-code overlay drawer")
+    w.add_argument("--show-seams", choices=["true", "false"], help="Show or hide 3D seam markers")
+    w.add_argument("--point", help="Auto-zoom to CAD/bed point x,y[,z] in mm")
+    w.add_argument("--radius", type=float, help="Zoom framing span in mm (default 14)")
+    w.add_argument("--bbox", help="Zoom box x0,y0,x1,y1 in mm")
+    w.add_argument("--part", help="Part ID or part name to select & frame in Assembly")
+    w.add_argument("--finding", help="Lint finding ID (e.g. F001) to highlight & zoom to")
     w.add_argument("--explode", type=float, help="3D explode amount 0.0..1.0")
     w.add_argument("--camera-pos", help="3D camera pos x,y,z")
     w.add_argument("--camera-target", help="3D camera target x,y,z")
@@ -545,51 +556,79 @@ def main():
             code, res = ws_client.req_json("POST", "/api/see", body, port=port, timeout=a.timeout + 10)
             out(res or {"ok": False, "error": "workspace /api/see failed", "exit_code": 6}, 0 if code == 200 else 4)
         if a.ws_cmd == "point":
-            patch = {"source": "agent"}
+            body = {}
+            use_focus = False
+            if a.world:
+                body["world"] = a.world
+            if a.plate_id:
+                body["plate_id"] = a.plate_id
             if a.mode:
-                patch["mode"] = a.mode
+                body["mode"] = a.mode
             if a.layer is not None:
-                patch["layer"] = a.layer
+                body["layer"] = a.layer
+            if a.move is not None:
+                body["seg"] = a.move
+                use_focus = True
+            if a.seam:
+                body["seam"] = True
+                body["seam_index"] = a.seam_index
+                use_focus = True
             if a.color_mode:
-                patch["color_mode"] = a.color_mode
+                body["color_mode"] = a.color_mode
+            if a.below:
+                body["below_mode"] = a.below
+            if a.top_2d:
+                body["top_2d"] = (a.top_2d == "true")
+            if a.gcode:
+                body["gcode_open"] = (a.gcode == "true")
+            if a.show_seams:
+                body["show_seams"] = (a.show_seams == "true")
+            if a.radius is not None:
+                body["radius"] = a.radius
+            if a.point:
+                try:
+                    vals = [float(x) for x in a.point.split(",")]
+                    if len(vals) not in (2, 3):
+                        raise ValueError
+                    body["point"] = vals
+                    use_focus = True
+                except ValueError:
+                    out({"ok": False, "error": "point must be x,y or x,y,z", "exit_code": 64})
             if a.bbox:
                 try:
                     vals = [float(x) for x in a.bbox.split(",")]
                     if len(vals) != 4:
                         raise ValueError
-                    patch["viewport_2d"] = {"bbox": vals}
+                    body["bbox"] = vals
+                    body["viewport_2d"] = {"bbox": vals}
+                    use_focus = True
                 except ValueError:
                     out({"ok": False, "error": "bbox must be x0,y0,x1,y1", "exit_code": 64})
             if a.part is not None:
-                patch.setdefault("selection", {})["part_id"] = a.part or None
+                if a.part:
+                    body["part_name"] = a.part
+                    body["part_id"] = a.part if a.part.startswith("p") and "_" in a.part else None
+                    use_focus = True
+                else:
+                    body.setdefault("selection", {})["part_id"] = None
             if a.finding:
-                # Look up finding bbox & layer from loaded slice meta
-                mc, meta = ws_client.req_json("GET", "/api/slice/meta", port=port)
-                fid = a.finding.upper()
-                match = [f for f in ((meta or {}).get("lint") or {}).get("findings") or [] if f["id"] == fid]
-                if not match:
-                    out({"ok": False, "error": "finding %s not found" % fid, "exit_code": 4})
-                f0 = match[0]
-                b = f0["bbox"]
-                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-                rad = max(5.0, (b[2] - b[0]) * 1.1, (b[3] - b[1]) * 1.1)
-                patch["mode"] = "slice"
-                patch["layer"] = f0["layer"]
-                patch["viewport_2d"] = {"bbox": [round(cx - rad, 2), round(cy - rad, 2),
-                                                 round(cx + rad, 2), round(cy + rad, 2)]}
-                patch.setdefault("selection", {})["finding_id"] = fid
+                body["finding_id"] = a.finding.upper()
+                use_focus = True
             if a.explode is not None:
-                patch["explode"] = max(0.0, min(1.0, a.explode))
+                body["explode"] = max(0.0, min(1.0, a.explode))
             if a.camera_pos or a.camera_target:
                 cam = {}
                 if a.camera_pos:
                     cam["pos"] = [float(x) for x in a.camera_pos.split(",")]
                 if a.camera_target:
                     cam["target"] = [float(x) for x in a.camera_target.split(",")]
-                patch["camera_3d"] = cam
+                body["camera_3d"] = cam
             if a.note is not None:
-                patch["note"] = a.note
-            code, res = ws_client.req_json("POST", "/api/state", patch, port=port)
+                body["note"] = a.note
+            endpoint = "/api/focus" if use_focus else "/api/state"
+            if not use_focus:
+                body["source"] = "agent"
+            code, res = ws_client.req_json("POST", endpoint, body, port=port)
             if a.pin:
                 coords = [float(x) for x in a.pin.split(",")]
                 pin_body = {"author": "agent", "note": a.note or "", "x": coords[0], "y": coords[1]}
@@ -602,7 +641,7 @@ def main():
                 _, pin_res = ws_client.req_json("POST", "/api/pins", pin_body, port=port)
                 if isinstance(res, dict) and isinstance(pin_res, dict):
                     res["pin"] = pin_res.get("pin")
-            out(res or {"ok": False, "error": "workspace /api/state failed", "exit_code": 6}, 0 if code == 200 else 4)
+            out(res or {"ok": False, "error": "workspace %s failed" % endpoint, "exit_code": 6}, 0 if code == 200 else 4)
         if a.ws_cmd == "palette":
             if a.apply:
                 raw_p = a.apply
