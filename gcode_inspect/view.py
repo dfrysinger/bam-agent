@@ -46,6 +46,7 @@ FEATURE_COLORS = {
     "Bridge": (55, 220, 255),
     "Top surface": (58, 210, 178),
     "Bottom surface": (145, 140, 235),
+    "Floating vertical shell": (162, 184, 212),
     "Internal solid infill": (175, 105, 235),
     "Sparse infill": (128, 78, 162),
     "Gap infill": (232, 235, 240),

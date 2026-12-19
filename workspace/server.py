@@ -105,16 +105,21 @@ class WorkspaceHub:
             "plates": [],
             "active_plate_id": None,
             "layer": 1,
+            "seg_in_layer": None,
             "color_mode": "feature",
             "show_ghost": True,
-            "show_seams": True,
+            "show_seams": False,
             "show_travels": False,
+            "below_mode": "solid",
+            "top_2d": False,
+            "gcode_open": False,
             "viewport_2d": {"bbox": None},
             "camera_3d": {"pos": None, "target": None, "fov": 38},
             "view_3d": "model",
             "explode": 0.0,
             "hidden_parts": [],
             "selection": {"part_id": None, "finding_id": None, "point_mm": None},
+            "focus": None,
             "pins": [],
             "palette": {},
             "note": "",
@@ -132,6 +137,7 @@ class WorkspaceHub:
         self.last_png = None
         self.last_png_at = 0.0
         self._pin_seq = 0
+        self._focus_seq = 0
         self._catalog_cache = None
 
     def get_catalog(self, refresh=False):
@@ -411,16 +417,30 @@ class WorkspaceHub:
         return st
 
     def update_state(self, patch, source="agent"):
+        plate_switched = False
         with self.lock:
             allowed = (
-                "world", "plate_view", "mode", "layer", "color_mode", "show_ghost", "show_seams", "show_travels",
-                "viewport_2d", "camera_3d", "view_3d", "explode", "hidden_parts", "selection", "palette", "note",
+                "world", "plate_view", "mode", "layer", "seg_in_layer", "color_mode",
+                "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d", "gcode_open",
+                "viewport_2d", "camera_3d", "view_3d", "explode", "hidden_parts",
+                "selection", "focus", "palette", "note",
             )
             changed = False
+            req_plate = patch.get("plate_id")
+            if req_plate and req_plate != self.state.get("active_plate_id"):
+                if self._activate_plate_locked(req_plate):
+                    plate_switched = True
+                    changed = True
             for k in allowed:
                 if k not in patch:
                     continue
-                if k == "palette" and isinstance(patch[k], dict):
+                if k == "focus" and isinstance(patch[k], dict):
+                    self._focus_seq += 1
+                    fobj = dict(patch[k])
+                    fobj["seq"] = self._focus_seq
+                    self.state["focus"] = fobj
+                    changed = True
+                elif k == "palette" and isinstance(patch[k], dict):
                     merged = dict(self.state["palette"])
                     for pid, spec in patch[k].items():
                         if isinstance(spec, dict):
@@ -462,8 +482,38 @@ class WorkspaceHub:
                 self.state["version"] += 1
             st = self.snapshot_state()
         if changed and source != "browser":
-            self.broadcast("state", st)
+            self.broadcast("loaded" if plate_switched else "state", st)
         return st
+
+    def focus_view(self, body):
+        """High-level agent director: switch world/plate/layer/view and smoothly zoom the user to a target."""
+        patch = {}
+        focus = dict(body.get("focus") or {})
+        for fk in ("finding_id", "part_id", "part_name", "point", "bbox", "z", "radius", "view_dir",
+                   "seg", "move", "seam", "seam_index", "layer"):
+            if fk in body and fk not in focus:
+                focus[fk] = body[fk]
+        if "move" in focus and "seg" not in focus:
+            focus["seg"] = focus["move"]
+
+        for sk in ("world", "plate_id", "plate_view", "layer", "seg_in_layer", "color_mode",
+                   "show_seams", "below_mode", "top_2d", "gcode_open", "note"):
+            if sk in body:
+                patch[sk] = body[sk]
+        if "seg" in focus and "seg_in_layer" not in patch:
+            patch["seg_in_layer"] = int(focus["seg"])
+        if focus.get("seam"):
+            patch.setdefault("show_seams", True)
+
+        if "world" not in patch:
+            if focus.get("part_id") or focus.get("part_name"):
+                patch["world"] = "assembly"
+            elif any(k in focus for k in ("finding_id", "layer", "seg", "seam", "bbox")):
+                patch["world"] = "print"
+                if self.parsed_slice:
+                    patch.setdefault("plate_view", "3d_sliced")
+        patch["focus"] = focus
+        return self.update_state(patch, source="agent")
 
     def add_pin(self, pin_data):
         with self.lock:
@@ -1146,6 +1196,11 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 src = body.pop("source", "agent")
                 st = HUB.update_state(body, source=src)
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/focus":
+                body = self._read_json()
+                st = HUB.focus_view(body)
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/pins":

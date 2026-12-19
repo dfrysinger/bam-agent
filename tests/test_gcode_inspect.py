@@ -122,6 +122,21 @@ def test_air_print_and_support_z_gap(tmp_path):
     assert air[0]["severity"] == "error"
     assert 89.0 <= air[0]["bbox"][0] <= 91.0
 
+    # Benign internal Inner wall bridging across sparse infill inside previous layer's Outer wall silhouette
+    # must NOT trigger a false-positive AIR_PRINT!
+    g_int = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END", "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        _square_loop(10, 10, 30, speed_mm_min=3000, feat="Outer wall"),
+        "; FEATURE:Sparse infill", "G1 X12 Y12 F12000", "G1 X38 Y38 E1.2 F12000",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        _square_loop(10, 10, 30, speed_mm_min=3000, feat="Outer wall"),
+        "; FEATURE:Inner wall", "G1 X15 Y25 F12000", "G1 X25 Y25 E0.4 F16200",  # inside silhouette over sparse infill!
+    ])
+    p_int = parser.parse(_write_3mf(tmp_path / "internal_inner.gcode.3mf", g_int))
+    rep_int = lint.lint(p_int)
+    assert not [f for f in rep_int["findings"] if f["category"] == "AIR_PRINT"]
+
 
 def test_config_and_path_lint_rules(tmp_path):
     # Exercises: PLATE_TYPE_MISMATCH, SCARF_NOOP, MATERIAL_SUPPORT_CONFLICT, FLUSH_MATRIX_STALE,

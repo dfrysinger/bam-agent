@@ -927,19 +927,61 @@ export class AssemblyView {
   focusCadBbox(bbox, zMm = 0, animate = true) {
     if (!bbox || bbox.length !== 4) return;
     const { cx, cy, cz } = this.originOffset;
-    const adx = this.sliceAlign?.dx || 0;
-    const ady = this.sliceAlign?.dy || 0;
+    const adx = this.buildPlateMode ? (this.sliceAlign?.dx || 0) : 0;
+    const ady = this.buildPlateMode ? (this.sliceAlign?.dy || 0) : 0;
     const midX = ((bbox[0] + bbox[2]) * 0.5 + adx) - cx;
     const midZ = -(((bbox[1] + bbox[3]) * 0.5 + ady) - cy);
     const midY = zMm - cz;
-    const span = Math.max(12, Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.4);
+    const span = Math.max(12, Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.45);
     const target = new THREE.Vector3(midX, midY, midZ);
     const dir = this.camera.position.clone().sub(this.controls.target);
     if (dir.lengthSq() < 1e-4) dir.set(0.6, 0.9, 0.6);
     dir.normalize();
-    const dist = (span * 0.5) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) * 1.35;
-    this._animateTo(target.clone().addScaledVector(dir, dist), target, animate);
-    this._showPivotDot(target, 650);
+    this._startSphericalAnim({ target1: target, dir1: dir, fov1: this.camera.fov, hVis1: span * 0.68, dur: 320, animate });
+    this._showPivotDot(target, 750);
+  }
+
+  focusCadPoint(xMm, yMm, zMm = 0, spanMm = 14, dirArr = null, animate = true) {
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.buildPlateMode ? (this.sliceAlign?.dx || 0) : 0;
+    const ady = this.buildPlateMode ? (this.sliceAlign?.dy || 0) : 0;
+    const target = new THREE.Vector3((xMm + adx) - cx, zMm - cz, -((yMm + ady) - cy));
+    let dir;
+    if (Array.isArray(dirArr) && dirArr.length === 3) {
+      dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
+    } else {
+      dir = this.camera.position.clone().sub(this.controls.target);
+    }
+    if (dir.lengthSq() < 1e-4) dir.set(0.6, 0.85, 0.6);
+    dir.normalize();
+    const hVis1 = Math.max(4, spanMm) * 0.68;
+    this._startSphericalAnim({ target1: target, dir1: dir, fov1: this.camera.fov, hVis1, dur: 340, animate });
+    this._showPivotDot(target, 950);
+  }
+
+  focusSliceMove(layerIdx, segInLayer, spanMm = 14, animate = true) {
+    if (!this.slice3d) return false;
+    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    if (!lay || !lay.count) return false;
+    const idx = Math.max(0, Math.min(lay.count - 1, Math.round(segInLayer) - 1));
+    const c4 = (lay.start + idx) * 4;
+    const mx = (this.slice3d.coords[c4] + this.slice3d.coords[c4 + 2]) * 0.5;
+    const my = (this.slice3d.coords[c4 + 1] + this.slice3d.coords[c4 + 3]) * 0.5;
+    this.focusCadPoint(mx, my, lay.z, spanMm, null, animate);
+    return true;
+  }
+
+  focusSliceSeam(layerIdx, seamIdx = 0, spanMm = 12, animate = true) {
+    if (!this.slice3d || !this.slice3d.seams?.length) return false;
+    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    if (!lay || !(lay.seam_count > 0)) return false;
+    const si = Math.max(0, Math.min(lay.seam_count - 1, seamIdx | 0));
+    const s4 = ((lay.seam_start || 0) + si) * 4;
+    const sx = this.slice3d.seams[s4];
+    const sy = this.slice3d.seams[s4 + 1];
+    const sz = this.slice3d.seams[s4 + 2];
+    this.focusCadPoint(sx, sy, sz, spanMm, null, animate);
+    return true;
   }
 
   resize() {

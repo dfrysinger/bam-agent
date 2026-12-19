@@ -16,7 +16,7 @@ Pure Python + Pillow (no shapely/trimesh/matplotlib required).
 import math
 from collections import defaultdict
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from gcode_inspect.parser import (
     NON_MODEL_FEATURES,
@@ -358,8 +358,50 @@ def _support_window_segs(parsed, layer_idx, z_dist=0.2):
     return out
 
 
+def _filled_interior_mask(under, bbox, scale=2.0, pad_mm=2.0):
+    """Build a mask of internal sparse-infill cavities on the preceding layer (100% scarf- and hole-safe).
+
+    Draws Outer wall contours as sealed barriers (value 1) and flood-fills from every Sparse infill /
+    Internal solid infill midpoint (value 255). Exterior air and open holes (T-slots, screw bores)
+    contain no infill, so they stay 0; only true internal infill cavities inside the body become 255.
+    """
+    x0, y0, x1, y1 = bbox[0] - pad_mm, bbox[1] - pad_mm, bbox[2] + pad_mm, bbox[3] + pad_mm
+    w = max(8, int(math.ceil((x1 - x0) * scale)) + 1)
+    h = max(8, int(math.ceil((y1 - y0) * scale)) + 1)
+    im = Image.new("L", (w, h), 0)
+    dr = ImageDraw.Draw(im)
+    pw = max(2, int(round(0.45 * scale)))
+    has_outer = False
+    for s in under:
+        if s[SEG_FEAT] == "Outer wall":
+            has_outer = True
+            p0 = ((s[SEG_X0] - x0) * scale, (s[SEG_Y0] - y0) * scale)
+            p1 = ((s[SEG_X1] - x0) * scale, (s[SEG_Y1] - y0) * scale)
+            dr.line([p0, p1], fill=1, width=pw)
+    if not has_outer:
+        return im, x0, y0, scale
+
+    # Mark exterior air from border (0, 0) as 2 so an open wall can never flood exterior into interior
+    ImageDraw.floodfill(im, (0, 0), 2)
+    px = im.load()
+    for s in under:
+        if s[SEG_FEAT] in ("Sparse infill", "Internal solid infill", "Floating vertical shell"):
+            mx = int(round((((s[SEG_X0] + s[SEG_X1]) * 0.5) - x0) * scale))
+            my = int(round((((s[SEG_Y0] + s[SEG_Y1]) * 0.5) - y0) * scale))
+            if 0 <= mx < w and 0 <= my < h and px[mx, my] == 0:
+                ImageDraw.floodfill(im, (mx, my), 255)
+    # Convert barrier (1) and exterior (2) to 0, keeping only sealed interior infill cavities (255)
+    im = im.point(lambda v: 255 if v == 255 else 0)
+    return im, x0, y0, scale
+
+
 def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
-    """Detect Outer/Inner wall beads on layer i>=2 with <30% physical overlap on underlying layers."""
+    """Detect Outer/Inner wall beads on layer i>=2 with <30% physical overlap on underlying layers.
+
+    Internal Inner-wall perimeters sitting strictly inside the previous layer's sealed infill cavities
+    (e.g. framing a Top surface over sparse infill) are excluded so only true exterior or hole-edge
+    air prints are flagged.
+    """
     findings = []
     lnums = parsed["layer_nums"]
     bbox = parsed["bbox"]
@@ -385,6 +427,14 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
         prev_mask, x0, y0, _ = _layer_mask(under, bbox, scale=MASK_PX_PER_MM, include_support=True)
         w_px, h_px = prev_mask.size
         prev_px = prev_mask.load()
+        has_inner = any(s[SEG_FEAT] == "Inner wall" for s in wall_segs)
+        interior_px = None
+        int_w = int_h = 0
+        int_x0 = int_y0 = int_scale = 0.0
+        if has_inner:
+            im_int, int_x0, int_y0, int_scale = _filled_interior_mask(under, bbox, scale=2.0)
+            int_w, int_h = im_int.size
+            interior_px = im_int.load()
 
         runs_by_obj = defaultdict(list)
         vmap = _layer_view_index_map(segs)
@@ -418,6 +468,12 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                 continue
             c = _seg_support_ratio(s, prev_px, w_px, h_px, x0, y0, MASK_PX_PER_MM)
             if c < contact_thresh:
+                # Benign internal infill-framing Inner wall: sits inside previous layer's sealed infill cavity
+                if s[SEG_FEAT] == "Inner wall" and interior_px is not None:
+                    inside_ratio = _seg_support_ratio(s, interior_px, int_w, int_h, int_x0, int_y0, int_scale)
+                    if inside_ratio >= 0.70:
+                        flush_run()
+                        continue
                 if run and (run[-1][SEG_OBJ] != s[SEG_OBJ]
                             or math.hypot(s[SEG_X0] - run[-1][SEG_X1], s[SEG_Y0] - run[-1][SEG_Y1]) > 0.5):
                     flush_run()
@@ -432,12 +488,14 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
         flush_run()
 
         for obj, runs in runs_by_obj.items():
-            # Fast unsupported walls (>=50 mm/s) or long pure-air runs (>=5 mm at <5% contact) are errors;
-            # slow overhang fillets (slicer already slowed to <50 mm/s) are warnings.
+            # Fast unsupported walls (>=50 mm/s) or long upper pure-air runs (>=5 mm at <5% contact) are errors;
+            # slow overhang fillets (slicer already slowed to <45 mm/s on bed-level chamfer z<=0.45) are warnings.
             def _sev(r):
                 if r["mean_speed"] >= 50.0 and r["contact_pct"] < 15.0:
                     return "error"
                 if r["length_mm"] >= 5.0 and r["contact_pct"] < 5.0:
+                    if ld["z"] <= 0.45 and r["mean_speed"] < 45.0:
+                        return "warn"
                     return "error"
                 return "warn"
 

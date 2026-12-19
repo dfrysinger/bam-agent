@@ -296,6 +296,14 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         r_sel = post("/api/plates/select", {"plate_id": first_pid})
         assert r_sel["state"]["active_plate_id"] == first_pid
 
+        # 6. Agent viewport director (/api/focus) routes to world/layer/move and stamps monotonic focus.seq
+        r_f1 = post("/api/focus", {"layer": 2, "seg": 3, "gcode_open": True, "note": "Look at move 3"})
+        assert r_f1["ok"] is True and r_f1["state"]["world"] == "print"
+        assert r_f1["state"]["layer"] == 2 and r_f1["state"]["seg_in_layer"] == 3
+        assert r_f1["state"]["gcode_open"] is True and r_f1["state"]["focus"]["seq"] == 1
+        r_f2 = post("/api/focus", {"part_name": "Body", "note": "Check Body"})
+        assert r_f2["state"]["world"] == "assembly" and r_f2["state"]["focus"]["seq"] == 2
+
         html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
         assert "bam-agent Workspace" in html
     finally:

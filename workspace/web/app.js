@@ -30,6 +30,7 @@ let undoStack = [];
 let redoStack = [];
 let suppressPush = false;
 let pushTimer = null;
+let lastAppliedFocusSeq = 0;
 
 // Active popover state: { anchorKey: string, targetIds: string[], title: string, excludeKey?: string }
 let activePop = null;
@@ -1740,7 +1741,76 @@ async function handleLoaded(st) {
   renderPlateList();
   await switchWorld(st.world || (st.has_assembly_world ? 'assembly' : 'print'), false);
   renderPins();
+  if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
+    await applyRemoteFocus(st.focus, st);
+  }
   suppressPush = false;
+}
+
+async function applyRemoteFocus(focus, st) {
+  if (!focus) return;
+  if (focus.seq) lastAppliedFocusSeq = focus.seq;
+  if (focus.finding_id && sliceMeta?.lint?.findings) {
+    const f = sliceMeta.lint.findings.find((x) => x.id === focus.finding_id);
+    if (f) {
+      if (state?.selection) state.selection.finding_id = f.id;
+      const idx = sliceMeta.layers.indexOf(f.layer);
+      if (state.plate_view === '3d_model') await setPlateView('3d_sliced', false);
+      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
+      const cm3d = st?.color_mode || (f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature'));
+      $('slice-3d-color').value = cm3d;
+      printView.setSlice3DColorMode(cm3d);
+      printView.setHighlightedFinding(f);
+      paintProgMinimap();
+      updateSliceLegend();
+      if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
+      renderFindingList();
+      return;
+    }
+  }
+  if ((focus.part_id || focus.part_name) && asmMeta) {
+    const targetName = (focus.part_name || '').toLowerCase();
+    const part = focus.part_id
+      ? (asmMeta.parts || []).find((p) => p.id === focus.part_id)
+      : (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase() === targetName)
+        || (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase().includes(targetName));
+    if (part) {
+      setPartCategory(isPartPrinted(part) ? 'printed' : 'hardware');
+      asmView.selectParts([part.id]);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
+      asmView.frameSelection(true);
+      return;
+    }
+  }
+  if (state?.world === 'print' && printView.slice3d) {
+    if (focus.layer != null && sliceMeta) {
+      const idx = sliceMeta.layers.indexOf(focus.layer);
+      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined });
+    }
+    if (focus.seg != null) {
+      setLayerProgression(focus.seg);
+      printView.focusSliceMove(activeLayerIdx, focus.seg, focus.radius || 14, true);
+      return;
+    }
+    if (focus.seam) {
+      $('chk-3d-seams').checked = true;
+      printView.setShowSeams3D(true);
+      printView.focusSliceSeam(activeLayerIdx, focus.seam_index || 0, focus.radius || 12, true);
+      return;
+    }
+    if (Array.isArray(focus.bbox) && focus.bbox.length === 4) {
+      const lay = getLayerList()[activeLayerIdx];
+      printView.focusCadBbox(focus.bbox, focus.z ?? lay?.z ?? 0, true);
+      return;
+    }
+  }
+  if (Array.isArray(focus.point) && focus.point.length >= 2) {
+    const lay = getLayerList()[activeLayerIdx];
+    const zVal = focus.point[2] ?? focus.z ?? lay?.z ?? 0;
+    active3DView().focusCadPoint(focus.point[0], focus.point[1], zVal, focus.radius || 14, focus.view_dir || null, true);
+  }
 }
 
 async function applyRemoteState(st) {
@@ -1778,6 +1848,49 @@ async function applyRemoteState(st) {
     });
     updateLayerReadouts();
     renderFindingList();
+  } else if (state.world === 'print' && printView.slice3d) {
+    const layers = getLayerList();
+    if (st.layer != null && sliceMeta) {
+      const idx = sliceMeta.layers.indexOf(st.layer);
+      if (idx >= 0 && (idx !== activeLayerIdx || (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg))) {
+        await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined });
+      }
+    } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
+      setLayerProgression(st.seg_in_layer);
+    }
+    if (st.color_mode && $('slice-3d-color').value !== st.color_mode) {
+      $('slice-3d-color').value = st.color_mode;
+      printView.setSlice3DColorMode(st.color_mode);
+      paintProgMinimap();
+      updateSliceLegend();
+    }
+    if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
+      $('chk-3d-seams').checked = st.show_seams;
+      printView.setShowSeams3D(st.show_seams);
+    }
+    if (st.below_mode && BELOW_MODES[belowModeIdx]?.id !== st.below_mode) {
+      setBelowLayerMode(st.below_mode, false);
+    }
+    if (typeof st.top_2d === 'boolean' && printView.isTop2D !== st.top_2d) {
+      printView.setTop2DMode(st.top_2d, true);
+    }
+    if (typeof st.gcode_open === 'boolean' && gcodeOpen !== st.gcode_open) {
+      setGcodeOpen(st.gcode_open);
+    }
+    if (st.camera_3d?.pos && !st.focus?.seq) {
+      printView.setCameraState(st.camera_3d);
+    }
+    if (st.selection?.finding_id && sliceMeta?.lint?.findings) {
+      const f = sliceMeta.lint.findings.find((x) => x.id === st.selection.finding_id);
+      if (f && printView.highlightedFinding?.id !== f.id) {
+        printView.setHighlightedFinding(f);
+        paintProgMinimap();
+      }
+    } else if (!st.selection?.finding_id && printView.highlightedFinding) {
+      printView.setHighlightedFinding(null);
+      paintProgMinimap();
+    }
+    renderFindingList();
   }
   if (asmMeta && state.world === 'assembly') {
     asmView.applyPalette(st.palette);
@@ -1787,15 +1900,18 @@ async function applyRemoteState(st) {
       $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
       asmView.setExplode(st.explode);
     }
-    if (st.camera_3d?.pos) asmView.setCameraState(st.camera_3d);
+    if (st.camera_3d?.pos && !st.focus?.seq) asmView.setCameraState(st.camera_3d);
     if (st.selection?.part_id !== undefined) asmView.selectPart(st.selection.part_id);
     renderColorGroups();
     renderPartList();
     renderSelectedPartControls();
   }
+  if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
+    await applyRemoteFocus(st.focus, st);
+  }
   renderPins();
   updateWorldPip();
-  if (st.note) toast(`Agent: ${st.note}`);
+  if (st.note) toast(`Agent: ${st.note}`, 3200);
   suppressPush = false;
 }
 
