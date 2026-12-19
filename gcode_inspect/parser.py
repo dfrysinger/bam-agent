@@ -482,3 +482,183 @@ def parse(path, plate=None):
         "max_accel": max_accel,
         "m900_events": m900_events,
     }
+
+
+def build_layer_gcode_index(path, plate=None):
+    """Build a lightweight line-span index of raw G-code per layer for fast on-demand G-code stepping."""
+    gcode_text, _, _, _, pid = _read_3mf_or_gcode(path, plate=plate)
+    all_lines = gcode_text.splitlines()
+    spans = {}  # layer_num -> (start_idx, end_idx_excl, init_state)
+    layer_num = 0
+    cur_start = None
+    abs_xy = True
+    abs_e = False
+    last_e = 0.0
+    x = y = 0.0
+    have_xy = False
+    feat = ""
+
+    def close_span(end_idx):
+        if layer_num > 0 and cur_start is not None and layer_num not in spans:
+            spans[layer_num] = (cur_start, end_idx, span_init)
+
+    span_init = (0.0, 0.0, False, True, False, 0.0, "")
+    for i, raw in enumerate(all_lines):
+        if raw.startswith("; CHANGE_LAYER"):
+            close_span(i)
+            layer_num += 1
+            cur_start = i
+            span_init = (x, y, have_xy, abs_xy, abs_e, last_e, feat)
+            continue
+        if raw.startswith("; Z_HEIGHT:") and layer_num == 0:
+            layer_num = 1
+            cur_start = i
+            span_init = (x, y, have_xy, abs_xy, abs_e, last_e, feat)
+            continue
+        if raw.startswith("; FEATURE:"):
+            feat = raw.split(":", 1)[1].strip()
+            continue
+        if not raw or raw[0] == ";":
+            continue
+        code = raw.split(";", 1)[0].strip() if ";" in raw else raw.strip()
+        if not code:
+            continue
+        parts = code.split()
+        cmd = parts[0]
+        if cmd in ("G0", "G1", "G2", "G3"):
+            for tok in parts[1:]:
+                if len(tok) < 2:
+                    continue
+                t0 = tok[0]
+                if t0 == "X":
+                    v = float(tok[1:])
+                    x = v if abs_xy else (x + v)
+                    have_xy = True
+                elif t0 == "Y":
+                    v = float(tok[1:])
+                    y = v if abs_xy else (y + v)
+                    have_xy = True
+                elif t0 == "E":
+                    ev = float(tok[1:])
+                    last_e = ev if abs_e else (last_e + ev)
+        elif cmd == "M82":
+            abs_e = True
+        elif cmd == "M83":
+            abs_e = False
+        elif cmd == "G90":
+            abs_xy = True
+        elif cmd == "G91":
+            abs_xy = False
+        elif cmd == "G92":
+            for tok in parts[1:]:
+                if tok.startswith("E"):
+                    last_e = float(tok[1:])
+    close_span(len(all_lines))
+    return {"plate": pid, "lines": all_lines, "spans": spans}
+
+
+def extract_layer_gcode(gcode_index, target_layer):
+    """Return annotated G-code lines for `target_layer` with exact segment index alignment."""
+    span = gcode_index["spans"].get(target_layer)
+    if not span:
+        return {"layer": target_layer, "seg_count": 0, "lines": []}
+    start_i, end_i, init_st = span
+    x, y, have_xy, abs_xy, abs_e, last_e, feat = init_st
+    seg_idx = 0
+    skip_feats = ("Prime tower", "Wipe tower", "Custom")
+    out = []
+
+    for i in range(start_i, end_i):
+        raw = gcode_index["lines"][i]
+        if not raw:
+            continue
+        if raw[0] == ";":
+            kind = "comment"
+            if raw.startswith("; FEATURE:"):
+                feat = raw.split(":", 1)[1].strip()
+                kind = "feature"
+            out.append({"ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat})
+            continue
+        code = raw.split(";", 1)[0].strip() if ";" in raw else raw.strip()
+        if not code:
+            continue
+        parts = code.split()
+        cmd = parts[0]
+        kind = "cmd"
+        if cmd in ("G0", "G1"):
+            nx, ny = x, y
+            de = 0.0
+            has_e = False
+            moved = False
+            for tok in parts[1:]:
+                if len(tok) < 2:
+                    continue
+                t0 = tok[0]
+                if t0 == "X":
+                    v = float(tok[1:])
+                    nx = v if abs_xy else (x + v)
+                    moved = True
+                elif t0 == "Y":
+                    v = float(tok[1:])
+                    ny = v if abs_xy else (y + v)
+                    moved = True
+                elif t0 == "E":
+                    ev = float(tok[1:])
+                    de = (ev - last_e) if abs_e else ev
+                    last_e = ev if abs_e else (last_e + ev)
+                    has_e = True
+            if have_xy and moved and (nx != x or ny != y):
+                if has_e and de > 1e-7:
+                    kind = "extrude"
+                    if feat not in skip_feats:
+                        seg_idx += 1
+                else:
+                    kind = "travel"
+            x, y, have_xy = nx, ny, (have_xy or moved)
+        elif cmd in ("G2", "G3"):
+            nx, ny = x, y
+            i_off = j_off = 0.0
+            de = 0.0
+            has_e = False
+            for tok in parts[1:]:
+                if len(tok) < 2:
+                    continue
+                t0 = tok[0]
+                if t0 == "X":
+                    v = float(tok[1:])
+                    nx = v if abs_xy else (x + v)
+                elif t0 == "Y":
+                    v = float(tok[1:])
+                    ny = v if abs_xy else (y + v)
+                elif t0 == "I":
+                    i_off = float(tok[1:])
+                elif t0 == "J":
+                    j_off = float(tok[1:])
+                elif t0 == "E":
+                    ev = float(tok[1:])
+                    de = (ev - last_e) if abs_e else ev
+                    last_e = ev if abs_e else (last_e + ev)
+                    has_e = True
+            if have_xy and has_e and de > 1e-7:
+                kind = "extrude"
+                pts = _linearize_arc(cmd, x, y, nx, ny, i_off, j_off)
+                if feat not in skip_feats:
+                    seg_idx += len(pts)
+            else:
+                kind = "travel"
+            x, y, have_xy = nx, ny, True
+        elif cmd == "M82":
+            abs_e = True
+        elif cmd == "M83":
+            abs_e = False
+        elif cmd == "G90":
+            abs_xy = True
+        elif cmd == "G91":
+            abs_xy = False
+        elif cmd == "G92":
+            for tok in parts[1:]:
+                if tok.startswith("E"):
+                    last_e = float(tok[1:])
+        out.append({"ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat})
+
+    return {"layer": target_layer, "seg_count": seg_idx, "lines": out}

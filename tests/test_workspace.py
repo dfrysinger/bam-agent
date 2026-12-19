@@ -204,6 +204,11 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         assert seg_n > 0 and len(hdr_3d["layers"]) == 2
         assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 2)
 
+        # 1c. Per-layer G-code stepping endpoint aligns seg counter with layer segment count
+        gc1 = get_json("/api/slice/layer/1/gcode")
+        assert gc1["layer"] == 1 and gc1["seg_count"] == hdr_3d["layers"][0]["count"]
+        assert any(row["kind"] == "extrude" for row in gc1["lines"])
+
         # 2. Headless fallback /api/see when no browser connected in slice mode
         out_png = str(tmp_path / "fallback.png")
         seen = post("/api/see", {"out_path": out_png})

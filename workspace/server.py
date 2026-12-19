@@ -594,6 +594,22 @@ class WorkspaceHub:
             self.layer_cache[ck] = payload
             return payload
 
+    def slice_layer_gcode(self, layer_num):
+        """Return annotated raw G-code lines for `layer_num` synced with segment progression indices."""
+        with self.lock:
+            p = self.parsed_slice
+            if not p or layer_num not in p["layers"]:
+                return None
+            pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            gidx = pl.get("_gcode_index") if pl else None
+            if gidx is None:
+                gidx = gc_parser.build_layer_gcode_index(p["file"], plate=p["plate"])
+                if pl is not None:
+                    pl["_gcode_index"] = gidx
+            res = gc_parser.extract_layer_gcode(gidx, layer_num)
+            res["z"] = p["layers"][layer_num]["z"]
+            return res
+
     def slice_3d_payload(self):
         """Pack all sliced extrusion segments across all layers into a compact binary buffer for WebGL 3D viewing."""
         with self.lock:
@@ -874,6 +890,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
             else:
                 self._send_bytes(200, buf, "application/octet-stream")
+            return
+        if p.startswith("/api/slice/layer/") and p.endswith("/gcode"):
+            mid = p[len("/api/slice/layer/"):-len("/gcode")]
+            try:
+                ln = int(mid)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid layer number"})
+                return
+            data = HUB.slice_layer_gcode(ln)
+            self._send_json(200 if data else 404, data or {"ok": False, "error": "layer gcode not found"})
             return
         if p.startswith("/api/slice/layer/"):
             try:

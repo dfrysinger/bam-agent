@@ -14,6 +14,14 @@ let printMeta = null;
 let loadedAsmFile = null;
 let loadedPlateKey = null;
 let worldThumbs = { assembly: null, print: null };
+let activeLayerIdx = 0;
+let activeLayerSegMax = 0;
+let activeLayerProg = 0;
+let gcodeOpen = false;
+let gcodeMovesOnly = false;
+let gcodeCache = new Map(); // `${plateKey}|${layerNum}` -> payload
+let gcodeCurrentData = null;
+let gcodeActiveRowEl = null;
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pendingPin = null;
 let partCategory = 'printed'; // 'printed' | 'hardware'
@@ -1084,23 +1092,16 @@ function renderFindingList() {
     el.innerHTML = `<div class="finding-meta">${f.id} · ${f.category} · L${f.layer} (z=${f.z})</div><div>${f.summary}</div>`;
     el.onclick = async () => {
       const idx = sliceMeta.layers.indexOf(f.layer);
-      if (idx >= 0) {
-        $('layer-slider').value = String(idx);
-        $('slice-3d-slider').value = String(idx);
-      }
       if (isIn2DLayer()) {
         const mode = f.category === 'AIR_PRINT' ? 'support' : (f.category === 'SPEED_JUMP' ? 'speed' : 'feature');
         $('color-mode').value = mode;
+        if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
         await sliceView.setLayer(f.layer, { colorMode: mode });
         sliceView.zoomToBbox(f.bbox);
-        updateLayerLabel();
         pushState({ layer: f.layer, color_mode: mode, selection: { finding_id: f.id }, viewport_2d: { bbox: sliceView.viewBbox } });
       } else if (printView.slice3d) {
         if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
-        if (idx >= 0) {
-          printView.setSlice3DLayerIndex(idx);
-          updateSlice3DLabel();
-        }
+        if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
         const cm3d = f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature');
         $('slice-3d-color').value = cm3d;
         printView.setSlice3DColorMode(cm3d);
@@ -1142,10 +1143,8 @@ function renderPins() {
         if (state?.world !== 'print') await switchWorld('print', true);
         if (state?.plate_view !== '2d') await setPlateView('2d', true);
         const idx = sliceMeta.layers.indexOf(pin.layer);
-        if (idx >= 0) $('layer-slider').value = String(idx);
-        await sliceView.setLayer(pin.layer);
+        if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
         if (pin.x != null && pin.y != null) sliceView.zoomToBbox([pin.x - 4, pin.y - 4, pin.x + 4, pin.y + 4]);
-        updateLayerLabel();
         const proj = sliceView.projectPinToClient(pin);
         openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
       } else if (pin.mode === 'print' && state?.has_print_world) {
@@ -1170,20 +1169,165 @@ function renderPins() {
   }
 }
 
-function updateLayerLabel() {
-  if (!sliceMeta) return;
-  const ln = sliceView.currentLayer;
-  const z = sliceMeta.layer_z?.[String(ln)] ?? 0;
-  $('layer-label').textContent = `L${ln}/${sliceMeta.layers[sliceMeta.layers.length - 1]} (z=${z}mm)`;
+function getLayerList() {
+  return printView.slice3d?.hdr?.layers || (sliceMeta?.layers || []).map((ln) => ({
+    layer: ln, z: sliceMeta.layer_z?.[String(ln)] ?? 0, count: 0,
+  }));
 }
 
-function updateSlice3DLabel() {
-  const layers = printView.slice3d?.hdr?.layers;
-  if (!layers || !layers.length) return;
-  const idx = printView.slice3d.layerIdx ?? (layers.length - 1);
-  const lay = layers[idx];
+function updateLayerReadouts() {
+  const layers = getLayerList();
+  if (!layers.length) return;
+  const lay = layers[Math.max(0, Math.min(layers.length - 1, activeLayerIdx))];
   const last = layers[layers.length - 1];
-  $('slice-3d-label').textContent = `L${lay.layer}/${last.layer} · ${lay.z.toFixed(1)}mm`;
+  $('v-layer-num').textContent = `L${lay.layer}`;
+  $('v-layer-z').textContent = `${Number(lay.z || 0).toFixed(1)}mm`;
+  $('layer-label').textContent = `L${lay.layer}/${last.layer} (z=${Number(lay.z || 0).toFixed(2)}mm)`;
+  $('gcode-layer-badge').textContent = `L${lay.layer}`;
+}
+
+function updateProgReadout() {
+  $('slice-prog-label').textContent = `${activeLayerProg}/${activeLayerSegMax}`;
+}
+
+function highlightGcodeForSeg(segVal, scrollIntoView = true) {
+  if (!gcodeOpen || !gcodeCurrentData) return;
+  const list = $('gcode-list');
+  const rows = list.children;
+  if (!rows.length) return;
+  // Find the last rendered row whose data-seg <= segVal (prefer exact match on extrude line)
+  let match = null;
+  for (let i = 0; i < rows.length; i++) {
+    const s = +rows[i].dataset.seg;
+    if (s === segVal && rows[i].dataset.kind === 'extrude') { match = rows[i]; break; }
+    if (s <= segVal) match = rows[i];
+    else break;
+  }
+  if (!match) match = rows[0];
+  if (gcodeActiveRowEl && gcodeActiveRowEl !== match) gcodeActiveRowEl.classList.remove('active');
+  gcodeActiveRowEl = match;
+  if (match) {
+    match.classList.add('active');
+    $('gcode-feat-tag').textContent = match.dataset.feat || '';
+    if (scrollIntoView) match.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function renderGcodeLines() {
+  const list = $('gcode-list');
+  list.innerHTML = '';
+  gcodeActiveRowEl = null;
+  if (!gcodeCurrentData || !gcodeCurrentData.lines?.length) {
+    list.innerHTML = '<div class="muted" style="padding:10px">No G-code lines for this layer.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of gcodeCurrentData.lines) {
+    if (gcodeMovesOnly && item.kind !== 'extrude' && item.kind !== 'feature') continue;
+    const row = document.createElement('div');
+    row.className = `gc-line kind-${item.kind}`;
+    row.dataset.seg = String(item.seg);
+    row.dataset.kind = item.kind;
+    row.dataset.feat = item.feat || '';
+    const lnSpan = document.createElement('span');
+    lnSpan.className = 'gc-ln';
+    lnSpan.textContent = String(item.ln);
+    const txtSpan = document.createElement('span');
+    txtSpan.className = 'gc-txt';
+    txtSpan.textContent = item.text;
+    row.appendChild(lnSpan);
+    row.appendChild(txtSpan);
+    row.onclick = () => {
+      if (gcodeActiveRowEl) gcodeActiveRowEl.classList.remove('active');
+      gcodeActiveRowEl = row;
+      row.classList.add('active');
+      $('gcode-feat-tag').textContent = item.feat || '';
+      setLayerProgression(item.seg, { fromGcodeClick: true });
+    };
+    frag.appendChild(row);
+  }
+  list.appendChild(frag);
+  highlightGcodeForSeg(activeLayerProg, true);
+}
+
+async function loadGcodeForActiveLayer() {
+  if (!gcodeOpen || !sliceMeta) return;
+  const layers = getLayerList();
+  const lay = layers[activeLayerIdx];
+  if (!lay) return;
+  const ck = `${loadedPlateKey}|${lay.layer}`;
+  if (gcodeCache.has(ck)) {
+    gcodeCurrentData = gcodeCache.get(ck);
+    renderGcodeLines();
+    return;
+  }
+  $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">Loading G-code...</div>';
+  const r = await fetch(`/api/slice/layer/${lay.layer}/gcode`);
+  if (!r.ok) {
+    $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">G-code unavailable for this layer.</div>';
+    return;
+  }
+  const data = await r.json();
+  gcodeCache.set(ck, data);
+  // Guard in case user scrubbed to another layer while fetching
+  if (getLayerList()[activeLayerIdx]?.layer !== lay.layer) return;
+  gcodeCurrentData = data;
+  renderGcodeLines();
+}
+
+function setLayerProgression(segVal, opts = {}) {
+  activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, segVal));
+  $('slice-prog-slider').value = String(activeLayerProg);
+  updateProgReadout();
+  if (printView.slice3d) {
+    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+  }
+  if (isIn2DLayer()) {
+    sliceView.setLayerProgress(activeLayerProg >= activeLayerSegMax ? null : activeLayerProg);
+  }
+  if (!opts.fromGcodeClick) highlightGcodeForSeg(activeLayerProg, true);
+}
+
+async function setActiveLayerIndex(idx, opts = {}) {
+  const layers = getLayerList();
+  if (!layers.length) return;
+  activeLayerIdx = Math.max(0, Math.min(layers.length - 1, idx));
+  const lay = layers[activeLayerIdx];
+  $('slice-layer-slider').value = String(activeLayerIdx);
+  updateLayerReadouts();
+
+  activeLayerSegMax = lay.count || 0;
+  activeLayerProg = opts.prog != null ? Math.max(0, Math.min(activeLayerSegMax, opts.prog)) : activeLayerSegMax;
+  $('slice-prog-slider').max = String(activeLayerSegMax);
+  $('slice-prog-slider').value = String(activeLayerProg);
+  updateProgReadout();
+
+  if (printView.slice3d) {
+    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+  }
+  if (isIn2DLayer() && sliceMeta) {
+    await sliceView.setLayer(lay.layer, {
+      colorMode: state?.color_mode,
+      showGhost: state?.show_ghost,
+      showSeams: state?.show_seams,
+      showTravels: state?.show_travels,
+    });
+    if (activeLayerProg < activeLayerSegMax) sliceView.setLayerProgress(activeLayerProg);
+  }
+  if (gcodeOpen) loadGcodeForActiveLayer();
+  if (opts.sync !== false) pushStateDebounced({ layer: lay.layer });
+}
+
+function setGcodeOpen(open) {
+  const canOpen = !!(state?.world === 'print' && sliceMeta && state?.plate_view !== '3d_model');
+  gcodeOpen = !!open && canOpen;
+  $('gcode-panel').classList.toggle('hidden', !gcodeOpen);
+  $('btn-gcode-toggle').classList.toggle('active', gcodeOpen);
+  if (gcodeOpen) loadGcodeForActiveLayer();
+  requestAnimationFrame(() => {
+    if (isIn2DLayer()) sliceView.draw();
+    else active3DView().resize();
+  });
 }
 
 function updateWorldPip() {
@@ -1223,13 +1367,21 @@ function updatePlateViewControls() {
       || ((m === '3d_sliced' || m === 'overlay' || m === '2d') && !hasSlice);
     btn.classList.toggle('active', pv === m);
   });
-  const showBar = inPrint && hasSlice && (pv === '3d_sliced' || pv === 'overlay');
-  $('slice-3d-bar').classList.toggle('hidden', !showBar);
+  const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
+  $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
+  $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
+  $('slice-3d-color').classList.toggle('hidden', pv === '2d');
+  if (!showSlicerRails && gcodeOpen) {
+    $('gcode-panel').classList.add('hidden');
+    $('btn-gcode-toggle').classList.remove('active');
+  } else if (showSlicerRails && gcodeOpen) {
+    $('gcode-panel').classList.remove('hidden');
+    $('btn-gcode-toggle').classList.add('active');
+  }
 }
 
 async function setPlateView(pv, sync = true) {
   if (!state) return;
-  const prevPv = state.plate_view;
   state.plate_view = pv;
   state.mode = (state.world === 'print' && pv === '2d') ? 'slice' : 'assembly';
 
@@ -1250,32 +1402,23 @@ async function setPlateView(pv, sync = true) {
   if (inPrint3d) {
     const mode3d = pv === '3d_sliced' ? 'sliced' : (pv === 'overlay' ? 'overlay' : 'model');
     printView.setView3DMode(mode3d);
-    if (prevPv === '2d' && sliceMeta && printView.slice3d) {
-      const idx = sliceMeta.layers.indexOf(sliceView.currentLayer);
-      if (idx >= 0) {
-        $('slice-3d-slider').value = String(idx);
-        printView.setSlice3DLayerIndex(idx);
-        updateSlice3DLabel();
-      }
+    if (printView.slice3d && pv !== '3d_model') {
+      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+      updateLayerReadouts();
+      updateProgReadout();
     }
     printView.resize();
   } else if (in2d && sliceMeta) {
-    // Sync layer from 3D slider when entering 2D Layer view
-    const layers3d = printView.slice3d?.hdr?.layers;
-    let ln = state.layer || sliceMeta.layers[0];
-    if (layers3d && prevPv !== '2d') {
-      const idx3d = +$('slice-3d-slider').value;
-      if (layers3d[idx3d]) ln = layers3d[idx3d].layer;
-    }
-    const idx2d = sliceMeta.layers.indexOf(ln);
-    if (idx2d >= 0) $('layer-slider').value = String(idx2d);
+    const lay = getLayerList()[activeLayerIdx];
+    const ln = lay ? lay.layer : (state.layer || sliceMeta.layers[0]);
     await sliceView.setLayer(ln, {
       colorMode: state.color_mode,
       showGhost: state.show_ghost,
       showSeams: state.show_seams,
       showTravels: state.show_travels,
     });
-    updateLayerLabel();
+    sliceView.setLayerProgress(activeLayerProg < activeLayerSegMax ? activeLayerProg : null);
+    updateLayerReadouts();
   }
   updatePlateViewControls();
   if (sync) pushState({ world: state.world, plate_view: pv });
@@ -1283,7 +1426,6 @@ async function setPlateView(pv, sync = true) {
 
 async function switchWorld(world, sync = true) {
   if (!state) return;
-  // Snapshot outgoing 3D canvas for the clickable corner preview card!
   if (state.world === 'assembly' && world === 'print' && asmMeta) {
     const t = asmView.captureThumbDataUrl();
     if (t) worldThumbs.assembly = t;
@@ -1314,7 +1456,9 @@ async function switchWorld(world, sync = true) {
     $('slice-canvas').classList.add('hidden');
     $('print-host').classList.add('hidden');
     $('plate-view-switcher').classList.add('hidden');
-    $('slice-3d-bar').classList.add('hidden');
+    $('slice-v-rail').classList.add('hidden');
+    $('slice-prog-bar').classList.add('hidden');
+    $('gcode-panel').classList.add('hidden');
     $('btn-hud-backdrop').classList.remove('hidden');
     $('viewcube-scene').classList.remove('hidden');
     asmView.viewCubeEl = $('viewcube');
@@ -1376,22 +1520,28 @@ async function handleLoaded(st) {
       await printView.loadAssembly(printMeta, null);
     }
     if (st.has_slice) {
+      gcodeCurrentData = null;
       const [mr, br] = await Promise.all([fetch('/api/slice/meta'), fetch('/api/slice/3d')]);
       if (mr.ok) {
         sliceMeta = await mr.json();
         sliceView.setMeta(sliceMeta);
-        $('layer-slider').max = String(Math.max(0, sliceMeta.layers.length - 1));
-        const idx = Math.max(0, sliceMeta.layers.indexOf(st.layer));
-        $('layer-slider').value = String(idx);
       }
       if (br.ok) {
         const ab = await br.arrayBuffer();
         const hdr = printView.loadSlice3D(ab);
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
-        $('slice-3d-slider').max = String(maxIdx);
-        $('slice-3d-slider').value = String(maxIdx);
+        $('slice-layer-slider').max = String(maxIdx);
+        $('slice-layer-slider').value = String(maxIdx);
         $('slice-3d-color').value = 'feature';
-        updateSlice3DLabel();
+        activeLayerIdx = maxIdx;
+        const topLay = hdr.layers?.[maxIdx];
+        activeLayerSegMax = topLay?.count || 0;
+        activeLayerProg = activeLayerSegMax;
+        $('slice-prog-slider').max = String(activeLayerSegMax);
+        $('slice-prog-slider').value = String(activeLayerProg);
+        updateLayerReadouts();
+        updateProgReadout();
+        if (gcodeOpen) loadGcodeForActiveLayer();
       }
     }
     renderFindingList();
@@ -1431,7 +1581,10 @@ async function applyRemoteState(st) {
     $('chk-seams').checked = !!st.show_seams;
     $('chk-travels').checked = !!st.show_travels;
     const idx = sliceMeta.layers.indexOf(st.layer);
-    if (idx >= 0) $('layer-slider').value = String(idx);
+    if (idx >= 0) {
+      activeLayerIdx = idx;
+      $('slice-layer-slider').value = String(idx);
+    }
     await sliceView.setLayer(st.layer, {
       colorMode: st.color_mode,
       showGhost: st.show_ghost,
@@ -1439,7 +1592,7 @@ async function applyRemoteState(st) {
       showTravels: st.show_travels,
       bbox: st.viewport_2d?.bbox,
     });
-    updateLayerLabel();
+    updateLayerReadouts();
     renderFindingList();
   }
   if (asmMeta && state.world === 'assembly') {
@@ -1492,20 +1645,30 @@ $('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print'
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;
 
-// Print Plate view switcher (3D Model / 3D Sliced / Overlay share locked camera; 2D Layer syncs layer)
+// Print Plate view switcher + Right Vertical Layer Rail + Bottom Progression Scrubber + G-code Drawer
 document.querySelectorAll('#plate-view-switcher .v3d-btn').forEach((btn) => {
   btn.onclick = () => {
     if (btn.disabled) return;
     setPlateView(btn.dataset.pview, true);
   };
 });
-$('slice-3d-slider').oninput = () => {
-  const idx = +$('slice-3d-slider').value;
-  printView.setSlice3DLayerIndex(idx);
-  updateSlice3DLabel();
-  const lay = printView.slice3d?.hdr?.layers?.[idx];
-  if (lay) pushStateDebounced({ layer: lay.layer });
+$('slice-layer-slider').oninput = () => setActiveLayerIndex(+$('slice-layer-slider').value);
+$('btn-layer-up').onclick = () => setActiveLayerIndex(activeLayerIdx + 1);
+$('btn-layer-down').onclick = () => setActiveLayerIndex(activeLayerIdx - 1);
+
+$('slice-prog-slider').oninput = () => setLayerProgression(+$('slice-prog-slider').value);
+$('btn-prog-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
+$('btn-prog-next').onclick = () => setLayerProgression(activeLayerProg + 1);
+
+$('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
+$('btn-gcode-close').onclick = () => setGcodeOpen(false);
+$('btn-gcode-prev').onclick = () => setLayerProgression(activeLayerProg - 1);
+$('btn-gcode-next').onclick = () => setLayerProgression(activeLayerProg + 1);
+$('chk-gcode-moves').onchange = () => {
+  gcodeMovesOnly = $('chk-gcode-moves').checked;
+  renderGcodeLines();
 };
+
 $('slice-3d-color').onchange = () => {
   const cm = $('slice-3d-color').value;
   printView.setSlice3DColorMode(cm);
@@ -1630,13 +1793,6 @@ window.addEventListener('drop', async (e) => {
   }
 });
 
-$('layer-slider').oninput = async () => {
-  if (!sliceMeta) return;
-  const ln = sliceMeta.layers[+$('layer-slider').value];
-  await sliceView.setLayer(ln);
-  updateLayerLabel();
-  pushStateDebounced({ layer: ln });
-};
 $('color-mode').onchange = async () => {
   const cm = $('color-mode').value;
   await sliceView.setLayer(sliceView.currentLayer, { colorMode: cm });
@@ -1910,34 +2066,24 @@ window.addEventListener('keydown', async (e) => {
     setPlateView(state.plate_view === '2d' ? '3d_sliced' : '2d', true);
     return;
   }
-  if (state?.world === 'print' && !isIn2DLayer() && printView.slice3d && state.plate_view !== '3d_model'
-      && (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+  if (state?.world === 'print' && sliceMeta && (e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
-    const layers = printView.slice3d.hdr.layers || [];
-    if (layers.length) {
-      const cur = +$('slice-3d-slider').value;
-      const delta = (e.key === ']' || e.key === 'ArrowUp') ? 1 : -1;
-      const next = Math.max(0, Math.min(layers.length - 1, cur + delta));
-      if (next !== cur) {
-        $('slice-3d-slider').value = String(next);
-        printView.setSlice3DLayerIndex(next);
-        updateSlice3DLabel();
-        pushStateDebounced({ layer: layers[next].layer });
-      }
-    }
+    if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
+    setGcodeOpen(!gcodeOpen);
     return;
   }
-  if (isIn2DLayer() && sliceMeta && (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-    e.preventDefault();
-    const cur = +$('layer-slider').value;
-    const delta = (e.key === ']' || e.key === 'ArrowUp') ? 1 : -1;
-    const next = Math.max(0, Math.min(sliceMeta.layers.length - 1, cur + delta));
-    if (next !== cur) {
-      $('layer-slider').value = String(next);
-      const ln = sliceMeta.layers[next];
-      await sliceView.setLayer(ln);
-      updateLayerLabel();
-      pushStateDebounced({ layer: ln });
+  if (state?.world === 'print' && sliceMeta && state.plate_view !== '3d_model') {
+    if (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const delta = (e.key === ']' || e.key === 'ArrowUp') ? 1 : -1;
+      await setActiveLayerIndex(activeLayerIdx + delta);
+      return;
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      setLayerProgression(activeLayerProg + (e.key === 'ArrowRight' ? step : -step));
+      return;
     }
   }
 });

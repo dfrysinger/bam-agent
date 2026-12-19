@@ -92,9 +92,8 @@
     </aside>
 
     <main id="stage">
-      <!-- Slice toolbar -->
+      <!-- Slice 2D toolbar (layer slider lives on the right vertical rail across both 3D & 2D!) -->
       <div id="slice-toolbar" class="subbar hidden">
-        <label>Layer <input id="layer-slider" type="range" min="0" max="0" value="0" /></label>
         <span id="layer-label" class="mono">L1</span>
         <select id="color-mode">
           <option value="feature">Feature</option>
@@ -121,11 +120,39 @@
           <button data-pview="overlay" class="v3d-btn">Overlay</button>
           <button data-pview="2d" class="v3d-btn">2D Layer</button>
         </div>
-        <!-- Floating 3D Slicer Layer & Color Controls (visible in 3D Sliced / Overlay) -->
-        <div id="slice-3d-bar" class="slice-3d-bar hidden">
-          <span class="s3d-title">Layer</span>
-          <input id="slice-3d-slider" type="range" min="0" max="0" value="0" />
-          <span id="slice-3d-label" class="mono">L1</span>
+
+        <!-- Top-Right Square World Portal (100% thumbnail; title & details slide out below on hover!) -->
+        <button id="world-pip" class="world-pip hidden" title="Click to switch worlds">
+          <div class="pip-square">
+            <img id="world-pip-img" alt="" class="hidden" />
+            <div id="world-pip-placeholder" class="pip-placeholder">3D</div>
+          </div>
+          <div class="pip-drawer">
+            <strong id="world-pip-title">Print Plates</strong>
+            <span id="world-pip-sub" class="muted">Click to switch</span>
+          </div>
+        </button>
+
+        <!-- Right-Edge Vertical Layer Rail (Bambu Studio style: Layer N at top -> Layer 1 at bottom + G-code toggle) -->
+        <div id="slice-v-rail" class="slice-v-rail hidden">
+          <div class="v-rail-readout">
+            <strong id="v-layer-num" class="mono">L1</strong>
+            <span id="v-layer-z" class="muted mono">0.2mm</span>
+          </div>
+          <button id="btn-layer-up" class="v-step-btn" title="Next layer (↑ or ])">▲</button>
+          <div class="v-slider-wrap">
+            <input id="slice-layer-slider" type="range" min="0" max="0" value="0" aria-label="Layer" />
+          </div>
+          <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
+          <button id="btn-gcode-toggle" class="v-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
+        </div>
+
+        <!-- Bottom-Center Horizontal Layer Progression (Move) Scrubber (Bambu Studio style) -->
+        <div id="slice-prog-bar" class="slice-prog-bar hidden">
+          <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (←)">‹</button>
+          <input id="slice-prog-slider" type="range" min="0" max="0" value="0" aria-label="Layer move progression" />
+          <button id="btn-prog-next" class="prog-step-btn" title="Next move (→)">›</button>
+          <span id="slice-prog-label" class="mono">0/0</span>
           <select id="slice-3d-color" title="3D toolpath color mode">
             <option value="feature">Feature</option>
             <option value="filament">Filament</option>
@@ -134,18 +161,8 @@
             <option value="seam">Seam</option>
           </select>
         </div>
-        <!-- Clickable Corner Preview Card to jump to the other World (Assembly <-> Print Plates) -->
-        <button id="world-pip" class="world-pip hidden" title="Click to switch worlds">
-          <div class="pip-thumb-wrap">
-            <img id="world-pip-img" alt="" class="hidden" />
-            <div id="world-pip-placeholder" class="pip-placeholder">3D</div>
-          </div>
-          <div class="pip-meta">
-            <strong id="world-pip-title">Print Plates</strong>
-            <span id="world-pip-sub" class="muted">Click to switch</span>
-          </div>
-        </button>
-        <!-- Floating Canvas HUD: Draggable Pin icon + Backdrop toggle + Interactive ViewCube -->
+
+        <!-- Bottom-Left Floating Canvas HUD: Pin + Backdrop icons + Interactive 3D ViewCube -->
         <div id="canvas-hud" class="canvas-hud hidden">
           <div class="hud-top-row">
             <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click model)">
@@ -198,6 +215,24 @@
         <div id="toast" class="toast hidden"></div>
       </div>
     </main>
+
+    <!-- Right panel (Print Plates): Collapsible G-code Stepper Column (closed by default) -->
+    <aside id="gcode-panel" class="gcode-panel hidden">
+      <div class="gcode-header">
+        <div class="gcode-title-row">
+          <strong>G-code</strong>
+          <span id="gcode-layer-badge" class="badge">L1</span>
+          <span id="gcode-feat-tag" class="muted gcode-feat-tag"></span>
+          <button id="btn-gcode-close" class="mini right-auto" title="Close G-code (G)">×</button>
+        </div>
+        <div class="gcode-ctrl-row">
+          <button id="btn-gcode-prev" class="mini" title="Previous extrusion move (←)">▲ Prev</button>
+          <button id="btn-gcode-next" class="mini" title="Next extrusion move (→)">▼ Next</button>
+          <label class="chk right-auto"><input id="chk-gcode-moves" type="checkbox" /> Moves only</label>
+        </div>
+      </div>
+      <div id="gcode-list" class="gcode-list mono"></div>
+    </aside>
 
     <!-- Right panel: Filament Studio (visible in Assembly mode) -->
     <aside id="right-panel" class="hidden">

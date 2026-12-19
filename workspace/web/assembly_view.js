@@ -335,6 +335,24 @@ export class AssemblyView {
     this.previewPinMesh.visible = false;
     this.scene.add(this.previewPinMesh);
 
+    // 3D Nozzle head indicator shown when scrubbing layer progression or stepping G-code
+    this.nozzleGroup = new THREE.Group();
+    const nozCone = new THREE.Mesh(
+      new THREE.ConeGeometry(1.5, 4.6, 14),
+      new THREE.MeshStandardMaterial({ color: 0xf0a830, roughness: 0.32, metalness: 0.65 })
+    );
+    nozCone.rotation.x = Math.PI;
+    nozCone.position.y = 2.3;
+    const nozTip = new THREE.Mesh(
+      new THREE.SphereGeometry(0.42, 12, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffe066, depthTest: false })
+    );
+    nozTip.renderOrder = 997;
+    this.nozzleGroup.add(nozCone);
+    this.nozzleGroup.add(nozTip);
+    this.nozzleGroup.visible = false;
+    this.scene.add(this.nozzleGroup);
+
     this._bindEvents();
     this._animate();
   }
@@ -938,6 +956,7 @@ export class AssemblyView {
     this.slice3dGroup.clear();
     this.slice3d = null;
     this.slice3dGroup.visible = false;
+    this.nozzleGroup.visible = false;
     this.setView3DMode('model');
   }
 
@@ -1050,13 +1069,35 @@ export class AssemblyView {
     return hdr;
   }
 
-  setSlice3DLayerIndex(idx) {
+  setSlice3DLayerIndex(idx, segInLayer = null) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
     const layers = this.slice3d.hdr.layers;
     const clamped = Math.max(0, Math.min(layers.length - 1, idx));
-    this.slice3d.layerIdx = clamped;
     const lay = layers[clamped];
-    this.slice3d.mesh.count = lay.start + lay.count;
+    const segN = segInLayer == null ? lay.count : Math.max(0, Math.min(lay.count, segInLayer));
+    this.slice3d.layerIdx = clamped;
+    this.slice3d.segInLayer = segN;
+    this.slice3d.mesh.count = lay.start + segN;
+    this._updateNozzleMarker(lay, segN);
+  }
+
+  _updateNozzleMarker(lay, segN) {
+    if (!this.slice3d || !lay || this.view3dMode === 'model' || segN >= lay.count) {
+      this.nozzleGroup.visible = false;
+      return;
+    }
+    const segAbs = segN > 0 ? (lay.start + segN - 1) : lay.start;
+    if (segAbs >= (this.slice3d.hdr.seg_total || 0)) {
+      this.nozzleGroup.visible = false;
+      return;
+    }
+    const { cx, cy, cz } = this.originOffset;
+    const c4 = segAbs * 4;
+    const x = (segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) - cx;
+    const z = -((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) - cy);
+    const y = lay.z - cz;
+    this.nozzleGroup.position.set(x, y, z);
+    this.nozzleGroup.visible = true;
   }
 
   setSlice3DColorMode(colorMode) {
@@ -1129,6 +1170,11 @@ export class AssemblyView {
     this.modelRoot.visible = (next === 'model' || next === 'overlay');
     this.selectionHelpers.visible = (next === 'model');
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
+    if (next === 'model') this.nozzleGroup.visible = false;
+    else if (this.slice3d) {
+      const lay = this.slice3d.hdr.layers[this.slice3d.layerIdx];
+      this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay?.count ?? 0);
+    }
   }
 
   frameSelection(animate = true) {

@@ -31,6 +31,7 @@ export class SliceView {
     this.pins = [];
     this.previewPin = null;
     this.activePinId = null;
+    this.maxSegCount = null; // null = draw full layer; number = progression scrub limit
     this._dragging = false;
     this._dragStart = null;
     this._dragBbox = null;
@@ -156,8 +157,14 @@ export class SliceView {
     return data;
   }
 
+  setLayerProgress(segCount) {
+    this.maxSegCount = segCount == null ? null : Math.max(0, segCount);
+    this.draw();
+  }
+
   async setLayer(ln, opts = {}) {
     if (!this.meta) return;
+    if (ln !== this.currentLayer && opts.keepProgress !== true) this.maxSegCount = null;
     this.currentLayer = ln;
     if (opts.colorMode) this.colorMode = opts.colorMode;
     if (opts.showGhost !== undefined) this.showGhost = opts.showGhost;
@@ -321,8 +328,11 @@ export class SliceView {
     const featCols = this.meta.feat_colors;
     const filCols = this.meta.filament_colours;
     ctx.lineCap = 'round';
+    const segLimit = (this.maxSegCount == null || this.maxSegCount >= ld.segs.length)
+      ? ld.segs.length : Math.max(0, this.maxSegCount);
 
-    for (const s of ld.segs) {
+    for (let si = 0; si < segLimit; si++) {
+      const s = ld.segs[si];
       // [x0, y0, x1, y1, w, speed, flow, feat_i, fil, scarf, supp]
       let col = '#bbbbbb';
       if (this.colorMode === 'feature') {
@@ -345,6 +355,22 @@ export class SliceView {
       ctx.moveTo(px(s[0]), py(s[1]));
       ctx.lineTo(px(s[2]), py(s[3]));
       ctx.stroke();
+    }
+
+    // Active nozzle indicator when scrubbing layer progression in 2D
+    if (this.maxSegCount != null && this.maxSegCount < ld.segs.length && ld.segs.length > 0) {
+      const cur = segLimit > 0 ? ld.segs[segLimit - 1] : ld.segs[0];
+      const nx = px(segLimit > 0 ? cur[2] : cur[0]);
+      const ny = py(segLimit > 0 ? cur[3] : cur[1]);
+      ctx.strokeStyle = '#ffe066';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(nx, ny, 7, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#f0a830';
+      ctx.beginPath();
+      ctx.arc(nx, ny, 3.2, 0, Math.PI * 2);
+      ctx.fill();
     }
 
     // Seam start/end markers
