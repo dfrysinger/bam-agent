@@ -1320,7 +1320,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   #stage.gcode-open .sel-float-chip {
     left: auto;
-    bottom: calc(var(--mob-gc-h) + 52px);
+    bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px);
   }
   .chip-swatch-btn { min-width: 36px; min-height: 38px; padding: 0 5px; }
   .chip-fil-btn, .chip-act-btn { min-height: 38px; font-size: 13px; padding: 0 8px; }
@@ -1380,21 +1380,30 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   .legend-bar { width: 72px; }
 
-  /* Bottom-sheet G-code drawer on mobile (responsive % of true full height!) */
+  /* Floating inset frosted-glass G-code card on mobile (matches left/right drawers & keeps Safari full-bleed!) */
   .gcode-panel {
-    top: auto; left: 0; right: 0; bottom: 0;
-    width: 100%; height: var(--mob-gc-h);
-    border-left: none; border-top: 1px solid rgba(255, 255, 255, 0.16);
-    padding-bottom: max(4px, calc(var(--safe-b) - 10px));
-    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.55);
+    top: auto;
+    left: calc(8px + var(--safe-l));
+    right: calc(8px + var(--safe-r));
+    bottom: calc(var(--mob-edge-b) + 4px);
+    width: auto;
+    height: var(--mob-gc-h);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(20, 24, 32, 0.90);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    padding-bottom: 0;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.62);
+    overscroll-behavior: contain;
   }
-  .gcode-header { padding: 5px 8px; gap: 4px; }
+  .gc-mob-step-fab.mob-only { bottom: 8px; }
+  .gcode-header { padding: 6px 9px; gap: 4px; }
   .gc-step-group { display: none; }
   .gc-mode-btn { height: 26px; padding: 0 10px; font-size: 12px; }
   .gc-fil-pill { height: 26px; font-size: 11px; max-width: 130px; }
   .gc-ico-btn { width: 28px; height: 26px; font-size: 11px; }
   .gc-compact-btn { height: 28px; padding: 0 9px; font-size: 11.5px; }
-  .gcode-list { padding-bottom: 50px; }
+  .gcode-list { padding-bottom: 52px; background: rgba(16, 20, 28, 0.72); }
   .gc-ch-head { min-height: 40px; padding: 6px 10px; }
   .gc-ch-chev { width: 28px; height: 28px; }
   .gc-ch-chev svg { width: 17px; height: 17px; }
@@ -1404,13 +1413,13 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .gc-step-title { font-size: 12.5px; }
   .gc-line { height: 28px; padding: 0 10px; font-size: 12px; }
   .gc-tok { padding: 2px 4px; }
-  #stage.gcode-open .slice-v-rail { right: calc(4px + var(--safe-r)); bottom: calc(var(--mob-gc-h) + 48px); }
+  #stage.gcode-open .slice-v-rail { right: calc(6px + var(--safe-r)); bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px); }
   #stage.gcode-open .slice-prog-bar {
-    right: calc(4px + var(--safe-r));
-    bottom: calc(var(--mob-gc-h) + 4px);
+    right: calc(8px + var(--safe-r));
+    bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 10px);
   }
-  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-gc-h) + 50px); }
-  #stage.gcode-open .slice-legend { left: 50%; bottom: calc(var(--mob-gc-h) + 48px); }
+  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px); }
+  #stage.gcode-open .slice-legend { left: 50%; bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 54px); }
 
   /* Popovers fit cleanly inside narrow phone screens */
   .fil-popover, .pin-popover {
@@ -1471,12 +1480,13 @@ html.pwa-standalone body {
   .v3d-btn { height: 32px; font-size: 12.5px; }
   .pip-square { width: 48px; height: 48px; }
   .gcode-panel {
-    top: 0; left: auto; right: 0; bottom: 0;
+    top: calc(var(--hud-top) + 8px); left: auto; right: calc(8px + var(--safe-r)); bottom: calc(var(--mob-edge-b) + 8px);
     width: min(44vw, 320px); height: auto;
-    border-top: none; border-left: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
   }
   #stage.gcode-open .slice-v-rail,
-  #stage.gcode-open .slice-prog-bar { right: calc(min(44vw, 320px) + 6px); }
+  #stage.gcode-open .slice-prog-bar { right: calc(min(44vw, 320px) + 16px + var(--safe-r)); }
   #stage.gcode-open .slice-v-rail { bottom: calc(var(--mob-edge-b) + 48px); }
   #stage.gcode-open .slice-prog-bar { bottom: var(--mob-edge-b); }
   #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-edge-b) + 48px); }

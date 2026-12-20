@@ -3196,8 +3196,11 @@ function setGcodeOpen(open, sync = true) {
   if (!gcodeOpen) printView.setNozzlePose(null);
   if (gcodeOpen) loadGcodeForActiveLayer();
   if (sync) pushState({ gcode_open: gcodeOpen });
-  // Floating overlay never resizes WebGL canvas — only repaint timeline minimap after bar width transition
-  setTimeout(() => { if (state?.world === 'print' && printView.slice3d) paintProgMinimap(); }, 180);
+  // Floating overlay never resizes WebGL canvas — repaint timeline minimap & keep Safari full-bleed intact
+  setTimeout(() => {
+    syncViewportHeight();
+    if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+  }, 180);
 }
 
 function updateWorldPip() {
