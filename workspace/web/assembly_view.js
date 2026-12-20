@@ -394,8 +394,6 @@ export class AssemblyView {
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
     this._nozzleKeepVisibleAtEnd = false;
     this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
-    this._spinLodActive = false;     // temporary below-layer stride ONLY during active touch spin on >300k mobile prints
-    this._spinLodTimer = null;
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
@@ -1210,32 +1208,6 @@ export class AssemblyView {
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this._showPivotDot(pivot, 0);
-    this._bumpSpinLod();
-  }
-
-  _bumpSpinLod() {
-    if (!this.slice3d || !this.slice3d.useSpinLod) return;
-    if (!this._spinLodActive) {
-      this._spinLodActive = true;
-      this._refreshBelowLayerVisibility();
-    }
-    clearTimeout(this._spinLodTimer);
-    this._spinLodTimer = setTimeout(() => {
-      this._spinLodTimer = null;
-      if (this._spinLodActive) {
-        this._spinLodActive = false;
-        this._refreshBelowLayerVisibility();
-      }
-    }, 140);
-  }
-
-  _clearSpinLodNow() {
-    clearTimeout(this._spinLodTimer);
-    this._spinLodTimer = null;
-    if (this._spinLodActive) {
-      this._spinLodActive = false;
-      this._refreshBelowLayerVisibility();
-    }
   }
 
   _panScreen(dxPx, dyPx) {
@@ -1253,7 +1225,6 @@ export class AssemblyView {
     this.camera.position.add(move);
     this.controls.target.add(move);
     this._syncClipPlanes();
-    this._bumpSpinLod();
   }
 
   panByScreenPixelsAnimated(dxPx, dyPx, dur = 240) {
@@ -1286,7 +1257,6 @@ export class AssemblyView {
       this.controls.target.copy(pt);
     }
     this._syncClipPlanes();
-    this._bumpSpinLod();
     this.camera.lookAt(this.controls.target);
   }
 
@@ -1522,7 +1492,6 @@ export class AssemblyView {
 
     const endTouchOrMouse = (e, cancelled = false) => {
       clearLongPress();
-      this._clearSpinLodNow();
       if (e.pointerType === 'touch') {
         this._touches.delete(e.pointerId);
         try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
@@ -1676,7 +1645,6 @@ export class AssemblyView {
       this._tapHold = null;
       this._orbitDrag = null;
       this._pointerDown = null;
-      this._clearSpinLodNow();
       setGestureBadge('');
     });
 
@@ -2299,7 +2267,6 @@ export class AssemblyView {
   }
 
   clearSlice3D() {
-    this._clearSpinLodNow();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -2314,7 +2281,6 @@ export class AssemblyView {
   }
 
   loadSlice3D(arrayBuffer) {
-    this._clearSpinLodNow();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -2365,9 +2331,7 @@ export class AssemblyView {
     // 100% faithful G-code geometry on ALL layers (every wall, inner wall, infill, bridge, and prime tower
     // at exact coordinates — never drop, skip, or merge a single bead!).
     // Split below layers into compact per-layer InstancedMeshes (~2 MB each instead of one huge 66 MB Metal
-    // buffer!) using 6-tri open-bottom Lambert beads; on >300k mobile prints, active finger spin temporarily
-    // shows every 3rd below layer to prevent iOS Metal TBDR tile overflow & blank flashes, snapping back to
-    // 100% of all layers the instant the finger pauses or lifts!
+    // buffer!) using 6-tri open-bottom Lambert beads.
     let maxLaySegs = 1;
     let maxLaySeams = 1;
     for (const lay of hdr.layers) {
@@ -2561,7 +2525,6 @@ export class AssemblyView {
     this.slice3d = {
       hdr, coords, attrs, dims, env, scarfT,
       layerMeshes, belowGeo: fastBeadGeo, belowMat: beadMat,
-      useSpinLod: isMob && n > 300000,
       topMesh, topJointMesh, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, bboxBox,
       colorMode: 'feature',
@@ -2826,20 +2789,11 @@ export class AssemblyView {
     if (!this.slice3d) return;
     const s = this.slice3d;
     const showBelow = s.belowMode !== 'single';
-    const spin = this._spinLodActive && s.useSpinLod;
     const curIdx = s.layerIdx;
     for (let li = 0; li < s.layerMeshes.length; li++) {
       const lm = s.layerMeshes[li];
       if (!lm) continue;
-      if (!showBelow || li >= curIdx) {
-        lm.visible = false;
-      } else if (spin) {
-        // During active touch spin on >300k mobile prints, show L(N-1) + every 3rd below layer
-        // to stay well under iOS Metal TBDR tile limits; snaps to 100% of all layers on pause/lift!
-        lm.visible = (li === curIdx - 1) || (li % 3 === 0);
-      } else {
-        lm.visible = true;
-      }
+      lm.visible = showBelow && li < curIdx;
     }
   }
 
