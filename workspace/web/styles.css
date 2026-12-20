@@ -52,8 +52,8 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
 .mob-nav-btn svg { display: block; }
 .mob-nav-btn.active { background: #1e4268; border-color: var(--accent); color: #fff; }
 .mob-scrim {
-  position: fixed; inset: 0; z-index: 55;
-  background: rgba(8, 10, 14, 0.52); backdrop-filter: blur(2px);
+  position: fixed; top: 14px; bottom: 14px; left: 0; right: 0; z-index: 55;
+  background: transparent;
 }
 
 /* Single Consolidated Floating Glass Top Toolbar (canvas extends freely behind and above it!) */
@@ -1258,21 +1258,37 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .cmenu-opt, .cmenu-seam-row { min-height: 42px; font-size: 14px; padding: 8px 12px; border-radius: 8px; }
   .cmenu-seam-row input { width: 19px; height: 19px; }
 
-  /* Slide-over drawers for Left (Plates/Parts/Findings/Pins) & Right (Filaments) panels */
+  /* Floating inset glass drawers for Left (Plates/Parts/Findings/Pins) & Right (Filaments) panels
+     — kept inset from top/bottom edges & visibility:hidden when closed so iOS 26 Safari's edge scanner
+     never snaps out of full-bleed mode! */
   #left-panel, #right-panel {
     position: fixed;
-    top: 0; bottom: 0;
-    padding-top: calc(var(--hud-top) + 8px);
-    width: min(88vw, 350px);
+    top: calc(var(--hud-top) + 8px);
+    bottom: calc(var(--mob-edge-b) + 8px);
+    width: min(86vw, 344px);
     z-index: 60;
-    padding-bottom: var(--safe-b);
-    box-shadow: 0 12px 42px rgba(0, 0, 0, 0.72);
-    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(20, 24, 32, 0.90);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    box-shadow: 0 16px 46px rgba(0, 0, 0, 0.65);
+    overscroll-behavior: contain;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, visibility 0s linear 0.2s;
+    opacity: 0;
   }
-  #left-panel { left: 0; transform: translateX(-108%); }
-  #left-panel.mob-open { transform: translateX(0); }
-  #right-panel { right: 0; transform: translateX(108%); }
-  #right-panel.mob-open { transform: translateX(0); }
+  #left-panel { left: calc(8px + var(--safe-l)); transform: translateX(-110%); }
+  #left-panel.mob-open {
+    transform: translateX(0); opacity: 1; visibility: visible; pointer-events: auto;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, visibility 0s;
+  }
+  #right-panel { right: calc(8px + var(--safe-r)); transform: translateX(110%); }
+  #right-panel.mob-open {
+    transform: translateX(0); opacity: 1; visibility: visible; pointer-events: auto;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease, visibility 0s;
+  }
+  .scroll-list { overscroll-behavior: contain; }
 
   /* HIG touch-friendly rows inside mobile drawers */
   .plate-card, .finding-card, .part-row, .fil-group-row, .pop-item, .pin-row, .cat-item, .swatch-pill {

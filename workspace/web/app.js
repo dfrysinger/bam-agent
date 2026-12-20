@@ -231,6 +231,7 @@ function showGesturePill(label) {
 }
 
 function setMobDrawer(which) {
+  const prev = mobDrawer;
   mobDrawer = which || null;
   if (mobDrawer && hudHidden) setHudHidden(false);
   $('left-panel').classList.toggle('mob-open', mobDrawer === 'left');
@@ -238,6 +239,11 @@ function setMobDrawer(which) {
   $('mob-scrim').classList.toggle('hidden', !mobDrawer);
   $('btn-mob-left')?.classList.toggle('active', mobDrawer === 'left');
   $('btn-mob-right')?.classList.toggle('active', mobDrawer === 'right');
+  if (prev && !mobDrawer) {
+    setTimeout(syncViewportHeight, 220);
+  } else if (mobDrawer) {
+    setTimeout(syncViewportHeight, 60);
+  }
 }
 
 // Active popover state: { anchorKey: string, targetIds: string[], title: string, excludeKey?: string }
