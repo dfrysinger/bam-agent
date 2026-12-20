@@ -667,31 +667,33 @@ export class AssemblyView {
     this._amsStations.visible = false;
     this.scene.add(this._amsStations);
     // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
-    // central orifice, with an axisymmetric molten filament stream (_nozNeckMesh) flowing smoothly into a
-    // full-rounded molten bead puddle (_nozPuddleMesh) whose curved underside & belly match makeBeadGeometry()
-    // at any extrusion angle!
+    // central orifice, with an axisymmetric molten filament stream (_nozNeckMesh) flowing seamlessly into a
+    // full-rounded bead cap (_nozPuddleMesh) built from makeJointCapGeometry() so its curved underside, belly,
+    // specular clearcoat, and weld-valley AO match makeBeadGeometry() seamlessly at every extrusion angle!
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, roughness: 0.22, metalness: 0.02,
-      clearcoat: 0.55, clearcoatRoughness: 0.18,
-      emissive: 0xffffff, emissiveIntensity: 0.10,
+      color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
+      clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
-    const puddlePts = [
-      new THREE.Vector2(0.00, -1.00), // flat bottom center (flush on previous layer)
-      new THREE.Vector2(0.30, -1.00), // flat squished contact patch
-      new THREE.Vector2(0.43, -0.82), // curved underside matching filament bead
-      new THREE.Vector2(0.50, -0.50), // rounded outer belly (radius = 0.5 * beadWidth)
-      new THREE.Vector2(0.44, -0.16), // rounded upper shoulder
-      new THREE.Vector2(0.28, -0.01), // crown transition
-      new THREE.Vector2(0.00,  0.04), // crown apex
-    ];
+    const puddleGeo = makeJointCapGeometry(28);
     const neckPts = [
-      new THREE.Vector2(0.158, -0.025), // seamlessly nested inside puddle upper shoulder
-      new THREE.Vector2(0.136,  0.04),  // smooth concave molten fillet
-      new THREE.Vector2(0.122,  0.16),  // gently tapering molten stream
-      new THREE.Vector2(0.114,  0.44),  // tucked inside 0.145mm brass orifice
+      new THREE.Vector2(0.148, 0.00), // seamlessly nested inside puddle crown
+      new THREE.Vector2(0.132, 0.14), // smooth concave molten fillet
+      new THREE.Vector2(0.120, 0.42), // gently tapering molten stream
+      new THREE.Vector2(0.114, 1.00), // tucked inside 0.145mm brass orifice
     ];
-    this._nozPuddleMesh = new THREE.Mesh(new THREE.LatheGeometry(puddlePts, 28), this._nozFilamentMat);
-    this._nozNeckMesh = new THREE.Mesh(new THREE.LatheGeometry(neckPts, 24), this._nozFilamentMat);
+    const neckGeo = new THREE.LatheGeometry(neckPts, 24);
+    const neckPos = neckGeo.attributes.position;
+    const neckCol = new Float32Array(neckPos.count * 3);
+    for (let vi = 0; vi < neckPos.count; vi++) {
+      const ny = neckPos.getY(vi);
+      const ao = ny < 0.08 ? 0.94 : 1.0;
+      neckCol[vi * 3] = ao;
+      neckCol[vi * 3 + 1] = ao;
+      neckCol[vi * 3 + 2] = ao;
+    }
+    neckGeo.setAttribute('color', new THREE.BufferAttribute(neckCol, 3));
+    this._nozPuddleMesh = new THREE.Mesh(puddleGeo, this._nozFilamentMat);
+    this._nozNeckMesh = new THREE.Mesh(neckGeo, this._nozFilamentMat);
     this._nozFilamentMesh = new THREE.Group();
     this._nozFilamentMesh.add(this._nozPuddleMesh, this._nozNeckMesh);
     const brassMat = new THREE.MeshStandardMaterial({
@@ -3138,7 +3140,7 @@ export class AssemblyView {
     }
     this.nozzleGroup.position.set(x, y, z);
     const isRetracted = !!(pose && pose.retracted);
-    // Match the molten filament cone color & width dynamically to the active extruded bead — and hide cleanly when retracted!
+    // Match the molten filament puddle & stream color, width, and bead cross-section dynamically — hide when retracted!
     if (this._nozFilamentMat && this.slice3d.topMesh?.instanceColor) {
       const colArr = this.slice3d.topMesh.instanceColor.array;
       const localSi = Math.max(0, Math.min(lay.count - 1, segAbs - lay.start));
@@ -3147,21 +3149,28 @@ export class AssemblyView {
       const g = colArr[c3 + 1] ?? 0.6;
       const b = colArr[c3 + 2] ?? 0.2;
       this._nozFilamentMat.color.setRGB(r, g, b);
-      this._nozFilamentMat.emissive.setRGB(r, g, b);
     }
     if (this._nozFilamentMesh) {
       this._nozFilamentMesh.visible = !isRetracted;
       if (!isRetracted && this.slice3d.dims) {
-        const wMm = Math.max(0.15, (this.slice3d.dims[segAbs * 2] & 0x3fff) / 100.0);
+        const d2 = segAbs * 2;
+        const dim0 = this.slice3d.dims[d2] || 0;
+        const isScarfFloor = (dim0 & 0x8000) !== 0;
+        const isScarfTop = (dim0 & 0x4000) !== 0;
+        const wMm = Math.max(0.15, (dim0 & 0x3fff) / 100.0);
         const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.24);
         const layH = lay.height || 0.2;
-        const physH = Math.max(0.04, (this.slice3d.dims[segAbs * 2 + 1] || 40) / 200.0);
-        const hMm = Math.max(layH, physH);
+        const physH = Math.max(0.015, (this.slice3d.dims[d2 + 1] || 40) / 200.0);
+        const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
+        const localYMid = isScarfFloor ? (-layH + physH * 0.5) : (-physH * 0.5);
         if (this._nozPuddleMesh) {
-          this._nozPuddleMesh.scale.set(wMm * 0.996, hMm * 1.015, wMm * 0.996);
+          this._nozPuddleMesh.position.y = localYMid;
+          this._nozPuddleMesh.scale.set(wMm * 1.003, hy, wMm * 1.003);
         }
         if (this._nozNeckMesh) {
-          this._nozNeckMesh.scale.set(ws, 1, ws);
+          const neckBotY = (localYMid + 0.50 * hy) - 0.025;
+          this._nozNeckMesh.position.y = neckBotY;
+          this._nozNeckMesh.scale.set(ws, Math.max(0.05, 0.44 - neckBotY), ws);
         }
       }
     }
