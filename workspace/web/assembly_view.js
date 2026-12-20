@@ -114,44 +114,94 @@ function makeBeadGeometry() {
   return geo;
 }
 
-// Compact 10-triangle closed bead for below layers (3.2x fewer triangles than makeBeadGeometry,
-// 100% exact coordinates with top crown, dark inter-bead side walls, AND a solid flat underside
-// so inspecting the first layer from beneath the build plate stays completely opaque and crisp!)
+// Compact closed capsule-ended bead for below layers:
+// - Straight shaft (10 tris: top crown, dark inter-bead side walls, solid flat underside)
+// - Width-invariant rounded semicircular caps at both ends (scaled by segW/segLen in GPU vertex shader!)
+// -> 0.00 MB extra instance buffers, zero corner notches at 90°/sharp turns on ALL layers, solid from underneath!
 function makeFastBeadGeometry() {
   const pos = [];
   const norm = [];
   const col = [];
-  const pushTri = (a, b, c, na, nb, nc, ca, cb, cc) => {
+  const capX = [];
+  const pushTri = (a, b, c, na, nb, nc, ca, cb, cc, xa, xb, xc) => {
     pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
     norm.push(na[0], na[1], na[2], nb[0], nb[1], nb[2], nc[0], nc[1], nc[2]);
     col.push(ca, ca, ca, cb, cb, cb, cc, cc, cc);
+    capX.push(xa, xb, xc);
   };
-  const pushQuad = (p0, p1) => {
+  const pushShaftQuad = (p0, p1) => {
     const a = [-0.5, p0[0], p0[1]], b = [-0.5, p1[0], p1[1]];
     const c = [ 0.5, p1[0], p1[1]], d = [ 0.5, p0[0], p0[1]];
     const n0 = [0, p0[2], p0[3]], n1 = [0, p1[2], p1[3]];
-    pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4]);
-    pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4]);
+    pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4], 0, 0, 0);
+    pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4], 0, 0, 0);
   };
-  // Top + side walls (3 quads = 6 tris)
+  // Straight shaft: top + side walls (3 quads = 6 tris)
   const topStrip = [
     [-0.50, -0.46,  0.00, -1.00, 0.24],
     [ 0.48, -0.38,  0.88, -0.47, 0.92],
     [ 0.48,  0.38,  0.88,  0.47, 0.92],
     [-0.50,  0.46,  0.00,  1.00, 0.24],
   ];
-  for (let i = 0; i < topStrip.length - 1; i++) pushQuad(topStrip[i], topStrip[i + 1]);
+  for (let i = 0; i < topStrip.length - 1; i++) pushShaftQuad(topStrip[i], topStrip[i + 1]);
   // Solid flat underside with crisp inter-bead groove AO (2 quads = 4 tris, outward normal = -Y)
   const botStrip = [
     [-0.50,  0.46, -1.00,  0.00, 0.26],
     [-0.50,  0.00, -1.00,  0.00, 0.90],
     [-0.50, -0.46, -1.00,  0.00, 0.26],
   ];
-  for (let i = 0; i < botStrip.length - 1; i++) pushQuad(botStrip[i], botStrip[i + 1]);
+  for (let i = 0; i < botStrip.length - 1; i++) pushShaftQuad(botStrip[i], botStrip[i + 1]);
+
+  // Width-invariant 3-segment circular rounded end caps at x = +0.5 and x = -0.5
+  // Inset vertically by 0.008 (yTop = 0.472, yBot = -0.492) so overlapping caps at corners never Z-fight!
+  const addEndCap = (sign) => {
+    const xBase = sign * 0.5;
+    const yT = 0.472;
+    const yB = -0.492;
+    // Order around arc so (t0 -> t1 -> b0) faces outward for both sign = +1 and sign = -1
+    const s = sign;
+    const topPts = [
+      { cx: 0.00,      z: -0.38 * s, n: [0.00, 0.88, -0.47 * s], ao: 0.90 },
+      { cx: 0.29 * s,  z: -0.25 * s, n: [0.36 * s, 0.88, -0.31 * s], ao: 0.90 },
+      { cx: 0.29 * s,  z:  0.25 * s, n: [0.36 * s, 0.88,  0.31 * s], ao: 0.90 },
+      { cx: 0.00,      z:  0.38 * s, n: [0.00, 0.88,  0.47 * s], ao: 0.90 },
+    ];
+    const botPts = [
+      { cx: 0.00,      z: -0.46 * s, n: [0.00, 0.00, -1.00 * s], ao: 0.24 },
+      { cx: 0.35 * s,  z: -0.30 * s, n: [0.76 * s, 0.00, -0.65 * s], ao: 0.24 },
+      { cx: 0.35 * s,  z:  0.30 * s, n: [0.76 * s, 0.00,  0.65 * s], ao: 0.24 },
+      { cx: 0.00,      z:  0.46 * s, n: [0.00, 0.00,  1.00 * s], ao: 0.24 },
+    ];
+    const upN = [0, 1, 0];
+    const dnN = [0, -1, 0];
+    // Top cap (2 tris, +Y outward)
+    const t0 = [xBase, yT, topPts[0].z], t1 = [xBase, yT, topPts[1].z];
+    const t2 = [xBase, yT, topPts[2].z], t3 = [xBase, yT, topPts[3].z];
+    pushTri(t0, t3, t2, upN, upN, upN, 0.90, 0.90, 0.90, topPts[0].cx, topPts[3].cx, topPts[2].cx);
+    pushTri(t0, t2, t1, upN, upN, upN, 0.90, 0.90, 0.90, topPts[0].cx, topPts[2].cx, topPts[1].cx);
+    // Bottom cap (2 tris, -Y outward)
+    const b0 = [xBase, yB, botPts[0].z], b1 = [xBase, yB, botPts[1].z];
+    const b2 = [xBase, yB, botPts[2].z], b3 = [xBase, yB, botPts[3].z];
+    pushTri(b0, b2, b3, dnN, dnN, dnN, 0.72, 0.72, 0.72, botPts[0].cx, botPts[2].cx, botPts[3].cx);
+    pushTri(b0, b1, b2, dnN, dnN, dnN, 0.72, 0.72, 0.72, botPts[0].cx, botPts[1].cx, botPts[2].cx);
+    // 3 outer rounded side-wall quads (6 tris)
+    const ts = [t0, t1, t2, t3];
+    const bs = [b0, b1, b2, b3];
+    for (let k = 0; k < 3; k++) {
+      const tp0 = topPts[k], tp1 = topPts[k + 1];
+      const bp0 = botPts[k], bp1 = botPts[k + 1];
+      pushTri(ts[k], ts[k + 1], bs[k], tp0.n, tp1.n, bp0.n, tp0.ao, tp1.ao, bp0.ao, tp0.cx, tp1.cx, bp0.cx);
+      pushTri(ts[k + 1], bs[k + 1], bs[k], tp1.n, bp1.n, bp0.n, tp1.ao, bp1.ao, bp0.ao, tp1.cx, bp1.cx, bp0.cx);
+    }
+  };
+  addEndCap(+1);
+  addEndCap(-1);
+
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  geo.setAttribute('aCapX', new THREE.Float32BufferAttribute(capX, 1));
   return geo;
 }
 
@@ -2356,11 +2406,27 @@ export class AssemblyView {
     const fastBeadGeo = makeFastBeadGeometry();
     const beadGeo = makeBeadGeometry();
     const jointGeo = makeJointCapGeometry(10);
-    // Lightweight Lambert material for below layers (~4x faster GPU fragment shader on mobile;
-    // ghosted/underneath layers don't need clearcoat PBR while topMesh keeps full glossy clearcoat!)
+    // Lightweight Lambert material for below layers (~4x faster GPU fragment shader on mobile)
+    // with width-invariant rounded capsule ends scaled in the vertex shader (0 MB extra VRAM!).
     const beadMat = new THREE.MeshLambertMaterial({
       color: 0xffffff, vertexColors: true,
     });
+    beadMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float aCapX;')
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          #ifdef USE_INSTANCING
+            if (aCapX != 0.0) {
+              float _segLen = max(0.001, length(instanceMatrix[0].xyz));
+              float _segW   = length(instanceMatrix[2].xyz);
+              transformed.x += aCapX * (_segW / _segLen);
+            }
+          #endif`
+        );
+    };
+    beadMat.customProgramCacheKey = () => 'fast-capsule-bead-v1';
 
     // 100% faithful G-code geometry on ALL layers (every wall, inner wall, infill, bridge, and prime tower
     // at exact coordinates — never drop, skip, or merge a single bead!).
@@ -2415,7 +2481,7 @@ export class AssemblyView {
           ? ((lay.z - layH) + physH * 0.5) - cz
           : (lay.z - physH * 0.5) - cz;
         const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
-        const lCap = len + w * (isScarfAny ? 0.14 : 0.24);
+        const lCap = len;
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
