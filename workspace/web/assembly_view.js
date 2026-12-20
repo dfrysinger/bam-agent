@@ -426,6 +426,8 @@ export class AssemblyView {
     this.controls.enablePan = true;
     this.controls.screenSpacePanning = true;
     this.controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
+    // Disable OrbitControls built-in touch gestures completely so they never fight our custom pinch/pan/orbit!
+    this.controls.touches = { ONE: null, TWO: null };
     this.controls.addEventListener('end', () => {
       this.cb.onCameraChange(this.getCameraState());
     });
@@ -1164,6 +1166,17 @@ export class AssemblyView {
     this.pivotDot.visible = false;
   }
 
+  _syncClipPlanes() {
+    const dist = Math.max(4, this.camera.position.distanceTo(this.controls.target));
+    const near = THREE.MathUtils.clamp(dist * 0.004, 0.15, 25);
+    const far = Math.max(8000, dist * 6);
+    if (Math.abs(this.camera.near - near) > 0.05 || Math.abs(this.camera.far - far) > 50) {
+      this.camera.near = near;
+      this.camera.far = far;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
   _orbitAround(pivot, dxPx, dyPx) {
     const dom = this.renderer.domElement;
     const scale = (2 * Math.PI) / Math.max(300, dom.clientHeight);
@@ -1195,6 +1208,7 @@ export class AssemblyView {
     this.camera.position.copy(pivot).add(camOff);
     this.controls.target.copy(pivot).add(tgtOff);
     this.camera.lookAt(this.controls.target);
+    this._syncClipPlanes();
     this._showPivotDot(pivot, 0);
     this._bumpSpinLod();
   }
@@ -1226,16 +1240,19 @@ export class AssemblyView {
 
   _panScreen(dxPx, dyPx) {
     const dom = this.renderer.domElement;
+    const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
+    const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
     const dist = Math.max(1, this.camera.position.distanceTo(this.controls.target));
     const vFov = THREE.MathUtils.degToRad(this.camera.fov);
     const worldPerPx = (2 * Math.tan(vFov / 2) * dist) / Math.max(1, dom.clientHeight);
     const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 0);
     const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrix, 1);
     const move = new THREE.Vector3()
-      .addScaledVector(right, -dxPx * worldPerPx)
-      .addScaledVector(up, dyPx * worldPerPx);
+      .addScaledVector(right, -clampedDx * worldPerPx)
+      .addScaledVector(up, clampedDy * worldPerPx);
     this.camera.position.add(move);
     this.controls.target.add(move);
+    this._syncClipPlanes();
     this._bumpSpinLod();
   }
 
@@ -1256,9 +1273,10 @@ export class AssemblyView {
   }
 
   _zoomAboutPoint(pt, k) {
+    const safeK = THREE.MathUtils.clamp(k, 0.72, 1.38);
     const curDist = this.camera.position.distanceTo(pt);
     const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
-    const nextDist = THREE.MathUtils.clamp(curDist * k, 6 * fovScale, 2400 * fovScale);
+    const nextDist = THREE.MathUtils.clamp(curDist * safeK, 6 * fovScale, 1400 * fovScale);
     const ratio = nextDist / Math.max(1e-4, curDist);
     const camVec = this.camera.position.clone().sub(pt);
     const tgtVec = this.controls.target.clone().sub(pt);
@@ -1267,6 +1285,7 @@ export class AssemblyView {
     if (this.camera.position.distanceTo(this.controls.target) < 4) {
       this.controls.target.copy(pt);
     }
+    this._syncClipPlanes();
     this._bumpSpinLod();
     this.camera.lookAt(this.controls.target);
   }
@@ -1332,10 +1351,22 @@ export class AssemblyView {
       return chosen.pid;
     };
 
+    const pruneStaleTouches = (nowTs) => {
+      for (const [tid, t] of this._touches) {
+        if (nowTs - (t.ts || 0) > 2500) this._touches.delete(tid);
+      }
+    };
+
     dom.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'touch') {
+        const nowTs = performance.now();
+        pruneStaleTouches(nowTs);
+        // Primary touch down when no pinch is active resets any orphaned ghost touch from iOS UI crossings!
+        if (e.isPrimary && !this._pinch && this._touches.size > 0) {
+          this._touches.clear();
+        }
         this._anim = null;
-        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: nowTs });
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
         if (this._touches.size === 2) {
           clearLongPress();
@@ -1365,6 +1396,7 @@ export class AssemblyView {
           this._lastTap = { t: 0, x: 0, y: 0 };
           const pivot = this._smartPivotPoint(e);
           this._tapHold = {
+            pointerId: e.pointerId,
             x0: e.clientX, y0: e.clientY,
             lastX: e.clientX, lastY: e.clientY,
             lock: null, // null -> 'zoom' (vertical first) | 'pan' (horizontal first, then free 2D pan!)
@@ -1403,18 +1435,18 @@ export class AssemblyView {
       this._pointerDown = [e.clientX, e.clientY];
       if (e.shiftKey || this.isTop2D) {
         // Shift + Left-Drag (or plain Left-Drag / 1-finger drag in 2D Top mode) pans smoothly!
-        this._orbitDrag = { kind: 'pan', x: e.clientX, y: e.clientY, moved: false };
+        this._orbitDrag = { pointerId: e.pointerId, kind: 'pan', x: e.clientX, y: e.clientY, moved: false };
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
         return;
       }
       const pivot = this._smartPivotPoint(e);
-      this._orbitDrag = { kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
+      this._orbitDrag = { pointerId: e.pointerId, kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
       try { dom.setPointerCapture(e.pointerId); } catch (_) {}
     });
 
     dom.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch' && this._touches.has(e.pointerId)) {
-        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: performance.now() });
         if (this._touches.size >= 2 && this._pinch) {
           const [p1, p2] = [...this._touches.values()];
           const mx = (p1.x + p2.x) * 0.5;
@@ -1433,6 +1465,7 @@ export class AssemblyView {
         }
         // 1-Handed Tap + Tap-and-Drag (vertical first -> Google Maps Zoom; horizontal first -> free 2D Pan!)
         if (this._tapHold) {
+          if (this._tapHold.pointerId != null && e.pointerId !== this._tapHold.pointerId) return;
           const th = this._tapHold;
           const dx = e.clientX - th.lastX;
           const dy = e.clientY - th.lastY;
@@ -1472,6 +1505,7 @@ export class AssemblyView {
         }
         return;
       }
+      if (this._orbitDrag.pointerId != null && e.pointerId !== this._orbitDrag.pointerId) return;
       const dx = e.clientX - this._orbitDrag.x;
       const dy = e.clientY - this._orbitDrag.y;
       const thresh = e.pointerType === 'touch' ? 7 : 3;
@@ -1480,6 +1514,8 @@ export class AssemblyView {
       this._orbitDrag.moved = true;
       this._orbitDrag.x = e.clientX;
       this._orbitDrag.y = e.clientY;
+      // Guard against sudden iOS coordinate jumps when fingers cross browser chrome / UI rails
+      if (Math.hypot(dx, dy) > 160) return;
       if (this._orbitDrag.kind === 'pan') this._panScreen(dx, dy);
       else this._orbitAround(this._orbitDrag.pivot, dx, dy);
     });
@@ -1629,6 +1665,20 @@ export class AssemblyView {
 
     dom.addEventListener('pointerup', (e) => endTouchOrMouse(e, false));
     dom.addEventListener('pointercancel', (e) => endTouchOrMouse(e, true));
+    dom.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerType === 'touch' && this._touches.has(e.pointerId)) {
+        endTouchOrMouse(e, true);
+      }
+    });
+    window.addEventListener('blur', () => {
+      this._touches.clear();
+      this._pinch = null;
+      this._tapHold = null;
+      this._orbitDrag = null;
+      this._pointerDown = null;
+      this._clearSpinLodNow();
+      setGestureBadge('');
+    });
 
     // Double-click any pin to zoom into it (+ jump to its layer/timeline!), or double-click a part to frame it
     dom.addEventListener('dblclick', (e) => {
