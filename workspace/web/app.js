@@ -287,10 +287,16 @@ function toast(msg, ms = 2400) {
   el._t = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
+let pendingPushPatch = {};
 function pushStateDebounced(patch, delay = 140) {
   if (suppressPush) return;
+  pendingPushPatch = { ...pendingPushPatch, ...patch };
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => pushState(patch), delay);
+  pushTimer = setTimeout(() => {
+    const merged = pendingPushPatch;
+    pendingPushPatch = {};
+    pushState(merged);
+  }, delay);
 }
 
 async function pushState(patch) {

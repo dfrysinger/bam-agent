@@ -1833,16 +1833,15 @@ export class AssemblyView {
     const up1 = new THREE.Vector3().crossVectors(right1, fwd1).normalize();
 
     // Minimal-reframe mode (for stepping/scrubbing): do NOTHING if worldPt is already inside the 82% safe frame!
+    const curFwd = curDir.clone().negate();
     if (opts.onlyIfOutOfFrame) {
       const halfSafeW = vW * 0.41;
       const halfSafeH = vH * 0.41;
       const curRight = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
       const curUp = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
-      const curFwd = curDir.clone().negate();
-      const refTarget = (this._anim && this._anim.isNozzleReframe && this._anim.c1)
-        ? this._anim.c1
-        : this.controls.target;
-      const refCamPos = refTarget.clone().add(curOff);
+      const refCamPos = (this._anim && this._anim.isNozzleReframe && this._anim.p1)
+        ? this._anim.p1
+        : this.camera.position;
       const rel = worldPt.clone().sub(refCamPos);
       const depth = rel.dot(curFwd);
       if (depth > 0.2) {
@@ -1856,14 +1855,26 @@ export class AssemblyView {
       }
     }
 
-    // Destination half-visible world height (keeps current zoom when spanMm is omitted; otherwise fits spanMm
-    // comfortably inside BOTH visible height and visible width of the unobstructed canvas!)
+    // Destination half-visible world height:
+    // - When spanMm is given: fit spanMm inside the unobstructed canvas.
+    // - When spanMm is omitted (nozzle reframe): preserve the EXACT current zoom & camera height above
+    //   the active layer plane (never inherit a stale controls.target distance that could zoom out!).
+    let keepDist = curDist;
+    if (opts.spanMm == null) {
+      if (Math.abs(curFwd.y) > 0.08) {
+        const tPlane = (worldPt.y - this.camera.position.y) / curFwd.y;
+        if (tPlane > 4 && tPlane < 1800) keepDist = tPlane;
+      } else {
+        const dPt = worldPt.clone().sub(this.camera.position).dot(curFwd);
+        if (dPt > 4 && dPt < 1800) keepDist = dPt;
+      }
+    }
     const hVis1 = opts.spanMm != null
       ? Math.max(
           (Math.max(4, opts.spanMm) * 0.58) / Math.max(0.22, vH),
           (Math.max(4, opts.spanMm) * 0.58) / Math.max(0.22, vW * aspect),
         )
-      : (curDist * tan0);
+      : (keepDist * tan0);
     const halfH1 = hVis1;
     const halfW1 = halfH1 * aspect;
 
@@ -1884,15 +1895,42 @@ export class AssemblyView {
       .addScaledVector(right1, -ndcX * halfW1)
       .addScaledVector(up1, -ndcY * halfH1);
 
+    const dur = opts.dur != null ? opts.dur : 280;
+    const animate = opts.animate !== false;
+
+    // Pure perspective-preserving pan (no zoom, no rotation, exact same camera height above the layer!)
+    if (opts.spanMm == null && !opts.dir && opts.fov == null) {
+      const p1 = target1.clone().addScaledVector(curDir, keepDist);
+      const c0Aligned = this.camera.position.clone().addScaledVector(curFwd, keepDist);
+      if (!animate) {
+        this._anim = null;
+        this.camera.position.copy(p1);
+        this.controls.target.copy(target1);
+        this.camera.lookAt(target1);
+        this._syncClipPlanes();
+      } else {
+        this._anim = {
+          t0: performance.now(),
+          dur,
+          p0: this.camera.position.clone(),
+          p1,
+          c0: c0Aligned,
+          c1: target1,
+          isNozzleReframe: !!opts.onlyIfOutOfFrame,
+        };
+      }
+      if (opts.showPivot) this._showPivotDot(worldPt, 750);
+      return true;
+    }
+
     this._startSphericalAnim({
       target1,
       dir1,
       fov1,
       hVis1,
-      dur: opts.dur != null ? opts.dur : 280,
-      animate: opts.animate !== false,
+      dur,
+      animate,
     });
-    if (opts.onlyIfOutOfFrame && this._anim) this._anim.isNozzleReframe = true;
     if (opts.showPivot) this._showPivotDot(worldPt, 750);
     return true;
   }
@@ -3241,6 +3279,7 @@ export class AssemblyView {
 
   setCameraState(cam) {
     if (!cam) return;
+    this._anim = null;
     if (Array.isArray(cam.pos) && cam.pos.length === 3) {
       this.camera.position.set(cam.pos[0], cam.pos[1], cam.pos[2]);
     }
@@ -3251,7 +3290,9 @@ export class AssemblyView {
       this.camera.fov = cam.fov;
       this.camera.updateProjectionMatrix();
     }
-    this.controls.update();
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(this.controls.target);
+    this._syncClipPlanes();
   }
 
   _refreshSelectionBoxes() {
