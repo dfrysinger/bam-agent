@@ -538,6 +538,33 @@ export class AssemblyView {
     // molten color-matched filament cone emerging from a 0.36mm machined brass tip, topped by brass hex collar,
     // translucent dark silicone sock, and airy brushed-aluminum heatsink fins!
     this.nozzleGroup = new THREE.Group();
+    // Active non-extrusion transition breadcrumb (dashed 3D path shown only while stepping a wipe, Z-hop, travel, or AMS move!)
+    this._transitionTrailMat = new THREE.LineDashedMaterial({
+      color: 0x60b8ff, dashSize: 0.7, gapSize: 0.45, transparent: true, opacity: 0.88, depthTest: true,
+    });
+    this._transitionTrail = new THREE.Line(new THREE.BufferGeometry(), this._transitionTrailMat);
+    this._transitionTrail.visible = false;
+    this._transitionTrail.renderOrder = 14;
+    this.scene.add(this._transitionTrail);
+
+    // Subtle build-plate perimeter AMS station markers (front-left filament cutter + rear-left purge chute & silicone wiper),
+    // shown ONLY when inspecting an AMS swap step so the build plate stays clean during normal viewing!
+    this._amsStations = new THREE.Group();
+    const mkStation = (xMm, yMm, wMm, dMm, colorHex) => {
+      const g = new THREE.BoxGeometry(wMm, 0.9, dMm);
+      const m = new THREE.MeshStandardMaterial({
+        color: colorHex, roughness: 0.45, metalness: 0.25, transparent: true, opacity: 0.55,
+      });
+      const mesh = new THREE.Mesh(g, m);
+      mesh.position.set(xMm - 128, 0.45, -(yMm - 128));
+      return mesh;
+    };
+    this._amsCutterMesh = mkStation(3, 8, 6, 14, 0xf2a93b);   // Front-left filament cutter lever
+    this._amsChuteMesh = mkStation(66, 258, 22, 10, 0x4db6ff); // Rear-left purge chute
+    this._amsWiperMesh = mkStation(86, 256, 14, 5, 0x8be29a);  // Rear silicone wiper roller
+    this._amsStations.add(this._amsCutterMesh, this._amsChuteMesh, this._amsWiperMesh);
+    this._amsStations.visible = false;
+    this.scene.add(this._amsStations);
     // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
     // central orifice, with the molten filament emerging narrower at the hole and gently expanding into the bead!
     const filGeo = new THREE.CylinderGeometry(0.115, 0.175, 0.48, 24, 1, true);
@@ -2120,6 +2147,8 @@ export class AssemblyView {
     this._clearFindingOutline();
     this.slice3dGroup.visible = false;
     this.nozzleGroup.visible = false;
+    if (this._transitionTrail) this._transitionTrail.visible = false;
+    if (this._amsStations) this._amsStations.visible = false;
     this.setView3DMode('model');
   }
 
@@ -2830,6 +2859,8 @@ export class AssemblyView {
     const keepAtEnd = this._nozzleKeepVisibleAtEnd || !!(pose && pose.forceVisible);
     if (!this.slice3d || !lay || this.view3dMode === 'model' || (segN >= lay.count && !keepAtEnd)) {
       this.nozzleGroup.visible = false;
+      if (this._transitionTrail) this._transitionTrail.visible = false;
+      if (this._amsStations) this._amsStations.visible = false;
       return;
     }
     const segAbs = segN > 0 ? Math.min(lay.start + lay.count - 1, lay.start + segN - 1) : lay.start;
@@ -2872,6 +2903,36 @@ export class AssemblyView {
       }
     }
     this.nozzleGroup.visible = true;
+
+    // Update optional active transition trail (wipe / Z-hop / travel / AMS) & perimeter AMS station indicators
+    if (this._transitionTrail) {
+      const trail = pose && Array.isArray(pose.trail) && pose.trail.length >= 2 ? pose.trail : null;
+      if (trail) {
+        const pts = trail.map((pt) => new THREE.Vector3((pt[0] + adx) - cx, pt[2] - cz + 0.04, -((pt[1] + ady) - cy)));
+        this._transitionTrail.geometry?.dispose();
+        this._transitionTrail.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+        this._transitionTrail.computeLineDistances();
+        const tag = pose.tag || '';
+        const col = tag === 'wipe' ? 0xf5b942 : (tag === 'ams' ? 0xda7eff : 0x5cc4ff);
+        this._transitionTrailMat.color.setHex(col);
+        this._transitionTrail.visible = true;
+      } else {
+        this._transitionTrail.visible = false;
+      }
+    }
+    if (this._amsStations) {
+      const showAms = !!(pose && pose.tag === 'ams' && this.buildPlateMode);
+      this._amsStations.visible = showAms;
+      if (showAms && pose.pos) {
+        const [pxMm, pyMm] = pose.pos;
+        const atCutter = pxMm <= 12 && pyMm <= 24;
+        const atWiper = pyMm >= 245 && pxMm >= 78;
+        const atChute = pyMm >= 245 && pxMm < 78;
+        this._amsCutterMesh.material.opacity = atCutter ? 0.92 : 0.30;
+        this._amsChuteMesh.material.opacity = atChute ? 0.92 : 0.30;
+        this._amsWiperMesh.material.opacity = atWiper ? 0.92 : 0.30;
+      }
+    }
   }
 
   setSlice3DColorMode(colorMode) {
@@ -3004,6 +3065,8 @@ export class AssemblyView {
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
     if (next === 'model') {
       this.nozzleGroup.visible = false;
+      if (this._transitionTrail) this._transitionTrail.visible = false;
+      if (this._amsStations) this._amsStations.visible = false;
       this.findingHighlightGroup.visible = false;
     } else if (this.slice3d) {
       const lay = this.slice3d.hdr.layers[this.slice3d.layerIdx];

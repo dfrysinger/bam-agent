@@ -547,18 +547,19 @@ def build_layer_gcode_index(path, plate=None):
     bed_temp = 0.0
     fan_pct = 0.0
     retracted = False
+    fil = 0
 
     def close_span(end_idx):
         if layer_num > 0 and cur_start is not None and layer_num not in spans:
             spans[layer_num] = (cur_start, end_idx, span_init)
 
-    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0, False)
+    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0, False, 0)
     for i, raw in enumerate(all_lines):
         if raw.startswith("; CHANGE_LAYER"):
             close_span(i)
             layer_num += 1
             cur_start = i
-            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted)
+            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil)
             continue
         if raw.startswith("; Z_HEIGHT:"):
             try:
@@ -568,7 +569,7 @@ def build_layer_gcode_index(path, plate=None):
             if layer_num == 0:
                 layer_num = 1
                 cur_start = i
-                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted)
+                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil)
             continue
         if raw.startswith("; FEATURE:"):
             feat = raw.split(":", 1)[1].strip()
@@ -678,6 +679,17 @@ def build_layer_gcode_index(path, plate=None):
             for tok in parts[1:]:
                 if tok.startswith("E"):
                     last_e = float(tok[1:])
+        elif cmd == "M620":
+            for tok in parts[1:]:
+                m = re.fullmatch(r"S(\d+)[A-Za-z]?", tok)
+                if m:
+                    fidx = int(m.group(1))
+                    if fidx < 254:
+                        fil = fidx
+        elif cmd.startswith("T") and cmd[1:].isdigit():
+            fidx = int(cmd[1:])
+            if fidx < 254:
+                fil = fidx
     close_span(len(all_lines))
     return {"plate": pid, "lines": all_lines, "spans": spans}
 
@@ -700,11 +712,12 @@ def extract_layer_gcode(gcode_index, target_layer):
     start_i, end_i, init_st = span
     (
         x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat,
-        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted,
+        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil,
     ) = init_st
     seg_idx = 0
-    skip_feats = ("Prime tower", "Wipe tower", "Custom")
+    skip_feats = ("Custom",)
     in_wipe = False
+    in_ams_swap = False
     last_flow = 0.0
     out = []
 
@@ -765,7 +778,7 @@ def extract_layer_gcode(gcode_index, target_layer):
                 "tag": tag, "plain": plain, "sub": sub, "len": 0.0, "dz": 0.0,
                 "st": snap(), "changed": changed,
                 "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
-                "ret": 1 if retracted else 0,
+                "ret": 1 if retracted else 0, "fil": fil,
             })
             continue
 
@@ -855,20 +868,37 @@ def extract_layer_gcode(gcode_index, target_layer):
                         sub = "no extrusion · align next line"
                     else:
                         retracted = True
-                        tag = "travel"
-                        plain = "Travel %.1f mm" % seg_len
-                        sub = "no extrusion · %.0f mm/s" % speed
+                        if in_ams_swap or (nx <= 10.0 and ny <= 20.0) or ny >= 245.0:
+                            tag = "ams"
+                            if nx <= 10.0 and ny <= 20.0:
+                                plain = "Cut filament at lever"
+                                sub = "front-left cutter · %.1f mm move" % seg_len
+                            elif ny >= 245.0 and seg_len >= 4.0:
+                                plain = "Wipe nozzle at rear brush"
+                                sub = "purge chute / silicone wiper · %.1f mm" % seg_len
+                            else:
+                                plain = "AMS swap move · %.1f mm" % seg_len
+                                sub = "retracted · %.0f mm/s" % speed
+                        else:
+                            tag = "travel"
+                            plain = "Travel %.1f mm" % seg_len
+                            sub = "no extrusion · %.0f mm/s" % speed
             elif has_e and abs(de) > 1e-6:
                 if de < 0:
                     retracted = True
-                    tag = "retract"
-                    plain = "Retract filament %.2f mm" % abs(de)
+                    tag = "ams" if in_ams_swap else "retract"
+                    plain = "Unload / retract %.2f mm" % abs(de) if in_ams_swap else "Retract filament %.2f mm" % abs(de)
                     sub = "pull plastic back before travel"
                 else:
                     retracted = False
-                    tag = "prime"
-                    plain = "Prime filament +%.2f mm" % de
-                    sub = "push plastic back into nozzle"
+                    if in_ams_swap and ny >= 245.0:
+                        tag = "ams"
+                        plain = "Purge filament +%.1f mm into chute" % de
+                        sub = "flushing old color at rear chute"
+                    else:
+                        tag = "prime"
+                        plain = "Prime filament +%.2f mm" % de
+                        sub = "push plastic back into nozzle"
             elif has_z and abs(dz) > 1e-4:
                 tag = "zhop"
                 if dz > 0:
@@ -1027,6 +1057,38 @@ def extract_layer_gcode(gcode_index, target_layer):
             tag = "fan"
             plain = "Part cooling fan → Off" if p_idx == 1 else "Fan P%d → Off" % p_idx
 
+        elif cmd == "M620":
+            in_ams_swap = True
+            tag = "ams"
+            new_fil = None
+            for tok in parts[1:]:
+                m = re.fullmatch(r"S(\d+)[A-Za-z]?", tok)
+                if m:
+                    fidx = int(m.group(1))
+                    if fidx < 254:
+                        new_fil = fidx
+            if new_fil is not None:
+                if new_fil != fil:
+                    changed.append("fil")
+                fil = new_fil
+                plain = "AMS swap → Filament #%d" % (fil + 1)
+                sub = "cut, unload, load new spool & flush"
+            else:
+                plain = "AMS filament swap"
+        elif cmd == "M621":
+            in_ams_swap = False
+            tag = "ams"
+            plain = "Finish AMS swap → Filament #%d" % (fil + 1)
+            sub = "new color ready for prime tower"
+        elif cmd.startswith("T") and cmd[1:].isdigit():
+            fidx = int(cmd[1:])
+            if fidx < 254:
+                if fidx != fil:
+                    changed.append("fil")
+                fil = fidx
+                tag = "ams"
+                plain = "Select Filament #%d (%s)" % (fil + 1, cmd)
+                sub = "active tool / AMS slot"
         elif cmd == "M900":
             tag = "meta"
             plain = "Pressure advance calibration"
@@ -1060,7 +1122,7 @@ def extract_layer_gcode(gcode_index, target_layer):
             "len": round(seg_len, 2), "dz": round(dz, 4),
             "st": snap(flow_here), "changed": changed,
             "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
-            "ret": 1 if retracted else 0,
+            "ret": 1 if retracted else 0, "fil": fil,
         })
 
     return {"layer": target_layer, "seg_count": seg_idx, "lines": out}

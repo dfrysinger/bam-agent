@@ -305,9 +305,13 @@
               <button data-gcmode="plain" class="gc-mode-btn active">Plain</button>
               <button data-gcmode="raw" class="gc-mode-btn">Raw</button>
             </div>
+            <span id="gd-fil-pill" class="gc-fil-pill hidden" title="Active filament at nozzle">
+              <span id="gd-fil-dot" class="gc-fil-dot"></span>
+              <span id="gd-fil-txt">PLA</span>
+            </span>
             <div class="gc-step-group" title="Step previous / next move">
-              <button id="btn-gcode-prev" class="gc-ico-btn" title="Previous extrusion move (←)" aria-label="Previous move">▲</button>
-              <button id="btn-gcode-next" class="gc-ico-btn" title="Next extrusion move (→)" aria-label="Next move">▼</button>
+              <button id="btn-gcode-prev" class="gc-ico-btn" title="Previous G-code step (←)" aria-label="Previous step">▲</button>
+              <button id="btn-gcode-next" class="gc-ico-btn" title="Next G-code step (→)" aria-label="Next step">▼</button>
             </div>
             <button id="btn-gcode-expand-all" class="gc-compact-btn right-auto" title="Expand or collapse all chapters">Expand all</button>
             <label id="lbl-gcode-moves" class="chk gc-moves-chk right-auto hidden"><input id="chk-gcode-moves" type="checkbox" /> Moves</label>
@@ -324,6 +328,11 @@
           <div id="gcode-raw-gloss" class="gcode-raw-gloss hidden"></div>
         </div>
         <div id="gcode-list" class="gcode-list"></div>
+        <div id="gcode-mob-step-fab" class="gc-mob-step-fab mob-only" title="Step G-code previous / next">
+          <button id="btn-gcode-mob-prev" class="gc-mob-step-btn" title="Previous G-code step" aria-label="Previous step">▲</button>
+          <span class="gc-mob-step-sep"></span>
+          <button id="btn-gcode-mob-next" class="gc-mob-step-btn" title="Next G-code step" aria-label="Next step">▼</button>
+        </div>
       </aside>
     </main>
 

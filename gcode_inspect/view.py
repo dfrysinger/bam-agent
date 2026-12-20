@@ -340,7 +340,7 @@ def export_html(parsed, lint_report, out_html, max_layers=80):
         # Compact array: [x0, y0, x1, y1, feat_id, speed_int, fil_idx]
         segs_out = []
         for s in ld["segs"]:
-            if s[SEG_FEAT] in ("Prime tower", "Wipe tower", "Custom"):
+            if s[SEG_FEAT] in ("Custom",):
                 continue
             segs_out.append([round(s[SEG_X0], 2), round(s[SEG_Y0], 2),
                              round(s[SEG_X1], 2), round(s[SEG_Y1], 2),

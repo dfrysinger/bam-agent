@@ -46,7 +46,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v2';
+const CACHE_SCHEMA_VER = 'v3';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -2109,6 +2109,26 @@ function scrollListChildIntoView(container, child) {
   }
 }
 
+function resolveSliceFilamentInfo(filIdx) {
+  const hdr = printView.slice3d?.hdr;
+  const cols = hdr?.filament_colours || sliceMeta?.filament_colours || [];
+  const types = hdr?.filament_types || sliceMeta?.filament_types || [];
+  const idx = Math.max(0, Number.isFinite(filIdx) ? filIdx : 0);
+  const rawHex = cols[idx] || cols[0] || '';
+  if (!rawHex && !types[idx]) return null;
+  const hex = rawHex || '#9aa8bd';
+  const matType = types[idx] || types[0] || 'PLA';
+  const norm = hex.toUpperCase();
+  // Match live AMS slot or catalog name when available so user sees "Orange · PLA" instead of just hex!
+  const amsHit = (filData?.ams || []).find((s) => (s.hex || '').toUpperCase() === norm);
+  const catHit = !amsHit && (filData?.catalog?.records || []).find((r) => (r.hex || '').toUpperCase() === norm);
+  const colName = amsHit?.name || catHit?.name || '';
+  const shortName = colName ? colName.replace(/\s*\(.*?\)\s*/g, '').trim() : '';
+  const slotTag = cols.length > 1 ? `#${idx + 1} ` : '';
+  const label = shortName ? `${shortName} · ${matType}` : `${slotTag}${matType}`;
+  return { hex, label, title: `${shortName || `Filament #${idx + 1}`} (${matType}) · ${hex}` };
+}
+
 function updateGcodeDashboard(item, tokInfo = null) {
   const st = item?.st;
   const chSet = new Set(item?.changed || []);
@@ -2118,6 +2138,19 @@ function updateGcodeDashboard(item, tokInfo = null) {
     const pill = document.querySelector(`#gcode-dash .gc-pill[data-metric="${metric}"]`);
     if (pill) pill.classList.toggle('changed', chSet.has(metric));
   };
+  const filPill = $('gd-fil-pill');
+  if (filPill) {
+    const fInfo = item ? resolveSliceFilamentInfo(item.fil ?? 0) : null;
+    if (fInfo) {
+      $('gd-fil-dot').style.background = fInfo.hex;
+      $('gd-fil-txt').textContent = fInfo.label;
+      filPill.title = fInfo.title;
+      filPill.classList.toggle('changed', chSet.has('fil'));
+      filPill.classList.remove('hidden');
+    } else {
+      filPill.classList.add('hidden');
+    }
+  }
   if (!st) {
     setPill('speed', 'gd-speed', '--');
     setPill('flow', 'gd-flow', '--');
@@ -2193,6 +2226,26 @@ function buildGcodeChapters(lines) {
         cur.items.push(item);
         continue;
       }
+    }
+
+    if (tag === 'ams') {
+      if (cur && cur.type === 'ams') {
+        cur.items.push(item);
+        if (item.seg > cur.segEnd) cur.segEnd = item.seg;
+        cur.toFil = item.fil ?? cur.toFil;
+      } else {
+        flush();
+        cur = {
+          id: `ch_${chapters.length}`,
+          type: 'ams',
+          fromFil: item.fil ?? 0,
+          toFil: item.fil ?? 0,
+          segStart: item.seg,
+          segEnd: item.seg,
+          items: [item],
+        };
+      }
+      continue;
     }
 
     if (isTransitionTag(tag)) {
@@ -2520,6 +2573,16 @@ function renderGcodeLines(opts = {}) {
           <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · no extrusion</div>
         </div>
       `;
+    } else if (ch.type === 'ams') {
+      const fInfo = resolveSliceFilamentInfo(ch.toFil);
+      head.innerHTML = `
+        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
+        <span class="gc-ch-dot" style="background:${fInfo?.hex || '#c586ff'}"></span>
+        <div class="gc-ch-main">
+          <div class="gc-ch-title-row"><span class="gc-ch-title">AMS Swap → ${escHtml(fInfo?.label || `Filament #${(ch.toFil ?? 0) + 1}`)}</span></div>
+          <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · cut, flush &amp; wipe</div>
+        </div>
+      `;
     } else {
       const icon = ch.tag === 'fan' ? '🌀' : '🌡';
       head.innerHTML = `
@@ -2775,6 +2838,24 @@ function visibleSliceCanvasInsets() {
   return { left, right, top, bottom };
 }
 
+function buildTransitionTrailForItem(item) {
+  if (!item || !Array.isArray(item.pos) || !gcodeCurrentData?.lines?.length) return null;
+  const tag = item.tag || item.kind;
+  if (tag !== 'wipe' && tag !== 'zhop' && tag !== 'travel' && tag !== 'ams') return null;
+  const lines = gcodeCurrentData.lines;
+  const idx = lines.findIndex((l) => l.ln === item.ln);
+  if (idx <= 0) return null;
+  for (let k = idx - 1; k >= 0; k--) {
+    const prev = lines[k];
+    if (Array.isArray(prev.pos) && prev.pos.length >= 3) {
+      const d = Math.hypot(item.pos[0] - prev.pos[0], item.pos[1] - prev.pos[1], item.pos[2] - prev.pos[2]);
+      if (d > 0.05) return [prev.pos, item.pos];
+      return null;
+    }
+  }
+  return null;
+}
+
 function setLayerProgression(segVal, opts = {}) {
   const prevProg = activeLayerProg;
   activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
@@ -2787,6 +2868,8 @@ function setLayerProgression(segVal, opts = {}) {
         pos: ni.pos || null,
         retracted: !!ni.ret,
         forceVisible: true,
+        tag: ni.tag || ni.kind || '',
+        trail: buildTransitionTrailForItem(ni),
       };
     } else {
       printView._nozzlePoseOverride = null;
@@ -3018,6 +3101,10 @@ function setSeamsVisible(show, sync = false) {
   if (chk) chk.checked = on;
   $('seam-active-dot')?.classList.toggle('hidden', !on);
   printView.setShowSeams3D(on);
+  if (printView.slice3d) {
+    paintProgMinimap();
+    renderContextChip();
+  }
   if (sync) pushState({ show_seams: on });
 }
 
@@ -3866,6 +3953,8 @@ $('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1, { 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
 $('btn-gcode-prev').onclick = () => stepGcode(-1);
 $('btn-gcode-next').onclick = () => stepGcode(+1);
+if ($('btn-gcode-mob-prev')) $('btn-gcode-mob-prev').onclick = () => stepGcode(-1);
+if ($('btn-gcode-mob-next')) $('btn-gcode-mob-next').onclick = () => stepGcode(+1);
 document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
   btn.onclick = () => {
     const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';

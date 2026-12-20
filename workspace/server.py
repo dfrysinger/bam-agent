@@ -789,6 +789,8 @@ class WorkspaceHub:
                 "layer_z": {str(ln): p["layers"][ln]["z"] for ln in p["layer_nums"]},
                 "header": p["header"],
                 "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
+                "filament_types": p["config"].get("filament_type") or [],
+                "filament_vendors": p["config"].get("filament_vendor") or [],
                 "feat_names": FEAT_LIST,
                 "feat_colors": FEAT_HEX,
                 "lint": rep,
@@ -823,7 +825,7 @@ class WorkspaceHub:
 
             segs_out = []
             for s in ld["segs"]:
-                if s[SEG_FEAT] in ("Prime tower", "Wipe tower", "Custom"):
+                if s[SEG_FEAT] in ("Custom",):
                     continue
                 supp = -1
                 if prev_px is not None and s[SEG_FEAT] not in NON_MODEL_FEATURES:
@@ -902,7 +904,7 @@ class WorkspaceHub:
             for ln in p["layer_nums"]:
                 ld = p["layers"][ln]
                 lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-                segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Prime tower", "Wipe tower", "Custom")]
+                segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
                 seg_idx_map = {id(s): (i + 1) for i, s in enumerate(segs)}
                 seam_start = len(seams_all)
                 lay_seams = []  # (seam_seg, x, y, z, flags)
@@ -1112,6 +1114,8 @@ class WorkspaceHub:
                 "feat_names": FEAT_LIST,
                 "feat_colors": FEAT_HEX,
                 "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
+                "filament_types": p["config"].get("filament_type") or [],
+                "filament_vendors": p["config"].get("filament_vendor") or [],
             }
             hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
             pad = (-len(hdr_bytes)) & 3
