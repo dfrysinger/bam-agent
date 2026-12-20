@@ -590,19 +590,34 @@ function formatDuration(sec) {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
+let lastHandledLoadedVersion = -1;
+
+async function ensurePrintPlateActive(plateId) {
+  if (plateId && plateId !== state?.active_plate_id && (state?.plates || []).some((p) => p.id === plateId)) {
+    const r = await fetch('/api/plates/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate_id: plateId }),
+    });
+    if (r.ok) {
+      const d = await r.json();
+      if (d?.state) {
+        await handleLoaded(d.state);
+        return;
+      }
+    }
+  }
+  if (state?.world !== 'print' && state?.has_print_world) {
+    await switchWorld('print', true);
+  }
+}
+
 async function zoomIntoPin(pin) {
   if (!pin) return;
   closePinPopover();
   if (isMobileViewport()) setMobDrawer(null);
   if (pin.mode === 'print' || pin.mode === 'slice') {
-    if (pin.plate_id && pin.plate_id !== state?.active_plate_id && (state?.plates || []).some((p) => p.id === pin.plate_id)) {
-      await fetch('/api/plates/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate_id: pin.plate_id }),
-      });
-    }
-    if (state?.world !== 'print' && state?.has_print_world) await switchWorld('print', true);
+    await ensurePrintPlateActive(pin.plate_id);
     if (printView.slice3d && pin.layer != null) {
       if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
       const layers = getLayerList();
@@ -618,7 +633,7 @@ async function zoomIntoPin(pin) {
     } else if (state?.has_print_world) {
       printView.zoomToPin(pin, 22, true);
     }
-  } else if (pin.mode === 'assembly' && asmMeta) {
+  } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
     if (state?.world !== 'assembly') await switchWorld('assembly', true);
     asmView.zoomToPin(pin, 26, true);
   }
@@ -1681,13 +1696,15 @@ function renderPins() {
     const el = document.createElement('div');
     el.className = `pin-row ${pin.author}`;
     if (pendingPin?.id === pin.id) el.classList.add('active-pin');
-    const loc = pin.mode === 'slice' ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
+    const pinPlate = pin.plate_id ? (state?.plates || []).find((p) => p.id === pin.plate_id) : null;
+    const plateTag = pinPlate ? `P${pinPlate.plate_num} · ` : (pin.mode === 'assembly' ? 'Asm · ' : '');
+    const loc = pin.layer != null ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
     const heading = pin.title || pin.part_name || pin.part_id || loc;
     el.innerHTML = `
       <div class="pin-body">
         <div class="pin-title" title="${heading}">${heading}</div>
         ${pin.note ? `<div class="pin-note">${pin.note}</div>` : ''}
-        <div class="pin-meta">${pin.id} · ${pin.author} · ${loc}</div>
+        <div class="pin-meta">${pin.id} · ${plateTag}${loc}</div>
       </div>
       <button class="pin-del" title="Remove">×</button>
     `;
@@ -1696,11 +1713,21 @@ function renderPins() {
       if (isMobileViewport()) setMobDrawer(null);
       if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
-        if (state?.world !== 'print') await switchWorld('print', true);
+        await ensurePrintPlateActive(pin.plate_id);
+        if (printView.slice3d && pin.layer != null) {
+          if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
+          const layers = getLayerList();
+          const idx = layers.findIndex((l) => l.layer === pin.layer);
+          if (idx >= 0) {
+            await setActiveLayerIndex(idx, {
+              prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
+            });
+          }
+        }
         printView.focusPin(pin, (proj) => {
           openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
         });
-      } else if (pin.mode === 'assembly' && asmMeta) {
+      } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
         if (state?.world !== 'assembly') await switchWorld('assembly', true);
         if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
         asmView.focusPin(pin, (proj) => {
@@ -3550,6 +3577,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
 }
 
 async function handleLoaded(st) {
+  if (st?.version != null && st.version === lastHandledLoadedVersion) return;
+  if (st?.version != null) lastHandledLoadedVersion = st.version;
   suppressPush = true;
   closePopover();
   closePinPopover();
