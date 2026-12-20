@@ -4538,16 +4538,24 @@ vcScene.addEventListener('pointerup', (e) => {
 });
 
 const BACKDROP_CYCLE = [
-  { id: 'studio', icon: '◐', label: 'Studio Neutral' },
-  { id: 'light',  icon: '☀', label: 'Light Desk' },
-  { id: 'dark',   icon: '☾', label: 'Dark' },
+  { id: 'studio', icon: '◐', label: 'Studio Neutral', hex: '#343a46' },
+  { id: 'light',  icon: '☀', label: 'Light Desk',     hex: '#d8dde6' },
+  { id: 'dark',   icon: '☾', label: 'Dark',           hex: '#161920' },
 ];
 let backdropIdx = 0;
+function syncRootBackdropColor(hex) {
+  document.documentElement.style.backgroundColor = hex;
+  document.body.style.backgroundColor = hex;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', hex);
+}
+syncRootBackdropColor(BACKDROP_CYCLE[0].hex);
 $('btn-hud-backdrop').onclick = () => {
   backdropIdx = (backdropIdx + 1) % BACKDROP_CYCLE.length;
   const b = BACKDROP_CYCLE[backdropIdx];
   asmView.setBackdrop(b.id);
   printView.setBackdrop(b.id);
+  syncRootBackdropColor(b.hex);
   $('btn-hud-backdrop').textContent = b.icon;
   $('btn-hud-backdrop').title = `Backdrop: ${b.label} (click to cycle)`;
   toast(`Backdrop: ${b.label}`, 1200);

@@ -67,6 +67,7 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
 body.hud-hidden #topbar {
   transform: translateY(-100%);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 .brand { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 440px; }
@@ -1160,10 +1161,22 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     height: var(--canvas-h);
     min-height: var(--canvas-h);
   }
+  /* In regular Mobile Safari (non-standalone), keep #layout in normal document flow (not position: fixed)
+     and use overflow: clip so iOS 26 Safari does not clip the WebGL canvas above the floating Liquid Glass URL bar! */
+  html:not(.pwa-standalone),
+  html:not(.pwa-standalone) body {
+    overflow: clip;
+  }
+  html:not(.pwa-standalone) #layout {
+    position: relative;
+    height: var(--app-h);
+    overflow: visible;
+  }
   /* Allow the 3D WebGL canvas to bleed seamlessly behind Safari's floating Liquid Glass bottom bar
      while HUD controls stay anchored safely inside #layout (100dvh in Safari, full screen in PWA)! */
   #layout, #stage, #viewport-wrap { overflow: visible; }
   .viewport {
+    position: absolute;
     top: 0; left: 0; right: 0; bottom: auto;
     height: var(--canvas-h);
   }
