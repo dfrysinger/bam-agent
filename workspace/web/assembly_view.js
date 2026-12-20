@@ -3,7 +3,6 @@
 // click-to-select parts, 3D shared pins, and pixel-exact live canvas capture.
 
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 const DEFAULT_FINISHES = {
@@ -369,8 +368,6 @@ export class AssemblyView {
     this.view3dMode = 'model';       // 'model' | 'sliced' | 'overlay'
     this.originOffset = { cx: 0, cy: 0, cz: 0 };
     this.sliceAlign = { dx: 0, dy: 0 };
-    this.isTop2D = false;
-    this._saved3DCam = null;
     this.highlightedFinding = null;
     this.findingHighlightGroup = new THREE.Group();
     this.findingHighlightGroup.visible = false;
@@ -381,12 +378,8 @@ export class AssemblyView {
     this._activePinId = null;
     this._hoverPinId = null;
     this._raycaster = new THREE.Raycaster();
-    this._pointerDown = null;
-    this._rightDown = null;
-    this._orbitDrag = null;
     this._touches = new Map();
-    this._pinch = null;
-    this._tapHold = null;            // 1-handed tap + tap-and-drag (vertical = Zoom, horizontal-first = Pan)
+    this._nav = null;                // single active gesture state: { mode: 'orbit'|'pan'|'pinch'|'taphold', ... }
     this._singleTapTimer = null;
     this._longPressTimer = null;
     this._longPressFired = false;
@@ -413,22 +406,12 @@ export class AssemblyView {
     this.renderer.toneMappingExposure = 1.08;
     host.appendChild(this.renderer.domElement);
 
-    // Scene & Camera
+    // Scene & Camera (self-contained navigation controller — zero OrbitControls interference!)
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(BACKDROPS.studio.bg);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.2, 5000);
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = false;
-    this.controls.enableRotate = false;        // custom zero-jump pivot orbit (Selection or Cursor)
-    this.controls.enableZoom = false;          // custom raycast zoom-to-cursor
-    this.controls.enablePan = true;
-    this.controls.screenSpacePanning = true;
-    this.controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
-    // Disable OrbitControls built-in touch gestures completely so they never fight our custom pinch/pan/orbit!
-    this.controls.touches = { ONE: null, TWO: null };
-    this.controls.addEventListener('end', () => {
-      this.cb.onCameraChange(this.getCameraState());
-    });
+    this.camera.up.set(0, 1, 0);
+    this.controls = { target: new THREE.Vector3(), update() {} };
 
     // Studio 3-point lighting + soft ambient so dark PLA details stay legible without harsh glare
     const hemi = new THREE.HemisphereLight(0xf6f8fc, 0x3b424f, 1.05);
@@ -569,7 +552,6 @@ export class AssemblyView {
       shadow: pinShadowGeo,
     };
     this._pinUpVec = new THREE.Vector3(0, 1, 0);
-    this._top2DPinNormal = new THREE.Vector3(0.48, 0.74, -0.48).normalize();
     this._pinDropAnim = null;
 
     // Live 3D map-pin shown continuously while dragging (even over air!), spring-dropping on release, and composing a note
@@ -787,9 +769,8 @@ export class AssemblyView {
       ? normalThree.clone().normalize()
       : new THREE.Vector3(0, 1, 0);
     pinObj.userData.baseNormal = baseN;
-    const effN = (this.isTop2D && baseN.y > 0.65) ? this._top2DPinNormal : baseN;
-    pinObj.quaternion.setFromUnitVectors(this._pinUpVec, effN);
-    pinObj.userData.normal = effN;
+    pinObj.quaternion.setFromUnitVectors(this._pinUpVec, baseN);
+    pinObj.userData.normal = baseN;
   }
 
   _pinHeadScreenPos(worldPt, normalThree, scale, extraLift = 0) {
@@ -1177,34 +1158,44 @@ export class AssemblyView {
 
   _orbitAround(pivot, dxPx, dyPx) {
     const dom = this.renderer.domElement;
+    const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
+    const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
     const scale = (2 * Math.PI) / Math.max(300, dom.clientHeight);
-    const yaw = -dxPx * scale;
-    const pitch = -dyPx * scale;
+    const yaw = -clampedDx * scale;
+    const pitch = -clampedDy * scale;
 
     const up = new THREE.Vector3(0, 1, 0);
     const qYaw = new THREE.Quaternion().setFromAxisAngle(up, yaw);
 
-    // Offset camera and look target rigidly around `pivot` (zero snap!)
+    // Rotate camera offset, target offset, AND true look-back vector rigidly around `pivot`
     const camOff = this.camera.position.clone().sub(pivot).applyQuaternion(qYaw);
     const tgtOff = this.controls.target.clone().sub(pivot).applyQuaternion(qYaw);
+    const viewBack = camOff.clone().sub(tgtOff);
+    const viewDist = viewBack.length();
 
-    // Clamp pitch so we never flip upside down over the poles
-    const right = new THREE.Vector3().crossVectors(
-      this.controls.target.clone().sub(this.camera.position).applyQuaternion(qYaw), up
-    );
-    if (right.lengthSq() > 1e-6) {
-      right.normalize();
-      const curDir = camOff.clone().normalize();
-      const curPolar = Math.acos(THREE.MathUtils.clamp(curDir.y, -1, 1));
-      const nextPolar = THREE.MathUtils.clamp(curPolar + pitch, 0.05, Math.PI * 0.94);
+    // Clamp pitch strictly on the TRUE look-back vector (camera.position - target), NOT camOff!
+    // This mathematically guarantees camera.lookAt(target) can NEVER cross a vertical pole or flip 180°.
+    if (viewDist > 1e-4) {
+      const viewDir = viewBack.divideScalar(viewDist);
+      const curPolar = Math.acos(THREE.MathUtils.clamp(viewDir.y, -1, 1));
+      const nextPolar = THREE.MathUtils.clamp(curPolar + pitch, 0.04, Math.PI - 0.06);
       const actualPitch = nextPolar - curPolar;
-      const qPitch = new THREE.Quaternion().setFromAxisAngle(right, actualPitch);
-      camOff.applyQuaternion(qPitch);
-      tgtOff.applyQuaternion(qPitch);
+      const right = new THREE.Vector3().crossVectors(up, viewDir);
+      if (right.lengthSq() < 1e-6) {
+        right.setFromMatrixColumn(this.camera.matrixWorld, 0).applyQuaternion(qYaw);
+        right.y = 0;
+      }
+      if (right.lengthSq() > 1e-6 && Math.abs(actualPitch) > 1e-7) {
+        right.normalize();
+        const qPitch = new THREE.Quaternion().setFromAxisAngle(right, actualPitch);
+        camOff.applyQuaternion(qPitch);
+        tgtOff.applyQuaternion(qPitch);
+      }
     }
 
     this.camera.position.copy(pivot).add(camOff);
     this.controls.target.copy(pivot).add(tgtOff);
+    this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this._showPivotDot(pivot, 0);
@@ -1321,258 +1312,19 @@ export class AssemblyView {
       return chosen.pid;
     };
 
-    const pruneStaleTouches = (nowTs) => {
-      for (const [tid, t] of this._touches) {
-        if (nowTs - (t.ts || 0) > 2500) this._touches.delete(tid);
-      }
+    const resetNav = () => {
+      clearLongPress();
+      this._touches.clear();
+      this._nav = null;
+      this._longPressFired = false;
+      this._hidePivotDot();
+      setGestureBadge('');
     };
 
-    dom.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'touch') {
-        const nowTs = performance.now();
-        pruneStaleTouches(nowTs);
-        // Primary touch down when no pinch is active resets any orphaned ghost touch from iOS UI crossings!
-        if (e.isPrimary && !this._pinch && this._touches.size > 0) {
-          this._touches.clear();
-        }
-        this._anim = null;
-        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: nowTs });
-        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
-        if (this._touches.size === 2) {
-          clearLongPress();
-          clearSingleTap();
-          this._tapHold = null;
-          setGestureBadge('');
-          this._orbitDrag = null;
-          this._pointerDown = null;
-          const [p1, p2] = [...this._touches.values()];
-          const mx = (p1.x + p2.x) * 0.5;
-          const my = (p1.y + p2.y) * 0.5;
-          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-          const pivot = this._smartPivotPoint({ clientX: mx, clientY: my });
-          this._pinch = { mx, my, dist, pivot };
-          this._showPivotDot(pivot, 0);
-          return;
-        }
-        if (this._touches.size > 2) return;
-
-        // Check for Google-Maps-style "Tap + Tap-and-Hold-and-Drag" (within 320ms & 44px of previous quick tap!)
-        const now = performance.now();
-        const isSecondTap = (now - this._lastTap.t) < 320
-          && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 44;
-        if (isSecondTap) {
-          clearSingleTap();
-          clearLongPress();
-          this._lastTap = { t: 0, x: 0, y: 0 };
-          const pivot = this._smartPivotPoint(e);
-          this._tapHold = {
-            pointerId: e.pointerId,
-            x0: e.clientX, y0: e.clientY,
-            lastX: e.clientX, lastY: e.clientY,
-            lock: null, // null -> 'zoom' (vertical first) | 'pan' (horizontal first, then free 2D pan!)
-            pivot,
-            moved: false,
-          };
-          this._pointerDown = [e.clientX, e.clientY];
-          return;
-        }
-
-        // First touch down: schedule 500ms Tap-and-Hold Pin Drop
-        this._longPressFired = false;
-        const sx = e.clientX, sy = e.clientY;
-        clearLongPress();
-        this._longPressTimer = setTimeout(() => {
-          this._longPressTimer = null;
-          if (this._touches.size === 1 && !this._pinch && !this._tapHold && (!this._orbitDrag || !this._orbitDrag.moved)) {
-            this._longPressFired = true;
-            this._orbitDrag = null;
-            this._hidePivotDot();
-            const info = this.pickPinAtClient(sx, sy);
-            if (info) {
-              if (navigator.vibrate) navigator.vibrate(15);
-              this.cb.onDropPin(info);
-            }
-          }
-        }, 500);
-      } else {
-        if (e.button === 2) {
-          this._rightDown = [e.clientX, e.clientY];
-          return;
-        }
-        if (e.button !== 0) return;
-      }
-      this._anim = null;
-      this._pointerDown = [e.clientX, e.clientY];
-      if (e.shiftKey || this.isTop2D) {
-        // Shift + Left-Drag (or plain Left-Drag / 1-finger drag in 2D Top mode) pans smoothly!
-        this._orbitDrag = { pointerId: e.pointerId, kind: 'pan', x: e.clientX, y: e.clientY, moved: false };
-        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
-        return;
-      }
-      const pivot = this._smartPivotPoint(e);
-      this._orbitDrag = { pointerId: e.pointerId, kind: 'orbit', x: e.clientX, y: e.clientY, pivot, moved: false };
-      try { dom.setPointerCapture(e.pointerId); } catch (_) {}
-    });
-
-    dom.addEventListener('pointermove', (e) => {
-      if (e.pointerType === 'touch' && this._touches.has(e.pointerId)) {
-        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: performance.now() });
-        if (this._touches.size >= 2 && this._pinch) {
-          const [p1, p2] = [...this._touches.values()];
-          const mx = (p1.x + p2.x) * 0.5;
-          const my = (p1.y + p2.y) * 0.5;
-          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
-          const dx = mx - this._pinch.mx;
-          const dy = my - this._pinch.my;
-          if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) this._panScreen(dx, dy);
-          const ratio = this._pinch.dist / dist;
-          if (Math.abs(ratio - 1) > 0.002) this._zoomAboutPoint(this._pinch.pivot, ratio);
-          this._pinch.mx = mx;
-          this._pinch.my = my;
-          this._pinch.dist = dist;
-          this._showPivotDot(this._pinch.pivot, 0);
-          return;
-        }
-        // 1-Handed Tap + Tap-and-Drag (vertical first -> Google Maps Zoom; horizontal first -> free 2D Pan!)
-        if (this._tapHold) {
-          if (this._tapHold.pointerId != null && e.pointerId !== this._tapHold.pointerId) return;
-          const th = this._tapHold;
-          const dx = e.clientX - th.lastX;
-          const dy = e.clientY - th.lastY;
-          if (!th.lock) {
-            const totalDx = e.clientX - th.x0;
-            const totalDy = e.clientY - th.y0;
-            if (Math.hypot(totalDx, totalDy) < 10) return;
-            th.moved = true;
-            if (Math.abs(totalDx) > Math.abs(totalDy)) {
-              th.lock = 'pan';
-              setGestureBadge('1-Hand Pan');
-            } else {
-              th.lock = 'zoom';
-              setGestureBadge('1-Hand Zoom');
-            }
-          }
-          th.lastX = e.clientX;
-          th.lastY = e.clientY;
-          if (th.lock === 'pan') {
-            this._panScreen(dx, dy);
-          } else {
-            // Google Maps convention: drag DOWN zooms IN, drag UP zooms OUT
-            this._zoomAboutPoint(th.pivot, Math.pow(1.0085, -dy));
-            this._showPivotDot(th.pivot, 0);
-          }
-          return;
-        }
-      }
-      if (!this._orbitDrag) {
-        if (e.pointerType !== 'touch') {
-          const hit = this._hitPinAtClient(e.clientX, e.clientY);
-          const hid = hit ? hit.pin.id : null;
-          if (hid !== this._hoverPinId) {
-            this._hoverPinId = hid;
-            dom.style.cursor = hid ? 'pointer' : '';
-          }
-        }
-        return;
-      }
-      if (this._orbitDrag.pointerId != null && e.pointerId !== this._orbitDrag.pointerId) return;
-      const dx = e.clientX - this._orbitDrag.x;
-      const dy = e.clientY - this._orbitDrag.y;
-      const thresh = e.pointerType === 'touch' ? 7 : 3;
-      if (!this._orbitDrag.moved && Math.hypot(dx, dy) < thresh) return;
-      clearLongPress();
-      this._orbitDrag.moved = true;
-      this._orbitDrag.x = e.clientX;
-      this._orbitDrag.y = e.clientY;
-      // Guard against sudden iOS coordinate jumps when fingers cross browser chrome / UI rails
-      if (Math.hypot(dx, dy) > 160) return;
-      if (this._orbitDrag.kind === 'pan') this._panScreen(dx, dy);
-      else this._orbitAround(this._orbitDrag.pivot, dx, dy);
-    });
-
-    const endTouchOrMouse = (e, cancelled = false) => {
-      clearLongPress();
-      if (e.pointerType === 'touch') {
-        this._touches.delete(e.pointerId);
-        try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
-        if (this._pinch) {
-          if (this._touches.size < 2) {
-            this._pinch = null;
-            this._orbitDrag = null;
-            this._pointerDown = null;
-            this._hidePivotDot();
-            this.cb.onCameraChange(this.getCameraState());
-          }
-          return;
-        }
-        if (this._tapHold) {
-          const th = this._tapHold;
-          this._tapHold = null;
-          this._pointerDown = null;
-          setGestureBadge('');
-          this._hidePivotDot();
-          if (th.moved) {
-            this.cb.onCameraChange(this.getCameraState());
-            return;
-          }
-          // Quick second tap without drag = Double-Tap -> zoom into pin (if tapped on a pin) or onto tapped 3D point!
-          if (!cancelled) {
-            const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 28);
-            if (pinHit && this.cb.onDoubleClickPin) {
-              this.cb.onDoubleClickPin(pinHit.pin);
-              return;
-            }
-            const pt = this._smartPivotPoint(e);
-            const curOff = this.camera.position.clone().sub(this.controls.target);
-            const curDir = curOff.lengthSq() > 1e-4 ? curOff.clone().normalize() : new THREE.Vector3(0.6, 0.8, 0.6).normalize();
-            const curDist = Math.max(8, this.camera.position.distanceTo(pt));
-            const tanCur = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
-            const hVis1 = Math.max(3.5, curDist * tanCur * 0.45);
-            this._startSphericalAnim({ target1: pt, dir1: curDir, fov1: this.camera.fov, hVis1, dur: 280, animate: true });
-            this._showPivotDot(pt, 600);
-          }
-          return;
-        }
-        if (this._longPressFired) {
-          this._longPressFired = false;
-          this._orbitDrag = null;
-          this._pointerDown = null;
-          return;
-        }
-        if (cancelled) {
-          this._orbitDrag = null;
-          this._pointerDown = null;
-          this._hidePivotDot();
-          return;
-        }
-      }
-      if (e.pointerType !== 'touch' && e.button === 2 && this._rightDown) {
-        const rdist = Math.hypot(e.clientX - this._rightDown[0], e.clientY - this._rightDown[1]);
-        this._rightDown = null;
-        if (rdist <= 5) {
-          const info = this.pickPinAtClient(e.clientX, e.clientY);
-          if (info) this.cb.onDropPin(info);
-        }
-        return;
-      }
-      if ((e.pointerType !== 'touch' && e.button !== 0) || !this._pointerDown) return;
-      const drag = this._orbitDrag;
-      this._orbitDrag = null;
-      this._hidePivotDot();
-      try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
-      const dist = Math.hypot(e.clientX - this._pointerDown[0], e.clientY - this._pointerDown[1]);
-      this._pointerDown = null;
-      if (drag && drag.moved) {
-        this.cb.onCameraChange(this.getCameraState());
-        return;
-      }
-      if (dist > (e.pointerType === 'touch' ? 12 : 5)) return;
-
-      const cx = e.clientX, cy = e.clientY;
-      const pinHit = this._hitPinAtClient(cx, cy, e.pointerType === 'touch' ? 28 : 22);
+    const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
+      const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
       if (pinHit && this.cb.onSelectPin) {
-        if (e.pointerType === 'touch') {
-          // Record quick tap on pin so a fast double-tap zooms straight into it instead of just opening the popover!
+        if (isTouch) {
           this._lastTap = { t: performance.now(), x: cx, y: cy };
           clearSingleTap();
           this._singleTapTimer = setTimeout(() => {
@@ -1585,14 +1337,11 @@ export class AssemblyView {
         return;
       }
 
-      if (e.pointerType === 'touch') {
-        // Record quick tap so a follow-up tap within 320ms triggers Double-Tap or 1-Hand Zoom/Pan
+      if (isTouch) {
         this._lastTap = { t: performance.now(), x: cx, y: cy };
         clearSingleTap();
         this._singleTapTimer = setTimeout(() => {
           this._singleTapTimer = null;
-          // In Sliced mode: when HUD is up & timeline < 100%, tapping ONLY moves the print head
-          // on the CURRENT active layer as close to the tap point as possible (never changes layers)!
           if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d) {
             if (this.cb.canTouchJumpSlice && this.cb.canTouchJumpSlice() && this.cb.onPickSliceMove) {
               const mv = this.pickSliceMoveAtClient(cx, cy, { currentLayerOnly: true });
@@ -1604,20 +1353,14 @@ export class AssemblyView {
             if (this.cb.onToggleHud) this.cb.onToggleHud();
             return;
           }
-          // In Assembly / Model mode: tap part selects it; tap empty air deselects or toggles HUD!
           const pid = pickAssemblyPartAt(cx, cy);
-          if (pid) {
-            this.cb.onSelectPart(pid, false);
-          } else if (this.selectedIds.size > 0) {
-            this.cb.onSelectPart(null, false);
-          } else if (this.cb.onToggleHud) {
-            this.cb.onToggleHud();
-          }
+          if (pid) this.cb.onSelectPart(pid, false);
+          else if (this.selectedIds.size > 0) this.cb.onSelectPart(null, false);
+          else if (this.cb.onToggleHud) this.cb.onToggleHud();
         }, 270);
         return;
       }
 
-      // Desktop mouse single-click (immediate, zero delay)
       if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && this.cb.onPickSliceMove) {
         const curLay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
         const partial = curLay && (this.slice3d.segInLayer ?? curLay.count) < curLay.count;
@@ -1628,25 +1371,266 @@ export class AssemblyView {
         }
       }
       const pid = pickAssemblyPartAt(cx, cy);
-      if (pid) this.cb.onSelectPart(pid, e.shiftKey || e.metaKey || e.ctrlKey);
+      if (pid) this.cb.onSelectPart(pid, multiSelect);
       else this.cb.onSelectPart(null, false);
     };
 
-    dom.addEventListener('pointerup', (e) => endTouchOrMouse(e, false));
-    dom.addEventListener('pointercancel', (e) => endTouchOrMouse(e, true));
-    dom.addEventListener('lostpointercapture', (e) => {
+    dom.addEventListener('pointerdown', (e) => {
+      this._anim = null;
+
+      if (e.pointerType === 'touch') {
+        const now = performance.now();
+        for (const [tid, t] of this._touches) {
+          if (now - t.ts > 2500) this._touches.delete(tid);
+        }
+        // Primary touch down when not pinching wipes any orphaned ghost touch from iOS UI crossings
+        if (e.isPrimary && this._nav?.mode !== 'pinch' && this._touches.size > 0) {
+          this._touches.clear();
+          this._nav = null;
+        }
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: now });
+        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+
+        // 2-finger pinch (pan + zoom about midpoint pivot)
+        if (this._touches.size === 2) {
+          clearLongPress();
+          clearSingleTap();
+          setGestureBadge('');
+          const [p1, p2] = [...this._touches.values()];
+          const mx = (p1.x + p2.x) * 0.5;
+          const my = (p1.y + p2.y) * 0.5;
+          const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+          const pivot = this._smartPivotPoint({ clientX: mx, clientY: my });
+          this._nav = { mode: 'pinch', mx, my, dist, pivot, moved: true };
+          this._showPivotDot(pivot, 0);
+          return;
+        }
+        if (this._touches.size > 2) return;
+
+        // 1-handed Tap + Tap-Hold-Drag (vertical = zoom, horizontal = free 2D pan; quick release = double-tap zoom)
+        const isSecondTap = (now - this._lastTap.t) < 320
+          && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 44;
+        if (isSecondTap) {
+          clearSingleTap();
+          clearLongPress();
+          this._lastTap = { t: 0, x: 0, y: 0 };
+          const pivot = this._smartPivotPoint(e);
+          this._nav = {
+            mode: 'taphold',
+            pointerId: e.pointerId,
+            x0: e.clientX, y0: e.clientY,
+            x: e.clientX, y: e.clientY,
+            lock: null,
+            pivot,
+            moved: false,
+          };
+          return;
+        }
+
+        // 1-finger touch orbit + 500ms stationary hold to drop a pin
+        this._longPressFired = false;
+        const sx = e.clientX, sy = e.clientY;
+        const pivot = this._smartPivotPoint(e);
+        this._nav = {
+          mode: 'orbit',
+          pointerId: e.pointerId,
+          isTouch: true,
+          button: 0,
+          x0: sx, y0: sy,
+          x: sx, y: sy,
+          pivot,
+          moved: false,
+        };
+        clearLongPress();
+        this._longPressTimer = setTimeout(() => {
+          this._longPressTimer = null;
+          if (this._touches.size === 1 && this._nav?.mode === 'orbit' && !this._nav.moved) {
+            this._longPressFired = true;
+            this._nav = null;
+            this._hidePivotDot();
+            const info = this.pickPinAtClient(sx, sy);
+            if (info) {
+              if (navigator.vibrate) navigator.vibrate(15);
+              this.cb.onDropPin(info);
+            }
+          }
+        }, 500);
+        return;
+      }
+
+      // Desktop mouse: Right/Middle drag or Shift+Left drag pans; plain Left drag orbits (short Right click drops pin)
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      const wantPan = e.button === 1 || e.button === 2 || e.shiftKey;
+      const pivot = wantPan ? null : this._smartPivotPoint(e);
+      this._nav = {
+        mode: wantPan ? 'pan' : 'orbit',
+        pointerId: e.pointerId,
+        isTouch: false,
+        button: e.button,
+        x0: e.clientX, y0: e.clientY,
+        x: e.clientX, y: e.clientY,
+        pivot,
+        moved: false,
+      };
+      try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    dom.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch' && this._touches.has(e.pointerId)) {
-        endTouchOrMouse(e, true);
+        this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: performance.now() });
+      }
+
+      const nav = this._nav;
+      if (!nav) {
+        if (e.pointerType !== 'touch') {
+          const hit = this._hitPinAtClient(e.clientX, e.clientY);
+          const hid = hit ? hit.pin.id : null;
+          if (hid !== this._hoverPinId) {
+            this._hoverPinId = hid;
+            dom.style.cursor = hid ? 'pointer' : '';
+          }
+        }
+        return;
+      }
+
+      if (nav.mode === 'pinch') {
+        if (this._touches.size < 2) return;
+        const [p1, p2] = [...this._touches.values()];
+        const mx = (p1.x + p2.x) * 0.5;
+        const my = (p1.y + p2.y) * 0.5;
+        const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const dx = mx - nav.mx;
+        const dy = my - nav.my;
+        nav.mx = mx;
+        nav.my = my;
+        const ratio = nav.dist / dist;
+        nav.dist = dist;
+        if (Math.hypot(dx, dy) > 160) return;
+        if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) this._panScreen(dx, dy);
+        if (Math.abs(ratio - 1) > 0.002) this._zoomAboutPoint(nav.pivot, ratio);
+        this._showPivotDot(nav.pivot, 0);
+        return;
+      }
+
+      if (nav.pointerId !== e.pointerId) return;
+
+      if (nav.mode === 'taphold') {
+        const dx = e.clientX - nav.x;
+        const dy = e.clientY - nav.y;
+        if (!nav.lock) {
+          const tdx = e.clientX - nav.x0;
+          const tdy = e.clientY - nav.y0;
+          if (Math.hypot(tdx, tdy) < 10) return;
+          nav.moved = true;
+          nav.lock = Math.abs(tdx) > Math.abs(tdy) ? 'pan' : 'zoom';
+          setGestureBadge(nav.lock === 'pan' ? '1-Hand Pan' : '1-Hand Zoom');
+        }
+        nav.x = e.clientX;
+        nav.y = e.clientY;
+        if (Math.hypot(dx, dy) > 160) return;
+        if (nav.lock === 'pan') {
+          this._panScreen(dx, dy);
+        } else {
+          this._zoomAboutPoint(nav.pivot, Math.pow(1.0085, -dy));
+          this._showPivotDot(nav.pivot, 0);
+        }
+        return;
+      }
+
+      // Orbit or Pan drag
+      const dx = e.clientX - nav.x;
+      const dy = e.clientY - nav.y;
+      const thresh = nav.isTouch ? 7 : 3;
+      if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
+      clearLongPress();
+      nav.moved = true;
+      nav.x = e.clientX;
+      nav.y = e.clientY;
+      if (Math.hypot(dx, dy) > 160) return;
+      if (nav.mode === 'pan') this._panScreen(dx, dy);
+      else this._orbitAround(nav.pivot, dx, dy);
+    });
+
+    const endPointer = (e, cancelled = false) => {
+      clearLongPress();
+      if (e.pointerType === 'touch') {
+        this._touches.delete(e.pointerId);
+      }
+      try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
+
+      const nav = this._nav;
+      if (e.pointerType === 'touch' && this._longPressFired) {
+        this._longPressFired = false;
+        this._nav = null;
+        return;
+      }
+      if (!nav) return;
+
+      if (nav.mode === 'pinch') {
+        if (this._touches.size < 2) {
+          this._nav = null;
+          this._hidePivotDot();
+          this.cb.onCameraChange(this.getCameraState());
+        }
+        return;
+      }
+
+      if (nav.pointerId !== e.pointerId) return;
+      this._nav = null;
+      this._hidePivotDot();
+      setGestureBadge('');
+
+      if (cancelled) return;
+
+      if (nav.mode === 'taphold') {
+        if (nav.moved) {
+          this.cb.onCameraChange(this.getCameraState());
+          return;
+        }
+        // Quick second tap without drag = Double-Tap -> zoom into pin or tapped 3D point
+        const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 28);
+        if (pinHit && this.cb.onDoubleClickPin) {
+          this.cb.onDoubleClickPin(pinHit.pin);
+          return;
+        }
+        const pt = this._smartPivotPoint(e);
+        const curOff = this.camera.position.clone().sub(this.controls.target);
+        const curDir = curOff.lengthSq() > 1e-4 ? curOff.clone().normalize() : new THREE.Vector3(0.6, 0.8, 0.6).normalize();
+        const curDist = Math.max(8, this.camera.position.distanceTo(pt));
+        const tanCur = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
+        const hVis1 = Math.max(3.5, curDist * tanCur * 0.45);
+        this._startSphericalAnim({ target1: pt, dir1: curDir, fov1: this.camera.fov, hVis1, dur: 280, animate: true });
+        this._showPivotDot(pt, 600);
+        return;
+      }
+
+      if (nav.moved) {
+        this.cb.onCameraChange(this.getCameraState());
+        return;
+      }
+
+      // Desktop short Right-Click drops a pin
+      if (!nav.isTouch && nav.button === 2) {
+        if (Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) <= 5) {
+          const info = this.pickPinAtClient(e.clientX, e.clientY);
+          if (info) this.cb.onDropPin(info);
+        }
+        return;
+      }
+      if (!nav.isTouch && nav.button !== 0) return;
+      if (Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) > (nav.isTouch ? 12 : 5)) return;
+
+      handleTapOrClick(e.clientX, e.clientY, nav.isTouch, e.shiftKey || e.metaKey || e.ctrlKey);
+    };
+
+    dom.addEventListener('pointerup', (e) => endPointer(e, false));
+    dom.addEventListener('pointercancel', (e) => endPointer(e, true));
+    dom.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerType === 'touch' && (this._touches.has(e.pointerId) || this._nav?.pointerId === e.pointerId)) {
+        endPointer(e, true);
       }
     });
-    window.addEventListener('blur', () => {
-      this._touches.clear();
-      this._pinch = null;
-      this._tapHold = null;
-      this._orbitDrag = null;
-      this._pointerDown = null;
-      setGestureBadge('');
-    });
+    window.addEventListener('blur', resetNav);
 
     // Double-click any pin to zoom into it (+ jump to its layer/timeline!), or double-click a part to frame it
     dom.addEventListener('dblclick', (e) => {
@@ -1751,7 +1735,6 @@ export class AssemblyView {
   }
 
   orbitByDelta(dxPx, dyPx) {
-    if (this.isTop2D) this.setTop2DMode(false, false);
     this._anim = null;
     this._orbitAround(this._selectionOrModelCenter(), dxPx, dyPx);
   }
@@ -1802,40 +1785,6 @@ export class AssemblyView {
       c0, c1,
       onDone,
     };
-  }
-
-  setTop2DMode(enable, animate = true) {
-    const want = !!enable;
-    if (want === this.isTop2D && !animate) return;
-    const curTarget = this.controls.target.clone();
-    const curOff = this.camera.position.clone().sub(curTarget);
-    const curDir = curOff.clone().normalize();
-
-    if (want) {
-      if (!this.isTop2D) {
-        this._saved3DCam = { dir: curDir.clone(), fov: 38 };
-      }
-      this.isTop2D = true;
-      this._startSphericalAnim({
-        target1: curTarget,
-        dir1: new THREE.Vector3(0, 1, 0.002),
-        fov1: 7,
-        dur: 320,
-        animate,
-      });
-    } else {
-      this.isTop2D = false;
-      const saved = this._saved3DCam;
-      const dir1 = saved ? saved.dir.clone() : new THREE.Vector3(0.75, 0.58, 0.85).normalize();
-      this._startSphericalAnim({
-        target1: curTarget,
-        dir1,
-        fov1: 38,
-        dur: 300,
-        animate,
-      });
-    }
-    if (this.cb.onTop2DChange) this.cb.onTop2DChange(this.isTop2D);
   }
 
   _visibleRectFrac(insetsOverride = null) {
@@ -3232,13 +3181,7 @@ export class AssemblyView {
     const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
     if (dir.lengthSq() < 1e-6) dir.set(0.75, 0.58, 0.85);
     dir.normalize();
-    const isTopDir = Math.abs(dirArr[0]) < 0.05 && dirArr[1] > 0.9 && Math.abs(dirArr[2]) < 0.05;
-    const leavingTop2D = this.isTop2D && !isTopDir;
-    const targetFov = leavingTop2D ? 38 : this.camera.fov;
-    if (leavingTop2D) {
-      this.isTop2D = false;
-      if (this.cb.onTop2DChange) this.cb.onTop2DChange(false);
-    }
+    const targetFov = 38;
 
     if (fitToScreen) {
       const box = new THREE.Box3();
@@ -3388,9 +3331,8 @@ export class AssemblyView {
     if (!pin || pin.x == null || pin.y == null || pin.z == null) return null;
     const wp = this._pinWorldPos(pin);
     const wn = this._pinWorldNormal(pin);
-    const effN = (this.isTop2D && wn.y > 0.65) ? this._top2DPinNormal : wn;
     const s = this._pinScaleForDist(this.camera.position.distanceTo(wp));
-    const anchor = this._pinHeadScreenPos(wp, effN, s);
+    const anchor = this._pinHeadScreenPos(wp, wn, s);
     const rect = this.renderer.domElement.getBoundingClientRect();
     const inView = anchor.ndcZ >= -1 && anchor.ndcZ <= 1
       && anchor.screenX >= rect.left + 24 && anchor.screenX <= rect.right - 24
@@ -3444,7 +3386,7 @@ export class AssemblyView {
   _updatePinScales() {
     const inSliced = (this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && !!this.slice3d;
     const activeLay = inSliced ? (this.slice3d.hdr.layers?.[this.slice3d.layerIdx]?.layer ?? null) : null;
-    const activeOnly = this.isTop2D || (inSliced && this.slice3d?.belowMode === 'single');
+    const activeOnly = inSliced && this.slice3d?.belowMode === 'single';
 
     for (const m of this.pinGroup.children) {
       const ud = m.userData;
@@ -3473,8 +3415,8 @@ export class AssemblyView {
           }
         }
         if (ud.crosshair) ud.crosshair.visible = !isBelow;
-        if (ud.ghostHead) ud.ghostHead.visible = !this.isTop2D;
-        if (ud.ghostNeedle) ud.ghostNeedle.visible = !this.isTop2D;
+        if (ud.ghostHead) ud.ghostHead.visible = true;
+        if (ud.ghostNeedle) ud.ghostNeedle.visible = true;
       } else {
         m.visible = true;
         if (ud.headMat && ud.headMat.opacity !== 1.0) {
@@ -3488,16 +3430,14 @@ export class AssemblyView {
           ud.needleMat.needsUpdate = true;
         }
         if (ud.crosshair) ud.crosshair.visible = true;
-        if (ud.ghostHead) ud.ghostHead.visible = !this.isTop2D;
-        if (ud.ghostNeedle) ud.ghostNeedle.visible = !this.isTop2D;
+        if (ud.ghostHead) ud.ghostHead.visible = true;
+        if (ud.ghostNeedle) ud.ghostNeedle.visible = true;
       }
 
-      // In 2D Top mode, tilt upright pins 42° up-right so the needle tip & crosshair stay clearly visible!
       const baseN = ud.baseNormal || this._pinUpVec;
-      const effN = (this.isTop2D && baseN.y > 0.65) ? this._top2DPinNormal : baseN;
-      if (ud.normal !== effN) {
-        m.quaternion.setFromUnitVectors(this._pinUpVec, effN);
-        ud.normal = effN;
+      if (ud.normal !== baseN) {
+        m.quaternion.setFromUnitVectors(this._pinUpVec, baseN);
+        ud.normal = baseN;
       }
 
       const dist = this.camera.position.distanceTo(m.position);

@@ -54,8 +54,6 @@
     <!-- Print Plate View Controls consolidated directly into the single floating toolbar -->
     <div id="plate-view-switcher" class="tb-inline-group hidden">
       <span class="v3d-sep"></span>
-      <button id="btn-top-2d" class="v3d-btn" title="Toggle 2D Top / 3D Perspective (2)">3D</button>
-      <span id="v3d-slice-sep" class="v3d-sep"></span>
       <button id="btn-color-menu" class="v3d-btn v3d-menu-btn" title="Color view & seam markers">
         <span id="color-menu-label">Feature</span>
         <span id="seam-active-dot" class="seam-dot hidden" title="Seams shown"></span>
@@ -140,28 +138,7 @@
     </aside>
 
     <main id="stage">
-      <!-- Slice 2D toolbar (layer slider lives on the right vertical rail across both 3D & 2D!) -->
-      <div id="slice-toolbar" class="subbar hidden">
-        <span id="layer-label" class="mono">L1</span>
-        <select id="color-mode">
-          <option value="feature">Feature</option>
-          <option value="support">Support Overlap</option>
-          <option value="speed">Speed</option>
-          <option value="flow">Flow</option>
-          <option value="temp">Temperature</option>
-          <option value="fan">Fan Speed</option>
-          <option value="width">Line Width</option>
-          <option value="filament">Filament</option>
-          <option value="seam">Seam</option>
-        </select>
-        <label class="chk"><input id="chk-ghost" type="checkbox" checked /> L(N-1)</label>
-        <label class="chk"><input id="chk-seams" type="checkbox" checked /> Seams</label>
-        <label class="chk"><input id="chk-travels" type="checkbox" /> Travels</label>
-        <span id="slice-coords" class="muted mono right-auto"></span>
-      </div>
-
       <div id="viewport-wrap">
-        <canvas id="slice-canvas" class="viewport hidden"></canvas>
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
         <!-- Top-Left Square World Portal (Assembly <-> Print Plates switcher; details slide out on hover) -->
@@ -274,12 +251,12 @@
                 <i class="vc-c tl" data-dir="-1,0.75,-1"></i><i class="vc-c tr" data-dir="-1,0.75,1"></i>
                 <i class="vc-c bl" data-dir="-1,-0.75,-1"></i><i class="vc-c br" data-dir="-1,-0.75,1"></i>
               </div>
-              <div class="vc-face vc-top" data-dir="0,1,0.02">
+              <div class="vc-face vc-top" data-dir="0,1,0.05">
                 <span>TOP</span>
                 <i class="vc-c tl" data-dir="-1,0.75,-1"></i><i class="vc-c tr" data-dir="1,0.75,-1"></i>
                 <i class="vc-c bl" data-dir="-1,0.75,1"></i><i class="vc-c br" data-dir="1,0.75,1"></i>
               </div>
-              <div class="vc-face vc-bottom" data-dir="0,-1,0.02">
+              <div class="vc-face vc-bottom" data-dir="0,-1,0.05">
                 <span>BTM</span>
                 <i class="vc-c tl" data-dir="-1,-0.75,1"></i><i class="vc-c tr" data-dir="1,-0.75,1"></i>
                 <i class="vc-c bl" data-dir="-1,-0.75,-1"></i><i class="vc-c br" data-dir="1,-0.75,-1"></i>

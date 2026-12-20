@@ -766,7 +766,6 @@ body.hud-hidden .canvas-hud {
   user-select: none;
   transition: right 0.16s ease, opacity 0.18s ease;
 }
-.slice-prog-bar.wide-2d { left: 48px; }
 .prog-step-btn {
   width: 28px; height: 28px; padding: 0; border: none; border-radius: 999px; flex: none;
   background: transparent; color: rgba(242, 246, 252, 0.92);
@@ -1318,7 +1317,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
 
   /* Bare Full-Width Bottom Progression Scrubber (zero dark box blocking canvas!) */
-  .slice-prog-bar, .slice-prog-bar.wide-2d {
+  .slice-prog-bar {
     left: calc(4px + var(--safe-l)); right: calc(4px + var(--safe-r));
     bottom: var(--mob-edge-b);
     min-height: 40px; padding: 0; gap: 2px;
