@@ -616,14 +616,12 @@ export class AssemblyView {
     nozHex.position.y = 2.04;
     const sockMat = new THREE.MeshStandardMaterial({
       color: 0x262c36, roughness: 0.72, metalness: 0.08,
-      transparent: true, opacity: 0.74,
     });
     const heaterSock = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.55, 2.2), sockMat);
     heaterSock.position.y = 3.12;
     const alumMat = new THREE.MeshStandardMaterial({
       color: 0xd0d8e4, roughness: 0.28, metalness: 0.84,
       envMap: this._pinEnvMap, envMapIntensity: 1.2,
-      transparent: true, opacity: 0.50,
     });
     const heatbreak = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 2.45, 14), alumMat);
     heatbreak.position.y = 5.12;

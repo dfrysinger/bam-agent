@@ -643,32 +643,37 @@ body.hud-hidden .canvas-hud {
 .pip-drawer strong { font-size: 12px; color: var(--text); white-space: nowrap; }
 .pip-drawer span { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Right-Edge Bare Minimal Vertical Layer Slider (zero dark tray over the 3D canvas + crisp glyph arrows!) */
+/* Right-Edge Minimal Vertical Layer Slider (open canvas + crisp individual frosted pills & rimmed track!) */
 .slice-v-rail {
   position: absolute; right: calc(8px + var(--safe-r)); top: 14px; bottom: 52px; z-index: 16;
-  width: 38px; padding: 2px 0;
+  width: 44px; padding: 2px 0;
   background: transparent; border: none; border-radius: 0; box-shadow: none;
-  display: flex; flex-direction: column; align-items: center; gap: 4px; user-select: none;
+  display: flex; flex-direction: column; align-items: center; gap: 5px; user-select: none;
   transition: right 0.16s ease, opacity 0.18s ease;
 }
 .v-rail-readout {
   display: flex; flex-direction: column; align-items: center; line-height: 1.15;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.85);
+  padding: 3px 6px; border-radius: 8px;
+  background: rgba(18, 22, 30, 0.64); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
 }
 .v-rail-readout strong { font-size: 11px; color: #f2f6fc; font-weight: 700; }
-.v-rail-readout span { font-size: 9px; color: rgba(226, 234, 245, 0.84); }
+.v-rail-readout span { font-size: 9px; color: rgba(214, 224, 238, 0.86); }
 .v-step-btn {
-  width: 32px; height: 24px; padding: 0; border: none; border-radius: 999px; flex: none;
+  width: 28px; height: 28px; padding: 0; border-radius: 999px; flex: none;
   display: grid; place-items: center;
-  background: transparent; color: rgba(242, 246, 252, 0.92);
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  background: rgba(18, 22, 30, 0.60); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  color: #f2f6fc;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
-  transition: background 0.12s ease, color 0.12s ease, transform 0.1s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.1s ease;
 }
-.v-step-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.v-step-btn:hover { background: rgba(34, 42, 56, 0.82); border-color: rgba(255, 255, 255, 0.32); color: #fff; }
 .v-step-btn:active, .v-step-btn.holding,
 .prog-step-btn:active, .prog-step-btn.holding {
-  background: rgba(61, 165, 255, 0.34) !important; color: #fff !important; transform: scale(1.08);
+  background: rgba(30, 66, 104, 0.90) !important; border-color: var(--accent) !important; color: #fff !important; transform: scale(1.06);
 }
 .gc-ico-btn.holding, .gc-mob-step-btn.holding {
   background: #1e4268 !important; border-color: var(--accent) !important; color: #fff !important;
@@ -681,15 +686,15 @@ body.hud-hidden .canvas-hud {
   position: relative; width: 100%; height: 100%; display: flex; justify-content: center;
 }
 .v-layer-rail-bg {
-  position: absolute; top: 0; bottom: 0; width: 6px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.24);
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+  position: absolute; top: 0; bottom: 0; width: 7px; border-radius: 999px;
+  background: rgba(16, 20, 28, 0.72);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.24);
   pointer-events: none;
 }
 .v-layer-fill {
-  position: absolute; bottom: 0; width: 6px; border-radius: 999px;
+  position: absolute; bottom: 0; width: 7px; border-radius: 999px;
   background: linear-gradient(to top, #1f6ec2, var(--accent));
-  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
   pointer-events: none;
 }
 .v-layer-pin-ticks {
@@ -707,7 +712,7 @@ body.hud-hidden .canvas-hud {
   position: absolute; left: 50%; width: 15px; height: 15px; border-radius: 50%;
   transform: translate(-50%, 50%); pointer-events: none; z-index: 2;
   background: #fff; border: 2px solid var(--accent);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.72);
   transition: width 0.12s ease, height 0.12s ease, border-color 0.12s ease;
 }
 .slice-v-rail.is-zoomed .v-layer-thumb {
@@ -729,15 +734,19 @@ body.hud-hidden .canvas-hud {
 }
 .slice-v-rail.is-zoomed .v-layer-badge { border-color: var(--accent); color: #ffe88a; }
 .v-gcode-btn, .v-mode-btn {
-  width: 32px; height: 28px; padding: 0; border: none; border-radius: 999px;
-  font-size: 16px; line-height: 1;
-  background: transparent; color: rgba(242, 246, 252, 0.9);
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  width: 28px; height: 28px; padding: 0; border-radius: 999px;
+  font-size: 15px; line-height: 1;
+  background: rgba(18, 22, 30, 0.60); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  color: #f2f6fc;
   display: grid; place-items: center;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-.v-gcode-btn:hover, .v-mode-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
-.v-gcode-btn.active, .v-mode-btn.active { color: #7cc4ff; background: rgba(30, 66, 104, 0.42); }
+.v-gcode-btn:hover, .v-mode-btn:hover { background: rgba(34, 42, 56, 0.82); border-color: rgba(255, 255, 255, 0.32); color: #fff; }
+.v-gcode-btn.active, .v-mode-btn.active {
+  color: #7cc4ff; background: rgba(24, 52, 84, 0.78); border-color: rgba(61, 165, 255, 0.55);
+}
 
 /* Compact Live Heatmap / Seam Legend floating above the bottom progression bar */
 .slice-legend {
@@ -758,34 +767,39 @@ body.hud-hidden .canvas-hud {
 }
 .legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; vertical-align: middle; margin-right: 3px; }
 
-/* Bottom Bare Full-Width Precision Layer Progression Scrubber (zero dark box blocking canvas + crisp glyph arrows!) */
+/* Bottom Minimal Full-Width Precision Layer Progression Scrubber (individual circular frosted pills + rimmed minimap!) */
 .slice-prog-bar {
   position: absolute; bottom: 10px; left: 112px; right: 10px; z-index: 26;
-  display: flex; align-items: center; gap: 4px; padding: 0;
+  display: flex; align-items: center; gap: 6px; padding: 0;
   background: transparent; border: none; border-radius: 0; box-shadow: none;
   user-select: none;
   transition: right 0.16s ease, opacity 0.18s ease;
 }
 .prog-step-btn {
-  width: 28px; height: 28px; padding: 0; border: none; border-radius: 999px; flex: none;
-  background: transparent; color: rgba(242, 246, 252, 0.92);
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.92));
+  width: 28px; height: 28px; padding: 0; border-radius: 999px; flex: none;
+  background: rgba(18, 22, 30, 0.60); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  color: #f2f6fc;
   display: grid; place-items: center;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
-  transition: background 0.12s ease, color 0.12s ease, transform 0.1s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.1s ease;
 }
-.prog-step-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.prog-step-btn:hover { background: rgba(34, 42, 56, 0.82); border-color: rgba(255, 255, 255, 0.32); color: #fff; }
 .prog-gcode-btn {
-  width: 32px; height: 28px; padding: 0; border: none; border-radius: 999px; flex: none;
-  background: transparent; color: rgba(242, 246, 252, 0.9);
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.92));
+  width: 30px; height: 28px; padding: 0; border-radius: 999px; flex: none;
+  background: rgba(18, 22, 30, 0.60); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.17);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+  color: #f2f6fc;
   display: inline-grid; place-items: center;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-.prog-gcode-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.prog-gcode-btn:hover { background: rgba(34, 42, 56, 0.82); border-color: rgba(255, 255, 255, 0.32); color: #fff; }
 .prog-gcode-btn.active {
-  background: rgba(30, 66, 104, 0.88); color: #fff;
-  box-shadow: inset 0 0 0 1px rgba(61, 165, 255, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45);
+  background: rgba(30, 66, 104, 0.90); color: #fff;
+  border-color: rgba(61, 165, 255, 0.78);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.5);
 }
 .prog-track {
   position: relative; flex: 1; min-width: 120px; height: 28px; padding: 0 10px;
@@ -795,49 +809,52 @@ body.hud-hidden .canvas-hud {
   position: relative; width: 100%; height: 100%; display: flex; align-items: center;
 }
 .prog-minimap {
-  position: absolute; left: 0; right: 0; width: 100%; height: 7px;
-  border-radius: 999px; background: rgba(255, 255, 255, 0.18);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.18);
+  position: absolute; left: 0; right: 0; width: 100%; height: 8px;
+  border-radius: 999px; background: rgba(16, 20, 28, 0.74);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.72), 0 0 0 1.5px rgba(255, 255, 255, 0.26);
   pointer-events: none; display: block;
 }
 .prog-unplayed {
-  position: absolute; right: 0; height: 7px; border-radius: 0 999px 999px 0;
-  background: rgba(14, 17, 23, 0.78); pointer-events: none;
+  position: absolute; right: 0; height: 8px; border-radius: 0 999px 999px 0;
+  background: rgba(12, 15, 22, 0.80); pointer-events: none;
 }
 .prog-thumb {
-  position: absolute; top: 50%; width: 15px; height: 15px; border-radius: 50%;
+  position: absolute; top: 50%; width: 16px; height: 16px; border-radius: 50%;
   transform: translate(-50%, -50%); pointer-events: none; z-index: 2;
   background: #fff; border: 2px solid var(--accent);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.75);
   transition: width 0.12s ease, height 0.12s ease, border-color 0.12s ease;
 }
 .slice-prog-bar.is-zoomed .prog-thumb {
-  width: 18px; height: 18px; border-color: #ffe066;
+  width: 19px; height: 19px; border-color: #ffe066;
   box-shadow: 0 0 0 3px rgba(61, 165, 255, 0.42), 0 2px 10px rgba(0, 0, 0, 0.78);
 }
 
-/* Light Desk backdrop adaptation: switch bare over-canvas glyphs & text to crisp dark ink! */
-body.backdrop-light .v-rail-readout {
-  text-shadow: 0 1px 3px rgba(255, 255, 255, 0.9), 0 0 2px rgba(255, 255, 255, 0.85);
-}
-body.backdrop-light .v-rail-readout strong { color: #161c26; }
-body.backdrop-light .v-rail-readout span { color: #364152; }
+/* Light Desk backdrop adaptation: crisp light frosted pills so buttons & tracks feel native on light desk too! */
+body.backdrop-light .v-rail-readout,
 body.backdrop-light .v-step-btn,
 body.backdrop-light .v-mode-btn,
 body.backdrop-light .prog-step-btn,
 body.backdrop-light .prog-gcode-btn {
+  background: rgba(248, 250, 254, 0.76);
+  border-color: rgba(22, 30, 44, 0.18);
+  box-shadow: 0 3px 10px rgba(16, 24, 38, 0.16);
   color: #161c26;
-  filter: drop-shadow(0 1px 2px rgba(255, 255, 255, 0.9));
 }
+body.backdrop-light .v-rail-readout strong { color: #161c26; }
+body.backdrop-light .v-rail-readout span { color: #364152; }
 body.backdrop-light .v-step-btn:hover,
 body.backdrop-light .v-mode-btn:hover,
 body.backdrop-light .prog-step-btn:hover,
-body.backdrop-light .prog-gcode-btn:hover { background: rgba(18, 24, 34, 0.12); color: #0b1018; }
-body.backdrop-light .v-mode-btn.active { color: #0c5db3; background: rgba(12, 93, 179, 0.16); }
-body.backdrop-light .prog-gcode-btn.active { color: #fff; }
+body.backdrop-light .prog-gcode-btn:hover { background: rgba(255, 255, 255, 0.94); border-color: rgba(22, 30, 44, 0.3); color: #0b1018; }
+body.backdrop-light .v-mode-btn.active { color: #0c5db3; background: rgba(220, 236, 255, 0.92); border-color: rgba(12, 93, 179, 0.45); }
+body.backdrop-light .prog-gcode-btn.active { color: #fff; background: #1e4268; border-color: var(--accent); }
 body.backdrop-light .v-layer-rail-bg {
-  background: rgba(20, 26, 36, 0.22);
-  box-shadow: 0 1px 3px rgba(255, 255, 255, 0.75);
+  background: rgba(20, 26, 36, 0.34);
+  box-shadow: 0 1px 6px rgba(16, 24, 38, 0.22), 0 0 0 1px rgba(255, 255, 255, 0.65);
+}
+body.backdrop-light .prog-minimap {
+  box-shadow: 0 2px 8px rgba(16, 24, 38, 0.28), 0 0 0 1.5px rgba(22, 30, 44, 0.25);
 }
 .prog-tether {
   position: absolute; bottom: 50%; width: 2px; transform: translateX(-50%);
@@ -1285,26 +1302,27 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .chip-close-btn { width: 38px; height: 38px; font-size: 20px; }
   .chip-name { max-width: 170px; }
 
-  /* Bare Minimal Right-Edge Vertical Layer Rail (maximum open 3D canvas!) */
+  /* Minimal Right-Edge Vertical Layer Rail (individual circular frosted pills + crisp track!) */
   .slice-v-rail {
-    right: calc(4px + var(--safe-r));
+    right: calc(6px + var(--safe-r));
     top: calc(var(--hud-top) + 10px);
-    bottom: calc(var(--mob-edge-b) + 48px);
-    width: 42px; padding: 0; gap: 3px;
+    bottom: calc(var(--mob-edge-b) + 52px);
+    width: 44px; padding: 0; gap: 6px;
   }
-  .v-rail-readout strong { font-size: 11.5px; }
-  .v-rail-readout span { font-size: 9.5px; }
-  .v-step-btn { width: 40px; height: 36px; }
-  .v-step-btn svg { width: 20px; height: 20px; }
-  .v-mode-btn { width: 40px; height: 38px; font-size: 20px; }
+  .v-rail-readout { padding: 3px 6px; }
+  .v-rail-readout strong { font-size: 11px; }
+  .v-rail-readout span { font-size: 9px; }
+  .v-step-btn { width: 36px; height: 36px; }
+  .v-step-btn svg { width: 19px; height: 19px; }
+  .v-mode-btn { width: 36px; height: 36px; font-size: 18px; }
   .v-layer-track { width: 40px; padding: 13px 0; }
-  .v-layer-rail-bg, .v-layer-fill { width: 7px; }
+  .v-layer-rail-bg, .v-layer-fill { width: 8px; }
   .v-layer-pin-tick { width: 22px; height: 3px; }
   .v-layer-thumb { width: 22px; height: 22px; border-width: 2.5px; }
   .slice-v-rail.is-zoomed .v-layer-thumb { width: 25px; height: 25px; }
-  .v-layer-badge { right: 50px; font-size: 12.5px; padding: 5px 11px; }
+  .v-layer-badge { right: 52px; font-size: 12.5px; padding: 5px 11px; }
 
-  /* ViewCube hugs bottom-left corner tightly above bare timeline */
+  /* ViewCube hugs bottom-left corner tightly above timeline */
   .canvas-hud {
     left: calc(10px + var(--safe-l));
     bottom: calc(var(--mob-edge-b) + 2px);
@@ -1313,21 +1331,21 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     transition: bottom 0.18s ease, opacity 0.18s ease;
   }
   #stage.slicer-rails-active .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 48px);
+    bottom: calc(var(--mob-edge-b) + 50px);
   }
 
-  /* Bare Full-Width Bottom Progression Scrubber (zero dark box blocking canvas!) */
+  /* Minimal Full-Width Bottom Progression Scrubber (individual circular frosted pills + rimmed minimap!) */
   .slice-prog-bar {
-    left: calc(4px + var(--safe-l)); right: calc(4px + var(--safe-r));
+    left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
     bottom: var(--mob-edge-b);
-    min-height: 40px; padding: 0; gap: 2px;
+    min-height: 40px; padding: 0; gap: 6px;
   }
-  .prog-step-btn { width: 40px; height: 40px; }
-  .prog-step-btn svg { width: 22px; height: 22px; }
-  .prog-gcode-btn { width: 40px; height: 40px; }
-  .prog-gcode-btn svg { width: 20px; height: 20px; }
-  .prog-track { height: 40px; min-width: 80px; padding: 0 14px; }
-  .prog-minimap, .prog-unplayed { height: 9px; }
+  .prog-step-btn { width: 38px; height: 38px; }
+  .prog-step-btn svg { width: 20px; height: 20px; }
+  .prog-gcode-btn { width: 38px; height: 38px; }
+  .prog-gcode-btn svg { width: 19px; height: 19px; }
+  .prog-track { height: 40px; min-width: 80px; padding: 0 12px; }
+  .prog-minimap, .prog-unplayed { height: 10px; }
   .prog-thumb { width: 24px; height: 24px; border-width: 2.5px; }
   .slice-prog-bar.is-zoomed .prog-thumb { width: 27px; height: 27px; }
   .prog-zoom-badge { bottom: 52px; font-size: 12.5px; padding: 5px 11px; }
