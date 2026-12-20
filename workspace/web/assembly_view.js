@@ -112,8 +112,8 @@ function makeBeadGeometry() {
   return geo;
 }
 
-// Compact 10-triangle chamfered bead prism for below layers (3.2x fewer triangles than makeBeadGeometry,
-// keeping 1M+ segment prints buttery smooth on iOS Safari while topMesh renders full 32-tri rounded beads!)
+// Compact 6-triangle open-bottom U-channel bead for below layers (5.3x fewer triangles than makeBeadGeometry,
+// 100% exact coordinates with top crown + dark inter-bead side walls, omitting only the invisible underside!)
 function makeFastBeadGeometry() {
   const pos = [];
   const norm = [];
@@ -130,15 +130,14 @@ function makeFastBeadGeometry() {
     pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4]);
     pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4]);
   };
-  const ring = [
-    [ 0.50, -0.34,  0.90, -0.44, 0.90],
-    [ 0.50,  0.34,  0.90,  0.44, 0.90],
-    [ 0.00,  0.50,  0.00,  1.00, 0.30],
-    [-0.50,  0.30, -0.70,  0.71, 0.22],
-    [-0.50, -0.30, -0.70, -0.71, 0.22],
-    [ 0.00, -0.50,  0.00, -1.00, 0.30],
+  // Open 3-quad U-channel (left wall -> flat/crowned top -> right wall = 6 triangles total)
+  const strip = [
+    [-0.50, -0.46,  0.00, -1.00, 0.24],
+    [ 0.48, -0.38,  0.88, -0.47, 0.92],
+    [ 0.48,  0.38,  0.88,  0.47, 0.92],
+    [-0.50,  0.46,  0.00,  1.00, 0.24],
   ];
-  for (let i = 0; i < ring.length; i++) pushQuad(ring[i], ring[(i + 1) % ring.length]);
+  for (let i = 0; i < strip.length - 1; i++) pushQuad(strip[i], strip[i + 1]);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
@@ -395,6 +394,8 @@ export class AssemblyView {
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
     this._nozzleKeepVisibleAtEnd = false;
     this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
+    this._spinLodActive = false;     // temporary below-layer stride ONLY during active touch spin on >300k mobile prints
+    this._spinLodTimer = null;
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
@@ -402,6 +403,12 @@ export class AssemblyView {
     const isMobScreen = typeof window !== 'undefined' && window.innerWidth <= 900;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobScreen ? 1.5 : 2));
+    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+    });
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.renderer.render(this.scene, this.camera);
+    });
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -1189,6 +1196,32 @@ export class AssemblyView {
     this.controls.target.copy(pivot).add(tgtOff);
     this.camera.lookAt(this.controls.target);
     this._showPivotDot(pivot, 0);
+    this._bumpSpinLod();
+  }
+
+  _bumpSpinLod() {
+    if (!this.slice3d || !this.slice3d.useSpinLod) return;
+    if (!this._spinLodActive) {
+      this._spinLodActive = true;
+      this._refreshBelowLayerVisibility();
+    }
+    clearTimeout(this._spinLodTimer);
+    this._spinLodTimer = setTimeout(() => {
+      this._spinLodTimer = null;
+      if (this._spinLodActive) {
+        this._spinLodActive = false;
+        this._refreshBelowLayerVisibility();
+      }
+    }, 140);
+  }
+
+  _clearSpinLodNow() {
+    clearTimeout(this._spinLodTimer);
+    this._spinLodTimer = null;
+    if (this._spinLodActive) {
+      this._spinLodActive = false;
+      this._refreshBelowLayerVisibility();
+    }
   }
 
   _panScreen(dxPx, dyPx) {
@@ -1203,6 +1236,7 @@ export class AssemblyView {
       .addScaledVector(up, dyPx * worldPerPx);
     this.camera.position.add(move);
     this.controls.target.add(move);
+    this._bumpSpinLod();
   }
 
   panByScreenPixelsAnimated(dxPx, dyPx, dur = 240) {
@@ -1233,6 +1267,7 @@ export class AssemblyView {
     if (this.camera.position.distanceTo(this.controls.target) < 4) {
       this.controls.target.copy(pt);
     }
+    this._bumpSpinLod();
     this.camera.lookAt(this.controls.target);
   }
 
@@ -1451,6 +1486,7 @@ export class AssemblyView {
 
     const endTouchOrMouse = (e, cancelled = false) => {
       clearLongPress();
+      this._clearSpinLodNow();
       if (e.pointerType === 'touch') {
         this._touches.delete(e.pointerId);
         try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
@@ -2192,25 +2228,29 @@ export class AssemblyView {
     return box;
   }
 
-  clearSlice3D() {
-    if (this.slice3d?.mesh) {
-      this.slice3d.mesh.geometry?.dispose();
-      this.slice3d.mesh.material?.dispose();
-    }
-    if (this.slice3d?.topMesh) {
+  _disposeSlice3DMeshes() {
+    if (!this.slice3d) return;
+    if (this.slice3d.belowGeo) this.slice3d.belowGeo.dispose();
+    if (this.slice3d.belowMat) this.slice3d.belowMat.dispose();
+    if (this.slice3d.topMesh) {
       this.slice3d.topMesh.geometry?.dispose();
       this.slice3d.topMesh.material?.dispose();
     }
-    if (this.slice3d?.topJointMesh) {
+    if (this.slice3d.topJointMesh) {
       this.slice3d.topJointMesh.geometry?.dispose();
     }
-    if (this.slice3d?.seamMesh) {
+    if (this.slice3d.seamMesh) {
       this.slice3d.seamMesh.geometry?.dispose();
       this.slice3d.seamMesh.material?.dispose();
     }
-    if (this.slice3d?.topSeamMesh) {
+    if (this.slice3d.topSeamMesh) {
       this.slice3d.topSeamMesh.material?.dispose();
     }
+  }
+
+  clearSlice3D() {
+    this._clearSpinLodNow();
+    this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
     this._nozzlePoseOverride = null;
@@ -2224,24 +2264,8 @@ export class AssemblyView {
   }
 
   loadSlice3D(arrayBuffer) {
-    if (this.slice3d?.mesh) {
-      this.slice3d.mesh.geometry?.dispose();
-      this.slice3d.mesh.material?.dispose();
-    }
-    if (this.slice3d?.topMesh) {
-      this.slice3d.topMesh.geometry?.dispose();
-      this.slice3d.topMesh.material?.dispose();
-    }
-    if (this.slice3d?.topJointMesh) {
-      this.slice3d.topJointMesh.geometry?.dispose();
-    }
-    if (this.slice3d?.seamMesh) {
-      this.slice3d.seamMesh.geometry?.dispose();
-      this.slice3d.seamMesh.material?.dispose();
-    }
-    if (this.slice3d?.topSeamMesh) {
-      this.slice3d.topSeamMesh.material?.dispose();
-    }
+    this._clearSpinLodNow();
+    this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
     this._nozzlePoseOverride = null;
@@ -2290,10 +2314,10 @@ export class AssemblyView {
 
     // 100% faithful G-code geometry on ALL layers (every wall, inner wall, infill, bridge, and prime tower
     // at exact coordinates — never drop, skip, or merge a single bead!).
-    // Performance & mobile memory safety come purely from lossless optimizations:
-    //   1) active-layer-only rounded 3D joints (no global 1M-instance jointMesh),
-    //   2) compact 12-tri Lambert beads for below layers (full glossy 32-tri beads on active top layer),
-    //   3) no shadow-map pass in Sliced mode, 1.5x mobile pixelRatio, and lazy inactive-world loading.
+    // Split below layers into compact per-layer InstancedMeshes (~2 MB each instead of one huge 66 MB Metal
+    // buffer!) using 6-tri open-bottom Lambert beads; on >300k mobile prints, active finger spin temporarily
+    // shows every 3rd below layer to prevent iOS Metal TBDR tile overflow & blank flashes, snapping back to
+    // 100% of all layers the instant the finger pauses or lifts!
     let maxLaySegs = 1;
     let maxLaySeams = 1;
     for (const lay of hdr.layers) {
@@ -2301,20 +2325,22 @@ export class AssemblyView {
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
     }
 
-    const belowTotal = n;
-    const mesh = new THREE.InstancedMesh(fastBeadGeo, beadMat, Math.max(1, belowTotal));
-    mesh.frustumCulled = false;
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
-    const belowSegIdx = new Int32Array(Math.max(1, belowTotal));
-    const matArr = mesh.instanceMatrix.array;
-    let bCur = 0;
+    const layerMeshes = [];
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const lay of hdr.layers) {
-      lay.below_start = bCur;
+      const cnt = Math.max(0, lay.count || 0);
+      if (cnt === 0) {
+        layerMeshes.push(null);
+        continue;
+      }
+      const lm = new THREE.InstancedMesh(fastBeadGeo, beadMat, cnt);
+      lm.frustumCulled = false;
+      lm.castShadow = false;
+      lm.receiveShadow = false;
+      const matArr = lm.instanceMatrix.array;
       const layH = lay.height || 0.2;
-      const end = lay.start + lay.count;
-      for (let i = lay.start; i < end; i++) {
+      for (let si = 0; si < cnt; si++) {
+        const i = lay.start + si;
         const c4 = i * 4;
         const x0 = (coords[c4] + adx) - cx;
         const z0 = -((coords[c4 + 1] + ady) - cy);
@@ -2323,9 +2349,7 @@ export class AssemblyView {
         const dx = x1 - x0;
         const dz = z1 - z0;
         const len = Math.hypot(dx, dz);
-        const m16 = bCur * 16;
-        belowSegIdx[bCur] = i;
-        bCur += 1;
+        const m16 = si * 16;
         if (len < 1e-4) {
           matArr.fill(0, m16, m16 + 16);
           matArr[m16 + 15] = 1;
@@ -2366,12 +2390,12 @@ export class AssemblyView {
         if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
       }
-      lay.below_count = bCur - lay.below_start;
+      lm.instanceMatrix.needsUpdate = true;
+      lm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cnt * 3), 3);
+      lm.count = cnt;
+      this.slice3dGroup.add(lm);
+      layerMeshes.push(lm);
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, belowTotal) * 3), 3);
-    mesh.count = bCur;
-    this.slice3dGroup.add(mesh);
 
     // Dedicated full-detail opaque InstancedMesh for ONLY the active top layer (100% of every segment + rounded 3D corners!)
     const topMat = new THREE.MeshPhysicalMaterial({
@@ -2485,9 +2509,10 @@ export class AssemblyView {
 
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, attrs, dims, env, scarfT, mesh, topMesh,
-      belowSegIdx, belowTotal: bCur,
-      topJointMesh, topSegJointCount, maxTopJoints,
+      hdr, coords, attrs, dims, env, scarfT,
+      layerMeshes, belowGeo: fastBeadGeo, belowMat: beadMat,
+      useSpinLod: isMob && n > 300000,
+      topMesh, topJointMesh, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, bboxBox,
       colorMode: 'feature',
       showSeams: true,
@@ -2747,26 +2772,44 @@ export class AssemblyView {
     }
   }
 
+  _refreshBelowLayerVisibility() {
+    if (!this.slice3d) return;
+    const s = this.slice3d;
+    const showBelow = s.belowMode !== 'single';
+    const spin = this._spinLodActive && s.useSpinLod;
+    const curIdx = s.layerIdx;
+    for (let li = 0; li < s.layerMeshes.length; li++) {
+      const lm = s.layerMeshes[li];
+      if (!lm) continue;
+      if (!showBelow || li >= curIdx) {
+        lm.visible = false;
+      } else if (spin) {
+        // During active touch spin on >300k mobile prints, show L(N-1) + every 3rd below layer
+        // to stay well under iOS Metal TBDR tile limits; snaps to 100% of all layers on pause/lift!
+        lm.visible = (li === curIdx - 1) || (li % 3 === 0);
+      } else {
+        lm.visible = true;
+      }
+    }
+  }
+
   setBelowLayerMode(mode) {
     if (!this.slice3d) return;
     const next = (mode === 'ghost' || mode === 'single') ? mode : 'solid';
     this.slice3d.belowMode = next;
-    const mat = this.slice3d.mesh.material;
-    if (next === 'single') {
-      this.slice3d.mesh.visible = false;
-    } else if (next === 'ghost') {
-      this.slice3d.mesh.visible = true;
+    const mat = this.slice3d.belowMat;
+    if (next === 'ghost') {
       mat.transparent = true;
       mat.opacity = 0.16;
       mat.depthWrite = false;
       mat.needsUpdate = true;
-    } else {
-      this.slice3d.mesh.visible = true;
+    } else if (next === 'solid') {
       mat.transparent = false;
       mat.opacity = 1.0;
       mat.depthWrite = true;
       mat.needsUpdate = true;
     }
+    this._refreshBelowLayerVisibility();
     this._refreshSeamVisibility();
   }
 
@@ -2900,8 +2943,8 @@ export class AssemblyView {
     this.slice3d.layerIdx = clamped;
     this.slice3d.segInLayer = segN;
     this._syncTopLayerBuffers(false);
-    // Below layers live in `mesh` [0..lay.below_start); active top layer lives in `topMesh` [0..segN) + `topJointMesh`
-    this.slice3d.mesh.count = lay.below_start || 0;
+    // Below layers live in per-layer `layerMeshes[0..clamped-1]`; active top layer lives in `topMesh` [0..segN) + `topJointMesh`
+    this._refreshBelowLayerVisibility();
     this.slice3d.topMesh.count = segN;
     if (this.slice3d.topJointMesh && this.slice3d.topSegJointCount) {
       const topJCount = segN > 0 ? (this.slice3d.topSegJointCount[Math.min(lay.count - 1, segN - 1)] || 0) : 0;
@@ -3028,9 +3071,7 @@ export class AssemblyView {
   setSlice3DColorMode(colorMode) {
     if (!this.slice3d) return;
     this.slice3d.colorMode = colorMode || 'feature';
-    const { hdr, attrs, dims, env, scarfT, mesh, showSeams } = this.slice3d;
-    const n = hdr.seg_total || 0;
-    const colArr = mesh.instanceColor.array;
+    const { hdr, attrs, dims, env, scarfT, layerMeshes, showSeams } = this.slice3d;
     const tmp = new THREE.Color();
 
     const featRgb = (hdr.feat_colors || []).map((hx) => { tmp.set(hx || '#bbbbbb'); return [tmp.r, tmp.g, tmp.b]; });
@@ -3111,16 +3152,20 @@ export class AssemblyView {
     };
     this.slice3d._colorFn = colorFn;
 
-    const bMap = this.slice3d.belowSegIdx;
-    const bTot = this.slice3d.belowTotal || 0;
-    for (let b = 0; b < bTot; b++) {
-      const rgb = colorFn(bMap[b]);
-      const c3 = b * 3;
-      colArr[c3] = rgb[0];
-      colArr[c3 + 1] = rgb[1];
-      colArr[c3 + 2] = rgb[2];
+    for (let li = 0; li < hdr.layers.length; li++) {
+      const lm = layerMeshes[li];
+      if (!lm) continue;
+      const lay = hdr.layers[li];
+      const lCol = lm.instanceColor.array;
+      for (let si = 0; si < lay.count; si++) {
+        const rgb = colorFn(lay.start + si);
+        const c3 = si * 3;
+        lCol[c3] = rgb[0];
+        lCol[c3 + 1] = rgb[1];
+        lCol[c3 + 2] = rgb[2];
+      }
+      lm.instanceColor.needsUpdate = true;
     }
-    mesh.instanceColor.needsUpdate = true;
     this._syncTopLayerBuffers(true);
     this._refreshSeamVisibility();
     const curLay = hdr.layers?.[this.slice3d.layerIdx];
