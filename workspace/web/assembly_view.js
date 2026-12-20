@@ -667,9 +667,10 @@ export class AssemblyView {
     this._amsStations.visible = false;
     this.scene.add(this._amsStations);
     // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
-    // central orifice, with the molten filament emerging narrower at the hole and gently expanding into the bead!
-    const filGeo = new THREE.CylinderGeometry(0.115, 0.175, 0.48, 24, 1, true);
-    filGeo.translate(0, 0.20, 0); // spans y = -0.04 (tucked smoothly into bead crown) up to y = +0.44 (inside center hole)
+    // central orifice, with the molten filament emerging narrower at the hole and extending all the way down
+    // to the bottom of the active layer (scaled dynamically by layer height in _updateNozzleMarker!).
+    const filGeo = new THREE.CylinderGeometry(0.115, 0.185, 1.0, 24, 1, false);
+    filGeo.translate(0, 0.5, 0); // unit height [0..1] -> positioned at -layerH and scaled to (0.44 + layerH)
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, roughness: 0.22, metalness: 0.02,
       clearcoat: 0.55, clearcoatRoughness: 0.18,
@@ -3136,7 +3137,11 @@ export class AssemblyView {
       if (!isRetracted && this.slice3d.dims) {
         const wMm = Math.max(0.15, (this.slice3d.dims[segAbs * 2] & 0x3fff) / 100.0);
         const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.65);
-        this._nozFilamentMesh.scale.set(ws, 1, ws);
+        const layH = lay.height || 0.2;
+        const physH = Math.max(0.04, (this.slice3d.dims[segAbs * 2 + 1] || 40) / 200.0);
+        const botY = -Math.max(layH, physH);
+        this._nozFilamentMesh.position.y = botY;
+        this._nozFilamentMesh.scale.set(ws, 0.44 - botY, ws);
       }
     }
     this.nozzleGroup.visible = true;
