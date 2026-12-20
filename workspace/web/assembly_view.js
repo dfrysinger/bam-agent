@@ -1784,45 +1784,146 @@ export class AssemblyView {
     if (this.cb.onTop2DChange) this.cb.onTop2DChange(this.isTop2D);
   }
 
-  focusCadBbox(bbox, zMm = 0, animate = true) {
-    if (!bbox || bbox.length !== 4) return;
+  _visibleRectFrac(insetsOverride = null) {
+    const w = this.host.clientWidth || 800;
+    const h = this.host.clientHeight || 600;
+    const ins = insetsOverride || (this.cb.getVisibleInsets ? this.cb.getVisibleInsets() : null) || {};
+    const visL = Math.max(0, Math.min(0.45, (ins.left || 0) / w));
+    const visR = Math.max(visL + 0.15, Math.min(1, 1 - (ins.right || 0) / w));
+    const visT = Math.max(0, Math.min(0.45, (ins.top || 0) / h));
+    const visB = Math.max(visT + 0.15, Math.min(1, 1 - (ins.bottom || 0) / h));
+    return {
+      visL, visR, visT, visB,
+      vCx: (visL + visR) * 0.5,
+      vCy: (visT + visB) * 0.5,
+      vW: visR - visL,
+      vH: visB - visT,
+    };
+  }
+
+  // Single generalized drawer-aware camera framing primitive used across ALL focus, selection, pin,
+  // finding, fit, ViewCube, G-code step, and timeline scrub actions!
+  framePoint(worldPt, opts = {}) {
+    if (!worldPt) return false;
+    this.resize();
+    const { vCx, vCy, vW, vH } = this._visibleRectFrac(opts.insets || null);
+    this.camera.updateMatrixWorld();
+
+    const curOff = this.camera.position.clone().sub(this.controls.target);
+    const curDist = Math.max(5, curOff.length());
+    const curDir = curOff.clone().normalize();
+    let dir1 = curDir;
+    if (opts.dir) {
+      dir1 = Array.isArray(opts.dir)
+        ? new THREE.Vector3(opts.dir[0], opts.dir[1], opts.dir[2])
+        : opts.dir.clone();
+      if (dir1.lengthSq() < 1e-6) dir1.set(0.6, 0.85, 0.6);
+      dir1.normalize();
+    }
+    const fov1 = opts.fov != null ? opts.fov : this.camera.fov;
+    const tan0 = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)));
+    const tan1 = Math.max(0.015, Math.tan(THREE.MathUtils.degToRad(fov1 * 0.5)));
+    const aspect = this.camera.aspect || 1;
+
+    // Orthonormal screen basis for destination view direction (works at every angle including 2D Top!)
+    const fwd1 = dir1.clone().negate();
+    const worldUp = Math.abs(fwd1.y) > 0.995 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0);
+    const right1 = new THREE.Vector3().crossVectors(fwd1, worldUp).normalize();
+    const up1 = new THREE.Vector3().crossVectors(right1, fwd1).normalize();
+
+    // Minimal-reframe mode (for stepping/scrubbing): do NOTHING if worldPt is already inside the 82% safe frame!
+    if (opts.onlyIfOutOfFrame) {
+      const halfSafeW = vW * 0.41;
+      const halfSafeH = vH * 0.41;
+      const curRight = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+      const curUp = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+      const curFwd = curDir.clone().negate();
+      const refTarget = (this._anim && this._anim.isNozzleReframe && this._anim.c1)
+        ? this._anim.c1
+        : this.controls.target;
+      const refCamPos = refTarget.clone().add(curOff);
+      const rel = worldPt.clone().sub(refCamPos);
+      const depth = rel.dot(curFwd);
+      if (depth > 0.2) {
+        const dHalfH = depth * tan0;
+        const dHalfW = dHalfH * aspect;
+        const sx = 0.5 + (rel.dot(curRight) / Math.max(1e-4, dHalfW)) * 0.5;
+        const sy = 0.5 - (rel.dot(curUp) / Math.max(1e-4, dHalfH)) * 0.5;
+        if (Math.abs(sx - vCx) <= halfSafeW && Math.abs(sy - vCy) <= halfSafeH) {
+          return false;
+        }
+      }
+    }
+
+    // Destination half-visible world height (keeps current zoom when spanMm is omitted; otherwise fits spanMm
+    // comfortably inside BOTH visible height and visible width of the unobstructed canvas!)
+    const hVis1 = opts.spanMm != null
+      ? Math.max(
+          (Math.max(4, opts.spanMm) * 0.58) / Math.max(0.22, vH),
+          (Math.max(4, opts.spanMm) * 0.58) / Math.max(0.22, vW * aspect),
+        )
+      : (curDist * tan0);
+    const halfH1 = hVis1;
+    const halfW1 = halfH1 * aspect;
+
+    // Optional look-ahead lead clamped to <=24% of unobstructed canvas so worldPt lands in trailing third
+    let focusPt = worldPt.clone();
+    if (opts.lookAheadLead) {
+      const maxLeadR = vW * 0.24 * (2 * halfW1);
+      const maxLeadU = vH * 0.24 * (2 * halfH1);
+      const lr = THREE.MathUtils.clamp(opts.lookAheadLead.r || 0, -maxLeadR, maxLeadR);
+      const lu = THREE.MathUtils.clamp(opts.lookAheadLead.u || 0, -maxLeadU, maxLeadU);
+      focusPt.addScaledVector(right1, lr).addScaledVector(up1, lu);
+    }
+
+    // Shift controls.target so focusPt projects onto the exact unobstructed visible center (vCx, vCy)
+    const ndcX = vCx * 2 - 1;
+    const ndcY = 1 - vCy * 2;
+    const target1 = focusPt
+      .addScaledVector(right1, -ndcX * halfW1)
+      .addScaledVector(up1, -ndcY * halfH1);
+
+    this._startSphericalAnim({
+      target1,
+      dir1,
+      fov1,
+      hVis1,
+      dur: opts.dur != null ? opts.dur : 280,
+      animate: opts.animate !== false,
+    });
+    if (opts.onlyIfOutOfFrame && this._anim) this._anim.isNozzleReframe = true;
+    if (opts.showPivot) this._showPivotDot(worldPt, 750);
+    return true;
+  }
+
+  _cadToWorld(xMm, yMm, zMm = 0) {
     const { cx, cy, cz } = this.originOffset;
     const adx = this.buildPlateMode ? (this.sliceAlign?.dx || 0) : 0;
     const ady = this.buildPlateMode ? (this.sliceAlign?.dy || 0) : 0;
-    const midX = ((bbox[0] + bbox[2]) * 0.5 + adx) - cx;
-    const midZ = -(((bbox[1] + bbox[3]) * 0.5 + ady) - cy);
-    const midY = zMm - cz;
-    const span = Math.max(12, Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.45);
-    const target = new THREE.Vector3(midX, midY, midZ);
-    const dir = this.camera.position.clone().sub(this.controls.target);
-    if (dir.lengthSq() < 1e-4) dir.set(0.6, 0.9, 0.6);
-    dir.normalize();
-    this._startSphericalAnim({ target1: target, dir1: dir, fov1: this.camera.fov, hVis1: span * 0.68, dur: 320, animate });
-    this._showPivotDot(target, 750);
+    return new THREE.Vector3((xMm + adx) - cx, zMm - cz, -((yMm + ady) - cy));
+  }
+
+  focusCadBbox(bbox, zMm = 0, animate = true) {
+    if (!bbox || bbox.length !== 4) return;
+    const mid = this._cadToWorld((bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5, zMm);
+    const span = Math.max(12, Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 1.35);
+    this.framePoint(mid, { spanMm: span, dur: 300, animate, showPivot: true });
   }
 
   focusCadPoint(xMm, yMm, zMm = 0, spanMm = 14, dirArr = null, animate = true) {
-    const { cx, cy, cz } = this.originOffset;
-    const adx = this.buildPlateMode ? (this.sliceAlign?.dx || 0) : 0;
-    const ady = this.buildPlateMode ? (this.sliceAlign?.dy || 0) : 0;
-    const target = new THREE.Vector3((xMm + adx) - cx, zMm - cz, -((yMm + ady) - cy));
-    let dir;
-    if (Array.isArray(dirArr) && dirArr.length === 3) {
-      dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]);
-    } else {
-      dir = this.camera.position.clone().sub(this.controls.target);
-    }
-    if (dir.lengthSq() < 1e-4) dir.set(0.6, 0.85, 0.6);
-    dir.normalize();
-    const hVis1 = Math.max(4, spanMm) * 0.68;
-    this._startSphericalAnim({ target1: target, dir1: dir, fov1: this.camera.fov, hVis1, dur: 340, animate });
-    this._showPivotDot(target, 950);
+    const pt = this._cadToWorld(xMm, yMm, zMm);
+    this.framePoint(pt, { spanMm: Math.max(4, spanMm), dir: dirArr, dur: 300, animate, showPivot: true });
   }
 
   focusSliceMove(layerIdx, segInLayer, spanMm = 14, animate = true) {
     if (!this.slice3d) return false;
     const lay = this.slice3d.hdr.layers?.[layerIdx];
     if (!lay || !lay.count) return false;
+    const pose = this._nozzlePoseOverride;
+    if (pose && Array.isArray(pose.pos) && pose.pos.length >= 3) {
+      this.focusCadPoint(pose.pos[0], pose.pos[1], pose.pos[2], spanMm, null, animate);
+      return true;
+    }
     const idx = Math.max(0, Math.min(lay.count - 1, Math.round(segInLayer) - 1));
     const c4 = (lay.start + idx) * 4;
     const mx = (this.slice3d.coords[c4] + this.slice3d.coords[c4 + 2]) * 0.5;
@@ -1831,12 +1932,7 @@ export class AssemblyView {
     return true;
   }
 
-  // Minimal-reframe look-ahead nozzle camera (preserves exact current zoom & orbit angle!):
-  // - Never moves the camera while the nozzle is anywhere inside the wide 82% unobstructed frame
-  //   (so the model stays rock-solid still and you watch the nozzle move across the screen!).
-  // - The moment the nozzle exits the unobstructed frame, executes ONE smooth look-ahead pan
-  //   that places the nozzle in the trailing third with ~65% of the screen ahead as fresh runway,
-  //   minimizing future reframes during stepping or scrubbing!
+  // Minimal-reframe look-ahead nozzle tracking (delegates directly to generalized framePoint!)
   panToNozzle(layerIdx, segInLayer, opts = {}) {
     if (!this.slice3d || this.view3dMode === 'model') return false;
     const lay = this.slice3d.hdr.layers?.[layerIdx];
@@ -1845,73 +1941,28 @@ export class AssemblyView {
     const segAbs = segN > 0 ? (lay.start + segN - 1) : lay.start;
     if (segAbs >= (this.slice3d.hdr.seg_total || 0)) return false;
 
-    const { cx, cy, cz } = this.originOffset;
-    const adx = this.sliceAlign?.dx || 0;
-    const ady = this.sliceAlign?.dy || 0;
     const coords = this.slice3d.coords;
     const segPt = (idx, useEnd = true) => {
       const c4 = idx * 4;
-      const x = ((useEnd ? coords[c4 + 2] : coords[c4]) + adx) - cx;
-      const z = -(((useEnd ? coords[c4 + 3] : coords[c4 + 1]) + ady) - cy);
-      return new THREE.Vector3(x, lay.z - cz, z);
+      return this._cadToWorld(useEnd ? coords[c4 + 2] : coords[c4], useEnd ? coords[c4 + 3] : coords[c4 + 1], lay.z);
     };
     const ov = opts.overridePosMm;
     const P = (Array.isArray(ov) && ov.length >= 3)
-      ? new THREE.Vector3((ov[0] + adx) - cx, ov[2] - cz, -((ov[1] + ady) - cy))
+      ? this._cadToWorld(ov[0], ov[1], ov[2])
       : segPt(segAbs, segN > 0);
 
-    const w = this.host.clientWidth || 800;
-    const h = this.host.clientHeight || 600;
-    const ins = opts.insets || {};
-    const visL = Math.max(0, Math.min(0.45, (ins.left || 0) / w));
-    const visR = Math.max(visL + 0.15, Math.min(1, 1 - (ins.right || 0) / w));
-    const visT = Math.max(0, Math.min(0.45, (ins.top || 0) / h));
-    const visB = Math.max(visT + 0.15, Math.min(1, 1 - (ins.bottom || 0) / h));
-    const vCx = (visL + visR) * 0.5;
-    const vCy = (visT + visB) * 0.5;
-    const vW = visR - visL;
-    const vH = visB - visT;
-    // Wide 82% safe frame (only 9% breathing margin from edges/drawers) -> zero unnecessary camera moves!
-    const halfSafeW = vW * 0.41;
-    const halfSafeH = vH * 0.41;
-
+    // Compute weighted look-ahead vector in current camera screen basis along upcoming moves
     this.camera.updateMatrixWorld();
-    const curOff = this.camera.position.clone().sub(this.controls.target);
-    const dist = Math.max(5, curOff.length());
-    const halfH = dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-    const halfW = halfH * this.camera.aspect;
     const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
     const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
-    const fwd = curOff.clone().normalize().negate();
-
-    // Check if P is already comfortably inside the unobstructed 82% frame (using destination target if already panning!)
-    const refTarget = (this._anim && this._anim.isNozzleReframe && this._anim.c1)
-      ? this._anim.c1
-      : this.controls.target;
-    const refCamPos = refTarget.clone().add(curOff);
-    const rel = P.clone().sub(refCamPos);
-    const depth = rel.dot(fwd);
-    if (depth > 0.2) {
-      const dHalfH = depth * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-      const dHalfW = dHalfH * this.camera.aspect;
-      const sx = 0.5 + (rel.dot(right) / Math.max(1e-4, dHalfW)) * 0.5;
-      const sy = 0.5 - (rel.dot(up) / Math.max(1e-4, dHalfH)) * 0.5;
-      if (Math.abs(sx - vCx) <= halfSafeW && Math.abs(sy - vCy) <= halfSafeH) {
-        return false;
-      }
-    }
-
-    // Nozzle exited the safe frame -> compute look-ahead runway along upcoming moves (in step direction)
-    // and clamp screen lead to <=24% of visible canvas so nozzle lands in trailing third with ~65% runway ahead!
     const dirSign = opts.dirSign < 0 ? -1 : 1;
     let sumR = 0, sumU = 0, sumW = 0;
     let prevPt = P;
-    const maxLook = 16;
-    for (let k = 1; k <= maxLook; k++) {
+    for (let k = 1; k <= 16; k++) {
       const nextLocal = (segN > 0 ? segN - 1 : 0) + dirSign * k;
       if (nextLocal < 0 || nextLocal >= lay.count) break;
       const np = segPt(lay.start + nextLocal, true);
-      if (np.distanceTo(prevPt) > 18) break; // stop at large travel jumps
+      if (np.distanceTo(prevPt) > 18) break;
       const wt = 1 / (1 + k * 0.14);
       const diff = np.clone().sub(P);
       sumR += diff.dot(right) * wt;
@@ -1919,31 +1970,14 @@ export class AssemblyView {
       sumW += wt;
       prevPt = np;
     }
-    let leadR = sumW > 0 ? (sumR / sumW) : 0;
-    let leadU = sumW > 0 ? (sumU / sumW) : 0;
-    const maxLeadR = vW * 0.24 * (2 * halfW);
-    const maxLeadU = vH * 0.24 * (2 * halfH);
-    leadR = THREE.MathUtils.clamp(leadR, -maxLeadR, maxLeadR);
-    leadU = THREE.MathUtils.clamp(leadU, -maxLeadU, maxLeadU);
-
-    const focusPt = P.clone()
-      .addScaledVector(right, leadR)
-      .addScaledVector(up, leadU);
-    const ndcX = vCx * 2 - 1;
-    const ndcY = 1 - vCy * 2;
-    const target1 = focusPt
-      .addScaledVector(right, -ndcX * halfW)
-      .addScaledVector(up, -ndcY * halfH);
-
-    this._startSphericalAnim({
-      target1,
-      dir1: curOff.normalize(),
-      fov1: this.camera.fov,
+    const lookAheadLead = sumW > 0 ? { r: sumR / sumW, u: sumU / sumW } : null;
+    return this.framePoint(P, {
+      onlyIfOutOfFrame: true,
+      lookAheadLead,
+      insets: opts.insets || null,
       dur: 260,
       animate: true,
     });
-    if (this._anim) this._anim.isNozzleReframe = true;
-    return true;
   }
 
   focusSliceSeam(layerIdx, seamIdx = 0, spanMm = 12, animate = true) {
@@ -3140,13 +3174,8 @@ export class AssemblyView {
     if (box.isEmpty()) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
-    const radius = Math.max(8, size.length() * 0.5);
-    const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.25;
-    const dir = this.camera.position.clone().sub(this.controls.target);
-    if (dir.lengthSq() < 1e-4) dir.set(0.75, 0.58, 0.85);
-    dir.normalize().multiplyScalar(dist);
-    this._animateTo(center.clone().add(dir), center, animate);
-    this._showPivotDot(center, 600);
+    const spanMm = Math.max(16, size.length() * 1.15);
+    this.framePoint(center, { spanMm, dur: 280, animate, showPivot: true });
   }
 
   snapView(dirArr, fitToScreen = false, animate = true) {
@@ -3174,11 +3203,14 @@ export class AssemblyView {
       if (box.isEmpty()) return;
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
-      const radius = Math.max(8, size.length() * 0.5);
-      const tan1 = Math.tan(THREE.MathUtils.degToRad(targetFov / 2));
-      const hVis1 = radius * 1.18 * (tan1 / Math.sin(THREE.MathUtils.degToRad(targetFov / 2)));
-      this._startSphericalAnim({ target1: center, dir1: dir, fov1: targetFov, hVis1, dur: 280, animate });
-      this._showPivotDot(center, 450);
+      this.framePoint(center, {
+        spanMm: Math.max(16, size.length() * 1.12),
+        dir,
+        fov: targetFov,
+        dur: 280,
+        animate,
+        showPivot: true,
+      });
     } else {
       const pivot = this.selectedIds.size > 0 ? this._selectionOrModelCenter() : this.controls.target.clone();
       this._startSphericalAnim({ target1: pivot, dir1: dir, fov1: targetFov, dur: 280, animate });
@@ -3193,8 +3225,6 @@ export class AssemblyView {
     const center = new THREE.Vector3();
     box.getSize(size);
     box.getCenter(center);
-    const radius = Math.max(10, size.length() * 0.5);
-    const dist = radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.15;
 
     let offset = new THREE.Vector3(0.75, 0.58, 0.85);
     if (preset === 'front') offset = new THREE.Vector3(0, 0.02, 1);
@@ -3203,12 +3233,12 @@ export class AssemblyView {
     else if (preset === 'left') offset = new THREE.Vector3(-1, 0.02, 0);
     else if (preset === 'top') offset = new THREE.Vector3(0, 1, 0.02);
     else if (preset === 'bottom') offset = new THREE.Vector3(0, -1, 0.02);
-    offset.normalize().multiplyScalar(dist);
-
-    this.camera.near = Math.max(0.1, dist / 400);
-    this.camera.far = Math.max(2000, dist * 12);
-    this.camera.updateProjectionMatrix();
-    this._animateTo(center.clone().add(offset), center, animate);
+    this.framePoint(center, {
+      spanMm: Math.max(20, size.length() * 1.1),
+      dir: offset,
+      dur: 280,
+      animate,
+    });
   }
 
   getCameraState() {

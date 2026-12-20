@@ -557,6 +557,7 @@ const asmView = new AssemblyView($('assembly-host'), {
   onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
+  getVisibleInsets: () => visibleCanvasInsets('assembly'),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
 const printView = new AssemblyView($('print-host'), {
@@ -572,6 +573,7 @@ const printView = new AssemblyView($('print-host'), {
   onTop2DChange: (isTop) => handleTop2DChanged(isTop),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
+  getVisibleInsets: () => visibleCanvasInsets('print'),
   canTouchJumpSlice: () => !hudHidden && activeLayerSegMax > 0,
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== activeLayerIdx) {
@@ -2967,20 +2969,24 @@ async function stepGcode(delta) {
   highlightGcodeForSeg(target.item.seg, true, target.item.ln);
 }
 
-function visibleSliceCanvasInsets() {
+function visibleCanvasInsets(worldKind = 'print') {
   const isMob = window.innerWidth <= 900;
-  let right = 58;
-  let bottom = 78;
-  const top = 62;
+  if (worldKind === 'assembly') {
+    return { left: 16, right: 16, top: 60, bottom: isMob ? 64 : 24 };
+  }
+  const hasRails = $('stage')?.classList.contains('slicer-rails-active');
+  let right = hasRails ? 62 : 16;
+  let bottom = hasRails ? (isMob ? 118 : 88) : (isMob ? 64 : 24);
+  const top = 64;
   const left = 14;
   if (gcodeOpen) {
     const gp = $('gcode-panel');
     if (isMob) {
       const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.42;
-      bottom = Math.round(gh + 74);
+      bottom = Math.round(gh + (hasRails ? 116 : 64));
     } else {
       const gw = gp ? gp.getBoundingClientRect().width : 330;
-      right = Math.round(gw + 62);
+      right = Math.round(gw + (hasRails ? 64 : 18));
     }
   }
   return { left, right, top, bottom };
@@ -3028,7 +3034,6 @@ function setLayerProgression(segVal, opts = {}) {
       printView.panToNozzle(activeLayerIdx, activeLayerProg, {
         dirSign,
         overridePosMm: ni?.pos || null,
-        insets: visibleSliceCanvasInsets(),
       });
     }
   }
