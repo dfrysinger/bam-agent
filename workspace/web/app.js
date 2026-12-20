@@ -2979,7 +2979,7 @@ function visibleCanvasInsets(worldKind = 'print') {
   let bottom = hasRails ? (isMob ? 118 : 88) : (isMob ? 64 : 24);
   const top = 64;
   const left = 14;
-  if (gcodeOpen) {
+  if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
     if (isMob) {
       const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.42;
@@ -3396,8 +3396,8 @@ function updatePlateViewControls() {
   $('stage').classList.toggle('slicer-rails-active', showSlicerRails);
   $('btn-below-mode').classList.toggle('hidden', pv === '2d');
   updateSliceLegend();
-  // Keep G-code drawer persistent across Model / Sliced / 2D Top (never auto-close on view switch!)
-  const showGcode = inPrint && !!sliceMeta && gcodeOpen;
+  // Show G-code drawer only in sliced views (close cleanly when switching to Model view!)
+  const showGcode = showSlicerRails && gcodeOpen;
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
@@ -3405,6 +3405,9 @@ function updatePlateViewControls() {
 
 async function setPlateView(pv, sync = true) {
   if (!state) return;
+  if (pv === '3d_model' && gcodeOpen) {
+    setGcodeOpen(false, false);
+  }
   state.plate_view = pv;
   state.mode = (state.world === 'print' && pv === '2d') ? 'slice' : 'assembly';
 
