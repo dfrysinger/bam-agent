@@ -3401,6 +3401,7 @@ export class AssemblyView {
     for (const [id, rec] of this.partMeshes.entries()) {
       rec.mesh.visible = !set.has(id);
     }
+    this._refreshSelectionBoxes();
   }
 
   _pinWorldPos(pin) {

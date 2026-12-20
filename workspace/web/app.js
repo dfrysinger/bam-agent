@@ -1393,14 +1393,17 @@ function renderContextChip() {
     }
   };
 
-  // 1. Assembly View: [Swatch (pick color)] [Part Name (tap to Frame!)] | Hide | ×
+  // 1. Assembly View: [Swatch (pick color)] [Part Name (tap to Frame!)] | Hide / Show | ×
   if (state.world === 'assembly') {
     const ids = [...asmView.selectedIds];
     if (ids.length > 0) {
       const first = describePartFilament(ids[0]);
       const allSame = ids.every((id) => describePartFilament(id).key === first.key);
       const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
-      const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const hiddenSet = new Set(state.hidden_parts || []);
+      const allHidden = ids.every((id) => hiddenSet.has(id));
+      const baseTitle = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const titleText = allHidden ? `${baseTitle} (hidden)` : baseTitle;
       const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
         swatchBtnBg: swatchBg,
@@ -1411,21 +1414,24 @@ function renderContextChip() {
           excludeKey: allSame ? first.key : null,
         }),
         label: titleText,
-        onFocus: () => asmView.frameSelection(true),
-        focusTitle: `Tap to frame ${titleText} (F)`,
+        onFocus: allHidden ? null : () => asmView.frameSelection(true),
+        focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
         act: {
-          label: 'Hide',
-          title: 'Hide selected part (H)',
+          label: allHidden ? 'Show' : 'Hide',
+          title: allHidden ? 'Show hidden part (H)' : 'Hide selected part (H)',
           onClick: () => {
-            const hidden = new Set(state.hidden_parts || []);
-            for (const id of ids) hidden.add(id);
-            state.hidden_parts = [...hidden];
+            const nextHidden = new Set(state.hidden_parts || []);
+            if (allHidden) {
+              for (const id of ids) nextHidden.delete(id);
+            } else {
+              for (const id of ids) nextHidden.add(id);
+            }
+            state.hidden_parts = [...nextHidden];
             asmView.setHiddenParts(state.hidden_parts);
-            asmView.selectParts([]);
             renderColorGroups();
             renderPartList();
             renderSelectedPartControls();
-            pushState({ hidden_parts: state.hidden_parts, selection: { part_id: null } });
+            pushState({ hidden_parts: state.hidden_parts });
           },
         },
         onClear: () => {
@@ -1461,24 +1467,29 @@ function renderContextChip() {
     return;
   }
 
-  // 2. Print World -> 3D Model View: [Dot · Part Name (tap to Frame!)] | Hide | ×
+  // 2. Print World -> 3D Model View: [Dot · Part Name (tap to Frame!)] | Hide / Show | ×
   if (state.world === 'print' && state.plate_view === '3d_model') {
     const ids = [...printView.selectedIds];
     if (ids.length > 0) {
       const part0 = (printMeta?.parts || []).find((p) => p.id === ids[0]);
-      const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const allHidden = ids.every((id) => printHiddenParts.has(id));
+      const baseTitle = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const titleText = allHidden ? `${baseTitle} (hidden)` : baseTitle;
       showChip({
         dotBg: part0?.color_hex || '#8e9089',
         label: titleText,
-        onFocus: () => printView.frameSelection(true),
-        focusTitle: `Tap to frame ${titleText} (F)`,
+        onFocus: allHidden ? null : () => printView.frameSelection(true),
+        focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
         act: {
-          label: 'Hide',
-          title: 'Temporarily hide this part on the plate',
+          label: allHidden ? 'Show' : 'Hide',
+          title: allHidden ? 'Show this hidden part on the plate' : 'Temporarily hide this part on the plate',
           onClick: () => {
-            for (const id of ids) printHiddenParts.add(id);
+            if (allHidden) {
+              for (const id of ids) printHiddenParts.delete(id);
+            } else {
+              for (const id of ids) printHiddenParts.add(id);
+            }
             printView.setHiddenParts([...printHiddenParts]);
-            printView.selectParts([]);
             renderContextChip();
           },
         },
@@ -4593,15 +4604,21 @@ window.addEventListener('keydown', async (e) => {
       state.hidden_parts = [];
       asmView.setHiddenParts([]);
       renderPartList();
+      renderSelectedPartControls();
       pushState({ hidden_parts: [] });
       toast('All parts visible', 1200);
     } else if (asmView.selectedIds.size > 0) {
-      // H: hide currently selected parts
+      // H: toggle hide/show on currently selected parts (keeping them selected so it's 1-tap/key reversible!)
       const hidden = new Set(state.hidden_parts || []);
-      for (const id of asmView.selectedIds) hidden.add(id);
+      const ids = [...asmView.selectedIds];
+      const allHidden = ids.every((id) => hidden.has(id));
+      for (const id of ids) {
+        if (allHidden) hidden.delete(id); else hidden.add(id);
+      }
       state.hidden_parts = [...hidden];
       asmView.setHiddenParts(state.hidden_parts);
       renderPartList();
+      renderSelectedPartControls();
       pushState({ hidden_parts: state.hidden_parts });
     }
     return;
