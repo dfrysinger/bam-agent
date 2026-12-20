@@ -72,14 +72,17 @@ function makeBeadGeometry() {
   };
 
   // Clockwise profile in (y, z): [y, z, ny, nz, linearAO]
+  // Both top crown AND flat first-layer underside have bright centers + dark inter-bead weld valleys
+  // so looking up from underneath the build plate is just as crisp and legible as looking from above!
   const ring = [
     [ 0.49, -0.28,  0.94, -0.34, 0.86], // left inner shoulder
     [ 0.54,  0.00,  1.00,  0.00, 1.00], // arched crown center
     [ 0.49,  0.28,  0.94,  0.34, 0.86], // right inner shoulder
     [ 0.34,  0.44,  0.62,  0.78, 0.52], // right outer shoulder
     [ 0.00,  0.50,  0.00,  1.00, 0.22], // right inter-bead weld valley
-    [-0.50,  0.28, -0.64,  0.77, 0.18], // right bottom layer crease
-    [-0.50, -0.28, -0.64, -0.77, 0.18], // left bottom layer crease
+    [-0.50,  0.30, -0.86,  0.50, 0.72], // right bottom shoulder
+    [-0.50,  0.00, -1.00,  0.00, 0.92], // flat bottom center
+    [-0.50, -0.30, -0.86, -0.50, 0.72], // left bottom shoulder
     [ 0.00, -0.50,  0.00, -1.00, 0.22], // left inter-bead weld valley
     [ 0.34, -0.44,  0.62, -0.78, 0.52], // left outer shoulder
   ];
@@ -111,8 +114,9 @@ function makeBeadGeometry() {
   return geo;
 }
 
-// Compact 6-triangle open-bottom U-channel bead for below layers (5.3x fewer triangles than makeBeadGeometry,
-// 100% exact coordinates with top crown + dark inter-bead side walls, omitting only the invisible underside!)
+// Compact 10-triangle closed bead for below layers (3.2x fewer triangles than makeBeadGeometry,
+// 100% exact coordinates with top crown, dark inter-bead side walls, AND a solid flat underside
+// so inspecting the first layer from beneath the build plate stays completely opaque and crisp!)
 function makeFastBeadGeometry() {
   const pos = [];
   const norm = [];
@@ -129,14 +133,21 @@ function makeFastBeadGeometry() {
     pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4]);
     pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4]);
   };
-  // Open 3-quad U-channel (left wall -> flat/crowned top -> right wall = 6 triangles total)
-  const strip = [
+  // Top + side walls (3 quads = 6 tris)
+  const topStrip = [
     [-0.50, -0.46,  0.00, -1.00, 0.24],
     [ 0.48, -0.38,  0.88, -0.47, 0.92],
     [ 0.48,  0.38,  0.88,  0.47, 0.92],
     [-0.50,  0.46,  0.00,  1.00, 0.24],
   ];
-  for (let i = 0; i < strip.length - 1; i++) pushQuad(strip[i], strip[i + 1]);
+  for (let i = 0; i < topStrip.length - 1; i++) pushQuad(topStrip[i], topStrip[i + 1]);
+  // Solid flat underside with crisp inter-bead groove AO (2 quads = 4 tris, outward normal = -Y)
+  const botStrip = [
+    [-0.50,  0.46, -1.00,  0.00, 0.26],
+    [-0.50,  0.00, -1.00,  0.00, 0.90],
+    [-0.50, -0.46, -1.00,  0.00, 0.26],
+  ];
+  for (let i = 0; i < botStrip.length - 1; i++) pushQuad(botStrip[i], botStrip[i + 1]);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
@@ -167,7 +178,7 @@ function makeJointCapGeometry(radialSegs = 12) {
     [0.28,  0.49,  0.34,  0.94, 0.86], // inner shoulder
     [0.44,  0.34,  0.78,  0.62, 0.52], // outer shoulder
     [0.50,  0.00,  1.00,  0.00, 0.22], // inter-bead weld valley
-    [0.28, -0.495, 0.77, -0.64, 0.18], // bottom layer crease
+    [0.30, -0.495, 0.50, -0.86, 0.72], // bottom shoulder
   ];
 
   const cosA = new Float32Array(radialSegs + 1);
@@ -209,14 +220,14 @@ function makeJointCapGeometry(radialSegs = 12) {
     }
   }
 
-  // Bottom cap closing prof[last]
+  // Bottom cap closing prof[last] (bright center AO matching makeBeadGeometry() flat underside!)
   const bot = prof[prof.length - 1];
   const botC = [0, bot[1], 0], botN = [0, -1, 0];
   for (let s = 0; s < radialSegs; s++) {
     const c0 = cosA[s], s0 = sinA[s], c1 = cosA[s + 1], s1 = sinA[s + 1];
     const p0 = [bot[0] * c0, bot[1], bot[0] * s0];
     const p1 = [bot[0] * c1, bot[1], bot[0] * s1];
-    pushTri(botC, p0, p1, botN, botN, botN, bot[4], bot[4], bot[4]);
+    pushTri(botC, p0, p1, botN, botN, botN, 0.92, bot[4], bot[4]);
   }
 
   const geo = new THREE.BufferGeometry();
@@ -413,8 +424,9 @@ export class AssemblyView {
     this.camera.up.set(0, 1, 0);
     this.controls = { target: new THREE.Vector3(), update() {} };
 
-    // Studio 3-point lighting + soft ambient so dark PLA details stay legible without harsh glare
-    const hemi = new THREE.HemisphereLight(0xf6f8fc, 0x3b424f, 1.05);
+    // Studio 3-point lighting + dynamic under-plate inspection lighting so inspecting layer 1
+    // from beneath the build plate is crisp, bright, and true-to-color with a subtle glass-plate cue!
+    const hemi = new THREE.HemisphereLight(0xf6f8fc, 0x555f73, 1.05);
     this.scene.add(hemi);
 
     const key = new THREE.DirectionalLight(0xfff7ec, 1.25);
@@ -439,6 +451,14 @@ export class AssemblyView {
     rim.position.set(0, 120, -220);
     this.scene.add(rim);
 
+    // Subtle cool-white underside studio rig (ramps up smoothly when camera orbits beneath y = 0)
+    this.underKeyLight = new THREE.DirectionalLight(0xeef5ff, 0.30);
+    this.underKeyLight.position.set(-110, -210, 140);
+    this.scene.add(this.underKeyLight);
+    this.underFillLight = new THREE.DirectionalLight(0xfff6eb, 0.15);
+    this.underFillLight.position.set(150, -140, -110);
+    this.scene.add(this.underFillLight);
+
     // Ground plane + build-plate reference grid (slightly below y=0 so bottom chamfers never Z-fight)
     const groundGeo = new THREE.PlaneGeometry(800, 800);
     const groundMat = new THREE.ShadowMaterial({ opacity: BACKDROPS.studio.shadowOp });
@@ -450,6 +470,12 @@ export class AssemblyView {
 
     this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
     this.grid.position.y = -0.12;
+    if (Array.isArray(this.grid.material)) {
+      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = 1.0; });
+    } else if (this.grid.material) {
+      this.grid.material.transparent = true;
+      this.grid.material.opacity = 1.0;
+    }
     this.scene.add(this.grid);
 
     if (this.buildPlateMode) {
@@ -1712,9 +1738,26 @@ export class AssemblyView {
         this._pinDropAnim = null;
       }
     }
+    this._updateUnderPlateLighting();
     this._updatePinScales();
     this._syncViewCube();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  _updateUnderPlateLighting() {
+    // Smoothly brighten underside inspection rig & soften build-plate grid when looking up from beneath y = 0
+    const belowT = THREE.MathUtils.smoothstep(-this.camera.position.y, -4, 24);
+    if (this.underKeyLight) this.underKeyLight.intensity = THREE.MathUtils.lerp(0.30, 1.12, belowT);
+    if (this.underFillLight) this.underFillLight.intensity = THREE.MathUtils.lerp(0.15, 0.58, belowT);
+    if (this.ground) this.ground.visible = this.camera.position.y > -0.5;
+    if (this.grid) {
+      const gOp = THREE.MathUtils.lerp(1.0, 0.24, belowT);
+      if (Array.isArray(this.grid.material)) {
+        for (const m of this.grid.material) m.opacity = gOp;
+      } else if (this.grid.material) {
+        this.grid.material.opacity = gOp;
+      }
+    }
   }
 
   _syncViewCube() {
@@ -2204,6 +2247,12 @@ export class AssemblyView {
     this.grid.geometry.dispose();
     this.grid = new THREE.GridHelper(256, 16, b.gridA, b.gridB);
     this.grid.position.y = -0.12;
+    if (Array.isArray(this.grid.material)) {
+      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = 1.0; });
+    } else if (this.grid.material) {
+      this.grid.material.transparent = true;
+      this.grid.material.opacity = 1.0;
+    }
     this.scene.add(this.grid);
   }
 
