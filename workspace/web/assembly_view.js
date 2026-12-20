@@ -2254,38 +2254,20 @@ export class AssemblyView {
       color: 0xffffff, vertexColors: true,
     });
 
-    // 100% exact G-code coordinates — NEVER merge, stride, or alter bead geometry!
-    // Below layers stay fast and well under iOS Safari's GPU memory limit via:
+    // 100% faithful G-code geometry on ALL layers (every wall, inner wall, infill, bridge, and prime tower
+    // at exact coordinates — never drop, skip, or merge a single bead!).
+    // Performance & mobile memory safety come purely from lossless optimizations:
     //   1) active-layer-only rounded 3D joints (no global 1M-instance jointMesh),
-    //   2) compact 12-tri Lambert beads for below layers, and
-    //   3) on huge >400k-segment prints on mobile, hiding only buried interior infill in below layers
-    //      while keeping 100% of every exact wall/surface/bridge/prime-tower bead untouched!
-    const shellFeats = new Set([
-      'Outer wall', 'Overhang wall', 'Top surface', 'Bottom surface',
-      'Bridge', 'Support', 'Support interface', 'Prime tower', 'Wipe tower', 'Skirt', 'Brim',
-    ]);
-    const shellFeatIdx = new Uint8Array(256);
-    (hdr.feat_names || []).forEach((nm, idx) => {
-      if (shellFeats.has(nm)) shellFeatIdx[idx] = 1;
-    });
-    const hideBelowInfill = isMob && n > 400000;
-
-    let belowTotal = 0;
+    //   2) compact 12-tri Lambert beads for below layers (full glossy 32-tri beads on active top layer),
+    //   3) no shadow-map pass in Sliced mode, 1.5x mobile pixelRatio, and lazy inactive-world loading.
     let maxLaySegs = 1;
     let maxLaySeams = 1;
     for (const lay of hdr.layers) {
       if (lay.count > maxLaySegs) maxLaySegs = lay.count;
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
-      if (!hideBelowInfill) {
-        belowTotal += lay.count;
-      } else {
-        const end = lay.start + lay.count;
-        for (let i = lay.start; i < end; i++) {
-          if (shellFeatIdx[attrs[i * 4]]) belowTotal += 1;
-        }
-      }
     }
 
+    const belowTotal = n;
     const mesh = new THREE.InstancedMesh(fastBeadGeo, beadMat, Math.max(1, belowTotal));
     mesh.frustumCulled = false;
     mesh.castShadow = false;
@@ -2299,7 +2281,6 @@ export class AssemblyView {
       const layH = lay.height || 0.2;
       const end = lay.start + lay.count;
       for (let i = lay.start; i < end; i++) {
-        if (hideBelowInfill && !shellFeatIdx[attrs[i * 4]]) continue;
         const c4 = i * 4;
         const x0 = (coords[c4] + adx) - cx;
         const z0 = -((coords[c4 + 1] + ady) - cy);
