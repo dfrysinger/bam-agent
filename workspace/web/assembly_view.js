@@ -2245,13 +2245,14 @@ export class AssemblyView {
     const ady = this.sliceAlign.dy;
 
     const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-    const belowBudget = isMob ? 130000 : 320000;
+    const belowBudget = isMob ? 90000 : 280000;
     const fastBeadGeo = makeFastBeadGeometry();
     const beadGeo = makeBeadGeometry();
     const jointGeo = makeJointCapGeometry(10);
-    const beadMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
-      clearcoat: 0.32, clearcoatRoughness: 0.24,
+    // Lightweight Lambert material for below layers (~4x faster GPU fragment shader on mobile;
+    // ghosted/underneath layers don't need clearcoat PBR while topMesh keeps full glossy clearcoat!)
+    const beadMat = new THREE.MeshLambertMaterial({
+      color: 0xffffff, vertexColors: true,
     });
 
     // Mobile/large-print GPU safety: for prints with >130k (mobile) / >320k (desktop) segments,
@@ -3152,6 +3153,8 @@ export class AssemblyView {
     this.modelRoot.visible = (next === 'model' || next === 'overlay');
     this.selectionHelpers.visible = (next === 'model');
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
+    // Skip expensive 2048x2048 shadow-map render pass in Sliced mode (beads never cast shadows!)
+    this.renderer.shadowMap.enabled = (next !== 'sliced');
     if (next === 'model') {
       this.nozzleGroup.visible = false;
       if (this._transitionTrail) this._transitionTrail.visible = false;

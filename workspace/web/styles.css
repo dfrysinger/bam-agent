@@ -986,10 +986,17 @@ body.hud-hidden .canvas-hud {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
+.gc-raw-spacer { position: relative; width: 100%; }
+.gc-raw-inner { position: absolute; left: 0; right: 0; top: 0; will-change: transform; }
 .gc-line {
-  display: flex; align-items: baseline; gap: 7px; padding: 2px 8px; cursor: pointer;
+  display: flex; align-items: center; gap: 7px; height: 22px; padding: 0 8px; cursor: pointer;
   white-space: nowrap; overflow-x: auto; scrollbar-width: none;
   border-left: 2px solid transparent;
+}
+.gc-more-btn {
+  display: block; width: calc(100% - 16px); margin: 4px 8px; padding: 4px 8px;
+  font-size: 10.5px; color: var(--muted); text-align: center;
+  background: rgba(255, 255, 255, 0.04); border: 1px dashed rgba(255, 255, 255, 0.14); border-radius: 5px;
 }
 .gc-line::-webkit-scrollbar { display: none; }
 .gc-line:hover { background: rgba(255, 255, 255, 0.045); }
@@ -1274,7 +1281,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .gc-ch-sub { font-size: 11px; }
   .gc-step { min-height: 36px; padding: 5px 10px; }
   .gc-step-title { font-size: 12.5px; }
-  .gc-line { padding: 4px 10px; font-size: 12px; }
+  .gc-line { height: 28px; padding: 0 10px; font-size: 12px; }
   .gc-tok { padding: 2px 4px; }
   #stage.gcode-open .canvas-top-left-hud { right: 12px; }
   #stage.gcode-open .slice-v-rail { right: 10px; bottom: calc(42dvh + 72px); }

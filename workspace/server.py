@@ -11,6 +11,7 @@ canonical JSON state and on-demand canvas snapshot capture:
 """
 import argparse
 import base64
+import gzip
 import io
 import json
 import mimetypes
@@ -1235,22 +1236,37 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
+    def _accepts_gzip(self):
+        ae = self.headers.get("Accept-Encoding") or ""
+        return "gzip" in ae.lower()
+
     def _send_json(self, code, obj):
-        body = json.dumps(obj, default=str).encode("utf-8")
+        body = json.dumps(obj, separators=(",", ":"), default=str).encode("utf-8")
+        use_gz = self._accepts_gzip() and len(body) > 8192
+        if use_gz:
+            body = gzip.compress(body, compresslevel=4)
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, code, data, ctype="application/octet-stream"):
+    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None):
+        use_gz = self._accepts_gzip() and (pre_gzip is not None or len(data) > 16384)
+        body = pre_gzip if (use_gz and pre_gzip is not None) else (gzip.compress(data, compresslevel=4) if use_gz else data)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1322,7 +1338,12 @@ class Handler(BaseHTTPRequestHandler):
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
             else:
-                self._send_bytes(200, buf, "application/octet-stream")
+                gz_buf = getattr(HUB, "_slice_3d_gz_cache", None)
+                if getattr(HUB, "_slice_3d_gz_src", None) is not buf:
+                    gz_buf = gzip.compress(buf, compresslevel=4)
+                    HUB._slice_3d_gz_src = buf
+                    HUB._slice_3d_gz_cache = gz_buf
+                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf)
             return
         if p.startswith("/api/slice/layer/") and p.endswith("/gcode"):
             mid = p[len("/api/slice/layer/"):-len("/gcode")]

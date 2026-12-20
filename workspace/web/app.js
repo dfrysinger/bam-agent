@@ -2086,6 +2086,7 @@ function renderGcodeRawGloss(item, tokInfo = null) {
     if (btn) {
       btn.onclick = (e) => {
         e.stopPropagation();
+        rawVirt.selectedTokIdx = -1;
         if (gcodeSelectedTokEl) {
           gcodeSelectedTokEl.classList.remove('selected');
           gcodeSelectedTokEl = null;
@@ -2112,24 +2113,37 @@ function scrollListChildIntoView(container, child) {
   }
 }
 
+const filInfoCache = new Map();
+let filInfoCacheKey = '';
+
 function resolveSliceFilamentInfo(filIdx) {
   const hdr = printView.slice3d?.hdr;
   const cols = hdr?.filament_colours || sliceMeta?.filament_colours || [];
   const types = hdr?.filament_types || sliceMeta?.filament_types || [];
   const idx = Math.max(0, Number.isFinite(filIdx) ? filIdx : 0);
+  const ck = `${loadedPlateKey}|${cols.length}|${filData?.ams?.length || 0}|${filData?.catalog?.records?.length || 0}`;
+  if (ck !== filInfoCacheKey) {
+    filInfoCache.clear();
+    filInfoCacheKey = ck;
+  }
+  if (filInfoCache.has(idx)) return filInfoCache.get(idx);
   const rawHex = cols[idx] || cols[0] || '';
-  if (!rawHex && !types[idx]) return null;
+  if (!rawHex && !types[idx]) {
+    filInfoCache.set(idx, null);
+    return null;
+  }
   const hex = rawHex || '#9aa8bd';
   const matType = types[idx] || types[0] || 'PLA';
   const norm = hex.toUpperCase();
-  // Match live AMS slot or catalog name when available so user sees "Orange · PLA" instead of just hex!
   const amsHit = (filData?.ams || []).find((s) => (s.hex || '').toUpperCase() === norm);
   const catHit = !amsHit && (filData?.catalog?.records || []).find((r) => (r.hex || '').toUpperCase() === norm);
   const colName = amsHit?.name || catHit?.name || '';
   const shortName = colName ? colName.replace(/\s*\(.*?\)\s*/g, '').trim() : '';
   const slotTag = cols.length > 1 ? `#${idx + 1} ` : '';
   const label = shortName ? `${shortName} · ${matType}` : `${slotTag}${matType}`;
-  return { hex, label, title: `${shortName || `Filament #${idx + 1}`} (${matType}) · ${hex}` };
+  const res = { hex, label, title: `${shortName || `Filament #${idx + 1}`} (${matType}) · ${hex}` };
+  filInfoCache.set(idx, res);
+  return res;
 }
 
 function updateGcodeDashboard(item, tokInfo = null) {
@@ -2305,52 +2319,191 @@ function summarizeMoveChapter(ch) {
 }
 
 function findLineForSeg(segVal) {
-  const lines = gcodeCurrentData?.lines || [];
-  let match = null;
-  for (let i = 0; i < lines.length; i++) {
-    const it = lines[i];
-    if (it.seg === segVal && it.kind === 'extrude') return it;
-    if (it.seg <= segVal) match = it;
-    else break;
+  const lines = gcodeCurrentData?.lines;
+  if (!lines || !lines.length) return null;
+  // O(log N) binary search for the last line with item.seg <= segVal (preferring extrude match!)
+  let lo = 0, hi = lines.length - 1, ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].seg <= segVal) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return match || lines[0] || null;
+  // Walk back a few lines at equal segVal to prefer the actual 'extrude' move over trailing comments/wipes
+  for (let k = ans; k >= 0 && lines[k].seg === segVal; k--) {
+    if (lines[k].kind === 'extrude') return lines[k];
+  }
+  return lines[ans] || lines[0];
+}
+
+function findLineByLn(lnVal) {
+  const lines = gcodeCurrentData?.lines;
+  if (!lines || !lines.length || lnVal == null) return null;
+  let lo = 0, hi = lines.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = lines[mid].ln;
+    if (v === lnVal) return lines[mid];
+    if (v < lnVal) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return null;
+}
+
+// Virtualized viewport state for Raw G-code (renders only ~40 visible DOM rows even on 20,000+ line layers!)
+const rawVirt = {
+  items: [],
+  rowH: 22,
+  start: -1,
+  end: -1,
+  inner: null,
+  activeLn: null,
+  selectedTokIdx: -1,
+};
+
+function findRawVirtIdx(segVal, lnWanted) {
+  const items = rawVirt.items;
+  if (!items.length) return -1;
+  if (lnWanted != null) {
+    let lo = 0, hi = items.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = items[mid].ln;
+      if (v === lnWanted) return mid;
+      if (v < lnWanted) lo = mid + 1;
+      else hi = mid - 1;
+    }
+  }
+  let lo = 0, hi = items.length - 1, ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (items[mid].seg <= segVal) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  for (let k = ans; k >= 0 && items[k].seg === segVal; k--) {
+    if (items[k].kind === 'extrude') return k;
+  }
+  return ans;
+}
+
+function renderRawViewport(force = false) {
+  if (gcodeMode !== 'raw' || !rawVirt.inner) return;
+  const list = $('gcode-list');
+  const items = rawVirt.items;
+  const rowH = rawVirt.rowH;
+  const viewH = list.clientHeight || 260;
+  const sTop = list.scrollTop;
+  const first = Math.max(0, Math.floor(sTop / rowH) - 10);
+  const last = Math.min(items.length, Math.ceil((sTop + viewH) / rowH) + 12);
+  if (!force && first === rawVirt.start && last === rawVirt.end) return;
+  rawVirt.start = first;
+  rawVirt.end = last;
+
+  const inner = rawVirt.inner;
+  inner.style.transform = `translateY(${first * rowH}px)`;
+  inner.innerHTML = '';
+  gcodeActiveRowEl = null;
+  gcodeSelectedTokEl = null;
+
+  const frag = document.createDocumentFragment();
+  for (let i = first; i < last; i++) {
+    const item = items[i];
+    const row = document.createElement('div');
+    const isRowActive = rawVirt.activeLn === item.ln;
+    row.className = `gc-line kind-${item.kind}${isRowActive ? ' active' : ''}`;
+    row.dataset.ln = String(item.ln);
+    row.dataset.seg = String(item.seg);
+    row.dataset.kind = item.kind;
+    if (isRowActive) gcodeActiveRowEl = row;
+
+    const lnSpan = document.createElement('span');
+    lnSpan.className = 'gc-ln';
+    lnSpan.textContent = String(item.ln);
+    const txtSpan = document.createElement('span');
+    txtSpan.className = 'gc-txt';
+
+    const tokens = tokenizeGcodeLine(item.text);
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const t = tokens[ti];
+      const tokEl = document.createElement('span');
+      const isTokSel = isRowActive && rawVirt.selectedTokIdx === ti;
+      tokEl.className = `gc-tok gc-tok-${t.cls}${isTokSel ? ' selected' : ''}`;
+      tokEl.textContent = t.text;
+      if (isTokSel) gcodeSelectedTokEl = tokEl;
+      tokEl.onclick = (e) => {
+        e.stopPropagation();
+        if (rawVirt.activeLn !== item.ln) {
+          activeGcodeLineLn = item.ln;
+          rawVirt.activeLn = item.ln;
+          rawVirt.selectedTokIdx = -1;
+          updateGcodeDashboard(item, null);
+          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
+          renderRawViewport(true);
+          return;
+        }
+        if (rawVirt.selectedTokIdx === ti) {
+          rawVirt.selectedTokIdx = -1;
+          renderGcodeRawGloss(item, null);
+          renderRawViewport(true);
+          return;
+        }
+        rawVirt.selectedTokIdx = ti;
+        const info = explainGcodeToken(t.text, t.cmd, item);
+        updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
+        renderRawViewport(true);
+      };
+      txtSpan.appendChild(tokEl);
+    }
+
+    row.appendChild(lnSpan);
+    row.appendChild(txtSpan);
+    row.onclick = () => {
+      activeGcodeLineLn = item.ln;
+      rawVirt.activeLn = item.ln;
+      rawVirt.selectedTokIdx = -1;
+      updateGcodeDashboard(item, null);
+      setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
+      renderRawViewport(true);
+    };
+    frag.appendChild(row);
+  }
+  inner.appendChild(frag);
 }
 
 function highlightGcodeForSeg(segVal, scrollIntoView = true, targetLn = null) {
   if (!gcodeOpen || !gcodeCurrentData) return;
   const lnWanted = targetLn != null ? targetLn : activeGcodeLineLn;
-  const activeItem = (lnWanted != null ? gcodeCurrentData.lines?.find((l) => l.ln === lnWanted) : null) || findLineForSeg(segVal);
-  if (gcodeSelectedTokEl && targetLn == null) {
-    gcodeSelectedTokEl.classList.remove('selected');
-    gcodeSelectedTokEl = null;
+  const activeItem = (lnWanted != null ? findLineByLn(lnWanted) : null) || findLineForSeg(segVal);
+  if (targetLn == null) {
+    rawVirt.selectedTokIdx = -1;
+    updateGcodeDashboard(activeItem);
   }
-  if (targetLn == null) updateGcodeDashboard(activeItem);
 
   const list = $('gcode-list');
   if (gcodeMode === 'raw') {
-    const rows = list.children;
-    if (!rows.length) return;
-    let match = null;
-    if (lnWanted != null) {
-      for (let i = 0; i < rows.length; i++) {
-        if (+rows[i].dataset.ln === lnWanted) { match = rows[i]; break; }
+    const idx = findRawVirtIdx(segVal, lnWanted);
+    if (idx < 0) return;
+    const item = rawVirt.items[idx];
+    rawVirt.activeLn = item.ln;
+    if (scrollIntoView) {
+      const rowH = rawVirt.rowH;
+      const topY = idx * rowH;
+      const viewH = list.clientHeight || 260;
+      const pad = rowH * 2;
+      if (topY < list.scrollTop + pad) {
+        list.scrollTop = Math.max(0, topY - pad);
+      } else if (topY + rowH > list.scrollTop + viewH - pad) {
+        list.scrollTop = Math.max(0, topY - viewH + pad + rowH);
       }
     }
-    if (!match) {
-      for (let i = 0; i < rows.length; i++) {
-        const s = +rows[i].dataset.seg;
-        if (s === segVal && rows[i].dataset.kind === 'extrude') { match = rows[i]; break; }
-        if (s <= segVal) match = rows[i];
-        else break;
-      }
-    }
-    if (!match) match = rows[0];
-    if (gcodeActiveRowEl && gcodeActiveRowEl !== match) gcodeActiveRowEl.classList.remove('active');
-    gcodeActiveRowEl = match;
-    if (match) {
-      match.classList.add('active');
-      if (scrollIntoView) scrollListChildIntoView(list, match);
-    }
+    renderRawViewport(true);
     return;
   }
 
@@ -2450,76 +2603,21 @@ function renderGcodeLines(opts = {}) {
 
   if (gcodeMode === 'raw') {
     updateGcodeModeUi();
-    const frag = document.createDocumentFragment();
-    for (const item of gcodeCurrentData.lines) {
-      if (gcodeMovesOnly && item.kind !== 'extrude' && item.kind !== 'feature') continue;
-      const row = document.createElement('div');
-      row.className = `gc-line kind-${item.kind}`;
-      row.dataset.ln = String(item.ln);
-      row.dataset.seg = String(item.seg);
-      row.dataset.kind = item.kind;
-      row.dataset.feat = item.feat || '';
-      const lnSpan = document.createElement('span');
-      lnSpan.className = 'gc-ln';
-      lnSpan.textContent = String(item.ln);
-      const txtSpan = document.createElement('span');
-      txtSpan.className = 'gc-txt';
-
-      const tokens = tokenizeGcodeLine(item.text);
-      for (const t of tokens) {
-        const tokEl = document.createElement('span');
-        tokEl.className = `gc-tok gc-tok-${t.cls}`;
-        tokEl.textContent = t.text;
-        tokEl.onclick = (e) => {
-          e.stopPropagation();
-          // 1st click on an inactive line selects the line (moves head + shows compact 1-line summary);
-          // 2nd click on a code chunk in the active line opens that chunk's explanation;
-          // clicking the already-selected chunk again closes the token explanation back to the line summary!
-          if (gcodeActiveRowEl !== row) {
-            activeGcodeLineLn = item.ln;
-            if (gcodeActiveRowEl) gcodeActiveRowEl.classList.remove('active');
-            gcodeActiveRowEl = row;
-            row.classList.add('active');
-            if (gcodeSelectedTokEl) {
-              gcodeSelectedTokEl.classList.remove('selected');
-              gcodeSelectedTokEl = null;
-            }
-            updateGcodeDashboard(item, null);
-            setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
-            return;
-          }
-          if (gcodeSelectedTokEl === tokEl) {
-            tokEl.classList.remove('selected');
-            gcodeSelectedTokEl = null;
-            renderGcodeRawGloss(item, null);
-            return;
-          }
-          if (gcodeSelectedTokEl) gcodeSelectedTokEl.classList.remove('selected');
-          gcodeSelectedTokEl = tokEl;
-          tokEl.classList.add('selected');
-          const info = explainGcodeToken(t.text, t.cmd, item);
-          updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
-        };
-        txtSpan.appendChild(tokEl);
-      }
-
-      row.appendChild(lnSpan);
-      row.appendChild(txtSpan);
-      row.onclick = () => {
-        activeGcodeLineLn = item.ln;
-        if (gcodeActiveRowEl && gcodeActiveRowEl !== row) gcodeActiveRowEl.classList.remove('active');
-        gcodeActiveRowEl = row;
-        row.classList.add('active');
-        if (gcodeSelectedTokEl) {
-          gcodeSelectedTokEl.classList.remove('selected');
-          gcodeSelectedTokEl = null;
-        }
-        updateGcodeDashboard(item, null);
-        setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
-      };
-      frag.appendChild(row);
-    }
-    list.appendChild(frag);
+    rawVirt.items = gcodeMovesOnly
+      ? gcodeCurrentData.lines.filter((it) => it.kind === 'extrude' || it.kind === 'feature')
+      : gcodeCurrentData.lines;
+    rawVirt.rowH = window.innerWidth <= 900 ? 28 : 22;
+    rawVirt.start = -1;
+    rawVirt.end = -1;
+    const spacer = document.createElement('div');
+    spacer.className = 'gc-raw-spacer';
+    spacer.style.height = `${rawVirt.items.length * rawVirt.rowH}px`;
+    const inner = document.createElement('div');
+    inner.className = 'gc-raw-inner';
+    spacer.appendChild(inner);
+    rawVirt.inner = inner;
+    list.appendChild(spacer);
+    list.onscroll = () => { if (gcodeMode === 'raw') renderRawViewport(false); };
     if (preserveScroll) {
       list.scrollTop = prevScrollTop;
       highlightGcodeForSeg(activeLayerProg, false);
@@ -2528,6 +2626,8 @@ function renderGcodeLines(opts = {}) {
     }
     return;
   }
+  rawVirt.inner = null;
+  list.onscroll = null;
 
   // Plain-English Collapsible Chapters Mode
   gcodeChapters = buildGcodeChapters(gcodeCurrentData.lines);
@@ -2639,8 +2739,38 @@ function renderGcodeLines(opts = {}) {
     if (isOpen && ch.type !== 'setting') {
       const body = document.createElement('div');
       body.className = 'gc-ch-body';
-      for (const item of ch.items) {
-        if (!item.plain) continue;
+      // Window giant chapters (>180 steps, e.g. dense 5,000-move infill!) around the active step so DOM stays ultra-fast!
+      const validItems = ch.items.filter((it) => it.plain);
+      const MAX_WIN = 180;
+      let winStart = 0;
+      let winEnd = validItems.length;
+      if (validItems.length > MAX_WIN && !ch._showAllSteps) {
+        let centerIdx = 0;
+        if (activeGcodeLineLn != null) {
+          const found = validItems.findIndex((it) => it.ln === activeGcodeLineLn);
+          if (found >= 0) centerIdx = found;
+        } else if (activeLayerProg >= ch.segStart && activeLayerProg <= ch.segEnd) {
+          const found = validItems.findIndex((it) => it.seg >= activeLayerProg);
+          if (found >= 0) centerIdx = found;
+        }
+        winStart = Math.max(0, centerIdx - Math.floor(MAX_WIN * 0.4));
+        winEnd = Math.min(validItems.length, winStart + MAX_WIN);
+        winStart = Math.max(0, winEnd - MAX_WIN);
+      }
+      if (winStart > 0) {
+        const btnPrev = document.createElement('button');
+        btnPrev.type = 'button';
+        btnPrev.className = 'gc-more-btn';
+        btnPrev.textContent = `Show all ${validItems.length.toLocaleString()} steps (${winStart} earlier hidden)`;
+        btnPrev.onclick = (e) => {
+          e.stopPropagation();
+          ch._showAllSteps = true;
+          renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
+        };
+        body.appendChild(btnPrev);
+      }
+      for (let wi = winStart; wi < winEnd; wi++) {
+        const item = validItems[wi];
         const stEl = document.createElement('div');
         stEl.className = `gc-step tag-${item.tag || item.kind}`;
         stEl.dataset.ln = String(item.ln);
@@ -2664,6 +2794,18 @@ function renderGcodeLines(opts = {}) {
           highlightGcodeForSeg(item.seg, false, item.ln);
         };
         body.appendChild(stEl);
+      }
+      if (winEnd < validItems.length) {
+        const btnMore = document.createElement('button');
+        btnMore.type = 'button';
+        btnMore.className = 'gc-more-btn';
+        btnMore.textContent = `Show remaining ${(validItems.length - winEnd).toLocaleString()} steps`;
+        btnMore.onclick = (e) => {
+          e.stopPropagation();
+          ch._showAllSteps = true;
+          renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
+        };
+        body.appendChild(btnMore);
       }
       chEl.appendChild(body);
     }
@@ -2708,6 +2850,9 @@ async function loadGcodeForActiveLayer() {
     return;
   }
   const data = await r.json();
+  if (Array.isArray(data?.lines)) {
+    for (let i = 0; i < data.lines.length; i++) data.lines[i]._idx = i;
+  }
   gcodeCache.set(ck, data);
   // Guard in case user scrubbed to another layer while fetching
   if (getLayerList()[activeLayerIdx]?.layer !== lay.layer) return;
@@ -2846,7 +2991,7 @@ function buildTransitionTrailForItem(item) {
   const tag = item.tag || item.kind;
   if (tag !== 'wipe' && tag !== 'zhop' && tag !== 'travel' && tag !== 'ams') return null;
   const lines = gcodeCurrentData.lines;
-  const idx = lines.findIndex((l) => l.ln === item.ln);
+  const idx = typeof item._idx === 'number' ? item._idx : lines.findIndex((l) => l.ln === item.ln);
   if (idx <= 0) return null;
   for (let k = idx - 1; k >= 0; k--) {
     const prev = lines[k];
