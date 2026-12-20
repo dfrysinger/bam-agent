@@ -669,7 +669,7 @@ export class AssemblyView {
     // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
     // central orifice, with the molten filament emerging narrower at the hole and extending all the way down
     // to the bottom of the active layer (scaled dynamically by layer height in _updateNozzleMarker!).
-    const filGeo = new THREE.CylinderGeometry(0.115, 0.185, 1.0, 24, 1, false);
+    const filGeo = new THREE.CylinderGeometry(0.115, 0.205, 1.0, 24, 1, false);
     filGeo.translate(0, 0.5, 0); // unit height [0..1] -> positioned at -layerH and scaled to (0.44 + layerH)
     this._nozFilamentMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, roughness: 0.22, metalness: 0.02,
