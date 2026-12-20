@@ -2971,19 +2971,21 @@ async function stepGcode(delta) {
 
 function visibleCanvasInsets(worldKind = 'print') {
   const isMob = window.innerWidth <= 900;
+  const isMobLandscape = isMob && window.innerWidth > window.innerHeight && window.innerHeight <= 520;
+  const topBarH = hudHidden ? 0 : Math.round($('topbar')?.getBoundingClientRect().height || (isMob ? 52 : 44));
   if (worldKind === 'assembly') {
-    return { left: 16, right: 16, top: 60, bottom: isMob ? 64 : 24 };
+    return { left: 16, right: 16, top: topBarH + (hudHidden ? 16 : 60), bottom: hudHidden ? 16 : (isMob ? 64 : 24) };
   }
-  const hasRails = $('stage')?.classList.contains('slicer-rails-active');
+  const hasRails = !hudHidden && $('stage')?.classList.contains('slicer-rails-active');
   let right = hasRails ? 62 : 16;
-  let bottom = hasRails ? (isMob ? 118 : 88) : (isMob ? 64 : 24);
-  const top = 64;
+  let bottom = hasRails ? (isMob ? 114 : 88) : (hudHidden ? 16 : (isMob ? 60 : 24));
+  const top = topBarH + (hudHidden ? 16 : 62);
   const left = 14;
   if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
-    if (isMob) {
-      const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.42;
-      bottom = Math.round(gh + (hasRails ? 116 : 64));
+    if (isMob && !isMobLandscape) {
+      const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.40;
+      bottom = Math.round(gh + (hasRails ? 112 : 60));
     } else {
       const gw = gp ? gp.getBoundingClientRect().width : 330;
       right = Math.round(gw + (hasRails ? 64 : 18));
@@ -4049,8 +4051,109 @@ $('slice-v-rail').addEventListener('wheel', (e) => {
   setActiveLayerIndex(activeLayerIdx + dir * step);
 }, { passive: false });
 
-$('btn-layer-up').onclick = () => { setActiveLayerIndex(activeLayerIdx + 1); flashVLayerTooltip(); };
-$('btn-layer-down').onclick = () => { setActiveLayerIndex(activeLayerIdx - 1); flashVLayerTooltip(); };
+// Press-and-hold auto-repeat playback for slider & G-code stepper arrows (async-safe, zero overlap, iOS-clean!)
+function bindHoldRepeat(el, stepFn, opts = {}) {
+  if (!el) return;
+  const initialDelay = opts.initialDelay ?? 300;
+  const getInterval = typeof opts.interval === 'function' ? opts.interval : () => (opts.interval ?? 110);
+  let active = false;
+  let pointerId = null;
+  let timer = null;
+  let holdStart = 0;
+  let tickCount = 0;
+  let suppressClickUntil = 0;
+
+  const stop = () => {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    timer = null;
+    el.classList.remove('holding');
+    if (pointerId != null) {
+      try { el.releasePointerCapture(pointerId); } catch (_) {}
+      pointerId = null;
+    }
+  };
+
+  const runTick = async () => {
+    if (!active) return;
+    tickCount += 1;
+    const elapsedMs = performance.now() - holdStart;
+    let cont = true;
+    try {
+      const res = await stepFn({ tick: tickCount, elapsedMs });
+      if (res === false) cont = false;
+    } catch (_) {
+      cont = false;
+    }
+    if (!active || !cont) {
+      stop();
+      return;
+    }
+    const waitMs = Math.max(32, getInterval(elapsedMs, tickCount));
+    timer = setTimeout(runTick, waitMs);
+  };
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || el.disabled) return;
+    e.preventDefault();
+    stop();
+    active = true;
+    pointerId = e.pointerId;
+    holdStart = performance.now();
+    tickCount = 0;
+    suppressClickUntil = holdStart + 800;
+    el.classList.add('holding');
+    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    Promise.resolve(stepFn({ tick: 0, elapsedMs: 0 })).then((res) => {
+      if (!active || res === false) { stop(); return; }
+      timer = setTimeout(runTick, initialDelay);
+    }).catch(() => stop());
+  });
+
+  el.addEventListener('pointermove', (e) => {
+    if (!active || e.pointerId !== pointerId) return;
+    const r = el.getBoundingClientRect();
+    const pad = 56;
+    if (e.clientX < r.left - pad || e.clientX > r.right + pad || e.clientY < r.top - pad || e.clientY > r.bottom + pad) {
+      stop();
+    }
+  });
+
+  el.addEventListener('pointerup', (e) => {
+    if (e.pointerId === pointerId) {
+      suppressClickUntil = performance.now() + 450;
+      stop();
+    }
+  });
+  el.addEventListener('pointercancel', (e) => { if (e.pointerId === pointerId) stop(); });
+  el.addEventListener('lostpointercapture', (e) => { if (e.pointerId === pointerId) stop(); });
+  window.addEventListener('blur', stop);
+
+  // Preserve keyboard Enter/Space accessibility while suppressing duplicate pointer clicks
+  el.addEventListener('click', (e) => {
+    if (performance.now() < suppressClickUntil) {
+      e.preventDefault();
+      return;
+    }
+    stepFn({ tick: 0, elapsedMs: 0 });
+  });
+}
+
+bindHoldRepeat($('btn-layer-up'), () => {
+  const maxIdx = Math.max(0, getLayerList().length - 1);
+  if (activeLayerIdx >= maxIdx) { flashVLayerTooltip(); return false; }
+  setActiveLayerIndex(activeLayerIdx + 1);
+  flashVLayerTooltip();
+  return activeLayerIdx < maxIdx;
+}, { initialDelay: 300, interval: (ms) => (ms > 1500 ? 75 : 120) });
+
+bindHoldRepeat($('btn-layer-down'), () => {
+  if (activeLayerIdx <= 0) { flashVLayerTooltip(); return false; }
+  setActiveLayerIndex(activeLayerIdx - 1);
+  flashVLayerTooltip();
+  return activeLayerIdx > 0;
+}, { initialDelay: 300, interval: (ms) => (ms > 1500 ? 75 : 120) });
 $('btn-below-mode').onclick = () => {
   belowModeBeforeTop2D = null;
   const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
@@ -4117,14 +4220,34 @@ $('slice-prog-bar').addEventListener('wheel', (e) => {
   setLayerProgression(activeLayerProg + dir * step, { trackNozzle: 'soft' });
 }, { passive: false });
 
-$('btn-prog-prev').onclick = () => { setLayerProgression(activeLayerProg - 1, { trackNozzle: 'soft' }); flashProgTooltip(); };
-$('btn-prog-next').onclick = () => { setLayerProgression(activeLayerProg + 1, { trackNozzle: 'soft' }); flashProgTooltip(); };
+const stepTimelineByHold = (dir, { tick, elapsedMs }) => {
+  if (activeLayerSegMax <= 0) return false;
+  if (dir < 0 && activeLayerProg <= 0) { flashProgTooltip(); return false; }
+  if (dir > 0 && activeLayerProg >= activeLayerSegMax) { flashProgTooltip(); return false; }
+  let stride = 1;
+  if (tick > 0 && elapsedMs > 1100) {
+    const maxCruise = Math.max(4, Math.min(24, Math.round(activeLayerSegMax / 380)));
+    if (elapsedMs > 2800) stride = maxCruise;
+    else if (elapsedMs > 1900) stride = Math.min(maxCruise, 4);
+    else stride = 2;
+  }
+  const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir * stride));
+  setLayerProgression(next, { trackNozzle: 'soft' });
+  flashProgTooltip();
+  return dir < 0 ? next > 0 : next < activeLayerSegMax;
+};
+bindHoldRepeat($('btn-prog-prev'), (ctx) => stepTimelineByHold(-1, ctx), { initialDelay: 280, interval: 62 });
+bindHoldRepeat($('btn-prog-next'), (ctx) => stepTimelineByHold(+1, ctx), { initialDelay: 280, interval: 62 });
 
 $('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
-$('btn-gcode-prev').onclick = () => stepGcode(-1);
-$('btn-gcode-next').onclick = () => stepGcode(+1);
-if ($('btn-gcode-mob-prev')) $('btn-gcode-mob-prev').onclick = () => stepGcode(-1);
-if ($('btn-gcode-mob-next')) $('btn-gcode-mob-next').onclick = () => stepGcode(+1);
+const gcodeHoldOpts = {
+  initialDelay: 300,
+  interval: (ms) => (gcodeMode === 'raw' ? (ms > 1400 ? 55 : 90) : (ms > 1500 ? 90 : 145)),
+};
+bindHoldRepeat($('btn-gcode-prev'), () => stepGcode(-1), gcodeHoldOpts);
+bindHoldRepeat($('btn-gcode-next'), () => stepGcode(+1), gcodeHoldOpts);
+bindHoldRepeat($('btn-gcode-mob-prev'), () => stepGcode(-1), gcodeHoldOpts);
+bindHoldRepeat($('btn-gcode-mob-next'), () => stepGcode(+1), gcodeHoldOpts);
 document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
   btn.onclick = () => {
     const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';

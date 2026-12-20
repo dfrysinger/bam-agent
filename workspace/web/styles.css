@@ -10,10 +10,22 @@
   --ok: #38d37b;
   --warn: #f4c244;
   --err: #ff5454;
+  --topbar-h: 44px;
+  --hud-top: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+  --mob-edge-b: max(10px, calc(var(--safe-b) - 12px));
+  --mob-gc-h: 40%;
 }
 * { box-sizing: border-box; }
-html, body {
-  margin: 0; height: 100%; overflow: hidden;
+html {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: var(--bg);
+}
+body {
+  margin: 0; padding: 0;
+  position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   overscroll-behavior: none;
@@ -42,11 +54,18 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
 }
 
 #topbar {
-  height: calc(44px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) 12px 0 12px;
-  background: var(--panel);
+  position: fixed; top: 0; left: 0; right: 0; z-index: 70;
+  height: var(--hud-top);
+  padding: env(safe-area-inset-top) calc(12px + var(--safe-r)) 0 calc(12px + var(--safe-l));
+  background: rgba(24, 28, 35, 0.94); backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 12px;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+body.hud-hidden #topbar {
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
 }
 .brand { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 440px; }
 #file-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -103,19 +122,27 @@ button.active-btn { background: #1e4268; border-color: var(--accent); color: #ff
 button.mini { padding: 3px 7px; font-size: 11px; }
 
 #layout {
+  position: fixed; inset: 0;
   display: flex;
-  height: calc(100vh - 44px);
-  height: calc(100dvh - 44px - env(safe-area-inset-top));
+  width: 100%; height: 100%;
 }
 #left-panel {
   width: 300px; flex: none; background: var(--panel);
   border-right: 1px solid var(--border);
+  margin-top: var(--hud-top);
+  transition: margin-top 0.18s ease;
   display: flex; flex-direction: column; overflow: hidden;
 }
 #right-panel {
   width: 330px; flex: none; background: var(--panel);
   border-left: 1px solid var(--border);
+  margin-top: var(--hud-top);
+  transition: margin-top 0.18s ease;
   display: flex; flex-direction: column; overflow: hidden;
+}
+body.hud-hidden #left-panel,
+body.hud-hidden #right-panel {
+  margin-top: 0;
 }
 .panel-group { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .section { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; min-height: 0; }
@@ -393,13 +420,13 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 
 /* Top-Right Floating Canvas Tools (Pin + Backdrop) */
 .canvas-top-left-hud {
-  position: absolute; top: 14px; right: 16px; z-index: 22;
+  position: absolute; top: calc(var(--hud-top) + 12px); right: calc(16px + var(--safe-r)); z-index: 22;
   display: flex; align-items: center; gap: 6px; user-select: none;
 }
 
 /* Floating 3D Canvas HUD (Bottom-Left: ViewCube) */
 .canvas-hud {
-  position: absolute; bottom: 14px; left: 16px; z-index: 15;
+  position: absolute; bottom: 14px; left: calc(16px + var(--safe-l)); z-index: 15;
   display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
   user-select: none; pointer-events: none;
 }
@@ -517,7 +544,7 @@ body.hud-hidden .canvas-hud {
 
 /* Subtle active 1-handed gesture badge (Zoom / Pan) */
 .gesture-pill {
-  position: absolute; top: 64px; left: 50%; transform: translateX(-50%); z-index: 35;
+  position: absolute; top: calc(var(--hud-top) + 64px); left: 50%; transform: translateX(-50%); z-index: 35;
   padding: 5px 12px; border-radius: 999px; pointer-events: none;
   background: rgba(16, 22, 34, 0.92); border: 1px solid rgba(61, 165, 255, 0.7);
   color: #cfe7ff; font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
@@ -526,7 +553,7 @@ body.hud-hidden .canvas-hud {
 
 /* Floating Print Plate Top Bar (Model / Sliced / Overlay + 2D Top + Debug Color + Seams) */
 .view-3d-switcher {
-  position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 16;
+  position: absolute; top: calc(var(--hud-top) + 12px); left: 50%; transform: translateX(-50%); z-index: 16;
   display: inline-flex; align-items: center; gap: 3px; padding: 3px 5px;
   background: rgba(24, 28, 35, 0.84); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 9px;
@@ -559,7 +586,7 @@ body.hud-hidden .canvas-hud {
   background: #00f5ff; box-shadow: 0 0 6px #00f5ff;
 }
 .color-menu-pop {
-  position: absolute; top: 54px; left: 50%; transform: translateX(-50%); z-index: 45;
+  position: absolute; top: calc(var(--hud-top) + 52px); left: 50%; transform: translateX(-50%); z-index: 45;
   min-width: 178px; padding: 5px;
   background: rgba(20, 24, 32, 0.96); backdrop-filter: blur(14px);
   border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 10px;
@@ -585,7 +612,7 @@ body.hud-hidden .canvas-hud {
 
 /* Top-Left Square World Portal (100% thumbnail; title & details slide out below on hover!) */
 .world-pip {
-  position: absolute; top: 14px; left: 16px; z-index: 26;
+  position: absolute; top: calc(var(--hud-top) + 12px); left: calc(16px + var(--safe-l)); z-index: 26;
   display: flex; flex-direction: column; align-items: flex-start;
   padding: 0; background: transparent; border: none; border-radius: 10px;
   cursor: pointer; text-align: left;
@@ -626,7 +653,7 @@ body.hud-hidden .canvas-hud {
 
 /* Right-Edge Precision Vertical Layer Slider Rail (matches timeline scrubber + left-drag gear zoom!) */
 .slice-v-rail {
-  position: absolute; right: 16px; top: 54px; bottom: 70px; z-index: 16;
+  position: absolute; right: calc(16px + var(--safe-r)); top: calc(var(--hud-top) + 52px); bottom: 70px; z-index: 16;
   width: 52px; padding: 8px 5px;
   background: rgba(24, 28, 35, 0.86); backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px;
@@ -645,8 +672,12 @@ body.hud-hidden .canvas-hud {
   width: 28px; height: 22px; padding: 0; border-radius: 5px; flex: none;
   font-size: 10px; line-height: 1; display: grid; place-items: center;
   background: rgba(33, 38, 48, 0.9); border: 1px solid var(--border); color: var(--text);
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .v-step-btn:hover { border-color: var(--accent); background: var(--card-hover); }
+.v-step-btn.holding, .prog-step-btn.holding, .gc-ico-btn.holding, .gc-mob-step-btn.holding {
+  background: #1e4268 !important; border-color: var(--accent) !important; color: #fff !important;
+}
 .v-layer-track {
   position: relative; flex: 1; min-height: 80px; width: 32px; padding: 9px 0;
   display: flex; justify-content: center; cursor: ns-resize; touch-action: none;
@@ -741,6 +772,7 @@ body.hud-hidden .canvas-hud {
 .prog-step-btn {
   width: 24px; height: 24px; padding: 0; border-radius: 5px; flex: none;
   font-size: 14px; line-height: 1; display: grid; place-items: center;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .prog-gcode-btn {
   height: 24px; padding: 0 8px; border-radius: 5px; flex: none;
@@ -795,12 +827,14 @@ body.hud-hidden .canvas-hud {
 
 /* Floating Right-Side G-code Overlay Drawer (overlays stage -> zero canvas resize / zero perspective shift!) */
 .gcode-panel {
-  position: absolute; top: 0; right: 0; bottom: 0; width: 330px; z-index: 30;
+  position: absolute; top: var(--hud-top); right: 0; bottom: 0; width: 330px; z-index: 30;
   background: rgba(24, 28, 35, 0.96); backdrop-filter: blur(12px);
   border-left: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: -12px 0 32px rgba(0, 0, 0, 0.48);
   display: flex; flex-direction: column; overflow: hidden;
+  transition: top 0.18s ease;
 }
+body.hud-hidden .gcode-panel { top: 0; }
 #stage.gcode-open .canvas-top-left-hud,
 #stage.gcode-open .slice-v-rail,
 #stage.gcode-open .slice-prog-bar { right: 346px; }
@@ -834,6 +868,7 @@ body.hud-hidden .canvas-hud {
   width: 24px; height: 22px; padding: 0; border: none; border-radius: 5px;
   background: transparent; color: var(--text); font-size: 10px; line-height: 1;
   display: grid; place-items: center;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .gc-ico-btn:hover { background: var(--card-hover); }
 .gc-ico-btn:active { background: #1e4268; color: #fff; }
@@ -861,19 +896,20 @@ body.hud-hidden .canvas-hud {
 .gc-moves-chk { font-size: 11px; white-space: nowrap; }
 .gc-mob-step-fab {
   position: absolute; left: 50%; transform: translateX(-50%);
-  bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 12;
-  display: inline-flex; align-items: center; padding: 3px;
-  background: rgba(24, 29, 39, 0.92); backdrop-filter: blur(12px);
+  bottom: max(6px, calc(var(--safe-b) - 14px)); z-index: 12;
+  display: none; flex-direction: row; align-items: center; padding: 2px;
+  background: rgba(20, 25, 35, 0.88); backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 999px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.56);
 }
 .gc-mob-step-btn {
-  width: 58px; height: 42px; border: none; border-radius: 999px;
-  background: transparent; color: var(--text); font-size: 16px; line-height: 1;
+  width: 56px; height: 38px; border: none; border-radius: 999px;
+  background: transparent; color: var(--text); font-size: 15px; line-height: 1;
   display: grid; place-items: center; padding: 0;
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
 }
 .gc-mob-step-btn:active { background: #1e4268; color: #fff; }
-.gc-mob-step-sep { width: 1px; height: 22px; background: rgba(255, 255, 255, 0.14); }
+.gc-mob-step-sep { width: 1px; height: 20px; background: rgba(255, 255, 255, 0.15); flex: none; }
 .gcode-dash {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
 }
@@ -1114,15 +1150,12 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
 /* ==================== Mobile & Tablet Responsive PWA Layout (Apple HIG >=44px targets) ==================== */
 @media (max-width: 900px) {
+  :root { --topbar-h: 52px; }
   .mob-only { display: inline-grid; place-items: center; }
+  .gc-mob-step-fab.mob-only { display: inline-flex; flex-direction: row; align-items: center; }
   #topbar {
-    height: calc(54px + env(safe-area-inset-top));
     gap: 6px;
-    padding: env(safe-area-inset-top) 8px 0 8px;
-  }
-  #layout {
-    height: calc(100vh - 54px);
-    height: calc(100dvh - 54px - env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) calc(8px + var(--safe-r)) 0 calc(8px + var(--safe-l));
   }
   .mob-nav-btn {
     width: 44px; height: 44px; font-size: 22px; border-radius: 10px;
@@ -1139,11 +1172,12 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   /* Slide-over drawers for Left (Plates/Parts/Findings/Pins) & Right (Filaments) panels */
   #left-panel, #right-panel {
     position: fixed;
-    top: calc(54px + env(safe-area-inset-top));
+    top: var(--hud-top);
     bottom: 0;
+    margin-top: 0;
     width: min(88vw, 350px);
     z-index: 60;
-    padding-bottom: env(safe-area-inset-bottom);
+    padding-bottom: var(--safe-b);
     box-shadow: 0 12px 42px rgba(0, 0, 0, 0.72);
     transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -1165,36 +1199,36 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* Floating Top Bar: compact 2-item pill (3D/2D + Color Menu) centered cleanly between corners */
   .view-3d-switcher {
-    top: 12px; left: 50%; transform: translateX(-50%);
-    max-width: calc(100vw - 178px);
+    top: calc(var(--hud-top) + 10px); left: 50%; transform: translateX(-50%);
+    max-width: calc(100vw - 178px - var(--safe-l) - var(--safe-r));
     min-height: 44px; gap: 3px; padding: 3px 5px; border-radius: 12px;
   }
   .v3d-btn { min-height: 38px; padding: 0 12px; font-size: 14px; border-radius: 8px; }
   .v3d-sep { height: 22px; margin: 0 2px; }
-  .color-menu-pop { top: 62px; min-width: 206px; padding: 6px; border-radius: 13px; }
+  .color-menu-pop { top: calc(var(--hud-top) + 60px); min-width: 206px; padding: 6px; border-radius: 13px; }
   .cmenu-opt, .cmenu-seam-row { min-height: 42px; font-size: 14.5px; padding: 8px 12px; border-radius: 8px; }
   .cmenu-seam-row input { width: 19px; height: 19px; }
 
   /* Top-Left World Portal: larger, legible 64x64 square thumbnail */
-  .world-pip { top: 12px; left: 12px; right: auto; }
+  .world-pip { top: calc(var(--hud-top) + 10px); left: calc(12px + var(--safe-l)); right: auto; }
   .pip-square { width: 64px; height: 64px; border-radius: 12px; }
   .pip-drawer { display: none; }
 
   /* Floating contextual selection / action pill: HIG 44px pill clear of ViewCube & bottom timeline! */
   .sel-float-chip {
-    bottom: calc(14px + env(safe-area-inset-bottom));
-    left: auto; right: 12px; transform: none;
-    max-width: calc(100vw - 108px);
+    bottom: calc(var(--mob-edge-b) + 4px);
+    left: auto; right: calc(12px + var(--safe-r)); transform: none;
+    max-width: calc(100vw - 108px - var(--safe-l) - var(--safe-r));
     min-height: 46px; padding: 3px 6px; border-radius: 13px;
   }
   #stage.slicer-rails-active .sel-float-chip {
-    bottom: calc(78px + env(safe-area-inset-bottom));
-    right: 70px;
-    max-width: calc(100vw - 166px);
+    bottom: calc(var(--mob-edge-b) + 68px);
+    right: calc(70px + var(--safe-r));
+    max-width: calc(100vw - 166px - var(--safe-l) - var(--safe-r));
   }
   #stage.gcode-open .sel-float-chip {
     left: auto;
-    bottom: calc(42dvh + 76px);
+    bottom: calc(var(--mob-gc-h) + 74px);
   }
   .chip-swatch-btn { min-width: 38px; min-height: 40px; padding: 0 6px; }
   .chip-fil-btn, .chip-act-btn { min-height: 40px; font-size: 13.5px; padding: 0 9px; }
@@ -1203,7 +1237,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* Top-Right Pin & Backdrop hug top-right corner cleanly (zero Safari back-swipe conflict!) */
   .canvas-top-left-hud {
-    top: 12px; left: auto; right: 12px;
+    top: calc(var(--hud-top) + 10px); left: auto; right: calc(12px + var(--safe-r));
     flex-direction: row; gap: 8px;
   }
   .hud-icon-btn {
@@ -1213,8 +1247,9 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* Vertical Layer Rail sits cleanly under Top-Right Pin/Backdrop buttons */
   .slice-v-rail {
-    right: 10px; top: 68px;
-    bottom: calc(80px + env(safe-area-inset-bottom));
+    right: calc(10px + var(--safe-r));
+    top: calc(var(--hud-top) + 64px);
+    bottom: calc(var(--mob-edge-b) + 70px);
     width: 54px; padding: 8px 4px; gap: 6px; border-radius: 14px;
   }
   .v-rail-readout strong { font-size: 12px; }
@@ -1230,20 +1265,20 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* ViewCube hugs bottom-left corner in Assembly/Model, lifts cleanly above timeline ONLY when sliders are active! */
   .canvas-hud {
-    left: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom));
+    left: calc(12px + var(--safe-l));
+    bottom: calc(var(--mob-edge-b) + 2px);
     transform: scale(0.84);
     transform-origin: bottom left;
     transition: bottom 0.18s ease, opacity 0.18s ease;
   }
   #stage.slicer-rails-active .canvas-hud {
-    bottom: calc(80px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mob-edge-b) + 70px);
   }
 
   /* Full-width HIG 44px bottom progression scrubber */
   .slice-prog-bar, .slice-prog-bar.wide-2d {
-    left: 10px; right: 10px;
-    bottom: calc(10px + env(safe-area-inset-bottom));
+    left: calc(10px + var(--safe-l)); right: calc(10px + var(--safe-r));
+    bottom: var(--mob-edge-b);
     min-height: 58px; padding: 6px 8px; gap: 6px; border-radius: 14px;
   }
   .prog-step-btn { width: 44px; height: 44px; font-size: 26px; border-radius: 10px; }
@@ -1254,26 +1289,27 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .slice-prog-bar.is-zoomed .prog-thumb { width: 30px; height: 30px; }
   .prog-zoom-badge { bottom: 62px; font-size: 12.5px; padding: 5px 11px; }
   .slice-legend {
-    bottom: calc(74px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mob-edge-b) + 64px);
     font-size: 11px; padding: 4px 10px; gap: 6px;
   }
   .legend-bar { width: 72px; }
 
-  /* Bottom-sheet G-code drawer on mobile (keep 3D canvas visible in top half!) */
+  /* Bottom-sheet G-code drawer on mobile (responsive % of true full height!) */
   .gcode-panel {
     top: auto; left: 0; right: 0; bottom: 0;
-    width: 100%; height: 42dvh;
+    width: 100%; height: var(--mob-gc-h);
     border-left: none; border-top: 1px solid rgba(255, 255, 255, 0.16);
-    padding-bottom: env(safe-area-inset-bottom);
+    padding-bottom: max(4px, calc(var(--safe-b) - 10px));
     box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.55);
   }
+  body.hud-hidden .gcode-panel { top: auto; }
   .gcode-header { padding: 5px 8px; gap: 4px; }
   .gc-step-group { display: none; }
   .gc-mode-btn { height: 26px; padding: 0 10px; font-size: 12px; }
   .gc-fil-pill { height: 26px; font-size: 11px; max-width: 130px; }
   .gc-ico-btn { width: 28px; height: 26px; font-size: 11px; }
   .gc-compact-btn { height: 28px; padding: 0 9px; font-size: 11.5px; }
-  .gcode-list { padding-bottom: 68px; }
+  .gcode-list { padding-bottom: 50px; }
   .gc-ch-head { min-height: 40px; padding: 6px 10px; }
   .gc-ch-chev { width: 28px; height: 28px; }
   .gc-ch-chev svg { width: 17px; height: 17px; }
@@ -1283,29 +1319,29 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .gc-step-title { font-size: 12.5px; }
   .gc-line { height: 28px; padding: 0 10px; font-size: 12px; }
   .gc-tok { padding: 2px 4px; }
-  #stage.gcode-open .canvas-top-left-hud { right: 12px; }
-  #stage.gcode-open .slice-v-rail { right: 10px; bottom: calc(42dvh + 72px); }
+  #stage.gcode-open .canvas-top-left-hud { right: calc(12px + var(--safe-r)); }
+  #stage.gcode-open .slice-v-rail { right: calc(10px + var(--safe-r)); bottom: calc(var(--mob-gc-h) + 70px); }
   #stage.gcode-open .slice-prog-bar {
-    right: 10px;
-    bottom: calc(42dvh + 8px);
+    right: calc(10px + var(--safe-r));
+    bottom: calc(var(--mob-gc-h) + 8px);
   }
-  #stage.gcode-open .canvas-hud { bottom: calc(42dvh + 74px); }
+  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-gc-h) + 72px); }
   #stage.gcode-open .view-3d-switcher,
   #stage.gcode-open .color-menu-pop,
   #stage.gcode-open .slice-legend { left: 50%; }
-  #stage.gcode-open .slice-legend { bottom: calc(42dvh + 70px); }
+  #stage.gcode-open .slice-legend { bottom: calc(var(--mob-gc-h) + 68px); }
 
   /* Popovers fit cleanly inside narrow phone screens */
   .fil-popover, .pin-popover {
     width: min(92vw, 340px);
-    max-height: 70dvh;
+    max-height: 70%;
   }
   .toast {
-    bottom: calc(78px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mob-edge-b) + 68px);
     max-width: calc(100vw - 32px);
     text-align: center;
   }
-  .gesture-pill { top: 68px; }
+  .gesture-pill { top: calc(var(--hud-top) + 66px); }
   .desktop-only-hint { display: none; }
 }
 
@@ -1313,6 +1349,45 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .brand { display: none; }
   .tab { padding: 0 13px; font-size: 13.5px; }
   .icon-pill-btn { width: 40px; height: 40px; }
+}
+
+/* Compact small phones (e.g. iPhone SE / Mini) */
+@media (max-width: 390px), (max-height: 680px) and (max-width: 900px) {
+  .pip-square { width: 54px; height: 54px; border-radius: 10px; }
+  .view-3d-switcher { max-width: calc(100vw - 160px - var(--safe-l) - var(--safe-r)); }
+  .v3d-btn { padding: 0 9px; font-size: 13px; }
+  .slice-v-rail { width: 48px; }
+  .v-step-btn { width: 40px; height: 34px; }
+  .v-mode-btn { width: 40px; height: 40px; font-size: 19px; }
+}
+
+/* Landscape phone mode: dock G-code drawer on the right so 3D canvas keeps full vertical height! */
+@media (max-width: 900px) and (orientation: landscape) and (max-height: 520px) {
+  :root { --topbar-h: 44px; }
+  .mob-nav-btn { width: 38px; height: 38px; }
+  .icon-pill-btn { width: 38px; height: 38px; }
+  .tab { min-height: 32px; padding: 0 12px; font-size: 13px; }
+  .pip-square { width: 52px; height: 52px; }
+  .gcode-panel {
+    top: var(--hud-top); left: auto; right: 0; bottom: 0;
+    width: min(44vw, 320px); height: auto;
+    border-top: none; border-left: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  body.hud-hidden .gcode-panel { top: 0; }
+  #stage.gcode-open .canvas-top-left-hud,
+  #stage.gcode-open .slice-v-rail,
+  #stage.gcode-open .slice-prog-bar { right: calc(min(44vw, 320px) + 10px); }
+  #stage.gcode-open .slice-v-rail { bottom: calc(var(--mob-edge-b) + 70px); }
+  #stage.gcode-open .slice-prog-bar { bottom: var(--mob-edge-b); }
+  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-edge-b) + 70px); }
+  #stage.gcode-open .sel-float-chip {
+    bottom: calc(var(--mob-edge-b) + 68px);
+    right: calc(min(44vw, 320px) + 68px);
+  }
+  #stage.gcode-open .view-3d-switcher,
+  #stage.gcode-open .color-menu-pop,
+  #stage.gcode-open .slice-legend { left: calc((100% - min(44vw, 320px)) * 0.5); }
+  #stage.gcode-open .slice-legend { bottom: calc(var(--mob-edge-b) + 64px); }
 }
 
 
