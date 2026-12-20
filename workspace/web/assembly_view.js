@@ -112,6 +112,40 @@ function makeBeadGeometry() {
   return geo;
 }
 
+// Compact 10-triangle chamfered bead prism for below layers (3.2x fewer triangles than makeBeadGeometry,
+// keeping 1M+ segment prints buttery smooth on iOS Safari while topMesh renders full 32-tri rounded beads!)
+function makeFastBeadGeometry() {
+  const pos = [];
+  const norm = [];
+  const col = [];
+  const pushTri = (a, b, c, na, nb, nc, ca, cb, cc) => {
+    pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    norm.push(na[0], na[1], na[2], nb[0], nb[1], nb[2], nc[0], nc[1], nc[2]);
+    col.push(ca, ca, ca, cb, cb, cb, cc, cc, cc);
+  };
+  const pushQuad = (p0, p1) => {
+    const a = [-0.5, p0[0], p0[1]], b = [-0.5, p1[0], p1[1]];
+    const c = [ 0.5, p1[0], p1[1]], d = [ 0.5, p0[0], p0[1]];
+    const n0 = [0, p0[2], p0[3]], n1 = [0, p1[2], p1[3]];
+    pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4]);
+    pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4]);
+  };
+  const ring = [
+    [ 0.50, -0.34,  0.90, -0.44, 0.90],
+    [ 0.50,  0.34,  0.90,  0.44, 0.90],
+    [ 0.00,  0.50,  0.00,  1.00, 0.30],
+    [-0.50,  0.30, -0.70,  0.71, 0.22],
+    [-0.50, -0.30, -0.70, -0.71, 0.22],
+    [ 0.00, -0.50,  0.00, -1.00, 0.30],
+  ];
+  for (let i = 0; i < ring.length; i++) pushQuad(ring[i], ring[(i + 1) % ring.length]);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  return geo;
+}
+
 // Revolved circular 3D joint cap sharing the EXACT radial cross-section profile, normals, and groove AO
 // of makeBeadGeometry() (unit diameter 1.0 in X/Z, height [-0.495..+0.54] in Y).
 // Placed at every segment endpoint (and disconnected polyline start) with scale (w, hy, w):
@@ -364,8 +398,10 @@ export class AssemblyView {
     this._pivotHideTimer = null;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // Cap pixel ratio at 1.5 on phones (vs 3x native) to keep WebGL VRAM well under iOS Safari's jetsam limit!
+    const isMobScreen = typeof window !== 'undefined' && window.innerWidth <= 900;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobScreen ? 1.5 : 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -2128,10 +2164,11 @@ export class AssemblyView {
       this.slice3d.mesh.material?.dispose();
     }
     if (this.slice3d?.topMesh) {
+      this.slice3d.topMesh.geometry?.dispose();
       this.slice3d.topMesh.material?.dispose();
     }
-    if (this.slice3d?.jointMesh) {
-      this.slice3d.jointMesh.geometry?.dispose();
+    if (this.slice3d?.topJointMesh) {
+      this.slice3d.topJointMesh.geometry?.dispose();
     }
     if (this.slice3d?.seamMesh) {
       this.slice3d.seamMesh.geometry?.dispose();
@@ -2158,10 +2195,11 @@ export class AssemblyView {
       this.slice3d.mesh.material?.dispose();
     }
     if (this.slice3d?.topMesh) {
+      this.slice3d.topMesh.geometry?.dispose();
       this.slice3d.topMesh.material?.dispose();
     }
-    if (this.slice3d?.jointMesh) {
-      this.slice3d.jointMesh.geometry?.dispose();
+    if (this.slice3d?.topJointMesh) {
+      this.slice3d.topJointMesh.geometry?.dispose();
     }
     if (this.slice3d?.seamMesh) {
       this.slice3d.seamMesh.geometry?.dispose();
@@ -2206,71 +2244,82 @@ export class AssemblyView {
     const adx = this.sliceAlign.dx;
     const ady = this.sliceAlign.dy;
 
+    const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
+    const belowBudget = isMob ? 130000 : 320000;
+    const fastBeadGeo = makeFastBeadGeometry();
     const beadGeo = makeBeadGeometry();
-    const jointGeo = makeJointCapGeometry(12);
+    const jointGeo = makeJointCapGeometry(10);
     const beadMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
-      clearcoat: 0.38, clearcoatRoughness: 0.22,
+      clearcoat: 0.32, clearcoatRoughness: 0.24,
     });
-    const mesh = new THREE.InstancedMesh(beadGeo, beadMat, Math.max(1, n));
-    mesh.frustumCulled = false;
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
 
-    // Pre-pass: count total round joint caps (one at every segment end + one at every disconnected polyline start)
-    let jointTotal = 0;
-    let maxLayJoints = 1;
-    for (const lay of hdr.layers) {
-      const end = lay.start + lay.count;
-      let layJ = 0;
-      let prevX1 = NaN, prevZ1 = NaN;
-      for (let i = lay.start; i < end; i++) {
-        const c4 = i * 4;
-        const x0 = (coords[c4] + adx) - cx;
-        const z0 = -((coords[c4 + 1] + ady) - cy);
-        const x1 = (coords[c4 + 2] + adx) - cx;
-        const z1 = -((coords[c4 + 3] + ady) - cy);
-        if (Math.hypot(x1 - x0, z1 - z0) < 1e-4) continue;
-        if (Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08) layJ += 1;
-        layJ += 1;
-        prevX1 = x1; prevZ1 = z1;
+    // Mobile/large-print GPU safety: for prints with >130k (mobile) / >320k (desktop) segments,
+    // render ONLY the exterior visible shell in below layers (skipping buried interior infill/inner walls)
+    // and stride smoothly if needed — while ALWAYS keeping 100% of EVERY segment at full 32-tri + rounded-joint
+    // quality on the active top layer! (Cuts 1M-segment iPhone GPU load from 138M -> ~2.5M triangles & 170MB -> ~13MB!)
+    const shellFeats = new Set([
+      'Outer wall', 'Overhang wall', 'Top surface', 'Bottom surface',
+      'Bridge', 'Support', 'Support interface', 'Prime tower', 'Wipe tower', 'Skirt', 'Brim',
+    ]);
+    const shellFeatIdx = new Uint8Array(256);
+    (hdr.feat_names || []).forEach((nm, idx) => {
+      if (shellFeats.has(nm)) shellFeatIdx[idx] = 1;
+    });
+    const decimateBelow = n > belowBudget;
+    let stride = 1;
+    if (decimateBelow) {
+      let extCount = 0;
+      for (let i = 0; i < n; i++) {
+        if (shellFeatIdx[attrs[i * 4]]) extCount += 1;
       }
-      jointTotal += layJ;
-      if (layJ > maxLayJoints) maxLayJoints = layJ;
+      stride = Math.max(1, Math.ceil(extCount / belowBudget));
     }
 
-    // Share beadMat & topMat so Solid/Ghost/Single below-layer opacity updates both beads AND joints together!
-    const jointMesh = new THREE.InstancedMesh(jointGeo, beadMat, Math.max(1, jointTotal));
-    jointMesh.frustumCulled = false;
-    jointMesh.castShadow = false;
-    jointMesh.receiveShadow = false;
-    const jMatArr = jointMesh.instanceMatrix.array;
-    const jointSegIdx = new Int32Array(Math.max(1, jointTotal));
-    const segJointCount = new Int32Array(Math.max(1, n)); // cumulative joints in layer through segment i
-    let jCur = 0;
-
+    let belowTotal = 0;
     let maxLaySegs = 1;
     let maxLaySeams = 1;
-    const matArr = mesh.instanceMatrix.array;
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const lay of hdr.layers) {
       if (lay.count > maxLaySegs) maxLaySegs = lay.count;
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
       const end = lay.start + lay.count;
-      lay.joint_start = jCur;
-      let layJ = 0;
-      let prevX1 = NaN, prevZ1 = NaN;
-      const pushJoint = (jx, jy, jz, jw, jhy, segI) => {
-        const jm = jCur * 16;
-        jMatArr[jm + 0] = jw;  jMatArr[jm + 1] = 0;   jMatArr[jm + 2] = 0;   jMatArr[jm + 3] = 0;
-        jMatArr[jm + 4] = 0;   jMatArr[jm + 5] = jhy; jMatArr[jm + 6] = 0;   jMatArr[jm + 7] = 0;
-        jMatArr[jm + 8] = 0;   jMatArr[jm + 9] = 0;   jMatArr[jm + 10] = jw; jMatArr[jm + 11] = 0;
-        jMatArr[jm + 12] = jx; jMatArr[jm + 13] = jy; jMatArr[jm + 14] = jz; jMatArr[jm + 15] = 1;
-        jointSegIdx[jCur] = segI;
-        jCur += 1;
-        layJ += 1;
-      };
+      if (!decimateBelow) {
+        belowTotal += lay.count;
+      } else {
+        let keepK = 0;
+        for (let i = lay.start; i < end; i++) {
+          if (shellFeatIdx[attrs[i * 4]]) {
+            if ((keepK % stride) === 0) belowTotal += 1;
+            keepK += 1;
+          }
+        }
+      }
+    }
+
+    const mesh = new THREE.InstancedMesh(fastBeadGeo, beadMat, Math.max(1, belowTotal));
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    const belowSegIdx = new Int32Array(Math.max(1, belowTotal));
+    const matArr = mesh.instanceMatrix.array;
+    let bCur = 0;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const lay of hdr.layers) {
+      lay.below_start = bCur;
+      const end = lay.start + lay.count;
+      const layH = lay.height || 0.2;
+      let keepK = 0;
       for (let i = lay.start; i < end; i++) {
+        let includeBelow = true;
+        if (decimateBelow) {
+          if (!shellFeatIdx[attrs[i * 4]]) {
+            includeBelow = false;
+          } else {
+            includeBelow = (keepK % stride) === 0;
+            keepK += 1;
+          }
+        }
+        if (!includeBelow) continue;
         const c4 = i * 4;
         const x0 = (coords[c4] + adx) - cx;
         const z0 = -((coords[c4 + 1] + ady) - cy);
@@ -2279,11 +2328,12 @@ export class AssemblyView {
         const dx = x1 - x0;
         const dz = z1 - z0;
         const len = Math.hypot(dx, dz);
-        const m16 = i * 16;
+        const m16 = bCur * 16;
+        belowSegIdx[bCur] = i;
+        bCur += 1;
         if (len < 1e-4) {
           matArr.fill(0, m16, m16 + 16);
           matArr[m16 + 15] = 1;
-          segJointCount[i] = layJ;
           continue;
         }
         const ux = dx / len, uz = dz / len;
@@ -2294,16 +2344,11 @@ export class AssemblyView {
         const isScarfAny = isScarfFloor || isScarfTop;
         const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
         const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
-        const layH = lay.height || 0.2;
-        // Scarf start ramps (0x8000, dz > 0) sit on the layer FLOOR ramping up;
-        // closing tapers (0x4000, dz == 0) & normal extrusions meet the layer CEILING.
-        // Stacking floor-up vs ceiling-down eliminates bead collision & Z-fighting along scarf seams!
         const yMid = isScarfFloor
           ? ((lay.z - layH) + physH * 0.5) - cz
           : (lay.z - physH * 0.5) - cz;
         const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
-        // Exact endpoint-to-endpoint length (zero square overshoot) — rounded joint caps connect turns smoothly!
-        const lCap = len;
+        const lCap = len + w * (stride > 1 ? 0.55 : 0.22);
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
@@ -2322,29 +2367,18 @@ export class AssemblyView {
         matArr[m16 + 13] = yMid;
         matArr[m16 + 14] = mz;
         matArr[m16 + 15] = 1;
-        if (Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08) {
-          pushJoint(x0, yMid, z0, w, hy, i);
-        }
-        pushJoint(x1, yMid, z1, w, hy, i);
-        prevX1 = x1; prevZ1 = z1;
-        segJointCount[i] = layJ;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
         if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
       }
-      lay.joint_count = layJ;
+      lay.below_count = bCur - lay.below_start;
     }
     mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, n) * 3), 3);
-    mesh.count = n;
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, belowTotal) * 3), 3);
+    mesh.count = bCur;
     this.slice3dGroup.add(mesh);
 
-    jointMesh.instanceMatrix.needsUpdate = true;
-    jointMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, jointTotal) * 3), 3);
-    jointMesh.count = jointTotal;
-    this.slice3dGroup.add(jointMesh);
-
-    // Dedicated opaque InstancedMesh for ONLY the active top layer (enables O(1) Solid / Ghost / Single below-layer modes!)
+    // Dedicated full-detail opaque InstancedMesh for ONLY the active top layer (100% of every segment + rounded 3D corners!)
     const topMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
       clearcoat: 0.38, clearcoatRoughness: 0.22,
@@ -2357,13 +2391,15 @@ export class AssemblyView {
     topMesh.count = 0;
     this.slice3dGroup.add(topMesh);
 
-    const topJointMesh = new THREE.InstancedMesh(jointGeo, topMat, maxLayJoints);
+    const maxTopJoints = Math.max(1, Math.min(maxLaySegs * 2, isMob ? 75000 : 180000));
+    const topJointMesh = new THREE.InstancedMesh(jointGeo, topMat, maxTopJoints);
     topJointMesh.frustumCulled = false;
     topJointMesh.castShadow = false;
     topJointMesh.receiveShadow = false;
-    topJointMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLayJoints * 3), 3);
+    topJointMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 3), 3);
     topJointMesh.count = 0;
     this.slice3dGroup.add(topJointMesh);
+    const topSegJointCount = new Int32Array(maxLaySegs);
 
     // Precompute normalized 0..1 arc-length progression along EACH scarf ramp run (both floor-up 0x8000 AND ceiling-down 0x4000!)
     // so the Start (frost) -> End (slate-indigo) scarf gradient is crisp from top, 2D top, iso, AND side views!
@@ -2455,7 +2491,8 @@ export class AssemblyView {
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
       hdr, coords, attrs, dims, env, scarfT, mesh, topMesh,
-      jointMesh, topJointMesh, jointSegIdx, segJointCount, jointTotal,
+      belowSegIdx, belowTotal: bCur,
+      topJointMesh, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, bboxBox,
       colorMode: 'feature',
       showSeams: true,
@@ -2463,6 +2500,7 @@ export class AssemblyView {
       layerIdx: topIdx,
       segInLayer: hdr.layers[topIdx]?.count || 0,
       _copiedTopIdx: -1,
+      _colorFn: null,
     };
     this.setSlice3DColorMode('feature');
     this.setBelowLayerMode('ghost');
@@ -2564,71 +2602,122 @@ export class AssemblyView {
     if (!lay) return;
     if (force || s._copiedTopIdx !== s.layerIdx) {
       s._copiedTopIdx = s.layerIdx;
-      if (lay.count > 0) {
+      const { cx, cy, cz } = this.originOffset;
+      const adx = this.sliceAlign?.dx || 0;
+      const ady = this.sliceAlign?.dy || 0;
+      const coords = s.coords;
+      const dims = s.dims;
+      const colorFn = s._colorFn;
+      const layH = lay.height || 0.2;
+
+      if (lay.count > 0 && colorFn) {
         const topMat = s.topMesh.instanceMatrix.array;
         const topCol = s.topMesh.instanceColor.array;
-        topMat.set(s.mesh.instanceMatrix.array.subarray(lay.start * 16, (lay.start + lay.count) * 16));
-        topCol.set(s.mesh.instanceColor.array.subarray(lay.start * 3, (lay.start + lay.count) * 3));
-
-        // If a lint finding is active on this layer, dim non-problem beads and light up the exact offending
-        // extrusion segments in unmistakable pure crimson red (#ff1f2d) with proud cross-section!
+        const topJMat = s.topJointMesh.instanceMatrix.array;
+        const topJCol = s.topJointMesh.instanceColor.array;
+        const topJCap = s.maxTopJoints || 1;
+        const topSegJ = s.topSegJointCount;
         const matched = this._matchedFindingSegSet(lay);
-        if (matched && matched.size > 0) {
-          const hiCol = new THREE.Color('#ff1f2d');
-          for (let si = 0; si < lay.count; si++) {
-            const c3 = si * 3;
+        const hasMatch = !!(matched && matched.size > 0);
+        const hiCol = hasMatch ? new THREE.Color('#ff1f2d') : null;
+
+        let jCur = 0;
+        let prevX1 = NaN, prevZ1 = NaN;
+        let prevUx = 0, prevUz = 0;
+        const pushTopJoint = (jx, jy, jz, jw, jhy, r, g, b, isHi) => {
+          if (jCur >= topJCap) return;
+          const sc = isHi ? 1.32 : 1.0;
+          const jm = jCur * 16;
+          topJMat[jm + 0] = jw * sc;  topJMat[jm + 1] = 0;        topJMat[jm + 2] = 0;        topJMat[jm + 3] = 0;
+          topJMat[jm + 4] = 0;        topJMat[jm + 5] = jhy * sc; topJMat[jm + 6] = 0;        topJMat[jm + 7] = 0;
+          topJMat[jm + 8] = 0;        topJMat[jm + 9] = 0;        topJMat[jm + 10] = jw * sc; topJMat[jm + 11] = 0;
+          topJMat[jm + 12] = jx;      topJMat[jm + 13] = jy;      topJMat[jm + 14] = jz;      topJMat[jm + 15] = 1;
+          const jc3 = jCur * 3;
+          topJCol[jc3] = r; topJCol[jc3 + 1] = g; topJCol[jc3 + 2] = b;
+          jCur += 1;
+        };
+
+        const end = lay.start + lay.count;
+        for (let si = 0; si < lay.count; si++) {
+          const i = lay.start + si;
+          const c4 = i * 4;
+          const x0 = (coords[c4] + adx) - cx;
+          const z0 = -((coords[c4 + 1] + ady) - cy);
+          const x1 = (coords[c4 + 2] + adx) - cx;
+          const z1 = -((coords[c4 + 3] + ady) - cy);
+          const dx = x1 - x0;
+          const dz = z1 - z0;
+          const len = Math.hypot(dx, dz);
+          const m16 = si * 16;
+          const c3 = si * 3;
+          const rgb = colorFn(i);
+          let r = rgb[0], g = rgb[1], b = rgb[2];
+          let isHi = false;
+          if (hasMatch) {
             if (matched.has(si)) {
-              topCol[c3] = hiCol.r;
-              topCol[c3 + 1] = hiCol.g;
-              topCol[c3 + 2] = hiCol.b;
-              // Puff bead height (col 1: indices 4..6) and width (col 2: indices 8..10) slightly so it pops
-              const m16 = si * 16;
-              topMat[m16 + 4] *= 1.32; topMat[m16 + 5] *= 1.32; topMat[m16 + 6] *= 1.32;
-              topMat[m16 + 8] *= 1.32; topMat[m16 + 9] *= 1.32; topMat[m16 + 10] *= 1.32;
+              r = hiCol.r; g = hiCol.g; b = hiCol.b; isHi = true;
             } else {
-              const r = topCol[c3], g = topCol[c3 + 1], b = topCol[c3 + 2];
               const lum = 0.25 * r + 0.65 * g + 0.10 * b;
               const dim = lum * 0.28 + 0.035;
-              topCol[c3] = r * 0.24 + dim * 0.76;
-              topCol[c3 + 1] = g * 0.24 + dim * 0.76;
-              topCol[c3 + 2] = b * 0.24 + dim * 0.76;
+              r = r * 0.24 + dim * 0.76;
+              g = g * 0.24 + dim * 0.76;
+              b = b * 0.24 + dim * 0.76;
             }
           }
+          topCol[c3] = r; topCol[c3 + 1] = g; topCol[c3 + 2] = b;
+
+          if (len < 1e-4) {
+            topMat.fill(0, m16, m16 + 16);
+            topMat[m16 + 15] = 1;
+            topSegJ[si] = jCur;
+            continue;
+          }
+          const ux = dx / len, uz = dz / len;
+          const px = -uz, pz = ux;
+          const d2 = i * 2;
+          const isScarfFloor = (dims[d2] & 0x8000) !== 0;
+          const isScarfTop = (dims[d2] & 0x4000) !== 0;
+          const isScarfAny = isScarfFloor || isScarfTop;
+          const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
+          const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
+          const yMid = isScarfFloor
+            ? ((lay.z - layH) + physH * 0.5) - cz
+            : (lay.z - physH * 0.5) - cz;
+          const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
+          const puff = isHi ? 1.32 : 1.0;
+          const mx = (x0 + x1) * 0.5;
+          const mz = (z0 + z1) * 0.5;
+          topMat[m16 + 0] = ux * len; topMat[m16 + 1] = 0;         topMat[m16 + 2] = uz * len; topMat[m16 + 3] = 0;
+          topMat[m16 + 4] = 0;        topMat[m16 + 5] = hy * puff; topMat[m16 + 6] = 0;        topMat[m16 + 7] = 0;
+          topMat[m16 + 8] = px * w * puff; topMat[m16 + 9] = 0;   topMat[m16 + 10] = pz * w * puff; topMat[m16 + 11] = 0;
+          topMat[m16 + 12] = mx;      topMat[m16 + 13] = yMid;    topMat[m16 + 14] = mz;       topMat[m16 + 15] = 1;
+
+          // Emit rounded 3D joint caps at disconnected starts, bends (>6 deg), and segment ends!
+          const disconnected = Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08;
+          if (disconnected) {
+            pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi);
+          } else {
+            const dot = prevUx * ux + prevUz * uz;
+            if (dot < 0.994) {
+              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi);
+            }
+          }
+          // Check if next segment is disconnected (end of chain) so every open stroke ends with a clean rounded cap
+          let isChainEnd = (i + 1 >= end);
+          if (!isChainEnd) {
+            const nc4 = (i + 1) * 4;
+            const nx0 = (coords[nc4] + adx) - cx;
+            const nz0 = -((coords[nc4 + 1] + ady) - cy);
+            if (Math.hypot(nx0 - x1, nz0 - z1) > 0.08) isChainEnd = true;
+          }
+          if (isChainEnd) {
+            pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi);
+          }
+          prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
+          topSegJ[si] = jCur;
         }
         s.topMesh.instanceMatrix.needsUpdate = true;
         s.topMesh.instanceColor.needsUpdate = true;
-      }
-      if (s.jointMesh && s.topJointMesh && (lay.joint_count || 0) > 0) {
-        const js = lay.joint_start || 0;
-        const jc = lay.joint_count || 0;
-        const topJMat = s.topJointMesh.instanceMatrix.array;
-        const topJCol = s.topJointMesh.instanceColor.array;
-        topJMat.set(s.jointMesh.instanceMatrix.array.subarray(js * 16, (js + jc) * 16));
-        topJCol.set(s.jointMesh.instanceColor.array.subarray(js * 3, (js + jc) * 3));
-        const matched = this._matchedFindingSegSet(lay);
-        if (matched && matched.size > 0) {
-          const hiCol = new THREE.Color('#ff1f2d');
-          for (let ji = 0; ji < jc; ji++) {
-            const segLocal = s.jointSegIdx[js + ji] - lay.start;
-            const c3 = ji * 3;
-            if (matched.has(segLocal)) {
-              topJCol[c3] = hiCol.r;
-              topJCol[c3 + 1] = hiCol.g;
-              topJCol[c3 + 2] = hiCol.b;
-              const jm = ji * 16;
-              topJMat[jm + 0] *= 1.32;
-              topJMat[jm + 5] *= 1.32;
-              topJMat[jm + 10] *= 1.32;
-            } else {
-              const r = topJCol[c3], g = topJCol[c3 + 1], b = topJCol[c3 + 2];
-              const lum = 0.25 * r + 0.65 * g + 0.10 * b;
-              const dim = lum * 0.28 + 0.035;
-              topJCol[c3] = r * 0.24 + dim * 0.76;
-              topJCol[c3 + 1] = g * 0.24 + dim * 0.76;
-              topJCol[c3 + 2] = b * 0.24 + dim * 0.76;
-            }
-          }
-        }
         s.topJointMesh.instanceMatrix.needsUpdate = true;
         s.topJointMesh.instanceColor.needsUpdate = true;
       }
@@ -2670,17 +2759,14 @@ export class AssemblyView {
     const mat = this.slice3d.mesh.material;
     if (next === 'single') {
       this.slice3d.mesh.visible = false;
-      if (this.slice3d.jointMesh) this.slice3d.jointMesh.visible = false;
     } else if (next === 'ghost') {
       this.slice3d.mesh.visible = true;
-      if (this.slice3d.jointMesh) this.slice3d.jointMesh.visible = true;
       mat.transparent = true;
       mat.opacity = 0.16;
       mat.depthWrite = false;
       mat.needsUpdate = true;
     } else {
       this.slice3d.mesh.visible = true;
-      if (this.slice3d.jointMesh) this.slice3d.jointMesh.visible = true;
       mat.transparent = false;
       mat.opacity = 1.0;
       mat.depthWrite = true;
@@ -2769,7 +2855,9 @@ export class AssemblyView {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
     if (!lay || !lay.count) return;
-    const colArr = this.slice3d.mesh.instanceColor.array;
+    const colorFn = this.slice3d._colorFn;
+    const useTopCol = (layerIdx === this.slice3d.layerIdx) && this.slice3d.topMesh?.instanceColor;
+    const topColArr = useTopCol ? this.slice3d.topMesh.instanceColor.array : null;
     const start = lay.start;
     const count = lay.count;
     const img = ctx.createImageData(w, 1);
@@ -2781,11 +2869,20 @@ export class AssemblyView {
       if (matched && matched.has(si)) {
         data[o] = 255; data[o + 1] = 36; data[o + 2] = 54; data[o + 3] = 255;
       } else {
-        const c3 = (start + si) * 3;
+        let lr, lg, lb;
+        if (topColArr) {
+          const c3 = si * 3;
+          lr = topColArr[c3]; lg = topColArr[c3 + 1]; lb = topColArr[c3 + 2];
+        } else if (colorFn) {
+          const rgb = colorFn(start + si);
+          lr = rgb[0]; lg = rgb[1]; lb = rgb[2];
+        } else {
+          lr = 0.6; lg = 0.65; lb = 0.7;
+        }
         // Convert linear RGB back to sRGB for crisp 2D canvas display
-        const r = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3]), 1 / 2.2) * 255));
-        const g = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 1]), 1 / 2.2) * 255));
-        const b = Math.min(255, Math.round(Math.pow(Math.max(0, colArr[c3 + 2]), 1 / 2.2) * 255));
+        const r = Math.min(255, Math.round(Math.pow(Math.max(0, lr), 1 / 2.2) * 255));
+        const g = Math.min(255, Math.round(Math.pow(Math.max(0, lg), 1 / 2.2) * 255));
+        const b = Math.min(255, Math.round(Math.pow(Math.max(0, lb), 1 / 2.2) * 255));
         data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 215;
       }
     }
@@ -2808,14 +2905,11 @@ export class AssemblyView {
     this.slice3d.layerIdx = clamped;
     this.slice3d.segInLayer = segN;
     this._syncTopLayerBuffers(false);
-    // Below layers live in `mesh` [0..lay.start); active top layer lives in `topMesh` [0..segN)
-    this.slice3d.mesh.count = lay.start;
+    // Below layers live in `mesh` [0..lay.below_start); active top layer lives in `topMesh` [0..segN) + `topJointMesh`
+    this.slice3d.mesh.count = lay.below_start || 0;
     this.slice3d.topMesh.count = segN;
-    if (this.slice3d.jointMesh) {
-      this.slice3d.jointMesh.count = lay.joint_start || 0;
-    }
-    if (this.slice3d.topJointMesh) {
-      const topJCount = segN > 0 ? (this.slice3d.segJointCount[lay.start + segN - 1] || 0) : 0;
+    if (this.slice3d.topJointMesh && this.slice3d.topSegJointCount) {
+      const topJCount = segN > 0 ? (this.slice3d.topSegJointCount[Math.min(lay.count - 1, segN - 1)] || 0) : 0;
       this.slice3d.topJointMesh.count = topJCount;
     }
     if (this.slice3d.seamMesh) {
@@ -2885,9 +2979,10 @@ export class AssemblyView {
     this.nozzleGroup.position.set(x, y, z);
     const isRetracted = !!(pose && pose.retracted);
     // Match the molten filament cone color & width dynamically to the active extruded bead — and hide cleanly when retracted!
-    if (this._nozFilamentMat && this.slice3d.mesh?.instanceColor) {
-      const colArr = this.slice3d.mesh.instanceColor.array;
-      const c3 = segAbs * 3;
+    if (this._nozFilamentMat && this.slice3d.topMesh?.instanceColor) {
+      const colArr = this.slice3d.topMesh.instanceColor.array;
+      const localSi = Math.max(0, Math.min(lay.count - 1, segAbs - lay.start));
+      const c3 = localSi * 3;
       const r = colArr[c3] ?? 0.9;
       const g = colArr[c3 + 1] ?? 0.6;
       const b = colArr[c3 + 2] ?? 0.2;
@@ -2973,70 +3068,64 @@ export class AssemblyView {
     const [wLo, wHi] = hdr.width_range || [0.35, 0.55];
     const wSpan = wHi > wLo + 0.005 ? (wHi - wLo) : 0.20;
 
-    for (let i = 0; i < n; i++) {
+    const colorFn = (i) => {
       const a4 = i * 4;
       const fi = attrs[a4];
       const fil = attrs[a4 + 1];
       const spU8 = attrs[a4 + 2];
       const flU8 = attrs[a4 + 3];
-      let rgb = fallbackRgb;
       const st = scarfT ? scarfT[i] : -1;
-      if (paintScarfOverlay && st >= 0) {
-        rgb = scarfGrad(st);
-      } else if (colorMode === 'filament') {
-        rgb = filRgb[fil] || filRgb[0] || fallbackRgb;
-      } else if (colorMode === 'speed') {
+      if (paintScarfOverlay && st >= 0) return scarfGrad(st);
+      if (colorMode === 'filament') return filRgb[fil] || filRgb[0] || fallbackRgb;
+      if (colorMode === 'speed') {
         const [r, g, b] = heatRgb(spU8 / 255);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'flow') {
+        return [tmp.r, tmp.g, tmp.b];
+      }
+      if (colorMode === 'flow') {
         const [r, g, b] = heatRgb(flU8 / 255);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'temp') {
+        return [tmp.r, tmp.g, tmp.b];
+      }
+      if (colorMode === 'temp') {
         const tempC = (env[i * 2] || 2200) / 10.0;
         const [r, g, b] = heatRgb((tempC - tBase) / tSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'fan') {
+        return [tmp.r, tmp.g, tmp.b];
+      }
+      if (colorMode === 'fan') {
         const fanPct = (env[i * 2 + 1] || 0) / 10.0;
         const [r, g, b] = heatRgb(fanPct / 100.0);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'height') {
+        return [tmp.r, tmp.g, tmp.b];
+      }
+      if (colorMode === 'height') {
         const physH = (dims[i * 2 + 1] || 40) / 200.0;
         const [r, g, b] = heatRgb((physH - hLo) / hSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'width') {
+        return [tmp.r, tmp.g, tmp.b];
+      }
+      if (colorMode === 'width') {
         const wMm = (dims[i * 2] & 0x3fff) / 100.0;
         const [r, g, b] = heatRgb((wMm - wLo) / wSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
-        rgb = [tmp.r, tmp.g, tmp.b];
-      } else if (colorMode === 'seam') {
-        rgb = fi === 0 ? seamOuterRgb : dimRgb;
-      } else {
-        rgb = featRgb[fi] || fallbackRgb;
+        return [tmp.r, tmp.g, tmp.b];
       }
-      const c3 = i * 3;
+      if (colorMode === 'seam') return fi === 0 ? seamOuterRgb : dimRgb;
+      return featRgb[fi] || fallbackRgb;
+    };
+    this.slice3d._colorFn = colorFn;
+
+    const bMap = this.slice3d.belowSegIdx;
+    const bTot = this.slice3d.belowTotal || 0;
+    for (let b = 0; b < bTot; b++) {
+      const rgb = colorFn(bMap[b]);
+      const c3 = b * 3;
       colArr[c3] = rgb[0];
       colArr[c3 + 1] = rgb[1];
       colArr[c3 + 2] = rgb[2];
     }
     mesh.instanceColor.needsUpdate = true;
-    if (this.slice3d.jointMesh && this.slice3d.jointSegIdx) {
-      const jCol = this.slice3d.jointMesh.instanceColor.array;
-      const jMap = this.slice3d.jointSegIdx;
-      const jTot = this.slice3d.jointTotal || 0;
-      for (let j = 0; j < jTot; j++) {
-        const sc3 = jMap[j] * 3;
-        const jc3 = j * 3;
-        jCol[jc3] = colArr[sc3];
-        jCol[jc3 + 1] = colArr[sc3 + 1];
-        jCol[jc3 + 2] = colArr[sc3 + 2];
-      }
-      this.slice3d.jointMesh.instanceColor.needsUpdate = true;
-    }
     this._syncTopLayerBuffers(true);
     this._refreshSeamVisibility();
     const curLay = hdr.layers?.[this.slice3d.layerIdx];

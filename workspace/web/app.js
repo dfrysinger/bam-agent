@@ -142,7 +142,10 @@ async function cachedBuffer(cacheKey, url) {
       const r = await fetch(url);
       if (r.ok) {
         const ab = await r.arrayBuffer();
-        if (cacheKey && ab.byteLength > 0) blobCache.set(cacheKey, ab);
+        const maxCacheBytes = window.innerWidth <= 900 ? (12 * 1024 * 1024) : (64 * 1024 * 1024);
+        if (cacheKey && ab.byteLength > 0 && ab.byteLength <= maxCacheBytes) {
+          blobCache.set(cacheKey, ab);
+        }
         return ab;
       }
     } catch (_) {}
@@ -3301,6 +3304,18 @@ async function switchWorld(world, sync = true) {
     showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
     try { await bgWorldPromise; } catch (_) {}
     hideLoading();
+  } else if (world === 'assembly' && state.has_assembly_world && state.assembly_file !== loadedAsmFile) {
+    showLoading('Loading Assembly…', 10, 'Restoring workspace');
+    await loadAssemblyWorld(state, { showUi: true });
+    hideLoading();
+  } else if (world === 'print' && state.has_print_world) {
+    const pk = `${state.active_plate_id}|${state.print_file}`;
+    if (pk !== loadedPlateKey) {
+      showLoading('Loading Print Plate…', 10, 'Restoring workspace');
+      await loadPrintWorld(state, pk, { showUi: true });
+      renderPlateList();
+      hideLoading();
+    }
   }
   if (state.world === 'assembly' && world === 'print' && asmMeta) {
     const t = asmView.captureThumbDataUrl();
@@ -3546,14 +3561,16 @@ async function handleLoaded(st) {
   renderPins();
   hideLoading();
 
-  // Warm the inactive world silently in the background (cached in IndexedDB for near-instant future loads!)
-  if (loadPrintFirst && needAsm) {
+  // On desktop, warm the inactive world silently in the background.
+  // On mobile (<=900px), keep RAM lean for 1M+ segment prints and lazy-load the inactive world when tapped!
+  const isMob = window.innerWidth <= 900;
+  if (!isMob && loadPrintFirst && needAsm) {
     bgWorldName = 'assembly';
     bgWorldPromise = loadAssemblyWorld(st, { showUi: false })
       .then(() => { updateWorldPip(); })
       .catch(() => {})
       .finally(() => { bgWorldPromise = null; bgWorldName = null; });
-  } else if (loadAsmFirst && needPrint) {
+  } else if (!isMob && loadAsmFirst && needPrint) {
     bgWorldName = 'print';
     bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false })
       .then(() => { updateWorldPip(); renderPlateList(); })
