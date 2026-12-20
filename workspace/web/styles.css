@@ -1201,23 +1201,32 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     height: var(--canvas-h);
     min-height: var(--canvas-h);
   }
-  /* In regular Mobile Safari (non-standalone), keep #layout in normal document flow (not position: fixed)
-     and use overflow: clip so iOS 26 Safari does not clip the WebGL canvas above the floating Liquid Glass URL bar! */
-  html:not(.pwa-standalone),
-  html:not(.pwa-standalone) body {
-    overflow: clip;
-  }
-  html:not(.pwa-standalone) #layout {
-    position: relative;
-    height: var(--app-h);
-    overflow: visible;
-  }
-  /* Allow the 3D WebGL canvas to bleed seamlessly behind Safari's floating Liquid Glass bottom bar
+  /* Allow the 3D WebGL canvas to bleed seamlessly behind Safari's floating Liquid Glass bars
      while HUD controls stay anchored safely inside #layout (100dvh in Safari, full screen in PWA)! */
   #layout, #stage, #viewport-wrap { overflow: visible; }
   .viewport {
     position: absolute;
     top: 0; left: 0; right: 0; bottom: auto;
+    height: var(--canvas-h);
+  }
+  /* In regular Mobile Safari (non-standalone portrait), allow a 68px top scroll bleed so the WebGL canvas
+     paints behind BOTH the top Dynamic Island/status bar AND the bottom floating Liquid Glass URL bar! */
+  html:not(.pwa-standalone),
+  html:not(.pwa-standalone) body {
+    height: auto;
+    min-height: var(--canvas-h);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: none;
+  }
+  html:not(.pwa-standalone) #layout {
+    position: relative;
+    margin-top: var(--safari-top-bleed, 0px);
+    height: var(--app-h);
+    overflow: visible;
+  }
+  html:not(.pwa-standalone) .viewport {
+    top: calc(var(--safari-top-bleed, 0px) * -1);
     height: var(--canvas-h);
   }
   .mob-only { display: inline-grid; place-items: center; }

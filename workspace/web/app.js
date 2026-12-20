@@ -2933,16 +2933,20 @@ function visibleCanvasInsets(worldKind = 'print') {
   const tbRect = !hudHidden ? $('topbar')?.getBoundingClientRect() : null;
   const topBarBottom = tbRect ? Math.round(tbRect.bottom) : 0;
   const hostEl = worldKind === 'assembly' ? $('assembly-host') : $('print-host');
-  const layoutH = $('layout')?.getBoundingClientRect().height || window.innerHeight;
-  const hostH = hostEl?.getBoundingClientRect().height || layoutH;
-  const extraBottom = Math.max(0, Math.round(hostH - layoutH));
+  const layRect = $('layout')?.getBoundingClientRect();
+  const layoutH = layRect ? layRect.height : window.innerHeight;
+  const layoutBottom = layRect ? layRect.bottom : window.innerHeight;
+  const hostRect = hostEl?.getBoundingClientRect();
+  const hostTop = hostRect ? hostRect.top : 0;
+  const hostH = hostRect ? hostRect.height : layoutH;
+  const extraBottom = Math.max(0, Math.round((hostTop + hostH) - layoutBottom));
+  const top = Math.max(12, Math.round(topBarBottom - hostTop) + (hudHidden ? 16 : 14));
   if (worldKind === 'assembly') {
-    return { left: 16, right: 16, top: topBarBottom + (hudHidden ? 16 : 14), bottom: (hudHidden ? 16 : (isMob ? 56 : 24)) + extraBottom };
+    return { left: 16, right: 16, top, bottom: (hudHidden ? 16 : (isMob ? 56 : 24)) + extraBottom };
   }
   const hasRails = !hudHidden && $('stage')?.classList.contains('slicer-rails-active');
-  let right = hasRails ? (isMob ? 48 : 48) : 16;
+  let right = hasRails ? 48 : 16;
   let bottom = (hasRails ? (isMob ? 74 : 56) : (hudHidden ? 16 : (isMob ? 52 : 24))) + extraBottom;
-  const top = topBarBottom + (hudHidden ? 16 : 14);
   const left = 14;
   if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
@@ -4605,6 +4609,9 @@ window.addEventListener('keydown', async (e) => {
   }
 });
 
+const SAFARI_TOP_BLEED = 68;
+let safariScrollLockTimer = null;
+
 function syncViewportHeight() {
   const root = document.documentElement;
   const isStandalone = window.navigator.standalone === true
@@ -4618,6 +4625,7 @@ function syncViewportHeight() {
   if (!isTouchPhone) {
     root.style.removeProperty('--app-h');
     root.style.removeProperty('--canvas-h');
+    root.style.removeProperty('--safari-top-bleed');
   } else {
     const isLand = window.innerWidth > window.innerHeight;
     const physH = isLand
@@ -4629,6 +4637,7 @@ function syncViewportHeight() {
     root.style.removeProperty('--canvas-h');
 
     if (isStandalone) {
+      root.style.removeProperty('--safari-top-bleed');
       // Bypass iOS WebKit standalone chin-gap bug (where 100% / 100dvh / 100lvh stop safe-area-top px short!)
       const layH = $('layout')?.getBoundingClientRect().height || window.innerHeight;
       if (physH > 200 && physH > layH + 1 && (physH - layH) <= 180) {
@@ -4636,11 +4645,13 @@ function syncViewportHeight() {
         root.style.setProperty('--canvas-h', `${physH}px`);
       }
     } else {
-      // Mobile Safari: keep HUD inside 100dvh above Liquid Glass URL bar, but bleed 3D canvas all the way down!
-      const vpEl = !$('print-host')?.classList.contains('hidden') ? $('print-host') : $('assembly-host');
-      const vpH = vpEl?.getBoundingClientRect().height || window.innerHeight;
-      if (physH > 200 && physH > vpH + 1 && (physH - vpH) <= 180) {
-        root.style.setProperty('--canvas-h', `${physH}px`);
+      // Mobile Safari: span full physical screen height (top behind Dynamic Island in portrait + bottom behind Liquid Glass!)
+      const topBleed = isLand ? 0 : SAFARI_TOP_BLEED;
+      root.style.setProperty('--safari-top-bleed', `${topBleed}px`);
+      const targetH = physH > 200 ? physH : window.innerHeight + topBleed;
+      root.style.setProperty('--canvas-h', `${targetH}px`);
+      if (Math.abs(window.scrollY - topBleed) > 2) {
+        window.scrollTo(0, topBleed);
       }
     }
   }
@@ -4648,6 +4659,20 @@ function syncViewportHeight() {
   printView.resize();
   if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
 }
+
+window.addEventListener('scroll', () => {
+  if (document.documentElement.classList.contains('pwa-standalone')) return;
+  if (window.innerWidth > 900) return;
+  const topBleed = window.innerWidth > window.innerHeight ? 0 : SAFARI_TOP_BLEED;
+  if (Math.abs(window.scrollY - topBleed) <= 2) return;
+  clearTimeout(safariScrollLockTimer);
+  safariScrollLockTimer = setTimeout(() => {
+    if (!document.documentElement.classList.contains('pwa-standalone') && window.innerWidth <= 900) {
+      const tb = window.innerWidth > window.innerHeight ? 0 : SAFARI_TOP_BLEED;
+      window.scrollTo(0, tb);
+    }
+  }, 120);
+}, { passive: true });
 
 window.addEventListener('resize', () => {
   closePopover();
