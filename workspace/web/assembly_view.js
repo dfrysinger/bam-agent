@@ -2254,10 +2254,12 @@ export class AssemblyView {
       color: 0xffffff, vertexColors: true,
     });
 
-    // Large-print GPU safety: for prints exceeding the below-layer budget (>110k mobile / >280k desktop),
-    // keep exterior visible shell features and run GAP-FREE polyline chord merging (joining consecutive
-    // short curve chords end-to-end within 0.08mm tolerance — ZERO dotted gaps, 100% continuous solid walls!)
-    // while ALWAYS rendering 100% of every segment at full 32-tri + rounded-joint quality on the active top layer!
+    // 100% exact G-code coordinates — NEVER merge, stride, or alter bead geometry!
+    // Below layers stay fast and well under iOS Safari's GPU memory limit via:
+    //   1) active-layer-only rounded 3D joints (no global 1M-instance jointMesh),
+    //   2) compact 12-tri Lambert beads for below layers, and
+    //   3) on huge >400k-segment prints on mobile, hiding only buried interior infill in below layers
+    //      while keeping 100% of every exact wall/surface/bridge/prime-tower bead untouched!
     const shellFeats = new Set([
       'Outer wall', 'Overhang wall', 'Top surface', 'Bottom surface',
       'Bridge', 'Support', 'Support interface', 'Prime tower', 'Wipe tower', 'Skirt', 'Brim',
@@ -2266,61 +2268,24 @@ export class AssemblyView {
     (hdr.feat_names || []).forEach((nm, idx) => {
       if (shellFeats.has(nm)) shellFeatIdx[idx] = 1;
     });
-    const mergeBelow = n > (isMob ? 110000 : 280000);
-    const mergeTol = isMob ? 0.09 : 0.05;
-    const mergeMaxLen = isMob ? 4.2 : 3.2;
+    const hideBelowInfill = isMob && n > 400000;
 
-    // Collect merged below-layer segments in a single fast pass (exact count, zero wasted allocation)
-    const bCoords = [];
-    const bSegI = [];
+    let belowTotal = 0;
     let maxLaySegs = 1;
     let maxLaySeams = 1;
     for (const lay of hdr.layers) {
       if (lay.count > maxLaySegs) maxLaySegs = lay.count;
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
-      lay.below_start = bSegI.length;
-      const end = lay.start + lay.count;
-      let i = lay.start;
-      while (i < end) {
-        const a4 = i * 4;
-        const fi = attrs[a4];
-        if (mergeBelow && !shellFeatIdx[fi]) { i += 1; continue; }
-        const c4 = i * 4;
-        const x0 = (coords[c4] + adx) - cx;
-        const z0 = -((coords[c4 + 1] + ady) - cy);
-        let x1 = (coords[c4 + 2] + adx) - cx;
-        let z1 = -((coords[c4 + 3] + ady) - cy);
-        let nextI = i + 1;
-        if (mergeBelow) {
-          const fil = attrs[a4 + 1];
-          const sf = dims[i * 2] & 0xC000;
-          let curLen = Math.hypot(x1 - x0, z1 - z0);
-          while (nextI < end && curLen < mergeMaxLen) {
-            const na4 = nextI * 4;
-            if (attrs[na4] !== fi || attrs[na4 + 1] !== fil || (dims[nextI * 2] & 0xC000) !== sf) break;
-            const nc4 = nextI * 4;
-            const nx0 = (coords[nc4] + adx) - cx;
-            const nz0 = -((coords[nc4 + 1] + ady) - cy);
-            if (Math.abs(nx0 - x1) > 0.06 || Math.abs(nz0 - z1) > 0.06) break;
-            const nx1 = (coords[nc4 + 2] + adx) - cx;
-            const nz1 = -((coords[nc4 + 3] + ady) - cy);
-            const ndx = nx1 - x0, ndz = nz1 - z0;
-            const nl = Math.hypot(ndx, ndz);
-            if (nl > mergeMaxLen || nl < 1e-5) break;
-            const perp = Math.abs((x1 - x0) * ndz - (z1 - z0) * ndx) / nl;
-            if (perp > mergeTol) break;
-            x1 = nx1; z1 = nz1; curLen = nl;
-            nextI += 1;
-          }
+      if (!hideBelowInfill) {
+        belowTotal += lay.count;
+      } else {
+        const end = lay.start + lay.count;
+        for (let i = lay.start; i < end; i++) {
+          if (shellFeatIdx[attrs[i * 4]]) belowTotal += 1;
         }
-        bSegI.push(i);
-        bCoords.push(x0, z0, x1, z1);
-        i = nextI;
       }
-      lay.below_count = bSegI.length - lay.below_start;
     }
 
-    const belowTotal = bSegI.length;
     const mesh = new THREE.InstancedMesh(fastBeadGeo, beadMat, Math.max(1, belowTotal));
     mesh.frustumCulled = false;
     mesh.castShadow = false;
@@ -2330,12 +2295,16 @@ export class AssemblyView {
     let bCur = 0;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (const lay of hdr.layers) {
+      lay.below_start = bCur;
       const layH = lay.height || 0.2;
-      const bEnd = lay.below_start + lay.below_count;
-      for (let b = lay.below_start; b < bEnd; b++) {
-        const i = bSegI[b];
-        const bc4 = b * 4;
-        const x0 = bCoords[bc4], z0 = bCoords[bc4 + 1], x1 = bCoords[bc4 + 2], z1 = bCoords[bc4 + 3];
+      const end = lay.start + lay.count;
+      for (let i = lay.start; i < end; i++) {
+        if (hideBelowInfill && !shellFeatIdx[attrs[i * 4]]) continue;
+        const c4 = i * 4;
+        const x0 = (coords[c4] + adx) - cx;
+        const z0 = -((coords[c4 + 1] + ady) - cy);
+        const x1 = (coords[c4 + 2] + adx) - cx;
+        const z1 = -((coords[c4 + 3] + ady) - cy);
         const dx = x1 - x0;
         const dz = z1 - z0;
         const len = Math.hypot(dx, dz);
@@ -2359,7 +2328,7 @@ export class AssemblyView {
           ? ((lay.z - layH) + physH * 0.5) - cz
           : (lay.z - physH * 0.5) - cz;
         const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
-        const lCap = len + w * 0.28;
+        const lCap = len + w * (isScarfAny ? 0.14 : 0.24);
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         matArr[m16 + 0] = ux * lCap;
@@ -2382,6 +2351,7 @@ export class AssemblyView {
         if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
       }
+      lay.below_count = bCur - lay.below_start;
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, belowTotal) * 3), 3);
