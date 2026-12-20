@@ -1501,7 +1501,7 @@ export class AssemblyView {
         }
         if (this._touches.size > 2) return;
 
-        // 1-handed Tap + Tap-Hold-Drag (vertical = zoom, horizontal = free 2D pan; quick release = double-tap zoom)
+        // 1-handed Tap + Tap-Hold-Drag (within ±24° of vertical = zoom, diagonals & horizontal = free 2D pan; quick release = double-tap zoom)
         const isSecondTap = (now - this._lastTap.t) < 320
           && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 44;
         if (isSecondTap) {
@@ -1614,9 +1614,11 @@ export class AssemblyView {
         if (!nav.lock) {
           const tdx = e.clientX - nav.x0;
           const tdy = e.clientY - nav.y0;
-          if (Math.hypot(tdx, tdy) < 10) return;
+          if (Math.hypot(tdx, tdy) < 12) return;
           nav.moved = true;
-          nav.lock = Math.abs(tdx) > Math.abs(tdy) ? 'pan' : 'zoom';
+          // Only lock to 1-Hand Zoom inside a tight ±24° vertical cone (tan 24° ≈ 0.445);
+          // all diagonals and horizontal angles (~73% of the 360° arc) lock to 1-Hand Pan!
+          nav.lock = Math.abs(tdx) <= Math.abs(tdy) * 0.445 ? 'zoom' : 'pan';
           setGestureBadge(nav.lock === 'pan' ? '1-Hand Pan' : '1-Hand Zoom');
         }
         nav.x = e.clientX;
