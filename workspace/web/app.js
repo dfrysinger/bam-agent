@@ -2970,22 +2970,26 @@ async function stepGcode(delta) {
 }
 
 function visibleCanvasInsets(worldKind = 'print') {
-  const isMob = window.innerWidth <= 900;
+  const isMob = window.innerWidth <= 900 || (window.matchMedia('(pointer: coarse)').matches && window.innerHeight <= 520);
   const isMobLandscape = isMob && window.innerWidth > window.innerHeight && window.innerHeight <= 520;
   const topBarH = hudHidden ? 0 : Math.round($('topbar')?.getBoundingClientRect().height || (isMob ? 52 : 44));
+  const hostEl = worldKind === 'assembly' ? $('assembly-host') : $('print-host');
+  const layoutH = $('layout')?.getBoundingClientRect().height || window.innerHeight;
+  const hostH = hostEl?.getBoundingClientRect().height || layoutH;
+  const extraBottom = Math.max(0, Math.round(hostH - layoutH));
   if (worldKind === 'assembly') {
-    return { left: 16, right: 16, top: topBarH + (hudHidden ? 16 : 60), bottom: hudHidden ? 16 : (isMob ? 64 : 24) };
+    return { left: 16, right: 16, top: topBarH + (hudHidden ? 16 : 60), bottom: (hudHidden ? 16 : (isMob ? 64 : 24)) + extraBottom };
   }
   const hasRails = !hudHidden && $('stage')?.classList.contains('slicer-rails-active');
   let right = hasRails ? 62 : 16;
-  let bottom = hasRails ? (isMob ? 114 : 88) : (hudHidden ? 16 : (isMob ? 60 : 24));
+  let bottom = (hasRails ? (isMob ? 114 : 88) : (hudHidden ? 16 : (isMob ? 60 : 24))) + extraBottom;
   const top = topBarH + (hudHidden ? 16 : 62);
   const left = 14;
   if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
     if (isMob && !isMobLandscape) {
-      const gh = gp ? gp.getBoundingClientRect().height : window.innerHeight * 0.40;
-      bottom = Math.round(gh + (hasRails ? 112 : 60));
+      const gh = gp ? gp.getBoundingClientRect().height : layoutH * 0.40;
+      bottom = Math.round(gh + (hasRails ? 112 : 60)) + extraBottom;
     } else {
       const gw = gp ? gp.getBoundingClientRect().width : 330;
       right = Math.round(gw + (hasRails ? 64 : 18));
@@ -4774,13 +4778,66 @@ window.addEventListener('keydown', async (e) => {
   }
 });
 
+function syncViewportHeight() {
+  const root = document.documentElement;
+  const isStandalone = window.navigator.standalone === true
+    || window.matchMedia('(display-mode: standalone)').matches
+    || window.matchMedia('(display-mode: fullscreen)').matches;
+  root.classList.toggle('pwa-standalone', isStandalone);
+
+  const isTouchPhone = window.innerWidth <= 900
+    || (window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) <= 520);
+
+  if (!isTouchPhone) {
+    root.style.removeProperty('--app-h');
+    root.style.removeProperty('--canvas-h');
+  } else {
+    const isLand = window.innerWidth > window.innerHeight;
+    const physH = isLand
+      ? Math.min(window.screen.width, window.screen.height)
+      : Math.max(window.screen.width, window.screen.height);
+
+    // Clear inline overrides first so we measure what CSS (100dvh / 100lvh) naturally gives
+    root.style.removeProperty('--app-h');
+    root.style.removeProperty('--canvas-h');
+
+    if (isStandalone) {
+      // Bypass iOS WebKit standalone chin-gap bug (where 100% / 100dvh / 100lvh stop safe-area-top px short!)
+      const layH = $('layout')?.getBoundingClientRect().height || window.innerHeight;
+      if (physH > 200 && physH > layH + 1 && (physH - layH) <= 180) {
+        root.style.setProperty('--app-h', `${physH}px`);
+        root.style.setProperty('--canvas-h', `${physH}px`);
+      }
+    } else {
+      // Mobile Safari: keep HUD inside 100dvh above Liquid Glass URL bar, but bleed 3D canvas all the way down!
+      const vpEl = !$('print-host')?.classList.contains('hidden') ? $('print-host') : $('assembly-host');
+      const vpH = vpEl?.getBoundingClientRect().height || window.innerHeight;
+      if (physH > 200 && physH > vpH + 1 && (physH - vpH) <= 180) {
+        root.style.setProperty('--canvas-h', `${physH}px`);
+      }
+    }
+  }
+  if (isIn2DLayer()) sliceView.draw();
+  else {
+    asmView.resize();
+    printView.resize();
+  }
+  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+}
+
 window.addEventListener('resize', () => {
   closePopover();
   closePinPopover();
-  if (isIn2DLayer()) sliceView.draw();
-  else active3DView().resize();
-  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+  syncViewportHeight();
 });
+window.addEventListener('orientationchange', () => setTimeout(syncViewportHeight, 120));
+if (window.visualViewport) window.visualViewport.addEventListener('resize', syncViewportHeight);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) setTimeout(syncViewportHeight, 80);
+});
+syncViewportHeight();
+setTimeout(syncViewportHeight, 160);
+setTimeout(syncViewportHeight, 520);
 
 // Boot
 if ('serviceWorker' in navigator) {

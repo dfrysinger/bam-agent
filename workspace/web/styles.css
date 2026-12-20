@@ -15,6 +15,8 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
   --safe-r: env(safe-area-inset-right, 0px);
+  --app-h: 100dvh;
+  --canvas-h: 100%;
   --mob-edge-b: max(10px, calc(var(--safe-b) - 12px));
   --mob-gc-h: 40%;
 }
@@ -25,7 +27,7 @@ html {
 }
 body {
   margin: 0; padding: 0;
-  position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden;
+  width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   overscroll-behavior: none;
@@ -122,9 +124,9 @@ button.active-btn { background: #1e4268; border-color: var(--accent); color: #ff
 button.mini { padding: 3px 7px; font-size: 11px; }
 
 #layout {
-  position: fixed; inset: 0;
+  position: fixed; top: 0; left: 0; right: 0; bottom: auto;
   display: flex;
-  width: 100%; height: 100%;
+  width: 100%; height: var(--app-h);
 }
 #left-panel {
   width: 300px; flex: none; background: var(--panel);
@@ -1150,7 +1152,21 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
 /* ==================== Mobile & Tablet Responsive PWA Layout (Apple HIG >=44px targets) ==================== */
 @media (max-width: 900px) {
-  :root { --topbar-h: 52px; }
+  :root {
+    --topbar-h: 52px;
+    --canvas-h: 100lvh;
+  }
+  html, body {
+    height: var(--canvas-h);
+    min-height: var(--canvas-h);
+  }
+  /* Allow the 3D WebGL canvas to bleed seamlessly behind Safari's floating Liquid Glass bottom bar
+     while HUD controls stay anchored safely inside #layout (100dvh in Safari, full screen in PWA)! */
+  #layout, #stage, #viewport-wrap { overflow: visible; }
+  .viewport {
+    top: 0; left: 0; right: 0; bottom: auto;
+    height: var(--canvas-h);
+  }
   .mob-only { display: inline-grid; place-items: center; }
   .gc-mob-step-fab.mob-only { display: inline-flex; flex-direction: row; align-items: center; }
   #topbar {
@@ -1351,7 +1367,30 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .icon-pill-btn { width: 40px; height: 40px; }
 }
 
-/* Compact small phones (e.g. iPhone SE / Mini) */
+/* Installed iOS/Android Standalone Home Screen Web App: bypass WebKit's 100%/100dvh chin-gap bug
+   so both the 3D canvas AND HUD controls use 100% of the true physical screen height edge-to-edge! */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --app-h: 100vh;
+    --app-h: 100lvh;
+    --canvas-h: var(--app-h);
+  }
+  html, body {
+    height: var(--app-h);
+    min-height: var(--app-h);
+  }
+}
+html.pwa-standalone {
+  --app-h: 100vh;
+  --app-h: 100lvh;
+  --canvas-h: var(--app-h);
+  height: var(--app-h);
+  min-height: var(--app-h);
+}
+html.pwa-standalone body {
+  height: var(--app-h);
+  min-height: var(--app-h);
+}
 @media (max-width: 390px), (max-height: 680px) and (max-width: 900px) {
   .pip-square { width: 54px; height: 54px; border-radius: 10px; }
   .view-3d-switcher { max-width: calc(100vw - 160px - var(--safe-l) - var(--safe-r)); }
@@ -1362,7 +1401,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 }
 
 /* Landscape phone mode: dock G-code drawer on the right so 3D canvas keeps full vertical height! */
-@media (max-width: 900px) and (orientation: landscape) and (max-height: 520px) {
+@media (max-width: 1000px) and (orientation: landscape) and (max-height: 520px) {
   :root { --topbar-h: 44px; }
   .mob-nav-btn { width: 38px; height: 38px; }
   .icon-pill-btn { width: 38px; height: 38px; }
