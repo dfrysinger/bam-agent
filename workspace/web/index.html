@@ -36,8 +36,8 @@
     </div>
   </div>
   <header id="topbar">
-    <button id="btn-mob-left" class="mob-only mob-nav-btn" title="Plates / Parts / Findings / Pins" aria-label="Open panel">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+    <button id="btn-mob-left" class="mob-only tb-icon-btn" title="Plates / Parts / Findings / Pins" aria-label="Open panel">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
         <line x1="4" y1="6" x2="20" y2="6"/>
         <line x1="4" y1="12" x2="20" y2="12"/>
         <line x1="4" y1="18" x2="20" y2="18"/>
@@ -51,24 +51,45 @@
       <button data-pview="3d_model" class="tab v3d-top-btn">Model</button>
       <button data-pview="3d_sliced" class="tab v3d-top-btn active">Sliced</button>
     </div>
-    <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
-    <div class="top-actions">
-      <div class="icon-pill-group">
-        <button id="btn-undo" class="icon-pill-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9 14L4 9l5-5"/>
-            <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
-          </svg>
-        </button>
-        <button id="btn-redo" class="icon-pill-btn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M15 14l5-5-5-5"/>
-            <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
-          </svg>
-        </button>
-      </div>
-      <button id="btn-mob-right" class="mob-only mob-nav-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
+    <!-- Print Plate View Controls consolidated directly into the single floating toolbar -->
+    <div id="plate-view-switcher" class="tb-inline-group hidden">
+      <span class="v3d-sep"></span>
+      <button id="btn-top-2d" class="v3d-btn" title="Toggle 2D Top / 3D Perspective (2)">3D</button>
+      <span id="v3d-slice-sep" class="v3d-sep"></span>
+      <button id="btn-color-menu" class="v3d-btn v3d-menu-btn" title="Color view & seam markers">
+        <span id="color-menu-label">Feature</span>
+        <span id="seam-active-dot" class="seam-dot hidden" title="Seams shown"></span>
+        <span class="caret">▾</span>
+      </button>
     </div>
+    <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
+    <!-- Assembly-only Undo/Redo (hidden in Print/Sliced mode to keep toolbar clean & spacious) -->
+    <div id="undo-redo-group" class="icon-pill-group hidden">
+      <button id="btn-undo" class="icon-pill-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 14L4 9l5-5"/>
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+        </svg>
+      </button>
+      <button id="btn-redo" class="icon-pill-btn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 14l5-5-5-5"/>
+          <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
+        </svg>
+      </button>
+    </div>
+    <!-- Canvas Tools (Draggable Pin + Backdrop Switcher) consolidated directly into the single toolbar -->
+    <div id="canvas-top-left-hud" class="tb-inline-group hidden">
+      <span class="v3d-sep"></span>
+      <button id="btn-hud-pin" class="tb-icon-btn" title="Drag onto model to drop a pin (or right-click / hold model)" aria-label="Drop pin">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
+          <circle cx="12" cy="10" r="2.3"/>
+        </svg>
+      </button>
+      <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
+    </div>
+    <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
   </header>
 
   <div id="layout">
@@ -155,18 +176,7 @@
           </div>
         </button>
 
-        <!-- Floating Print Plate Top Bar: 2D/3D Toggle + Color View & Seams Menu -->
-        <div id="plate-view-switcher" class="view-3d-switcher hidden">
-          <button id="btn-top-2d" class="v3d-btn" title="Toggle 2D Top / 3D Perspective (2)">3D</button>
-          <span id="v3d-slice-sep" class="v3d-sep"></span>
-          <button id="btn-color-menu" class="v3d-btn v3d-menu-btn" title="Color view & seam markers">
-            <span id="color-menu-label">Feature</span>
-            <span id="seam-active-dot" class="seam-dot hidden" title="Seams shown"></span>
-            <span class="caret">▾</span>
-          </button>
-        </div>
-
-        <!-- Color View & Seams Floating Menu -->
+        <!-- Color View & Seams Floating Menu (anchored below Color button in unified top bar) -->
         <div id="color-menu-pop" class="color-menu-pop hidden">
           <div class="cmenu-list">
             <button class="cmenu-opt active" data-cm="feature">Feature</button>
@@ -186,24 +196,15 @@
           </label>
         </div>
 
-        <!-- Top-Right Floating Canvas Tools: Draggable Pin + Backdrop Switcher -->
-        <div id="canvas-top-left-hud" class="canvas-top-left-hud hidden">
-          <button id="btn-hud-pin" class="hud-icon-btn" title="Drag onto model to drop a pin (or right-click / hold model)">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
-              <circle cx="12" cy="10" r="2.3"/>
-            </svg>
-          </button>
-          <button id="btn-hud-backdrop" class="hud-icon-btn" title="Backdrop: Studio Neutral (click to cycle)">◐</button>
-        </div>
-
-        <!-- Right-Edge Precision Vertical Layer Rail (drag UP/DOWN full speed · drag LEFT for fine/1-layer gear scrubbing!) -->
+        <!-- Right-Edge Bare Precision Vertical Layer Rail (drag UP/DOWN full speed · drag LEFT for fine/1-layer gear scrubbing!) -->
         <div id="slice-v-rail" class="slice-v-rail hidden">
           <div class="v-rail-readout">
             <strong id="v-layer-num" class="mono">L1</strong>
             <span id="v-layer-z" class="muted mono">0.2mm</span>
           </div>
-          <button id="btn-layer-up" class="v-step-btn" title="Next layer (↑ or ])">▲</button>
+          <button id="btn-layer-up" class="v-step-btn" title="Next layer (↑ or ] · hold to play)" aria-label="Next layer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+          </button>
           <div id="v-layer-track" class="v-layer-track" title="Drag up/down for full speed · Drag LEFT while holding for fine/1-layer scrubbing · Scroll wheel for 1-layer steps">
             <div id="v-layer-inner" class="v-layer-inner">
               <div class="v-layer-rail-bg"></div>
@@ -214,16 +215,20 @@
               <div id="v-layer-badge" class="v-layer-badge hidden"></div>
             </div>
           </div>
-          <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [)">▼</button>
+          <button id="btn-layer-down" class="v-step-btn" title="Previous layer (↓ or [ · hold to play)" aria-label="Previous layer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
           <button id="btn-below-mode" class="v-mode-btn active" title="Layers below active layer: Ghost (click or press L to cycle Solid / Ghost / Single)">◫</button>
         </div>
 
         <!-- Compact Live Color Legend (shown above progression bar for heatmap / seam views) -->
         <div id="slice-legend" class="slice-legend hidden"></div>
 
-        <!-- Bottom Full-Width Precision Layer Progression Scrubber (Apple-style drag-up vertical gear scrubbing + feature minimap) -->
+        <!-- Bottom Bare Full-Width Precision Layer Progression Scrubber (Apple-style drag-up vertical gear scrubbing + feature minimap) -->
         <div id="slice-prog-bar" class="slice-prog-bar hidden">
-          <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (←)">‹</button>
+          <button id="btn-prog-prev" class="prog-step-btn" title="Previous move (← · hold to play)" aria-label="Previous move">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+          </button>
           <div id="prog-track" class="prog-track" title="Drag along bar for full speed · Drag UP while holding for fine/1-move scrubbing · Click any filament bead on the model to jump here · Scroll wheel for 1-move steps">
             <div id="prog-inner" class="prog-inner">
               <canvas id="prog-minimap" class="prog-minimap"></canvas>
@@ -233,8 +238,16 @@
               <div id="prog-zoom-badge" class="prog-zoom-badge hidden"></div>
             </div>
           </div>
-          <button id="btn-prog-next" class="prog-step-btn" title="Next move (→)">›</button>
-          <button id="btn-gcode-toggle" class="prog-gcode-btn" title="Toggle G-code inspector (G)">&lt;/&gt;</button>
+          <button id="btn-prog-next" class="prog-step-btn" title="Next move (→ · hold to play)" aria-label="Next move">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+          </button>
+          <button id="btn-gcode-toggle" class="prog-gcode-btn" title="Toggle G-code inspector (G)" aria-label="Toggle G-code">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="8 7 3 12 8 17"/>
+              <polyline points="16 7 21 12 16 17"/>
+              <line x1="14" y1="4" x2="10" y2="20"/>
+            </svg>
+          </button>
         </div>
 
         <!-- Bottom-Left Floating Interactive 3D ViewCube -->
@@ -309,9 +322,13 @@
               <span id="gd-fil-dot" class="gc-fil-dot"></span>
               <span id="gd-fil-txt">PLA</span>
             </span>
-            <div class="gc-step-group" title="Step previous / next move">
-              <button id="btn-gcode-prev" class="gc-ico-btn" title="Previous G-code step (←)" aria-label="Previous step">▲</button>
-              <button id="btn-gcode-next" class="gc-ico-btn" title="Next G-code step (→)" aria-label="Next step">▼</button>
+            <div class="gc-step-group" title="Step previous / next move (hold to play)">
+              <button id="btn-gcode-prev" class="gc-ico-btn" title="Previous G-code step (← · hold to play)" aria-label="Previous step">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+              </button>
+              <button id="btn-gcode-next" class="gc-ico-btn" title="Next G-code step (→ · hold to play)" aria-label="Next step">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
             </div>
             <button id="btn-gcode-expand-all" class="gc-compact-btn right-auto" title="Expand or collapse all chapters">Expand all</button>
             <label id="lbl-gcode-moves" class="chk gc-moves-chk right-auto hidden"><input id="chk-gcode-moves" type="checkbox" /> Moves</label>
@@ -328,10 +345,14 @@
           <div id="gcode-raw-gloss" class="gcode-raw-gloss hidden"></div>
         </div>
         <div id="gcode-list" class="gcode-list"></div>
-        <div id="gcode-mob-step-fab" class="gc-mob-step-fab mob-only" title="Step G-code previous / next">
-          <button id="btn-gcode-mob-prev" class="gc-mob-step-btn" title="Previous G-code step" aria-label="Previous step">▲</button>
+        <div id="gcode-mob-step-fab" class="gc-mob-step-fab mob-only" title="Step G-code previous / next (hold to play)">
+          <button id="btn-gcode-mob-prev" class="gc-mob-step-btn" title="Previous G-code step (hold to play)" aria-label="Previous step">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+          </button>
           <span class="gc-mob-step-sep"></span>
-          <button id="btn-gcode-mob-next" class="gc-mob-step-btn" title="Next G-code step" aria-label="Next step">▼</button>
+          <button id="btn-gcode-mob-next" class="gc-mob-step-btn" title="Next G-code step (hold to play)" aria-label="Next step">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
         </div>
       </aside>
     </main>

@@ -2972,27 +2972,28 @@ async function stepGcode(delta) {
 function visibleCanvasInsets(worldKind = 'print') {
   const isMob = window.innerWidth <= 900 || (window.matchMedia('(pointer: coarse)').matches && window.innerHeight <= 520);
   const isMobLandscape = isMob && window.innerWidth > window.innerHeight && window.innerHeight <= 520;
-  const topBarH = hudHidden ? 0 : Math.round($('topbar')?.getBoundingClientRect().height || (isMob ? 52 : 44));
+  const tbRect = !hudHidden ? $('topbar')?.getBoundingClientRect() : null;
+  const topBarBottom = tbRect ? Math.round(tbRect.bottom) : 0;
   const hostEl = worldKind === 'assembly' ? $('assembly-host') : $('print-host');
   const layoutH = $('layout')?.getBoundingClientRect().height || window.innerHeight;
   const hostH = hostEl?.getBoundingClientRect().height || layoutH;
   const extraBottom = Math.max(0, Math.round(hostH - layoutH));
   if (worldKind === 'assembly') {
-    return { left: 16, right: 16, top: topBarH + (hudHidden ? 16 : 60), bottom: (hudHidden ? 16 : (isMob ? 64 : 24)) + extraBottom };
+    return { left: 16, right: 16, top: topBarBottom + (hudHidden ? 16 : 14), bottom: (hudHidden ? 16 : (isMob ? 56 : 24)) + extraBottom };
   }
   const hasRails = !hudHidden && $('stage')?.classList.contains('slicer-rails-active');
-  let right = hasRails ? 62 : 16;
-  let bottom = (hasRails ? (isMob ? 114 : 88) : (hudHidden ? 16 : (isMob ? 60 : 24))) + extraBottom;
-  const top = topBarH + (hudHidden ? 16 : 62);
+  let right = hasRails ? (isMob ? 48 : 48) : 16;
+  let bottom = (hasRails ? (isMob ? 74 : 56) : (hudHidden ? 16 : (isMob ? 52 : 24))) + extraBottom;
+  const top = topBarBottom + (hudHidden ? 16 : 14);
   const left = 14;
   if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
     if (isMob && !isMobLandscape) {
       const gh = gp ? gp.getBoundingClientRect().height : layoutH * 0.40;
-      bottom = Math.round(gh + (hasRails ? 112 : 60)) + extraBottom;
+      bottom = Math.round(gh + (hasRails ? 74 : 50)) + extraBottom;
     } else {
       const gw = gp ? gp.getBoundingClientRect().width : 330;
-      right = Math.round(gw + (hasRails ? 64 : 18));
+      right = Math.round(gw + (hasRails ? 50 : 16));
     }
   }
   return { left, right, top, bottom };
@@ -3499,6 +3500,7 @@ async function switchWorld(world, sync = true) {
   const inPrint = world === 'print';
 
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
+  $('undo-redo-group')?.classList.toggle('hidden', !inAsm);
   $('assembly-sidebar').classList.toggle('hidden', !inAsm);
   $('print-sidebar').classList.toggle('hidden', !inPrint);
   $('right-panel').classList.toggle('hidden', !inAsm);
@@ -3983,9 +3985,17 @@ $('btn-top-2d').onclick = () => toggleTop2D();
 $('btn-color-menu').onclick = (e) => {
   e.stopPropagation();
   const pop = $('color-menu-pop');
+  const btn = $('btn-color-menu');
   const open = pop.classList.contains('hidden');
   pop.classList.toggle('hidden', !open);
-  $('btn-color-menu').classList.toggle('active', open);
+  btn.classList.toggle('active', open);
+  if (open) {
+    const br = btn.getBoundingClientRect();
+    const pw = pop.offsetWidth || 196;
+    const cx = Math.max(pw * 0.5 + 8, Math.min(window.innerWidth - pw * 0.5 - 8, br.left + br.width * 0.5));
+    pop.style.left = `${Math.round(cx)}px`;
+    pop.style.top = `${Math.round(br.bottom + 8)}px`;
+  }
 };
 document.querySelectorAll('#color-menu-pop .cmenu-opt').forEach((btn) => {
   btn.onclick = () => {
@@ -4543,19 +4553,20 @@ const BACKDROP_CYCLE = [
   { id: 'dark',   icon: '☾', label: 'Dark',           hex: '#161920' },
 ];
 let backdropIdx = 0;
-function syncRootBackdropColor(hex) {
-  document.documentElement.style.backgroundColor = hex;
-  document.body.style.backgroundColor = hex;
+function syncRootBackdropColor(b) {
+  document.documentElement.style.backgroundColor = b.hex;
+  document.body.style.backgroundColor = b.hex;
+  document.body.classList.toggle('backdrop-light', b.id === 'light');
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', hex);
+  if (meta) meta.setAttribute('content', b.hex);
 }
-syncRootBackdropColor(BACKDROP_CYCLE[0].hex);
+syncRootBackdropColor(BACKDROP_CYCLE[0]);
 $('btn-hud-backdrop').onclick = () => {
   backdropIdx = (backdropIdx + 1) % BACKDROP_CYCLE.length;
   const b = BACKDROP_CYCLE[backdropIdx];
   asmView.setBackdrop(b.id);
   printView.setBackdrop(b.id);
-  syncRootBackdropColor(b.hex);
+  syncRootBackdropColor(b);
   $('btn-hud-backdrop').textContent = b.icon;
   $('btn-hud-backdrop').title = `Backdrop: ${b.label} (click to cycle)`;
   toast(`Backdrop: ${b.label}`, 1200);
