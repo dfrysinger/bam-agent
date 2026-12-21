@@ -919,8 +919,14 @@ class PlateWorkingSession:
         return skip
 
     def get_bed_type(self):
-        _, _, _, _, cfg = self._read_xml_state()
-        return str(cfg.get("curr_bed_type") or "Textured PEI Plate")
+        try:
+            with zipfile.ZipFile(self.working_path, "r") as z:
+                if "Metadata/project_settings.config" in z.namelist():
+                    cfg = json.loads(z.read("Metadata/project_settings.config"))
+                    return str(cfg.get("curr_bed_type") or "Textured PEI Plate")
+        except (OSError, zipfile.BadZipFile, ValueError, KeyError):
+            pass
+        return "Textured PEI Plate"
 
     def set_bed_type(self, bed_type):
         if bed_type not in BED_TYPES:

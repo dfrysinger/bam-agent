@@ -178,6 +178,7 @@ def _start_stub_hw_server(hw_state):
                     "connected": hw_state["connected"],
                     "state": hw_state["state"],
                     "progress": hw_state.get("progress"),
+                    "remaining_time": hw_state.get("remaining_time"),
                     "temperatures": {"bed": hw_state["bed_temp"], "nozzle": 28},
                     "ams": hw_state["ams"] if hw_state["ams_online"] else [],
                 })

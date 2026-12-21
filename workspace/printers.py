@@ -278,7 +278,6 @@ class PrinterManager:
     def get_status(self, printer, include_plug=True, overrides=None):
         """Fetch live printer status + AMS trays (falling back to cached AMS when offline)."""
         pnum = int(printer.get("printer_num") or 1)
-        plug_state = self.get_plug_state(printer) if include_plug else None
         live = None
         gateway_error = None
         if printer.get("gateway_url"):
@@ -294,6 +293,13 @@ class PrinterManager:
                 gateway_error = str(e)
 
         connected = bool(live and live.get("connected"))
+        # Skip redundant smart-plug roundtrip when the printer is already online & connected!
+        if not include_plug or printer.get("smart_plug_id") is None:
+            plug_state = None
+        elif connected:
+            plug_state = "ON"
+        else:
+            plug_state = self.get_plug_state(printer)
         state = str((live or {}).get("state") or ("OFFLINE" if not connected else "IDLE")).upper()
         temps = (live or {}).get("temperatures") or {}
         busy = state in BUSY_STATES
@@ -331,6 +337,9 @@ class PrinterManager:
             "connected": connected,
             "state": state,
             "progress": _opt_float((live or {}).get("progress")) if connected else None,
+            "remaining_min": _opt_float((live or {}).get("remaining_time")) if connected else None,
+            "layer_num": (live or {}).get("layer_num") if connected else None,
+            "total_layers": (live or {}).get("total_layers") if connected else None,
             "busy": busy,
             "drying": drying,
             "plug_state": plug_state,

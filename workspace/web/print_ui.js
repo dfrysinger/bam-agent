@@ -1,5 +1,6 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from '/progress_bar.js';
+import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from '/ui_motion.js';
 
 const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
 const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
@@ -11,6 +12,14 @@ function fmtTime(sec) {
   const m = Math.floor((s % 3600) / 60);
   if (h > 0) return `${h}h ${m}m`;
   return `${Math.max(1, m)}m`;
+}
+
+function fmtFinishClock(remainingMin) {
+  if (remainingMin == null || Number.isNaN(Number(remainingMin)) || Number(remainingMin) <= 0) return '';
+  const mins = Math.round(Number(remainingMin));
+  const eta = new Date(Date.now() + mins * 60000);
+  const clock = eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return `Finishes ~${clock} (${fmtTime(mins * 60)} left)`;
 }
 
 function esc(s) {
@@ -166,9 +175,8 @@ export function createPrintUI(ctx) {
     if (!printCtx || printCtx.plate?.id !== curPlateId) {
       printCtx = null;
     }
-    $('print-drawer')?.classList.remove('hidden');
-    $('print-drawer-scrim')?.classList.remove('hidden');
     renderDrawer();
+    openSheet($('print-drawer'), $('print-drawer-scrim'));
 
     try {
       await refreshContext();
@@ -191,8 +199,7 @@ export function createPrintUI(ctx) {
     subView = 'main';
     openAmsDropdownIdx = null;
     openOptPop = null;
-    $('print-drawer')?.classList.add('hidden');
-    $('print-drawer-scrim')?.classList.add('hidden');
+    closeSheet($('print-drawer'), $('print-drawer-scrim'));
     stopPolling();
     updateAutoSlicePill();
   }
@@ -326,11 +333,57 @@ export function createPrintUI(ctx) {
 
   // ==================== RENDER DISPATCHER ====================
 
+  function renderDrawerSkeletonHtml() {
+    const st = getState();
+    const pl = (st?.plates || []).find((p) => p.id === st?.active_plate_id);
+    const title = pl ? `Plate ${pl.plate_num || 1}${pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : ''}` : 'Print';
+    return `
+      <div class="pd-head">
+        <h3>${esc(title)}</h3>
+        <button class="pd-x" id="pd-close" aria-label="Close">×</button>
+      </div>
+      <div class="pd-skel-card" style="--shimmer-i:0">
+        <div class="pd-skel-stats">
+          <div class="pd-skel-stat"><span class="ui-shimmer pd-skel-lg" style="width:68%"></span><span class="ui-shimmer pd-skel-sm" style="width:42%"></span></div>
+          <div class="pd-skel-stat"><span class="ui-shimmer pd-skel-lg" style="width:60%"></span><span class="ui-shimmer pd-skel-sm" style="width:38%"></span></div>
+          <div class="pd-skel-stat"><span class="ui-shimmer pd-skel-lg" style="width:44%"></span><span class="ui-shimmer pd-skel-sm" style="width:48%"></span></div>
+        </div>
+        <div class="ui-shimmer pd-skel-track"></div>
+        <div class="ui-shimmer pd-skel-sm" style="width:58%"></div>
+      </div>
+      <div class="pd-hw-grid">
+        <div class="pd-skel-hw" style="--shimmer-i:1">
+          <span class="ui-shimmer pd-skel-img"></span>
+          <div class="pd-skel-col"><span class="ui-shimmer pd-skel-md" style="width:55%"></span><span class="ui-shimmer pd-skel-sm" style="width:82%"></span></div>
+        </div>
+        <div class="pd-skel-hw" style="--shimmer-i:2">
+          <span class="ui-shimmer pd-skel-img"></span>
+          <div class="pd-skel-col"><span class="ui-shimmer pd-skel-md" style="width:74%"></span><span class="ui-shimmer pd-skel-sm" style="width:52%"></span></div>
+        </div>
+      </div>
+      <div class="pd-sec-row"><span class="pd-sec-title">AMS Filaments</span></div>
+      <div class="pd-skel-ams" style="--shimmer-i:3">
+        <span class="ui-shimmer pd-skel-tag"></span>
+        <span class="ui-shimmer pd-skel-sw"></span>
+        <span class="ui-shimmer pd-skel-md" style="flex:1"></span>
+        <span class="ui-shimmer pd-skel-sm" style="width:46px"></span>
+      </div>
+      <div class="pd-opt3-strip">
+        <div class="ui-shimmer pd-skel-opt" style="--shimmer-i:4"></div>
+        <div class="ui-shimmer pd-skel-opt" style="--shimmer-i:5"></div>
+        <div class="ui-shimmer pd-skel-opt" style="--shimmer-i:6"></div>
+      </div>
+      <div class="pd-cta-stack">
+        <div class="ui-shimmer pd-skel-cta" style="--shimmer-i:7"></div>
+      </div>
+    `;
+  }
+
   function renderDrawer() {
     const el = $('print-drawer');
     if (!el) return;
     if (!printCtx) {
-      el.innerHTML = `<div class="pd-head"><h3>Print</h3><button class="pd-x" id="pd-close">×</button></div><div class="pd-loading"><span class="pd-mini-spin"></span> Loading printer &amp; plate…</div>`;
+      el.innerHTML = renderDrawerSkeletonHtml();
       el.querySelector('#pd-close').onclick = closeDrawer;
       return;
     }
@@ -423,7 +476,12 @@ export function createPrintUI(ctx) {
     } else if (isBusy) {
       ctaDisabled = true;
       ctaTitle = `${pr.name} is ${busyStateLabel}`;
-      ctaSub = busyPct ? `In progress (${busyPct}) · Wait for job to finish` : 'Wait for current job to finish';
+      const finTxt = fmtFinishClock(st.remaining_min);
+      if (finTxt) {
+        ctaSub = busyPct ? `${busyPct} · ${finTxt}` : finTxt;
+      } else {
+        ctaSub = busyPct ? `${busyPct} complete · Busy` : 'Job in progress';
+      }
     } else if (isOffline && st.plug_state !== 'OFF') {
       ctaDisabled = true;
       ctaTitle = 'Retry Connection to Print';
@@ -432,19 +490,28 @@ export function createPrintUI(ctx) {
       ctaSub = `${lintWarnings.length} warning${lintWarnings.length === 1 ? '' : 's'}`;
     }
 
+    const layersTxt = sum?.layers ? ` · ${sum.layers} layers` : '';
+    const printerSubLine = isBooting
+      ? 'Booting…'
+      : (isOffline
+        ? (st.plug_state === 'OFF' ? 'Plug OFF · Wakes' : 'Not responding')
+        : (isBusy
+          ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` ${busyPct}` : ''}`
+          : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`));
+
     el.innerHTML = `
       <div class="pd-head">
         <h3>${esc(plateTitle)}</h3>
         <button class="pd-x" id="pd-close" aria-label="Close">×</button>
       </div>
 
-      <!-- Morphing Summary Card + Inline Expanded Slice Breakdown -->
+      <!-- Morphing Summary Card + Smoothly Animated Inline Slice Breakdown -->
       <div class="pd-telemetry ${breakdownOpen ? 'expanded' : ''}" id="pd-summary-card">
         <div class="pd-stat-row">
           <div class="pd-stat"><strong class="${sum ? '' : 'est'}">${esc(timeTxt)}</strong><span>Time</span></div>
           <div class="pd-stat"><strong class="${sum ? '' : 'est'}">${esc(wtTxt)}</strong><span>Total</span></div>
           <div class="pd-stat"><strong class="${sum ? (sum.swaps > 0 ? 'warn' : '') : 'est'}">${esc(swapTxt)}</strong><span>Swaps</span></div>
-          <span class="pd-chev">${breakdownOpen ? '⌄' : '›'}</span>
+          ${sum ? chevronHtml(breakdownOpen, 'pd-chev-lg') : ''}
         </div>
         <div class="pd-morph-track">
           ${isSlicing
@@ -455,10 +522,10 @@ export function createPrintUI(ctx) {
         </div>
         ${isSlicing
           ? `<div class="pd-morph-sub"><span>${isSliceCompleting ? 'Sliced' : 'Slicing…'}</span><span id="pd-slice-pct" style="color:var(--accent)">${Math.round((sCtrl ? sCtrl.getProgress() : (sliceProgress.pct / 100)) * 100)}%</span></div>`
-          : (sum && !breakdownOpen
-            ? `<div class="pd-morph-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g</span><span>Details ›</span></div>`
-            : (!sum ? `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>` : ''))}
-        ${sum && breakdownOpen ? renderInlineBreakdownHtml(sum, modPct, fluPct, towPct) : ''}
+          : (sum
+            ? `<div class="pd-morph-sub" id="pd-summary-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g${layersTxt}</span><span class="pd-det-lbl">${breakdownOpen ? '' : 'Details'}</span></div>`
+            : `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>`)}
+        ${sum ? `<div class="ui-acc ${breakdownOpen ? 'open' : ''}" id="pd-bd-acc"><div class="ui-acc-inner">${renderInlineBreakdownHtml(sum, modPct, fluPct, towPct)}</div></div>` : ''}
       </div>
 
       <!-- Severity-Stacked Blocking Slice Errors (always expanded) -->
@@ -482,57 +549,56 @@ export function createPrintUI(ctx) {
         </div>
       ` : ''}
 
-      <!-- Non-Blocking Lint Warnings (collapsible summary when >1) -->
+      <!-- Non-Blocking Lint Warnings (smooth animated accordion) -->
       ${lintWarnings.length > 0 ? `
         <div class="pd-issue-group warn ${warningsOpen ? 'open' : ''}" id="pd-warn-group">
           <div class="pd-issue-head" id="pd-warn-toggle">
             <span>⚠ ${lintWarnings.length} Lint Warning${lintWarnings.length === 1 ? '' : 's'}</span>
-            <span>${warningsOpen ? '▴' : '▾'}</span>
+            ${chevronHtml(warningsOpen)}
           </div>
-          <div class="pd-issue-body">
-            ${lintWarnings.map((w, i) => `
-              <div class="pd-issue-row">
-                <div class="pd-issue-txt"><strong>${esc(w.title)}</strong><span>${esc(w.detail)}</span></div>
-                <div class="pd-issue-acts">
-                  ${w.swapIdx != null ? `<button class="pd-strip-btn" data-swap-warn="${w.swapIdx}">Swap</button>` : (w.bbox ? `<button class="pd-strip-btn" data-show-warn="${i}">Show</button>` : '')}
-                </div>
+          <div class="ui-acc ${warningsOpen ? 'open' : ''}" id="pd-warn-acc">
+            <div class="ui-acc-inner">
+              <div class="pd-issue-body">
+                ${lintWarnings.map((w, i) => `
+                  <div class="pd-issue-row">
+                    <div class="pd-issue-txt"><strong>${esc(w.title)}</strong><span>${esc(w.detail)}</span></div>
+                    <div class="pd-issue-acts">
+                      ${w.swapIdx != null ? `<button class="pd-strip-btn" data-swap-warn="${w.swapIdx}">Swap</button>` : (w.bbox ? `<button class="pd-strip-btn" data-show-warn="${i}">Show</button>` : '')}
+                    </div>
+                  </div>
+                `).join('')}
               </div>
-            `).join('')}
+            </div>
           </div>
         </div>
       ` : ''}
 
-      <!-- 2-Up Hardware Cards (Bespoke Generated Art: Printer + Build Plate) -->
+      <!-- 2-Up Hardware Cards (Clean 2-line layout: Printer + Build Plate) -->
       <div class="pd-hw-grid">
-        <div class="pd-hw-card ${isBooting || isBusy ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
+        <div class="pd-hw-card ${isBooting || isBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
           <div class="pd-hw-top">
             <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
-              <strong>${esc(pr.name)}</strong>
-              <span class="${isBooting || isBusy ? 'warn' : (isOffline ? 'err' : 'ok')}">
-                ${isBooting ? 'Booting…' : (isOffline ? (st.plug_state === 'OFF' ? 'Plug OFF' : 'Not responding') : (isBusy ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` · ${busyPct}` : ''}` : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`))}
-              </span>
+              <strong>${esc(pr.name)}${amsOffline ? ' <span class="pd-ams-warn-tag">⚠ AMS</span>' : ''}</strong>
+              <span class="${isBooting || isBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok')}">${printerSubLine}</span>
             </div>
-            ${multiPrinter ? `<span class="pd-chev">▾</span>` : ''}
+            ${multiPrinter ? chevronHtml(false) : ''}
           </div>
-          ${showBootBar
-            ? `<div class="pd-boot-track"><div class="pd-boot-fill" id="pd-boot-fill"></div></div>`
-            : `<div class="pd-hw-sub ${amsOffline || isBusy ? 'warn' : (isOffline ? 'err' : '')}">${isBusy ? `Busy · ${Math.round(st.temperatures?.bed || 24)}°C bed${amsOffline ? ' · AMS offline' : ''}` : (amsOffline ? '⚠ AMS offline' : (isOffline ? (st.plug_state === 'OFF' ? 'Wakes on Print' : 'Plug ON · timeout') : 'AMS online'))}</div>`}
+          ${showBootBar ? `<div class="pd-boot-track"><div class="pd-boot-fill" id="pd-boot-fill"></div></div>` : ''}
         </div>
-        <div class="pd-hw-card clickable" id="pd-plate-card">
+        <div class="pd-hw-card clickable ${openOptPop === 'plate' ? 'open' : ''}" id="pd-plate-card">
           <div class="pd-hw-top">
             <img class="pd-hw-img" src="/assets/${esc(bedInfo.asset)}" alt="${esc(bedInfo.label)}" />
             <div class="pd-hw-meta">
               <strong>${esc(bedInfo.label)}</strong>
               <span>${bedTemp}°C bed</span>
             </div>
-            <span class="pd-chev">▾</span>
+            ${chevronHtml(openOptPop === 'plate')}
           </div>
-          <div class="pd-hw-sub">${sum?.layers ? `${sum.layers} layers` : `${Math.round(pr.bed_mm?.[0] || 256)}×${Math.round(pr.bed_mm?.[1] || 256)}mm`}</div>
         </div>
       </div>
 
-      ${openOptPop === 'plate' ? renderPlateTypePopoverHtml() : ''}
+      ${openOptPop === 'plate' ? `<div class="ui-acc" data-acc-enter="plate"><div class="ui-acc-inner">${renderPlateTypePopoverHtml()}</div></div>` : ''}
 
       <!-- Inline Hardware Recovery Strips -->
       ${amsOffline ? `
@@ -563,22 +629,22 @@ export function createPrintUI(ctx) {
       <!-- 3-Up Options Strip (Approved Frequency Order: Video | Calib | Preheat) -->
       <div class="pd-opt3-strip">
         <button class="pd-opt3-btn ${openOptPop === 'video' ? 'open' : ''}" id="pd-opt-video">
-          <strong>Video <span>${openOptPop === 'video' ? '▴' : '▾'}</span></strong>
+          <strong><span>Video</span> ${chevronHtml(openOptPop === 'video')}</strong>
           <span>${esc(videoClosedLabel())}</span>
         </button>
         <button class="pd-opt3-btn ${openOptPop === 'calib' ? 'open' : ''}" id="pd-opt-calib">
-          <strong>Calib <span>${openOptPop === 'calib' ? '▴' : '▾'}</span></strong>
+          <strong><span>Calib</span> ${chevronHtml(openOptPop === 'calib')}</strong>
           <span>${esc(calibClosedLabel())}</span>
         </button>
         <button class="pd-opt3-btn ${opts.preheat.enabled ? 'heat-on' : ''} ${openOptPop === 'preheat' ? 'open' : ''}" id="pd-opt-preheat">
-          <strong>Preheat <span>${openOptPop === 'preheat' ? '▴' : '▾'}</span></strong>
+          <strong><span>Preheat</span> ${chevronHtml(openOptPop === 'preheat')}</strong>
           <span>${esc(preheatClosedLabel())}</span>
         </button>
       </div>
 
-      ${openOptPop === 'video' ? renderVideoPopoverHtml() : ''}
-      ${openOptPop === 'calib' ? renderCalibPopoverHtml() : ''}
-      ${openOptPop === 'preheat' ? renderPreheatPopoverHtml() : ''}
+      ${openOptPop === 'video' ? `<div class="ui-acc" data-acc-enter="video"><div class="ui-acc-inner">${renderVideoPopoverHtml()}</div></div>` : ''}
+      ${openOptPop === 'calib' ? `<div class="ui-acc" data-acc-enter="calib"><div class="ui-acc-inner">${renderCalibPopoverHtml()}</div></div>` : ''}
+      ${openOptPop === 'preheat' ? `<div class="ui-acc" data-acc-enter="preheat"><div class="ui-acc-inner">${renderPreheatPopoverHtml()}</div></div>` : ''}
 
       ${activeJob?.state === 'failed' ? `
         <div class="pd-inline-strip err">
@@ -596,6 +662,7 @@ export function createPrintUI(ctx) {
     `;
 
     bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
+    animateAccordionsIn(el);
     if (showBootBar) {
       progMgr.bind(bKey, el.querySelector('#pd-boot-fill'));
     }
@@ -682,7 +749,7 @@ export function createPrintUI(ctx) {
             <span class="pd-mat-tag ${m.material_match ? 'match' : 'mismatch'}">${esc(tray.material || m.model_material)}</span>
           </span>
           <span class="pd-grams-col ${m.low_weight_warn ? 'low' : ''}">${esc(remTxt)}</span>
-          <span class="pd-chev">${isOpen ? '▴' : '▾'}</span>
+          ${chevronHtml(isOpen)}
         </div>
         <div class="pd-model-row">
           <span class="pd-model-gutter">
@@ -692,15 +759,19 @@ export function createPrintUI(ctx) {
           <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${m.model_hex}"></span></span>
           <span class="pd-name-mat"><span>${esc(m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
           <span class="pd-grams-col">${m.needed_g > 0 ? `${m.needed_g}g` : ''}</span>
-          <span class="pd-chev"></span>
+          <span class="ui-chev-spacer"></span>
         </div>
         ${isOpen ? `
-          <div class="pd-ams-dd">
-            ${compatOpts.length ? `<div class="pd-dd-sec">Matching ${esc(m.model_material)}</div>` : ''}
-            ${compatOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, false)).join('')}
-            ${otherOpts.length ? `<div class="pd-dd-sec">Other Materials (Requires Re-Slice)</div>` : ''}
-            ${otherOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, true)).join('')}
-            <button class="pd-dd-foot" data-open-ams-edit="1"><span>Edit AMS Spools &amp; Profiles…</span><span>›</span></button>
+          <div class="ui-acc" data-acc-enter="ams-${m.model_idx}">
+            <div class="ui-acc-inner">
+              <div class="pd-ams-dd">
+                ${compatOpts.length ? `<div class="pd-dd-sec">Matching ${esc(m.model_material)}</div>` : ''}
+                ${compatOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, false)).join('')}
+                ${otherOpts.length ? `<div class="pd-dd-sec">Other Materials (Requires Re-Slice)</div>` : ''}
+                ${otherOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, true)).join('')}
+                <button class="pd-dd-foot" data-open-ams-edit="1"><span>Edit AMS Spools &amp; Profiles…</span>${chevronHtml(false, 'ui-chev-right')}</button>
+              </div>
+            </div>
           </div>
         ` : ''}
       </div>
@@ -786,7 +857,21 @@ export function createPrintUI(ctx) {
     el.querySelector('#pd-close').onclick = closeDrawer;
     el.querySelector('#pd-summary-card').onclick = (e) => {
       if (e.target.closest('button') || e.target.closest('#pd-slice-now')) return;
-      if (printCtx.slice_summary) { breakdownOpen = !breakdownOpen; renderDrawer(); }
+      if (!printCtx.slice_summary) return;
+      breakdownOpen = !breakdownOpen;
+      const card = el.querySelector('#pd-summary-card');
+      const acc = el.querySelector('#pd-bd-acc');
+      const chev = card?.querySelector('.pd-stat-row .ui-chev');
+      const detLbl = card?.querySelector('.pd-det-lbl');
+      if (card) card.classList.toggle('expanded', breakdownOpen);
+      if (chev) chev.classList.toggle('open', breakdownOpen);
+      if (detLbl) detLbl.textContent = breakdownOpen ? '' : 'Details';
+      if (acc) {
+        if (breakdownOpen) openAccordion(acc);
+        else closeAccordion(acc);
+      } else {
+        renderDrawer();
+      }
     };
     el.querySelector('#pd-slice-now')?.addEventListener('click', (e) => { e.stopPropagation(); triggerSpeculativeSlice(); });
     el.querySelectorAll('#pd-feat-seg button').forEach((b) => {
@@ -831,7 +916,20 @@ export function createPrintUI(ctx) {
         } catch (e) { toast(`Auto-Fix failed: ${e.message}`, 3000); }
       };
     });
-    el.querySelector('#pd-warn-toggle')?.addEventListener('click', () => { warningsOpen = !warningsOpen; renderDrawer(); });
+    el.querySelector('#pd-warn-toggle')?.addEventListener('click', () => {
+      warningsOpen = !warningsOpen;
+      const grp = el.querySelector('#pd-warn-group');
+      const acc = el.querySelector('#pd-warn-acc');
+      const chev = grp?.querySelector('.pd-issue-head .ui-chev');
+      if (grp) grp.classList.toggle('open', warningsOpen);
+      if (chev) chev.classList.toggle('open', warningsOpen);
+      if (acc) {
+        if (warningsOpen) openAccordion(acc);
+        else closeAccordion(acc);
+      } else {
+        renderDrawer();
+      }
+    });
     el.querySelectorAll('[data-swap-warn]').forEach((b) => {
       b.onclick = () => { openAmsDropdownIdx = Number(b.dataset.swapWarn); renderDrawer(); };
     });

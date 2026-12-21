@@ -362,12 +362,14 @@ try {
   assert(prOffTxt.includes('offline'), `Expected inline printer offline strip, got ${prOffTxt}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '12_mobile_printer_offline_recovery.png') });
 
-  // Test Printer RUNNING / Busy state disables Print CTA cleanly
-  await setHw({ connected: true, ams_online: true, plug_state: 'ON', state: 'RUNNING', progress: 47 });
+  // Test Printer RUNNING / Busy state disables Print CTA cleanly and displays finish clock ETA
+  await setHw({ connected: true, ams_online: true, plug_state: 'ON', state: 'RUNNING', progress: 47, remaining_time: 72 });
   await page.click('#pd-retry-hw');
   await page.waitForFunction(() => document.getElementById('pd-start-print')?.disabled === true && document.getElementById('pd-start-print')?.textContent.includes('Printing'), { timeout: 5000 });
   const busyCta = await page.locator('#pd-start-print strong').textContent();
+  const busySub = await page.locator('#pd-start-print span').textContent();
   assert(busyCta.includes('is Printing'), `Expected Printing busy CTA, got ${busyCta}`);
+  assert(busySub.includes('Finishes ~') && busySub.includes('1h 12m left'), `Expected finish ETA in busy CTA, got ${busySub}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '12b_mobile_printer_busy.png') });
 
   // Restore online IDLE -> verify Plate Select -> Select All -> Consolidate + Undo via Left Drawer

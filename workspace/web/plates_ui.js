@@ -1,4 +1,5 @@
 // BamStudio Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
+import { openAccordion, closeAccordion, cancelPendingClose } from '/ui_motion.js';
 
 export function createPlatesUI(ctx) {
   const {
@@ -566,8 +567,8 @@ export function createPlatesUI(ctx) {
         row.className = 'pl-part-row'
           + (isSel ? ' checked' : '')
           + (obj.hidden ? ' is-hidden' : '')
-          + (animateReveal ? ' pl-row-reveal' : '');
-        if (animateReveal) row.style.setProperty('--row-i', String(Math.min(objIdx, 6)));
+          + (animateReveal ? ' ui-reveal' : '');
+        if (animateReveal) row.style.setProperty('--reveal-i', String(Math.min(objIdx, 6)));
 
         row.innerHTML = `
           ${selectMode ? `<span class="pl-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
@@ -806,12 +807,9 @@ export function createPlatesUI(ctx) {
         entry.thumbUrl = '__ph__';
       }
 
-      // Smoothly animated expandable Parts Drawer (exact-count shimmer skeleton while loading!)
+      // Smoothly animated expandable Parts Drawer via universal .ui-acc controller
       if (expOpen) {
-        if (entry.closeTimer) {
-          clearTimeout(entry.closeTimer);
-          entry.closeTimer = null;
-        }
+        if (entry.partsWrap) cancelPendingClose(entry.partsWrap);
         const cached = platePartsCache.get(pl.id);
         const hasValidCache = Boolean(cached && cached.sig === (pl.thumb_sig || ''));
         const expectedCount = Number(pl.object_count) || 0;
@@ -824,9 +822,9 @@ export function createPlatesUI(ctx) {
 
         if (!entry.partsWrap) {
           const wrap = document.createElement('div');
-          wrap.className = 'pl-parts-wrap';
+          wrap.className = 'ui-acc pl-parts-wrap';
           const inner = document.createElement('div');
-          inner.className = 'pl-parts-inner';
+          inner.className = 'ui-acc-inner pl-parts-inner';
           const plist = document.createElement('div');
           plist.className = 'pl-parts-list';
           inner.appendChild(plist);
@@ -840,11 +838,9 @@ export function createPlatesUI(ctx) {
             cachedObjs: hasValidCache ? cached.objs : null,
           });
           card.appendChild(wrap);
-          // Force one layout pass so grid-template-rows: 0fr -> 1fr animates smoothly
-          void wrap.offsetHeight;
-          wrap.classList.add('open');
+          openAccordion(wrap);
         } else {
-          entry.partsWrap.classList.add('open');
+          openAccordion(entry.partsWrap);
           const stayOnSameSkeleton = (
             nextMode === 'skeleton'
             && entry.partsMode === 'skeleton'
@@ -861,27 +857,18 @@ export function createPlatesUI(ctx) {
           }
         }
       } else if (entry.partsWrap) {
-        if (plateSelectMode) {
-          if (entry.closeTimer) { clearTimeout(entry.closeTimer); entry.closeTimer = null; }
-          entry.partsWrap.remove();
-          entry.partsWrap = null;
-          entry.partsList = null;
-          entry.partsMode = null;
-        } else if (entry.partsWrap.classList.contains('open')) {
-          const closingWrap = entry.partsWrap;
-          closingWrap.classList.remove('open');
-          const cleanup = () => {
-            if (entry.closeTimer) { clearTimeout(entry.closeTimer); entry.closeTimer = null; }
-            if (entry.partsWrap === closingWrap && !closingWrap.classList.contains('open')) {
+        const closingWrap = entry.partsWrap;
+        closeAccordion(closingWrap, {
+          immediate: plateSelectMode,
+          onClosed: () => {
+            if (entry.partsWrap === closingWrap) {
               closingWrap.remove();
               entry.partsWrap = null;
               entry.partsList = null;
               entry.partsMode = null;
             }
-          };
-          closingWrap.addEventListener('transitionend', cleanup, { once: true });
-          entry.closeTimer = setTimeout(cleanup, 260);
-        }
+          },
+        });
       }
 
       desiredNodes.push(card);
