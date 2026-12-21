@@ -13,9 +13,10 @@
 - **Context skill:** `self-compact`
 
 ## Schedule Registry (Antigravity CLI `agy`)
-- `charter_check`: `589d5100-1ad0-4472-897c-77e93f2ccea3/task-4688` (`0 */4 * * *`, `live`)
-- `progress`: `589d5100-1ad0-4472-897c-77e93f2ccea3/task-4689` (`0 * * * *`, `live`)
-- `durable_goal`: `agy-goal.mjs` (`active`, `--max-continuations 40`)
+- `charter_check`: `589d5100-1ad0-4472-897c-77e93f2ccea3/task-4751` (`stopped` — DoD verified)
+- `progress`: `589d5100-1ad0-4472-897c-77e93f2ccea3/task-4752` (`stopped` — DoD verified)
+- `durable_goal`: `agy-goal.mjs` (`completed`)
+- **Final Verification Status:** `CHK-01`..`CHK-07` PASS (24/24 backend tests + live Playwright mobile `390×844` & desktop `1280×900` E2E + inspected visual-proof screenshots), 3-round implementation `dual-review` (Claude Opus + GPT-6.2-Sol) completed cleanly.
 
 ## Current Implementation Slices & Critical Path
 1. **Slice 0 (Pre-build guard + Assets):** `tests/check_public_hygiene.py` (`CHK-01`, proved red then green) + `workspace/web/assets/*.png` (bespoke generated illustrations).

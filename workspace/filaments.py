@@ -309,6 +309,343 @@ def load_ams_spools(status_path=None):
                 "color_hex": normalize_hex(tcol[:6]),
                 "finish": infer_finish(sub, ttype, ""),
                 "remain_pct": tr.get("remain"),
+                "remain_g": remain_pct_to_grams(tr.get("remain")),
+                "is_rfid": bool(tr.get("tag_uid") and str(tr.get("tag_uid")) not in ("0000000000000000", "0")),
                 "tray_info_idx": tr.get("tray_info_idx") or "",
             })
     return out
+
+
+# --- Phase 1: BambuStudio Filament Profile Indexer, AMS Overrides & Auto-Matcher ---
+
+DEFAULT_OVERRIDES_PATH = os.path.expanduser("~/.bam-agent/ams_overrides.json")
+_PROFILE_CACHE = {"key": None, "profiles": []}
+
+
+def remain_pct_to_grams(remain, spool_g=1000.0):
+    """Convert Bambu RFID remain % (0..100) to estimated grams.
+
+    Bambu reports remain = -1 (or None) for non-RFID / unknown-weight spools.
+    Always return None for negative or missing values so UI displays blank grams
+    and never raises a false low-filament warning.
+    """
+    if remain is None or isinstance(remain, bool):
+        return None
+    try:
+        val = float(remain)
+    except (TypeError, ValueError):
+        return None
+    if val < 0.0:
+        return None
+    return int(round((min(100.0, val) / 100.0) * spool_g))
+
+
+def _first_scalar(val):
+    if isinstance(val, list):
+        return val[0] if val else None
+    return val
+
+
+def _bambu_profile_dirs(data_dirs=None):
+    """Locate BambuStudio system & user filament profile directories without hardcoding usernames."""
+    if data_dirs is not None:
+        return [(os.path.abspath(d), src) for d, src in data_dirs if d and os.path.isdir(d)]
+
+    out = []
+    env_dir = os.environ.get("BAM_STUDIO_DATA_DIR")
+    base_data = os.path.expanduser(env_dir) if env_dir else os.path.expanduser(
+        "~/Library/Application Support/BambuStudio"
+    )
+    sys_dir = os.path.join(base_data, "system", "BBL", "filament")
+    if os.path.isdir(sys_dir):
+        out.append((sys_dir, "system"))
+    app_res = "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/filament"
+    if os.path.isdir(app_res) and not out:
+        out.append((app_res, "system"))
+
+    user_root = os.path.join(base_data, "user")
+    if os.path.isdir(user_root):
+        for sub in sorted(os.listdir(user_root)):
+            fdir = os.path.join(user_root, sub, "filament")
+            if os.path.isdir(fdir):
+                out.append((fdir, "user"))
+    return out
+
+
+def _resolve_profile_chain(name, raw_by_name, seen=None):
+    if seen is None:
+        seen = set()
+    if not name or name in seen or name not in raw_by_name:
+        return {}
+    seen.add(name)
+    entry = raw_by_name[name]
+    merged = {}
+    for inc in entry.get("include") or ():
+        if isinstance(inc, str) and inc in raw_by_name:
+            merged.update(_resolve_profile_chain(inc, raw_by_name, seen))
+    parent = entry.get("inherits")
+    if isinstance(parent, str) and parent:
+        merged.update(_resolve_profile_chain(parent, raw_by_name, seen))
+    merged.update(entry)
+    return merged
+
+
+def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
+    """Index & flatten BambuStudio system + user filament profiles, optionally filtered by material."""
+    dirs = _bambu_profile_dirs(data_dirs=data_dirs)
+    sig_parts = []
+    for d, src in dirs:
+        try:
+            sig_parts.append((d, src, int(os.stat(d).st_mtime), len(os.listdir(d))))
+        except OSError:
+            pass
+    cache_key = tuple(sig_parts)
+
+    if not force_refresh and data_dirs is None and _PROFILE_CACHE["key"] == cache_key and _PROFILE_CACHE["profiles"]:
+        profiles = _PROFILE_CACHE["profiles"]
+    else:
+        raw_by_name = {}
+        meta_by_name = {}
+        for d, src in dirs:
+            for root_dir, _, files in os.walk(d):
+                for fn in sorted(files):
+                    if not fn.endswith(".json"):
+                        continue
+                    fp = os.path.join(root_dir, fn)
+                    try:
+                        with open(fp, encoding="utf-8") as fh:
+                            data = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("type") not in (None, "filament"):
+                        continue
+                    nm = str(data.get("name") or os.path.splitext(fn)[0])
+                    raw_by_name[nm] = data
+                    meta_by_name[nm] = (fp, src)
+
+        profiles = []
+        for nm, raw in sorted(raw_by_name.items()):
+            inst = raw.get("instantiation")
+            if str(inst).lower() == "false":
+                continue
+            resolved = _resolve_profile_chain(nm, raw_by_name)
+            mat = str(_first_scalar(resolved.get("filament_type")) or "").strip().upper()
+            if not mat:
+                # Infer from name if base did not specify
+                for cand in ("ASA", "ABS", "PETG", "TPU", "PLA", "PA", "PC"):
+                    if re.search(r"\b" + cand + r"\b", nm, re.I):
+                        mat = cand
+                        break
+            if not mat:
+                mat = "PLA"
+            noz = _first_scalar(resolved.get("nozzle_temperature"))
+            bed = _first_scalar(resolved.get("textured_plate_temp")) or _first_scalar(resolved.get("hot_plate_temp"))
+            mvs = _first_scalar(resolved.get("filament_max_volumetric_speed"))
+            vendor = str(_first_scalar(resolved.get("filament_vendor")) or "").strip()
+            fp, src = meta_by_name[nm]
+            pid = re.sub(r"[^a-z0-9]+", "-", ("%s-%s" % (src, nm)).lower()).strip("-")
+            profiles.append({
+                "id": pid,
+                "name": nm,
+                "material": mat,
+                "vendor": vendor or ("User" if src == "user" else "Bambu"),
+                "nozzle_temp": int(round(float(noz))) if noz not in (None, "") else None,
+                "bed_temp": int(round(float(bed))) if bed not in (None, "") else None,
+                "max_volumetric_speed": round(float(mvs), 1) if mvs not in (None, "") else None,
+                "source": src,
+                "path": fp,
+                "resolved": resolved,
+            })
+        # User profiles first, then alphabetical
+        profiles.sort(key=lambda p: (0 if p["source"] == "user" else 1, p["name"].lower()))
+        if data_dirs is None:
+            _PROFILE_CACHE["key"] = cache_key
+            _PROFILE_CACHE["profiles"] = profiles
+
+    if material and str(material).strip().upper() != "ALL":
+        want = str(material).strip().upper()
+        return [p for p in profiles if p["material"].upper().startswith(want)]
+    return list(profiles)
+
+
+def write_resolved_filament_json(profile, out_path):
+    """Write a flattened BambuStudio filament JSON suitable for CLI `--load-filaments`."""
+    resolved = dict(profile.get("resolved") or {})
+    resolved["type"] = "filament"
+    resolved["name"] = profile.get("name") or resolved.get("name") or "Custom Filament"
+    resolved["from"] = "User"
+    resolved["instantiation"] = "true"
+    resolved.pop("inherits", None)
+    resolved.pop("include", None)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(resolved, f, indent=2)
+    os.replace(tmp, out_path)
+    return out_path
+
+
+def overrides_path():
+    return os.path.expanduser(os.environ.get("BAM_AMS_OVERRIDES") or DEFAULT_OVERRIDES_PATH)
+
+
+def load_ams_overrides(path=None):
+    p = path or overrides_path()
+    try:
+        with open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ams_override(printer_id, slot, override_data, path=None):
+    """Persist a per-printer AMS/EXT slot override (RFID profile override or non-RFID full spool)."""
+    p = path or overrides_path()
+    all_ov = load_ams_overrides(p)
+    pr_map = all_ov.setdefault(str(printer_id), {})
+    slot_key = str(slot).upper()
+    rec = dict(override_data)
+    rec["slot"] = slot_key
+    rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    pr_map[slot_key] = rec
+    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(all_ov, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, p)
+    return rec
+
+
+def apply_ams_overrides(trays, printer_id, overrides=None):
+    """Merge local overrides onto live/cached trays without erasing RFID color or remaining grams."""
+    ov_map = (overrides if overrides is not None else load_ams_overrides()).get(str(printer_id)) or {}
+    by_slot = {}
+    out = []
+    for t in trays:
+        rec = dict(t)
+        slot = str(rec.get("slot") or rec.get("ams_slot") or "").upper()
+        rec["slot"] = slot
+        rec["remain_g"] = remain_pct_to_grams(rec.get("remain_pct") if "remain_pct" in rec else rec.get("remain"))
+        ov = ov_map.get(slot)
+        if ov:
+            if rec.get("is_rfid"):
+                # RFID tray: override ONLY profile binding, preserving live RFID color, material, & grams!
+                if ov.get("profile_id"):
+                    rec["profile_id"] = ov["profile_id"]
+                if ov.get("profile_name"):
+                    rec["profile_name"] = ov["profile_name"]
+                if ov.get("profile_path"):
+                    rec["profile_path"] = ov["profile_path"]
+            else:
+                # Non-RFID / EXT tray: full editable profile + material + color + name
+                for k in ("profile_id", "profile_name", "profile_path", "material", "name"):
+                    if ov.get(k):
+                        rec[k] = ov[k]
+                if ov.get("color_hex"):
+                    rec["color_hex"] = normalize_hex(ov["color_hex"])
+        by_slot[slot] = rec
+        out.append(rec)
+
+    # Ensure EXT tray always appears even if not present in AMS list
+    if "EXT" not in by_slot:
+        ov = ov_map.get("EXT") or {}
+        out.append({
+            "slot": "EXT",
+            "name": ov.get("name") or "External Spool",
+            "material": ov.get("material") or "PLA",
+            "color_hex": normalize_hex(ov.get("color_hex") or "#49556B"),
+            "remain_g": None,
+            "is_rfid": False,
+            "profile_id": ov.get("profile_id"),
+            "profile_name": ov.get("profile_name"),
+            "profile_path": ov.get("profile_path"),
+        })
+    return out
+
+
+def _rgb_dist(h1, h2):
+    c1 = normalize_hex(h1)[1:]
+    c2 = normalize_hex(h2)[1:]
+    r1, g1, b1 = int(c1[0:2], 16), int(c1[2:4], 16), int(c1[4:6], 16)
+    r2, g2, b2 = int(c2[0:2], 16), int(c2[2:4], 16), int(c2[4:6], 16)
+    return ((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) ** 0.5
+
+
+def auto_match_filaments(model_filaments, trays, manual_picks=None):
+    """Map each model filament to its best AMS/EXT tray with Gestalt warning flags.
+
+    - Matching-material trays rank above incompatible-material trays.
+    - Color mismatch `!` flag appears ONLY for unconfirmed auto-picks with RGB dist > 65
+      (suppressed when user manually picked the slot, unless material mismatches).
+    - Low-weight red `⚠` appears ONLY when remain_g is known (not None) and remain_g < needed_g.
+    """
+    manual = manual_picks or {}
+    results = []
+    for mf in model_filaments:
+        midx = mf.get("model_idx", 0)
+        m_mat = str(mf.get("material") or "PLA").upper()
+        m_hex = normalize_hex(mf.get("hex") or mf.get("color_hex") or "#888888")
+        needed_g = float(mf.get("total_g") or mf.get("needed_g") or 0.0)
+
+        picked_slot = manual.get(str(midx)) or manual.get(midx)
+        is_manual = bool(picked_slot)
+
+        ranked = []
+        for t in trays:
+            t_mat = str(t.get("material") or "PLA").upper()
+            mat_match = t_mat.startswith(m_mat) or m_mat.startswith(t_mat)
+            dist = _rgb_dist(m_hex, t.get("color_hex") or "#888888")
+            ranked.append((0 if mat_match else 1, 0 if t.get("slot") != "EXT" else 1, dist, t, mat_match))
+        ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+
+        chosen = None
+        mat_match = False
+        color_dist = 999.0
+        if is_manual:
+            for _, _, dist, t, mm in ranked:
+                if str(t.get("slot")).upper() == str(picked_slot).upper():
+                    chosen, mat_match, color_dist = t, mm, dist
+                    break
+        if chosen is None and ranked:
+            _, _, color_dist, chosen, mat_match = ranked[0]
+            is_manual = False
+
+        remain_g = chosen.get("remain_g") if chosen else None
+        low_weight = (remain_g is not None) and (needed_g > 0.0) and (remain_g < needed_g)
+        color_mismatch_warn = (not is_manual) and (color_dist > 65.0)
+        material_mismatch_warn = not mat_match
+
+        results.append({
+            "model_idx": midx,
+            "model_name": mf.get("name") or m_mat,
+            "model_material": m_mat,
+            "model_hex": m_hex,
+            "needed_g": round(needed_g, 1),
+            "slot": chosen.get("slot") if chosen else "EXT",
+            "tray": chosen,
+            "manual": is_manual,
+            "material_match": mat_match,
+            "material_mismatch_warn": material_mismatch_warn,
+            "color_mismatch_warn": color_mismatch_warn,
+            "low_weight_warn": low_weight,
+            "options": [
+                {
+                    "slot": t.get("slot"),
+                    "name": t.get("name") or t.get("color") or t.get("slot"),
+                    "material": t.get("material"),
+                    "color_hex": t.get("color_hex"),
+                    "remain_g": t.get("remain_g"),
+                    "compatible": mm,
+                    "requires_reslice": not mm,
+                    "profile_id": t.get("profile_id"),
+                    "profile_name": t.get("profile_name"),
+                    "profile_path": t.get("profile_path"),
+                }
+                for _, _, _, t, mm in ranked
+            ],
+        })
+    return results

@@ -217,6 +217,8 @@ def _parse_model_settings_parts(xml_bytes):
             "name": md.get("name") or "",
             "extruder": int(md["extruder"]) if (md.get("extruder") or "").isdigit() else None,
             "printed": None if opr is None else (opr.lower() not in ("0", "false", "no")),
+            "hidden": (md.get("bam_hidden") or "").lower() == "true",
+            "parked": (md.get("bam_parked") or "").lower() == "true",
             "parts": parts,
         }
     return obj_meta
@@ -428,8 +430,14 @@ def _load_3mf(path, plate_num=None):
                 filtered = [it for it in build_items if it["objectid"] in allowed_oids]
                 if filtered:
                     build_items = filtered
-                    xs = [it["transform"][3] for it in build_items]
-                    ys = [it["transform"][7] for it in build_items]
+                    # Exclude off-bed parked objects when inferring the Bambu multi-plate grid cell
+                    # so parked overflow copies never skew the plate offset and shift legal originals off-bed!
+                    active_items = [
+                        it for it in build_items
+                        if not (ms_meta.get(it["objectid"]) or {}).get("parked")
+                    ] or build_items
+                    xs = [it["transform"][3] for it in active_items]
+                    ys = [it["transform"][7] for it in active_items]
                     mx = sum(xs) / len(xs)
                     my = sum(ys) / len(ys)
                     step = 307.2  # 256 mm P1S/X1C bed * 1.2 Bambu Studio plate spacing
@@ -448,18 +456,21 @@ def _load_3mf(path, plate_num=None):
         parts = []
         buffers = {}
 
-        def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None):
+        def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None,
+                      hidden=False, parked=False):
             t_verts, bbox = _apply_mat(mat, verts)
             # Determine initial color & finish
             hx = default_hex
             fin = "satin"
             fil_label = ""
+            mat_type = "PLA"
             if extruder is not None and 1 <= extruder <= len(fil_cols):
                 hx = normalize_hex(fil_cols[extruder - 1], hx)
                 ft = fil_types[extruder - 1] if extruder - 1 < len(fil_types) else "PLA"
                 fid = fil_ids[extruder - 1] if extruder - 1 < len(fil_ids) else ft
                 fin = infer_finish(str(fid), str(ft), "")
                 fil_label = str(fid)
+                mat_type = str(ft or "PLA")
             cx = round((bbox[0] + bbox[3]) / 2.0, 3)
             cy = round((bbox[1] + bbox[4]) / 2.0, 3)
             cz = round((bbox[2] + bbox[5]) / 2.0, 3)
@@ -470,6 +481,9 @@ def _load_3mf(path, plate_num=None):
                 "part_id": sub_part_id,
                 "extruder": extruder,
                 "printed": infer_printed(name or part_key, printed),
+                "hidden": bool(hidden),
+                "parked": bool(parked),
+                "material": mat_type,
                 "color_hex": hx,
                 "finish": fin,
                 "filament": fil_label,
@@ -523,7 +537,10 @@ def _load_3mf(path, plate_num=None):
                 pr_flag = sub_meta.get("printed") if sub_meta and sub_meta.get("printed") is not None else (
                     top_meta.get("printed") if top_meta else None
                 )
-                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid, printed=pr_flag)
+                hid_flag = bool(top_meta.get("hidden")) if top_meta else False
+                prk_flag = bool(top_meta.get("parked")) if top_meta else False
+                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid,
+                          printed=pr_flag, hidden=hid_flag, parked=prk_flag)
 
             for comp in obj["components"]:
                 cpath = comp["path"] or mpath
@@ -536,7 +553,12 @@ def _load_3mf(path, plate_num=None):
 
     if not parts:
         raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)
-    return _finalize_assembly(path, "3mf", parts, buffers, extra={"filament_colours": fil_cols})
+    return _finalize_assembly(path, "3mf", parts, buffers, extra={
+        "filament_colours": fil_cols,
+        "filament_types": fil_types,
+        "filament_settings_id": fil_ids,
+        "bed_type": str(cfg.get("curr_bed_type") or "Textured PEI Plate"),
+    })
 
 
 def _parse_stl(path):
@@ -898,10 +920,22 @@ def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
         '</Relationships>'
     )
 
+    model_rels_items = [
+        '<Relationship Target="/%s" Id="rel-%d" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+        % (path_in_zip, i)
+        for i, (path_in_zip, _) in enumerate(obj_xmls, 1)
+    ]
+    model_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">%s</Relationships>'
+        % "".join(model_rels_items)
+    )
+
     with zipfile.ZipFile(out_3mf, "w", compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", content_types)
         z.writestr("_rels/.rels", rels)
         z.writestr("3D/3dmodel.model", root_model)
+        z.writestr("3D/_rels/3dmodel.model.rels", model_rels)
         for path_in_zip, xml_str in obj_xmls:
             z.writestr(path_in_zip, xml_str)
         z.writestr("Metadata/model_settings.config", ms_xml)

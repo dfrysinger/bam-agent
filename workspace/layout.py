@@ -1,0 +1,823 @@
+"""True 2D-outline tight-centered build-plate packer & violation detector.
+
+Uses pure Python 3.10+ 512-bit integer row masks and Pillow (zero numpy, scipy,
+or manifold3d dependencies) to pack concave 2D part footprints at 0.5 mm grid
+resolution, avoiding the printer's filament-cutter exclusion zone (default P1S
+18x28 mm front-left) and centering single-plate sets tightly toward bed center.
+"""
+import math
+from PIL import Image, ImageDraw, ImageFilter
+
+DEFAULT_BED_MM = (256.0, 256.0)
+DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
+GRID_RES_MM = 0.5
+DEFAULT_MARGIN_MM = 2.0
+BRIM_EXTRA_MM = 5.0
+
+HOT_MATERIALS = frozenset({"ASA", "ABS", "PC", "PA", "PA-CF", "PAHT-CF", "PET-CF"})
+COOL_MATERIALS = frozenset({"PLA", "PETG", "TPU", "PVA", "SUPPORT"})
+
+
+def normalize_material(mat):
+    s = str(mat or "PLA").strip().upper()
+    if not s:
+        return "PLA"
+    for key in ("ASA", "ABS", "PETG", "TPU", "PLA", "PA", "PC"):
+        if s.startswith(key):
+            return key
+    return s
+
+
+def material_group(mat):
+    """Group compatible bed-temp material families (keeps high-temp ASA/ABS apart from PLA/PETG)."""
+    m = normalize_material(mat)
+    if m in ("ASA", "ABS"):
+        return "ASA_ABS"
+    if m in ("PA", "PC"):
+        return "ENG_HIGH"
+    return m
+
+
+def _rotate_xy(x, y, cos_a, sin_a):
+    return (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+
+
+def _part_2d_triangles(part):
+    """Extract list of 2D triangles [(x0,y0), (x1,y1), (x2,y2)] centered around part XY centroid."""
+    tris_2d = part.get("triangles_2d")
+    if tris_2d:
+        xs = [p[0] for tri in tris_2d for p in tri]
+        ys = [p[1] for tri in tris_2d for p in tri]
+        if xs and ys:
+            cx = (min(xs) + max(xs)) * 0.5
+            cy = (min(ys) + max(ys)) * 0.5
+            return [[(p[0] - cx, p[1] - cy) for p in tri] for tri in tris_2d], (cx, cy)
+
+    # Fallback: build 2 triangles from bbox [minx, miny, minz, maxx, maxy, maxz]
+    bb = part.get("bbox") or [0, 0, 0, 20, 20, 10]
+    w = max(1.0, float(bb[3]) - float(bb[0]))
+    h = max(1.0, float(bb[4]) - float(bb[1]))
+    cx = (float(bb[0]) + float(bb[3])) * 0.5
+    cy = (float(bb[1]) + float(bb[4])) * 0.5
+    hw, hh = w * 0.5, h * 0.5
+    return [
+        [(-hw, -hh), (hw, -hh), (hw, hh)],
+        [(-hw, -hh), (hw, hh), (-hw, hh)],
+    ], (cx, cy)
+
+
+def rasterize_part(part, angle_deg=0.0, pad_mm=2.0, res_mm=GRID_RES_MM):
+    """Rasterize a part's rotated 2D outline onto a tight bitmask.
+
+    Returns dict:
+      rows: list[int]  (bit x set iff cell (x, y) occupied, y=0..h-1)
+      w, h: grid cell dimensions
+      origin_offset_mm: (ox, oy) vector from bitmask (0,0) to rotated part centroid in mm
+      area_cells: int
+    """
+    tris_local, _ = _part_2d_triangles(part)
+    rad = math.radians(float(angle_deg))
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    rot_tris = []
+    minx = miny = float("inf")
+    maxx = maxy = float("-inf")
+    for tri in tris_local:
+        rt = []
+        for x, y in tri:
+            rx, ry = _rotate_xy(x, y, ca, sa)
+            if rx < minx:
+                minx = rx
+            if ry < miny:
+                miny = ry
+            if rx > maxx:
+                maxx = rx
+            if ry > maxy:
+                maxy = ry
+            rt.append((rx, ry))
+        rot_tris.append(rt)
+
+    pad_cells = max(0, int(math.ceil(pad_mm / res_mm)))
+    w = max(2, int(math.ceil((maxx - minx) / res_mm)) + 2 * pad_cells + 2)
+    h = max(2, int(math.ceil((maxy - miny) / res_mm)) + 2 * pad_cells + 2)
+    ox_mm = minx - (pad_cells + 1) * res_mm
+    oy_mm = miny - (pad_cells + 1) * res_mm
+
+    im = Image.new("L", (w, h), 0)
+    dr = ImageDraw.Draw(im)
+    inv = 1.0 / res_mm
+    for rt in rot_tris:
+        pts = [((p[0] - ox_mm) * inv, (p[1] - oy_mm) * inv) for p in rt]
+        dr.polygon(pts, fill=255)
+
+    if pad_cells > 0:
+        # Circular-like dilation using odd MaxFilter passes
+        k = 2 * pad_cells + 1
+        if k <= 15:
+            im = im.filter(ImageFilter.MaxFilter(k))
+        else:
+            rem = pad_cells
+            while rem > 0:
+                step = min(rem, 7)
+                im = im.filter(ImageFilter.MaxFilter(2 * step + 1))
+                rem -= step
+
+    px = im.tobytes()
+    rows = []
+    area = 0
+    for y in range(h):
+        row_bytes = px[y * w:(y + 1) * w]
+        bits = 0
+        # Fast scan using bytes.find/enumerate
+        if any(row_bytes):
+            for x, b in enumerate(row_bytes):
+                if b:
+                    bits |= (1 << x)
+            area += bits.bit_count()
+        rows.append(bits)
+
+    # Crop empty top/bottom rows & left/right columns
+    top = 0
+    while top < h and rows[top] == 0:
+        top += 1
+    bot = h - 1
+    while bot >= top and rows[bot] == 0:
+        bot -= 1
+    if top > bot:
+        return {"rows": [1], "w": 1, "h": 1, "origin_offset_mm": (0.0, 0.0), "area_cells": 1, "angle_deg": angle_deg}
+    rows = rows[top:bot + 1]
+    union = 0
+    for r in rows:
+        union |= r
+    left = (union & -union).bit_length() - 1
+    right = union.bit_length() - 1
+    if left > 0:
+        rows = [r >> left for r in rows]
+    cw = right - left + 1
+    ch = len(rows)
+    # Centroid position relative to cropped mask (0,0) in mm:
+    # cell (0,0) is at (ox_mm + left*res_mm, oy_mm + top*res_mm)
+    cx_from_mask = -(ox_mm + left * res_mm)
+    cy_from_mask = -(oy_mm + top * res_mm)
+    return {
+        "rows": rows,
+        "w": cw,
+        "h": ch,
+        "origin_offset_mm": (cx_from_mask, cy_from_mask),
+        "area_cells": area,
+        "angle_deg": float(angle_deg),
+    }
+
+
+def _build_blocked_grid(bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM, margin_mm=DEFAULT_MARGIN_MM,
+                        window_mm=None, res_mm=GRID_RES_MM):
+    gw = int(round(bed_mm[0] / res_mm))
+    gh = int(round(bed_mm[1] / res_mm))
+    full_row = (1 << gw) - 1
+    mc = max(0, int(math.ceil(margin_mm / res_mm)))
+
+    x_lo = mc
+    x_hi = gw - mc
+    y_lo = mc
+    y_hi = gh - mc
+    if window_mm is not None and window_mm < min(bed_mm[0], bed_mm[1]):
+        hw = int(round((window_mm * 0.5) / res_mm))
+        cx = gw // 2
+        cy = gh // 2
+        x_lo = max(x_lo, cx - hw)
+        x_hi = min(x_hi, cx + hw)
+        y_lo = max(y_lo, cy - hw)
+        y_hi = min(y_hi, cy + hw)
+
+    left_mask = ((1 << x_lo) - 1) if x_lo > 0 else 0
+    right_mask = (((1 << (gw - x_hi)) - 1) << x_hi) if x_hi < gw else 0
+    side_mask = left_mask | right_mask
+
+    ex0 = max(0, int(math.floor(exclude_mm[0] / res_mm)))
+    ey0 = max(0, int(math.floor(exclude_mm[1] / res_mm)))
+    ex1 = min(gw, int(math.ceil(exclude_mm[2] / res_mm)))
+    ey1 = min(gh, int(math.ceil(exclude_mm[3] / res_mm)))
+    excl_mask = (((1 << max(0, ex1 - ex0)) - 1) << ex0) if ex1 > ex0 else 0
+
+    occ = [0] * gh
+    for y in range(gh):
+        if y < y_lo or y >= y_hi:
+            occ[y] = full_row
+        else:
+            row = side_mask
+            if ey0 <= y < ey1:
+                row |= excl_mask
+            occ[y] = row
+    return occ, gw, gh, (x_lo, y_lo, x_hi, y_hi)
+
+
+def _dilate_occ_1(occ, gw):
+    """1-cell orthogonal dilation of occupancy bitmask for contact-snugness scoring."""
+    gh = len(occ)
+    full = (1 << gw) - 1
+    out = [0] * gh
+    for y in range(gh):
+        r = occ[y]
+        v = r | ((r << 1) & full) | (r >> 1)
+        if y > 0:
+            v |= occ[y - 1]
+        if y + 1 < gh:
+            v |= occ[y + 1]
+        out[y] = v
+    return out
+
+
+def _fits_at(occ, rows, x, y):
+    h = len(rows)
+    # Quick stride check before full row check
+    for r in range(0, h, 4):
+        if occ[y + r] & (rows[r] << x):
+            return False
+    for r in range(h):
+        if occ[y + r] & (rows[r] << x):
+            return False
+    return True
+
+
+def _contact_score(dil, rows, x, y):
+    score = 0
+    for r in range(0, len(rows), 2):
+        score += (dil[y + r] & (rows[r] << x)).bit_count()
+    return score
+
+
+def _find_best_spot(occ, dil, mask, bounds, gw, gh, scan_step=4, prefer_center=False):
+    rows = mask["rows"]
+    mw, mh = mask["w"], mask["h"]
+    x_lo, y_lo, x_hi, y_hi = bounds
+    max_x = x_hi - mw
+    max_y = y_hi - mh
+    if max_x < x_lo or max_y < y_lo:
+        return None
+
+    cx_target = (gw - mw) * 0.5
+    cy_target = (gh - mh) * 0.5
+    if prefer_center:
+        tx = max(x_lo, min(max_x, int(round(cx_target))))
+        ty = max(y_lo, min(max_y, int(round(cy_target))))
+        if _fits_at(occ, rows, tx, ty):
+            return (tx, ty, _contact_score(dil, rows, tx, ty))
+
+    best = None  # (score_tuple, x, y)
+    first_hit_y = None
+    # Bound vertical search window once a valid row is found so we stay tight & fast
+    y_band = max(16, min(48, mh))
+
+    for y in range(y_lo, max_y + 1, scan_step):
+        if first_hit_y is not None and y > first_hit_y + y_band:
+            break
+        row_hits = 0
+        for x in range(x_lo, max_x + 1, scan_step):
+            if _fits_at(occ, rows, x, y):
+                if first_hit_y is None:
+                    first_hit_y = y
+                c = _contact_score(dil, rows, x, y)
+                dist2 = (x - cx_target) ** 2 + (y - cy_target) ** 2
+                key = (-dist2, c) if prefer_center else (c * 4 - int(dist2 * 0.02), -y, -x)
+                if best is None or key > best[0]:
+                    best = (key, x, y)
+                row_hits += 1
+                if row_hits >= 4 and not prefer_center:
+                    break
+
+    if best is None and scan_step > 1:
+        # Exact 1-cell fallback when tight
+        for y in range(y_lo, max_y + 1, 2):
+            for x in range(x_lo, max_x + 1, 2):
+                if _fits_at(occ, rows, x, y):
+                    return (x, y, _contact_score(dil, rows, x, y))
+        return None
+
+    if best is None:
+        return None
+
+    # Local 0.5 mm refinement around best coarse spot
+    _, bx, by = best
+    best_x, best_y, best_k = bx, by, best[0]
+    for dy in (-scan_step // 2, 0, scan_step // 2):
+        ny = by + dy
+        if ny < y_lo or ny > max_y:
+            continue
+        for dx in (-scan_step // 2, 0, scan_step // 2):
+            nx = bx + dx
+            if nx < x_lo or nx > max_x:
+                continue
+            if _fits_at(occ, rows, nx, ny):
+                c = _contact_score(dil, rows, nx, ny)
+                dist2 = (nx - cx_target) ** 2 + (ny - cy_target) ** 2
+                k = (-dist2, c) if prefer_center else (c * 4 - int(dist2 * 0.02), -ny, -nx)
+                if k > best_k:
+                    best_k = k
+                    best_x, best_y = nx, ny
+    return (best_x, best_y, _contact_score(dil, rows, best_x, best_y))
+
+
+def _stamp(occ, rows, x, y):
+    for r, bits in enumerate(rows):
+        occ[y + r] |= (bits << x)
+
+
+def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
+                spacing_mm=4.0, add_brim=False, auto_rotate=True,
+                margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+    """Pack one compatible group of parts onto fewest plates, centering tightly if 1 plate."""
+    if not parts:
+        return []
+    pad_mm = spacing_mm * 0.5 + (BRIM_EXTRA_MM if add_brim else 0.0)
+    # Pre-rasterize candidate angles per part
+    angle_cache = {}
+    for p in parts:
+        pid = p["id"]
+        m0 = rasterize_part(p, 0.0, pad_mm=pad_mm, res_mm=res_mm)
+        area_mm2 = m0["area_cells"] * (res_mm * res_mm)
+        if not auto_rotate:
+            angles = (0.0,)
+        elif area_mm2 < 600.0 and len(parts) <= 6:
+            angles = tuple(float(a) for a in range(0, 360, 15))
+        elif len(parts) <= 8:
+            angles = tuple(float(a) for a in range(0, 360, 45))
+        else:
+            angles = (0.0, 90.0, 180.0, 270.0)
+        masks = [m0]
+        seen = {(m0["w"], m0["h"], tuple(m0["rows"]))}
+        for ang in angles:
+            if ang == 0.0:
+                continue
+            m = rasterize_part(p, ang, pad_mm=pad_mm, res_mm=res_mm)
+            sig = (m["w"], m["h"], tuple(m["rows"]))
+            if sig not in seen:
+                seen.add(sig)
+                masks.append(m)
+        angle_cache[pid] = masks
+
+    def area_key(p):
+        return angle_cache[p["id"]][0]["area_cells"]
+
+    def longest_key(p):
+        m = angle_cache[p["id"]][0]
+        return max(m["w"], m["h"])
+
+    orderings = [
+        sorted(parts, key=area_key, reverse=True),
+        sorted(parts, key=longest_key, reverse=True),
+    ]
+
+    def run_order(ordered, window_mm=None, scan_step=4):
+        plates_occ = []
+        plates_dil = []
+        plates_bounds = []
+        plates_items = []
+        gw = int(round(bed_mm[0] / res_mm))
+        gh = int(round(bed_mm[1] / res_mm))
+        for p in ordered:
+            masks = angle_cache[p["id"]]
+            placed = None  # (score, plate_idx, x, y, mask)
+            for pi in range(len(plates_occ)):
+                occ = plates_occ[pi]
+                dil = plates_dil[pi]
+                bnds = plates_bounds[pi]
+                best_for_plate = None
+                for m in masks:
+                    spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=scan_step)
+                    if spot is not None:
+                        sx, sy, contact = spot
+                        if best_for_plate is None or contact > best_for_plate[0]:
+                            best_for_plate = (contact, pi, sx, sy, m)
+                if best_for_plate is not None:
+                    placed = best_for_plate
+                    break
+
+            if placed is None:
+                occ, gw, gh, bnds = _build_blocked_grid(
+                    bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm,
+                    window_mm=window_mm, res_mm=res_mm,
+                )
+                dil = _dilate_occ_1(occ, gw)
+                best_new = None
+                for m in masks:
+                    spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=scan_step, prefer_center=(len(ordered) == 1))
+                    if spot is not None:
+                        sx, sy, contact = spot
+                        if best_new is None or contact > best_new[0]:
+                            best_new = (contact, len(plates_occ), sx, sy, m)
+                if best_new is None:
+                    return None
+                plates_occ.append(occ)
+                plates_dil.append(dil)
+                plates_bounds.append(bnds)
+                plates_items.append([])
+                placed = best_new
+
+            _, pi, sx, sy, m = placed
+            _stamp(plates_occ[pi], m["rows"], sx, sy)
+            plates_dil[pi] = _dilate_occ_1(plates_occ[pi], gw)
+            ox, oy = m["origin_offset_mm"]
+            cx_mm = sx * res_mm + ox
+            cy_mm = sy * res_mm + oy
+            plates_items[pi].append({
+                "part_id": p["id"],
+                "part": p,
+                "x_mm": round(cx_mm, 3),
+                "y_mm": round(cy_mm, 3),
+                "rot_z_deg": m["angle_deg"],
+                "mask": m,
+                "cell_x": sx,
+                "cell_y": sy,
+            })
+        return plates_items
+
+    best_plates = None
+    scan_step = 4 if len(parts) > 8 else 2
+    for ord_parts in orderings:
+        res = run_order(ord_parts, window_mm=None, scan_step=scan_step)
+        if res is None:
+            continue
+        if best_plates is None or len(res) < len(best_plates):
+            best_plates = res
+
+    if best_plates is None:
+        # Fallback: individual plates at bed center (oversized part)
+        best_plates = [[{
+            "part_id": p["id"],
+            "part": p,
+            "x_mm": round(bed_mm[0] * 0.5, 3),
+            "y_mm": round(bed_mm[1] * 0.5, 3),
+            "rot_z_deg": 0.0,
+            "mask": angle_cache[p["id"]][0],
+            "cell_x": 0,
+            "cell_y": 0,
+        }] for p in parts]
+
+    # Binary-search tightening window + group centering for single-plate results
+    if len(best_plates) == 1 and len(parts) > 1:
+        ordered0 = orderings[0]
+        lo, hi = 60.0, min(bed_mm[0], bed_mm[1])
+        tight = best_plates
+        for _ in range(5):
+            mid = (lo + hi) * 0.5
+            cand = run_order(ordered0, window_mm=mid, scan_step=scan_step)
+            if cand is not None and len(cand) == 1:
+                tight = cand
+                hi = mid
+            else:
+                lo = mid
+        best_plates = tight
+
+    # Center each plate's placed group cleanly within legal bounds (avoiding cutter zone)
+    final_plates = []
+    for pl in best_plates:
+        _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm)
+        util = _plate_utilization_pct(pl, bed_mm, res_mm)
+        final_plates.append({
+            "items": [
+                {
+                    "part_id": it["part_id"],
+                    "x_mm": round(it["x_mm"], 3),
+                    "y_mm": round(it["y_mm"], 3),
+                    "rot_z_deg": round(float(it["rot_z_deg"]), 2),
+                }
+                for it in pl
+            ],
+            "utilization_pct": util,
+        })
+    return final_plates
+
+
+def _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm):
+    if not pl:
+        return
+    minx = min(it["cell_x"] * res_mm for it in pl)
+    miny = min(it["cell_y"] * res_mm for it in pl)
+    maxx = max((it["cell_x"] + it["mask"]["w"]) * res_mm for it in pl)
+    maxy = max((it["cell_y"] + it["mask"]["h"]) * res_mm for it in pl)
+    dx = (bed_mm[0] * 0.5) - (minx + maxx) * 0.5
+    dy = (bed_mm[1] * 0.5) - (miny + maxy) * 0.5
+    # Clamp shift so every item stays inside bed margins
+    dx = max(margin_mm - minx, min((bed_mm[0] - margin_mm) - maxx, dx))
+    dy = max(margin_mm - miny, min((bed_mm[1] - margin_mm) - maxy, dy))
+    # Verify shift does not move any item into exclude_mm
+    dcx = int(round(dx / res_mm))
+    dcy = int(round(dy / res_mm))
+    if dcx == 0 and dcy == 0:
+        return
+    occ_blk, gw, gh, _ = _build_blocked_grid(bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm)
+    for it in pl:
+        nx = it["cell_x"] + dcx
+        ny = it["cell_y"] + dcy
+        if nx < 0 or ny < 0 or nx + it["mask"]["w"] > gw or ny + it["mask"]["h"] > gh:
+            return
+        if not _fits_at(occ_blk, it["mask"]["rows"], nx, ny):
+            return
+    for it in pl:
+        it["cell_x"] += dcx
+        it["cell_y"] += dcy
+        it["x_mm"] += dcx * res_mm
+        it["y_mm"] += dcy * res_mm
+
+
+def _plate_utilization_pct(pl, bed_mm, res_mm):
+    cells = sum(it["mask"]["area_cells"] for it in pl)
+    total = (bed_mm[0] / res_mm) * (bed_mm[1] / res_mm)
+    return int(round(min(100.0, (cells / max(1.0, total)) * 100.0)))
+
+
+def pack_parts(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
+               spacing_mm=4.0, add_brim=False, auto_rotate=True,
+               split_by_material=True, split_by_color=False,
+               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+    """Pack parts into minimum plates honoring split_by_material and split_by_color."""
+    printable = [p for p in parts if not p.get("hidden") and not p.get("parked")]
+    if not printable:
+        return []
+
+    buckets = {}
+    bucket_order = []
+    for p in printable:
+        mat_key = material_group(p.get("material")) if split_by_material else "ALL"
+        # Split by color applies to single-color parts; multi-color painted parts stay grouped together
+        if split_by_color:
+            is_multi = bool(p.get("multi_color"))
+            col_key = "MULTI" if is_multi else str(p.get("color_hex") or p.get("extruder") or "1").upper()
+        else:
+            col_key = "ALL"
+        key = (mat_key, col_key)
+        if key not in buckets:
+            buckets[key] = []
+            bucket_order.append(key)
+        buckets[key].append(p)
+
+    all_plates = []
+    for key in bucket_order:
+        mat_key, col_key = key
+        packed = _pack_group(
+            buckets[key], bed_mm=bed_mm, exclude_mm=exclude_mm,
+            spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
+            margin_mm=margin_mm, res_mm=res_mm,
+        )
+        for pl in packed:
+            pl["material_group"] = mat_key
+            pl["color_group"] = col_key
+            all_plates.append(pl)
+    return all_plates
+
+
+def place_duplicates(existing_parts, source_parts, count, auto_pack=True,
+                     bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
+                     spacing_mm=4.0, add_brim=False, auto_rotate=True,
+                     split_by_material=True, split_by_color=False,
+                     margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+    """Compute collision-free placements for `count` total copies (count-1 new copies) of source_parts.
+
+    When auto_pack=True: packs existing + new copies tightly onto fewest plates.
+    When auto_pack=False: keeps existing parts stationary, places each new copy in the
+    nearest open spot on the current plate, or parks it cleanly off-bed beside the plate
+    (`parked: True`) with zero overlap if the plate is full.
+    """
+    copies_to_add = max(0, int(count) - 1)
+    if copies_to_add == 0 or not source_parts:
+        return {"plates": [], "new_placements": [], "parked_count": 0}
+
+    new_specs = []
+    for ci in range(1, copies_to_add + 1):
+        for sp in source_parts:
+            cp = dict(sp)
+            cp["id"] = "%s__dup_%d" % (sp["id"], ci)
+            cp["source_id"] = sp["id"]
+            cp["copy_index"] = ci
+            cp["hidden"] = False
+            cp["parked"] = False
+            new_specs.append(cp)
+
+    if auto_pack:
+        combined = [p for p in existing_parts if not p.get("hidden") and not p.get("parked")] + new_specs
+        plates = pack_parts(
+            combined, bed_mm=bed_mm, exclude_mm=exclude_mm,
+            spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
+            split_by_material=split_by_material, split_by_color=split_by_color,
+            margin_mm=margin_mm, res_mm=res_mm,
+        )
+        new_placements = []
+        for pi, pl in enumerate(plates, 1):
+            for it in pl["items"]:
+                if "__dup_" in it["part_id"]:
+                    spec = next(s for s in new_specs if s["id"] == it["part_id"])
+                    new_placements.append({
+                        "source_id": spec["source_id"],
+                        "copy_index": spec["copy_index"],
+                        "plate_num": pi,
+                        "x_mm": it["x_mm"],
+                        "y_mm": it["y_mm"],
+                        "rot_z_deg": it["rot_z_deg"],
+                        "parked": False,
+                    })
+        return {"plates": plates, "new_placements": new_placements, "parked_count": 0}
+
+    # auto_pack=False: keep existing parts stationary, place new copies in nearest open spot or park off-bed
+    pad_mm = spacing_mm * 0.5 + (BRIM_EXTRA_MM if add_brim else 0.0)
+    occ, gw, gh, bnds = _build_blocked_grid(
+        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm,
+    )
+    for ep in existing_parts:
+        if ep.get("hidden") or ep.get("parked"):
+            continue
+        em = rasterize_part(ep, 0.0, pad_mm=pad_mm, res_mm=res_mm)
+        _, (ecx, ecy) = _part_2d_triangles(ep)
+        ox, oy = em["origin_offset_mm"]
+        sx = int(round((ecx - ox) / res_mm))
+        sy = int(round((ecy - oy) / res_mm))
+        for r, bits in enumerate(em["rows"]):
+            yy = sy + r
+            if 0 <= yy < gh:
+                if sx >= 0:
+                    occ[yy] |= (bits << sx) & ((1 << gw) - 1)
+                else:
+                    occ[yy] |= (bits >> (-sx)) & ((1 << gw) - 1)
+    dil = _dilate_occ_1(occ, gw)
+
+    new_placements = []
+    parked_count = 0
+    park_y = 20.0
+    park_x_base = bed_mm[0] + 16.0
+    for spec in new_specs:
+        m = rasterize_part(spec, 0.0, pad_mm=pad_mm, res_mm=res_mm)
+        spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=2)
+        if spot is not None:
+            sx, sy, _ = spot
+            _stamp(occ, m["rows"], sx, sy)
+            dil = _dilate_occ_1(occ, gw)
+            ox, oy = m["origin_offset_mm"]
+            new_placements.append({
+                "source_id": spec["source_id"],
+                "copy_index": spec["copy_index"],
+                "plate_num": 1,
+                "x_mm": round(sx * res_mm + ox, 3),
+                "y_mm": round(sy * res_mm + oy, 3),
+                "rot_z_deg": 0.0,
+                "parked": False,
+            })
+        else:
+            # Park cleanly off-bed to the right of the plate without overlapping other parked parts
+            bb = spec.get("bbox") or [0, 0, 0, 20, 20, 10]
+            pw = max(10.0, float(bb[3]) - float(bb[0]))
+            ph = max(10.0, float(bb[4]) - float(bb[1]))
+            px_mm = park_x_base + pw * 0.5
+            py_mm = park_y + ph * 0.5
+            park_y += ph + spacing_mm + 4.0
+            if park_y > bed_mm[1] - 10.0:
+                park_y = 20.0
+                park_x_base += pw + spacing_mm + 6.0
+            parked_count += 1
+            new_placements.append({
+                "source_id": spec["source_id"],
+                "copy_index": spec["copy_index"],
+                "plate_num": 1,
+                "x_mm": round(px_mm, 3),
+                "y_mm": round(py_mm, 3),
+                "rot_z_deg": 0.0,
+                "parked": True,
+            })
+    return {"plates": [], "new_placements": new_placements, "parked_count": parked_count}
+
+
+def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
+                            margin_mm=0.0):
+    """Detect blocking out-of-bounds and filament-cutter exclusion zone violations.
+
+    Skips hidden and explicitly overflow-parked (`parked: True`) parts so parked
+    copies never block printing the legal parts on the plate (I5).
+    Returns list of structured blocking error dicts with exact 3D clip_bbox.
+    """
+    bw, bh = float(bed_mm[0]), float(bed_mm[1])
+    ex0, ey0, ex1, ey1 = [float(v) for v in exclude_mm]
+    violations = []
+
+    for p in parts:
+        if p.get("hidden") or p.get("parked"):
+            continue
+        bb = p.get("bbox")
+        if not bb or len(bb) < 6:
+            continue
+        x0, y0, z0, x1, y1, z1 = [float(v) for v in bb[:6]]
+        pid = p["id"]
+        name = p.get("name") or pid
+
+        # 1. Check filament-cutter exclusion zone overlap
+        ix0, iy0 = max(x0, ex0), max(y0, ey0)
+        ix1, iy1 = min(x1, ex1), min(y1, ey1)
+        if ix1 > ix0 + 0.05 and iy1 > iy0 + 0.05:
+            overlap = round(min(ix1 - ix0, iy1 - iy0), 2)
+            violations.append({
+                "id": "viol_cutter_%s" % pid,
+                "severity": "error",
+                "blocking": True,
+                "kind": "cutter_zone",
+                "autofix_kind": "move_inside",
+                "part_id": pid,
+                "object_id": p.get("object_id"),
+                "part_name": name,
+                "overlap_mm": overlap,
+                "title": "%s · In cutter zone" % name,
+                "detail": "%.1fmm inside front-left cutter zone" % overlap,
+                "clip_bbox": [round(ix0, 2), round(iy0, 2), round(z0, 2),
+                              round(ix1, 2), round(iy1, 2), round(z1, 2)],
+                "part_bbox": [round(v, 2) for v in bb[:6]],
+            })
+
+        # 2. Check bed boundary clipping
+        over_left = max(0.0, margin_mm - x0)
+        over_right = max(0.0, x1 - (bw - margin_mm))
+        over_front = max(0.0, margin_mm - y0)
+        over_back = max(0.0, y1 - (bh - margin_mm))
+        max_over = max(over_left, over_right, over_front, over_back)
+        if max_over > 0.05:
+            # Compute clipped off-bed region bbox
+            if over_left >= max_over - 1e-4:
+                cb = [x0, y0, z0, min(x1, margin_mm), y1, z1]
+                edge = "left edge"
+            elif over_right >= max_over - 1e-4:
+                cb = [max(x0, bw - margin_mm), y0, z0, x1, y1, z1]
+                edge = "right edge"
+            elif over_front >= max_over - 1e-4:
+                cb = [x0, y0, z0, x1, min(y1, margin_mm), z1]
+                edge = "front edge"
+            else:
+                cb = [x0, max(y0, bh - margin_mm), z0, x1, y1, z1]
+                edge = "back edge"
+            violations.append({
+                "id": "viol_bounds_%s" % pid,
+                "severity": "error",
+                "blocking": True,
+                "kind": "out_of_bounds",
+                "autofix_kind": "move_inside",
+                "part_id": pid,
+                "object_id": p.get("object_id"),
+                "part_name": name,
+                "overlap_mm": round(max_over, 2),
+                "title": "%s · Off build plate" % name,
+                "detail": "%.1fmm past %s" % (max_over, edge),
+                "clip_bbox": [round(v, 2) for v in cb],
+                "part_bbox": [round(v, 2) for v in bb[:6]],
+            })
+    return violations
+
+
+def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM,
+                               exclude_mm=DEFAULT_EXCLUDE_MM, spacing_mm=4.0,
+                               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+    """Compute minimal legal XY shifts/rotations to bring offending parts inside legal bounds."""
+    violations = detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=exclude_mm)
+    target_ids = set(issue_part_ids) if issue_part_ids else {v["part_id"] for v in violations}
+    if not target_ids:
+        return []
+
+    occ, gw, gh, bnds = _build_blocked_grid(
+        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm,
+    )
+    pad_mm = spacing_mm * 0.5
+    stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and p["id"] not in target_ids]
+    moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and p["id"] in target_ids]
+
+    for sp in stationary:
+        sm = rasterize_part(sp, 0.0, pad_mm=pad_mm, res_mm=res_mm)
+        _, (scx, scy) = _part_2d_triangles(sp)
+        ox, oy = sm["origin_offset_mm"]
+        sx = int(round((scx - ox) / res_mm))
+        sy = int(round((scy - oy) / res_mm))
+        for r, bits in enumerate(sm["rows"]):
+            yy = sy + r
+            if 0 <= yy < gh:
+                if sx >= 0:
+                    occ[yy] |= (bits << sx) & ((1 << gw) - 1)
+                else:
+                    occ[yy] |= (bits >> (-sx)) & ((1 << gw) - 1)
+    dil = _dilate_occ_1(occ, gw)
+
+    transforms = []
+    for mp in moving:
+        _, (mcx, mcy) = _part_2d_triangles(mp)
+        placed = None
+        for ang in (0.0, 90.0, 45.0, 135.0):
+            mm = rasterize_part(mp, ang, pad_mm=pad_mm, res_mm=res_mm)
+            spot = _find_best_spot(occ, dil, mm, bnds, gw, gh, scan_step=2, prefer_center=True)
+            if spot is not None:
+                sx, sy, _ = spot
+                _stamp(occ, mm["rows"], sx, sy)
+                dil = _dilate_occ_1(occ, gw)
+                ox, oy = mm["origin_offset_mm"]
+                placed = {
+                    "part_id": mp["id"],
+                    "x_mm": round(sx * res_mm + ox, 3),
+                    "y_mm": round(sy * res_mm + oy, 3),
+                    "rot_z_deg": ang,
+                    "dx_mm": round((sx * res_mm + ox) - mcx, 3),
+                    "dy_mm": round((sy * res_mm + oy) - mcy, 3),
+                }
+                break
+        if placed is not None:
+            transforms.append(placed)
+    return transforms

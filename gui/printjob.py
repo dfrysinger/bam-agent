@@ -217,10 +217,13 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     return dict(state_out, cloud_verified=use_cloud)
 
 
-def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None):
+def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None,
+         pre_sliced=False):
     """Print `path` (a .3mf, .gcode.3mf, or .stl). mapping: list like ["A1"] for the file's filaments in order.
     Slices headlessly via Bambu Studio's CLI (`--slice N --min-save --export-3mf`) so Studio opens directly
     on Preview with "Print plate" enabled (no GUI slicing or thumbnail-strip plate selection).
+    When `pre_sliced=True`, requires a valid `--min-save` .gcode.3mf containing `plate` (failing closed
+    with GuiError otherwise, never silently falling back to an un-profiled CLI re-slice).
     dry_run stops with the Send dialog filled in, reads it back, and closes it without sending."""
     path = os.path.abspath(path)
     if not os.path.isfile(path):
@@ -236,25 +239,35 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         before = d.read()
         out["before"] = {k: before.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
 
+    requested_plate = plate
     names = slicer.plate_names(path)
-    if plate is not None and len(names) == 1:
+    if plate is not None and len(names) == 1 and not pre_sliced:
         evidence.step("single-plate file: plate number ignored", asked=plate, file_plate=sorted(names)[0])
         plate = None
-    if plate is not None:
+    if plate is not None and not pre_sliced:
         if names and plate not in names:
             raise bsapp.GuiError("the file has plates %s, not %d" % (sorted(names), plate), exit_code=64)
-    elif len(names) > 1:
+    elif len(names) > 1 and plate is None:
         raise bsapp.GuiError("the file has %d plates; say which (--plate N)" % len(names), exit_code=64)
 
     temp_dir = None
     cli_info = None
     open_path = path
-    already_ready = (
-        slicer.is_min_save(path)
-        and not timelapse
-        and not skip_objects
-        and (plate is None or plate in slicer.sliced_plates(path))
-    )
+    if pre_sliced:
+        sliced_map = slicer.sliced_plates(path)
+        if not slicer.is_min_save(path):
+            raise bsapp.GuiError("pre_sliced=True requires a --min-save .gcode.3mf artifact", exit_code=64)
+        if requested_plate is not None and requested_plate not in sliced_map:
+            raise bsapp.GuiError("pre_sliced artifact does not contain sliced plate %s (has %s)"
+                                 % (requested_plate, sorted(sliced_map)), exit_code=64)
+        already_ready = True
+    else:
+        already_ready = (
+            slicer.is_min_save(path)
+            and not timelapse
+            and not skip_objects
+            and (plate is None or plate in slicer.sliced_plates(path))
+        )
     try:
         if already_ready:
             evidence.step("input is already a --min-save gcode.3mf; skipping CLI slice")

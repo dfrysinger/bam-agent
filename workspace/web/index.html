@@ -87,6 +87,7 @@
       </button>
       <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
     </div>
+    <button id="btn-top-print" class="tb-print-btn hidden" title="Open Print & AMS Drawer"><span>Print</span></button>
     <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
   </header>
 
@@ -98,9 +99,27 @@
         <div class="section plates-section">
           <div class="section-title">
             Plates <span id="plate-list-badge" class="badge">0</span>
-            <button id="btn-add-plate" class="mini right-auto" title="Open a .gcode.3mf or .3mf file">+ Open File</button>
+            <button id="btn-add-plate" class="mini right-auto" title="Open a .gcode.3mf or .3mf file">+ Open</button>
+          </div>
+          <div class="plates-toolbar">
+            <button id="btn-plates-consolidate" class="pl-tb-cta" title="Pack parts onto as few plates as possible">⊞ Consolidate</button>
+            <button id="btn-plates-gear" class="pl-tb-ico" title="Consolidate settings" aria-label="Consolidate settings">⚙</button>
+            <button id="btn-new-plate" class="pl-tb-sec" title="Add empty plate">+ Plate</button>
+            <div id="plates-gear-pop" class="plates-gear-pop hidden"></div>
           </div>
           <div id="plate-list" class="scroll-list"></div>
+          <div id="plates-bulk-bar" class="plates-bulk-bar hidden">
+            <div class="pbb-top">
+              <strong id="plates-bulk-count">0 selected</strong>
+              <button id="btn-bulk-clear" class="pl-link-pill">Clear</button>
+            </div>
+            <div class="pbb-acts">
+              <button id="btn-bulk-to-plate" class="pbb-btn">→ New Plate</button>
+              <button id="btn-bulk-pack" class="pbb-btn primary">⊞ Pack</button>
+              <button id="btn-bulk-hide" class="pbb-btn" title="Hide selected">👁</button>
+              <button id="btn-bulk-del" class="pbb-btn danger" title="Delete selected">⌫</button>
+            </div>
+          </div>
         </div>
         <div class="section findings-section">
           <div class="section-title">Lint Findings <span id="finding-badge" class="badge">0</span></div>
@@ -279,8 +298,49 @@
             <span id="chip-name" class="chip-name">Part</span>
           </button>
           <span id="chip-sep" class="v3d-sep"></span>
+          <button id="btn-chip-dup" class="chip-ico-btn hidden" title="Duplicate part" aria-label="Duplicate">+</button>
+          <button id="btn-chip-more" class="chip-ico-btn hidden" title="Part actions" aria-label="More actions">⋯</button>
           <button id="btn-chip-hide" class="chip-act-btn" title="Hide (H)">Hide</button>
           <button id="btn-chip-clear" class="chip-close-btn" title="Deselect / Dismiss (Esc)" aria-label="Deselect">×</button>
+        </div>
+
+        <!-- Direct-Manipulation Canvas Overlays (Print Model View) -->
+        <button id="z-rot-handle" class="z-rot-handle hidden" title="Drag to rotate Z (drag outward for finer snap: 45° → 15° → 1°)" aria-label="Rotate Z">↻</button>
+        <div id="z-rot-rings" class="z-rot-rings hidden" aria-hidden="true">
+          <div class="z-ring r45"></div>
+          <div class="z-ring r15"></div>
+          <div class="z-ring r1"></div>
+        </div>
+        <div id="z-rot-hud" class="z-rot-hud hidden">Z: 0° · 45° snap</div>
+        <div id="part-ctx-menu" class="part-ctx-menu hidden"></div>
+        <div id="dup-dock" class="dup-dock hidden"></div>
+        <div id="print-bulk-chip" class="print-bulk-chip hidden">
+          <strong id="pbc-title">2 parts selected</strong>
+          <div class="pbc-acts">
+            <button id="pbc-dup" class="pbc-btn">Duplicate</button>
+            <button id="pbc-plate" class="pbc-btn">→ Plate</button>
+            <button id="pbc-pack" class="pbc-btn primary">Pack</button>
+            <button id="pbc-all" class="pbc-btn">All</button>
+            <button id="pbc-more" class="pbc-btn" aria-label="More">⋯</button>
+            <button id="pbc-clear" class="chip-close-btn" aria-label="Clear">×</button>
+          </div>
+        </div>
+        <div id="violation-bar" class="violation-bar hidden">
+          <div class="viol-info">
+            <strong id="viol-bar-title">Part</strong>
+            <span id="viol-bar-sub">Outside build plate</span>
+          </div>
+          <div class="viol-acts">
+            <button id="btn-viol-autofix" class="viol-btn">Auto-Fix</button>
+            <button id="btn-viol-fixslice" class="viol-btn primary">Fix &amp; Slice</button>
+            <button id="btn-viol-close" class="chip-close-btn" aria-label="Dismiss">×</button>
+          </div>
+        </div>
+        <div id="autoslice-pill" class="autoslice-pill hidden">
+          <span class="as-lbl">Slicing…</span>
+          <div class="as-track"><div class="as-fill"></div></div>
+          <span class="as-pct mono">0%</span>
+          <button id="btn-autoslice-cancel" class="as-x" aria-label="Hide">×</button>
         </div>
         <div id="gesture-pill" class="gesture-pill hidden"></div>
         <div id="toast" class="toast hidden"></div>
@@ -448,6 +508,10 @@
       <span class="muted">.3mf · .gcode.3mf · .stl · .obj · .glb</span>
     </div>
   </div>
+
+  <!-- Unified Print Drawer (Morphing Summary, Inline Breakdown, Hardware, AMS, Options & Pipeline) -->
+  <div id="print-drawer-scrim" class="pd-scrim hidden"></div>
+  <aside id="print-drawer" class="print-drawer hidden" aria-label="Print Settings"></aside>
 
   <script type="module" src="/app.js"></script>
 </body>

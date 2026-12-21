@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Deterministic checks for workspace/plate_ops.py (CHK-02 / I1 / AC-1..AC-3)."""
+import hashlib
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from workspace import assembly, layout, plate_ops
+
+
+def _box_mesh(x0, y0, z0, x1, y1, z1):
+    verts = [
+        (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+        (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+    ]
+    tris = [
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+        (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+    ]
+    return verts, tris
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+class TestPlateOps(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.src = os.path.join(self.td.name, "fixture.3mf")
+        v1, t1 = _box_mesh(40, 40, 0, 100, 90, 15)
+        v2, t2 = _box_mesh(130, 40, 0, 190, 90, 15)
+        assembly.write_assembly_3mf([
+            {"name": "Crane Arm", "vertices": v1, "triangles": t1, "color_hex": "#E86A24"},
+            {"name": "Base Plate", "vertices": v2, "triangles": t2, "color_hex": "#3DA5FF"},
+        ], self.src, title="Fixture")
+        self.src_hash = _sha256(self.src)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_source_immutability_and_full_plate_lifecycle(self):
+        work_root = os.path.join(self.td.name, "work")
+        sess = plate_ops.PlateWorkingSession(self.src, work_root=work_root)
+
+        # 1. Transform part & undo/redo
+        parts = sess.get_plate_parts(1)
+        self.assertEqual(len(parts), 2)
+        p0 = parts[0]
+        orig_cx = p0["center"][0]
+        sess.transform_parts(1, [{"part_id": p0["id"], "x_mm": 150.0, "y_mm": 160.0, "rot_z_deg": 45.0}])
+        moved = [p for p in sess.get_plate_parts(1) if p["object_id"] == p0["object_id"]][0]
+        self.assertAlmostEqual(moved["center"][0], 150.0, delta=0.5)
+        self.assertAlmostEqual(moved["center"][1], 160.0, delta=0.5)
+
+        u = sess.undo()
+        self.assertTrue(u["ok"])
+        restored = [p for p in sess.get_plate_parts(1) if p["object_id"] == p0["object_id"]][0]
+        self.assertAlmostEqual(restored["center"][0], orig_cx, delta=0.5)
+        r = sess.redo()
+        self.assertTrue(r["ok"])
+
+        # 2. Duplicate x5 with auto_pack=True -> unique object IDs, collision-free
+        dup_res = sess.duplicate_parts(1, [p0["id"]], count=5, auto_pack=True)
+        self.assertTrue(dup_res["ok"])
+        self.assertEqual(dup_res["created"], 4)
+        all_oids = []
+        for pl in assembly.inspect_3mf_plates(sess.working_path):
+            for p in sess.get_plate_parts(pl["plate_num"]):
+                all_oids.append(p["object_id"])
+        self.assertEqual(len(all_oids), len(set(all_oids)), "duplicate created colliding object IDs")
+        self.assertEqual(len(all_oids), 6)
+
+        # 3. Hide, bed-type, create plate, move part, consolidate, delete
+        sess.set_bed_type("Smooth PEI Plate / High Temp Plate")
+        self.assertEqual(sess.get_bed_type(), "Smooth PEI Plate / High Temp Plate")
+
+        np = sess.create_plate("Plate 2")
+        self.assertTrue(np["ok"])
+        p1_parts = sess.get_plate_parts(1)
+        sess.set_parts_visibility(1, [p1_parts[0]["id"]], hidden=True)
+        self.assertIn(p1_parts[0]["object_id"], sess.get_skip_object_ids(1))
+        sess.set_parts_visibility(1, [p1_parts[0]["id"]], hidden=False)
+
+        sess.move_parts_to_plate(1, [p1_parts[0]["id"]], np["plate_num"])
+        self.assertEqual(len(sess.get_plate_parts(np["plate_num"])), 1)
+
+        cons = sess.consolidate()
+        self.assertTrue(cons["ok"])
+        self.assertEqual(cons["plates_after"], 1)
+
+        # 4. Invariant I1: original source .3mf is byte-for-byte untouched!
+        self.assertEqual(_sha256(self.src), self.src_hash)
+
+    def test_overflow_parked_duplicate_does_not_block_legal_plate(self):
+        # Create a huge 210x210 part that fills the bed so a 2nd copy with auto_pack=False MUST park off-bed
+        big_src = os.path.join(self.td.name, "big.3mf")
+        vb, tb = _box_mesh(23, 23, 0, 233, 233, 15)
+        assembly.write_assembly_3mf([
+            {"name": "Giant Tray", "vertices": vb, "triangles": tb, "color_hex": "#E86A24"},
+        ], big_src)
+        sess = plate_ops.PlateWorkingSession(big_src, work_root=os.path.join(self.td.name, "work_big"))
+        parts = sess.get_plate_parts(1)
+        res = sess.duplicate_parts(1, [parts[0]["id"]], count=2, auto_pack=False)
+        self.assertEqual(res["parked_count"], 1)
+
+        after = sess.get_plate_parts(1)
+        self.assertEqual(len(after), 2)
+        parked_parts = [p for p in after if p["parked"]]
+        self.assertEqual(len(parked_parts), 1)
+        # Parked copy is automatically in skip_objects and excluded from blocking off-bed violations!
+        self.assertIn(parked_parts[0]["object_id"], sess.get_skip_object_ids(1))
+        self.assertEqual(layout.detect_plate_violations(after), [])
+
+        # Multi-copy parked overflow on a 180mm square must NOT shift legal original off-bed!
+        src2 = os.path.join(self.td.name, "big_sq.3mf")
+        vb2, tb2 = _box_mesh(38, 38, 0, 218, 218, 12)
+        assembly.write_assembly_3mf(
+            [{"name": "BigSquare", "vertices": vb2, "triangles": tb2, "color_hex": "#3DA5FF"}],
+            src2, title="BigSq",
+        )
+        sess2 = plate_ops.PlateWorkingSession(src2, work_root=os.path.join(self.td.name, "work_sq"))
+        b0 = sess2.get_plate_parts(1)[0]
+        sess2.duplicate_parts(1, [b0["id"]], count=3, auto_pack=False)
+        after2 = sess2.get_plate_parts(1)
+        self.assertEqual(len([p for p in after2 if p.get("parked")]), 2)
+        self.assertEqual(layout.detect_plate_violations(after2), [])
+
+        # Auto-pack duplicate on Plate 2 keeps clones on Plate 2's grid cell (not Plate 1!)
+        sess3 = plate_ops.PlateWorkingSession(self.src, work_root=os.path.join(self.td.name, "work_p2"))
+        sess3.create_plate("Plate 2")
+        p1_list = sess3.get_plate_parts(1)
+        sess3.move_parts_to_plate(1, [p1_list[0]["id"]], 2)
+        p2_part = sess3.get_plate_parts(2)[0]
+        sess3.duplicate_parts(2, [p2_part["id"]], count=2, auto_pack=True)
+        p2_after = sess3.get_plate_parts(2)
+        self.assertEqual(len(p2_after), 2)
+        self.assertEqual(layout.detect_plate_violations(p2_after), [])
+
+    def test_unsafe_zip_traversal_rejected_fail_closed(self):
+        bad_zip = os.path.join(self.td.name, "evil.3mf")
+        with zipfile.ZipFile(bad_zip, "w") as z:
+            z.writestr("../escape.txt", "pwned")
+            z.writestr("3D/3dmodel.model", "<model/>")
+        with self.assertRaises(plate_ops.Unsafe3MFError):
+            plate_ops.validate_3mf_zip(bad_zip)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

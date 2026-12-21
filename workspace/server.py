@@ -12,11 +12,14 @@ canonical JSON state and on-demand canvas snapshot capture:
 import argparse
 import base64
 import gzip
+import hashlib
 import io
 import json
 import mimetypes
 import os
 import queue
+import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -49,7 +52,8 @@ from gcode_inspect.parser import (
     SEG_Y0,
     SEG_Y1,
 )
-from workspace import assembly, filaments
+from workspace import assembly, filaments, layout, plate_ops, print_pipeline, printers, slice_summary
+from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
@@ -98,6 +102,7 @@ class WorkspaceHub:
         self._restoring = False
         self.state = {
             "version": 1,
+            "slice_version": 0,
             "world": "assembly",            # "assembly" (Assembled World) | "print" (Print Plates World)
             "plate_view": "3d_model",       # "3d_model" | "3d_sliced" | "overlay" | "2d"
             "mode": "assembly",             # backward-compatible: "slice" iff world=="print" and plate_view=="2d"
@@ -148,6 +153,18 @@ class WorkspaceHub:
         self._pin_seq = 0
         self._focus_seq = 0
         self._catalog_cache = None
+        self.plate_sessions = {}        # source_file -> PlateWorkingSession
+        self.plate_source_map = {}      # working_file -> source_file
+        self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
+        self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
+        self.printer_mgr = printers.PrinterManager()
+        self.orchestrator = print_pipeline.PrintOrchestrator(
+            self.printer_mgr,
+            slice_runner=self._execute_slice_request,
+            persist_cb=lambda _snap: self.save_session(strict=True),
+            emit_cb=self.broadcast,
+            lock=self.lock,
+        )
 
     def _schedule_save_session(self, immediate=False):
         if not self._persist_path or self._restoring:
@@ -165,7 +182,7 @@ class WorkspaceHub:
         self._save_timer = t
         t.start()
 
-    def save_session(self):
+    def save_session(self, strict=False):
         path = self._persist_path
         if not path or self._restoring:
             return
@@ -203,15 +220,17 @@ class WorkspaceHub:
                 "palette": self.state.get("palette"),
                 "pins": self.state.get("pins"),
                 "pin_seq": self._pin_seq,
+                "orchestrator": self.orchestrator.export_persisted_state(),
             }
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, separators=(",", ":"))
-            os.replace(tmp, path)
-        except Exception:
-            pass
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, separators=(",", ":"))
+                os.replace(tmp, path)
+            except Exception:
+                if strict:
+                    raise
 
     def restore_session(self):
         path = self._persist_path
@@ -272,6 +291,11 @@ class WorkspaceHub:
                 self.state["version"] += 1
         finally:
             self._restoring = False
+        if isinstance(data.get("orchestrator"), dict):
+            try:
+                self.orchestrator.recover_orphaned_jobs(data["orchestrator"])
+            except Exception:
+                pass
         return True
 
     def get_catalog(self, refresh=False):
@@ -400,6 +424,7 @@ class WorkspaceHub:
         self.state["print_file"] = pl["file"]
         self.state["plate"] = pl["plate_num"]
         self.state["has_slice"] = self.parsed_slice is not None
+        self.state["slice_version"] = int(pl.get("slice_version") or 0)
         self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
 
         vs = pl.get("view_state") if isinstance(pl.get("view_state"), dict) else None
@@ -490,6 +515,8 @@ class WorkspaceHub:
         ap = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(ap):
             raise FileNotFoundError("file not found: %s" % ap)
+        if ap.lower().endswith(".3mf"):
+            plate_ops.validate_3mf_zip(ap)
         has_slice, has_asm = _detect_capabilities(ap)
         if not has_slice and not has_asm:
             raise ValueError("unsupported file or empty 3MF: %s" % ap)
@@ -1220,6 +1247,536 @@ class WorkspaceHub:
             return buf.getvalue(), st, "headless-fallback"
         return None, st, "no-browser-connected"
 
+    # --- Phase 1: Working-Copy Plate Operations, Speculative Slicing & Print Drawer API ---
+
+    def _active_plate_record_locked(self, plate_id=None, strict_id=False):
+        if plate_id:
+            pl = next((x for x in self.plates if x["id"] == plate_id), None)
+            if pl:
+                return pl
+            if strict_id:
+                raise KeyError("plate not found: %r" % plate_id)
+        pid = self.state.get("active_plate_id")
+        if pid:
+            pl = next((x for x in self.plates if x["id"] == pid), None)
+            if pl:
+                return pl
+        return self.plates[0] if self.plates else None
+
+    def _ensure_plate_session_locked(self, plate_id=None):
+        pl = self._active_plate_record_locked(plate_id, strict_id=bool(plate_id))
+        if not pl:
+            raise ValueError("no print plate loaded")
+        f = pl["file"]
+        src = self.plate_source_map.get(f, f)
+        if src not in self.plate_sessions:
+            if not src.lower().endswith(".3mf"):
+                raise ValueError("plate layout editing requires a .3mf file")
+            sess = plate_ops.PlateWorkingSession(src)
+            self.plate_sessions[src] = sess
+            self.plate_source_map[sess.working_path] = src
+            # Re-point all plates belonging to `src` to the non-destructive working copy
+            for x in self.plates:
+                if x["file"] == src:
+                    x["file"] = sess.working_path
+        return self.plate_sessions[src], pl
+
+    def _sync_plates_after_edit_locked(self, sess, preferred_plate_num=None):
+        """Refresh self.plates entries from sess.working_path and reload active plate mesh."""
+        wp = sess.working_path
+        inspected = assembly.inspect_3mf_plates(wp)
+        old_for_file = {x["plate_num"]: x for x in self.plates if x["file"] == wp}
+        other_plates = [x for x in self.plates if x["file"] != wp]
+        new_for_file = []
+        for ps in inspected:
+            pn = ps["plate_num"]
+            prev = old_for_file.get(pn)
+            if prev:
+                pid = prev["id"]
+                view_st = prev.get("view_state")
+            else:
+                self._plate_seq += 1
+                pid = "pl_%d" % self._plate_seq
+                view_st = None
+            rec = {
+                "id": pid,
+                "file": wp,
+                "plate_num": pn,
+                "name": ps["name"],
+                "has_gcode": bool(ps["has_gcode"]),
+                "has_mesh": True,
+                "thumb_file": ps.get("thumb_file"),
+                "prediction_s": ps.get("prediction_s"),
+                "weight_g": ps.get("weight_g"),
+                "object_count": ps.get("object_count"),
+                "_loaded_mesh": None,
+                "_parsed_slice": None,
+                "_lint_report": None,
+                "_layer_cache": {},
+                "_slice_3d_cache": None,
+            }
+            if view_st:
+                rec["view_state"] = view_st
+            new_for_file.append(rec)
+
+        self.plates = other_plates + new_for_file
+        # Clear stale slice summaries for this working file
+        for k in [k for k in self.slice_summaries if k[0] == wp]:
+            self.slice_summaries.pop(k, None)
+
+        target = None
+        if preferred_plate_num is not None:
+            target = next((x for x in new_for_file if x["plate_num"] == int(preferred_plate_num)), None)
+        if target is None and new_for_file:
+            target = new_for_file[0]
+        if target is None and self.plates:
+            target = self.plates[0]
+        if target:
+            self._activate_plate_locked(target["id"], preferred_view="3d_model")
+        self.state["version"] += 1
+        return self.snapshot_state()
+
+    def plate_edit(self, op, body):
+        """Dispatch a non-destructive .3mf plate edit, broadcast updated state, and return result."""
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            pn = int(body.get("plate_num") or pl["plate_num"])
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+
+            if op == "transform":
+                res = sess.transform_parts(pn, body.get("transforms") or [], bed_mm=bed_mm)
+                pref_pn = pn
+            elif op == "duplicate":
+                res = sess.duplicate_parts(
+                    pn, body.get("part_ids") or [],
+                    count=int(body.get("count") or 2),
+                    auto_pack=bool(body.get("auto_pack", True)),
+                    dry_run=bool(body.get("dry_run", False)),
+                    spacing_mm=float(body.get("spacing_mm") or 4.0),
+                    add_brim=bool(body.get("add_brim", False)),
+                    auto_rotate=bool(body.get("auto_rotate", True)),
+                    split_by_material=bool(body.get("split_by_material", True)),
+                    split_by_color=bool(body.get("split_by_color", False)),
+                    bed_mm=bed_mm, exclude_mm=excl_mm,
+                )
+                if body.get("dry_run"):
+                    return res
+                pref_pn = pn
+            elif op == "move_parts":
+                tgt_id = body.get("target_plate_id")
+                if tgt_id == "new":
+                    tgt_pn = "new"
+                elif body.get("target_plate_num") is not None:
+                    tgt_pn = int(body["target_plate_num"])
+                else:
+                    tpl = next((x for x in self.plates if x["id"] == tgt_id), None)
+                    if not tpl:
+                        raise ValueError("target plate not found: %r" % tgt_id)
+                    if tpl["file"] != pl["file"]:
+                        raise ValueError("cannot move parts across different .3mf files")
+                    tgt_pn = tpl["plate_num"]
+                res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn)
+                pref_pn = res.get("target_plate_num") or pn
+            elif op == "visibility":
+                res = sess.set_parts_visibility(pn, body.get("part_ids") or [], bool(body.get("hidden")))
+                pref_pn = pn
+            elif op == "delete_parts":
+                res = sess.delete_parts(pn, body.get("part_ids") or [])
+                pref_pn = pn
+            elif op == "create_plate":
+                res = sess.create_plate(name=body.get("name"))
+                pref_pn = res["plate_num"]
+            elif op == "delete_plate":
+                res = sess.delete_plate(pn)
+                pref_pn = None
+            elif op == "merge":
+                src_pl = next((x for x in self.plates if x["id"] == body.get("source_plate_id")), None)
+                tgt_pl = next((x for x in self.plates if x["id"] == body.get("target_plate_id")), None)
+                if not src_pl or not tgt_pl:
+                    raise ValueError("source and target plates required")
+                if src_pl["file"] != tgt_pl["file"] or src_pl["file"] != pl["file"]:
+                    raise ValueError("cannot merge plates from different .3mf files")
+                res = sess.consolidate(
+                    plate_nums=[tgt_pl["plate_num"], src_pl["plate_num"]],
+                    spacing_mm=float(body.get("spacing_mm") or 4.0),
+                    add_brim=bool(body.get("add_brim", False)),
+                    auto_rotate=bool(body.get("auto_rotate", True)),
+                    split_by_material=bool(body.get("split_by_material", True)),
+                    split_by_color=bool(body.get("split_by_color", False)),
+                    bed_mm=bed_mm, exclude_mm=excl_mm,
+                )
+                pref_pn = tgt_pl["plate_num"]
+            elif op == "consolidate":
+                engine = str(body.get("engine") or "outline_2d")
+                if engine == "bambu_cli":
+                    out_tmp = os.path.join(sess.work_dir, "cli_arranged.3mf")
+                    gui_slicer.arrange_file(sess.working_path, out_tmp)
+                    sess._push_undo("Bambu CLI Arrange")
+                    os.replace(out_tmp, sess.working_path)
+                    sess.revision += 1
+                    res = {"ok": True, "engine": "bambu_cli", "plates_before": len(self.plates),
+                           "plates_after": len(assembly.inspect_3mf_plates(sess.working_path)),
+                           "utilization_pct": 0, "revision": sess.revision}
+                    pref_pn = pn
+                else:
+                    pids = body.get("plate_ids")
+                    pnums = [x["plate_num"] for x in self.plates if x["id"] in set(pids)] if pids else None
+                    res = sess.consolidate(
+                        plate_nums=pnums,
+                        part_ids=body.get("part_ids"),
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    pref_pn = (res.get("plate_nums") or [pn])[0]
+            elif op == "autofix":
+                res = sess.autofix_plate(pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm)
+                pref_pn = pn
+            elif op == "bed_type":
+                res = sess.set_bed_type(body["bed_type"])
+                pref_pn = pn
+            elif op == "undo":
+                res = sess.undo()
+                if not res.get("ok"):
+                    return res
+                pref_pn = pn
+            elif op == "redo":
+                res = sess.redo()
+                if not res.get("ok"):
+                    return res
+                pref_pn = pn
+            else:
+                raise ValueError("unknown plate op: %s" % op)
+
+            st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn)
+            res["can_undo"] = bool(sess.undo_stack)
+            res["can_redo"] = bool(sess.redo_stack)
+            res["state"] = st
+
+        self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
+        return res
+
+    def get_plate_violations(self, plate_id=None):
+        with self.lock:
+            pl = self._active_plate_record_locked(plate_id)
+            if not pl:
+                return []
+            mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
+            parts = (mesh or {}).get("parts") or []
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            return layout.detect_plate_violations(
+                parts,
+                bed_mm=tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM),
+                exclude_mm=tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM),
+            )
+
+    def _resolve_profile_paths_for_mapping(self, mapping, printer_id):
+        """Resolve ordered filament JSON paths for CLI --load-filaments from active mapping + overrides."""
+        if not mapping:
+            return []
+        profiles = filaments.load_bambu_profiles()
+        by_id = {p["id"]: p for p in profiles}
+        by_name = {p["name"]: p for p in profiles}
+        overrides = filaments.load_ams_overrides().get(str(printer_id)) or {}
+        out_dir = os.path.join(tempfile.gettempdir(), "bam-agent-resolved-filaments")
+        os.makedirs(out_dir, exist_ok=True)
+        paths = []
+        any_custom = False
+        unresolved = []
+        for idx, m in enumerate(mapping):
+            slot = str(m.get("slot") or "").upper()
+            ov = overrides.get(slot) or {}
+            pid = m.get("profile_id") or ov.get("profile_id")
+            pnm = m.get("profile_name") or ov.get("profile_name")
+            if pid or pnm or m.get("requires_reslice"):
+                any_custom = True
+            prof = by_id.get(pid) or by_name.get(pnm)
+            if not prof and m.get("expected_material"):
+                mat_cands = [p for p in profiles if p["material"].upper().startswith(str(m["expected_material"]).upper())]
+                if mat_cands:
+                    prof = mat_cands[0]
+            if prof:
+                out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], idx))
+                filaments.write_resolved_filament_json(prof, out_fp)
+                paths.append(out_fp)
+            else:
+                unresolved.append(slot or ("slot_%d" % (idx + 1)))
+        if any_custom and unresolved:
+            raise ValueError("could not resolve filament profile for slot(s): %s" % ", ".join(unresolved))
+        return paths if any_custom else []
+
+    def _snapshot_source_for_slice_locked(self, src_path, print_sig):
+        """Copy mutable working.3mf to a content-keyed immutable snapshot under self.lock so edits never race CLI slicing."""
+        snap_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "src_snaps")
+        os.makedirs(snap_dir, exist_ok=True)
+        digest = hashlib.sha256(("%s|%s" % (os.path.abspath(src_path), print_sig or "")).encode("utf-8")).hexdigest()[:24]
+        snap_path = os.path.join(snap_dir, "snap_%s.3mf" % digest)
+        if not os.path.isfile(snap_path):
+            tmp_snap = snap_path + "." + uuid.uuid4().hex[:6] + ".tmp"
+            shutil.copy2(src_path, tmp_snap)
+            os.replace(tmp_snap, snap_path)
+        return snap_path
+
+    def _execute_slice_request(self, slice_req, progress_cb):
+        """Run headless BambuStudio CLI slice in an isolated per-run dir + publish ONLY if slice_key still matches."""
+        src = slice_req.get("source_3mf")
+        live_src = slice_req.get("live_source_3mf") or src
+        plate_num = int(slice_req.get("plate_num") or 1)
+        req_key = slice_req.get("slice_key")
+        req_sig = slice_req.get("print_sig")
+        if not src or not os.path.isfile(src):
+            raise ValueError("no source .3mf available to slice")
+
+        # Unique per-run directory prevents parallel CLI runs from colliding on result.json!
+        run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
+        os.makedirs(run_dir, exist_ok=True)
+        out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
+
+        cli_res = gui_slicer.slice_file(
+            src,
+            plate=plate_num,
+            out_path=out_path,
+            timelapse=bool(slice_req.get("timelapse", False)),
+            min_save=True,
+            skip_objects=slice_req.get("skip_objects") or None,
+            load_filaments=slice_req.get("resolved_filament_profiles") or None,
+            progress_cb=progress_cb,
+        )
+
+        # Parse resulting G-code & compute rich Slice Breakdown + Lint + 3D violation bounds
+        parsed = gc_parser.parse(out_path, plate=plate_num)
+        lint_rep = gc_lint.lint(parsed)
+        with self.lock:
+            pl = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+            mesh = pl.get("_loaded_mesh") if pl else None
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+        # Never borrow an unrelated currently-selected plate's mesh if pl wasn't loaded; read from pinned snapshot!
+        if mesh is None:
+            try:
+                mesh = assembly.load(src, plate_num=plate_num)
+            except Exception:
+                mesh = None
+        plate_parts = (mesh or {}).get("parts") or []
+
+        summary = slice_summary.summarize_slice(
+            parsed, result_json=cli_res, plate_parts=plate_parts,
+            source_path=out_path, plate_num=plate_num,
+            bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
+        )
+
+        # Publish to active plate/workspace ONLY if geometry sig AND active slice_key still match (§5.3 / §6)!
+        result_pkg = {"file": out_path, "cli": cli_res, "summary": summary, "_parsed": parsed, "_lint": lint_rep}
+        self._publish_slice_result_if_current(live_src, plate_num, req_sig, req_key, result_pkg)
+        return result_pkg
+
+    def _publish_slice_result_if_current(self, live_src, plate_num, req_sig, req_key, result_pkg):
+        """Attach parsed slice + summary to active plate ONLY if geometry sig and slice_key still match."""
+        parsed = result_pkg.get("_parsed")
+        lint_rep = result_pkg.get("_lint")
+        summary = result_pkg.get("summary")
+        if not parsed or not summary:
+            return False
+        with self.lock:
+            cur_sig = self._file_sig(live_src)
+            cur_active_key = self.orchestrator._active_slice_keys.get(plate_num)
+            still_current = (
+                (not req_sig or cur_sig == req_sig)
+                and (not req_key or cur_active_key is None or cur_active_key == req_key)
+            )
+            if not still_current:
+                return False
+            self.slice_summaries[(live_src, plate_num)] = summary
+            pl = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+            if pl is not None:
+                pl["_parsed_slice"] = parsed
+                pl["_lint_report"] = lint_rep
+                pl["_layer_cache"] = {}
+                pl["_slice_3d_cache"] = None
+                pl["has_gcode"] = True
+                pl["slice_version"] = int(pl.get("slice_version") or 0) + 1
+                pl["prediction_s"] = summary["time_s"]
+                pl["weight_g"] = summary["total_g"]
+                if self.state.get("active_plate_id") == pl["id"]:
+                    self.parsed_slice = parsed
+                    self.lint_report = lint_rep
+                    self.layer_cache = {}
+                    self._slice_3d_cache = None
+                    self.state["has_slice"] = True
+                    self.state["slice_version"] = pl["slice_version"]
+                    self.state["version"] += 1
+            return True
+
+    def start_background_slice(self, body):
+        with self.lock:
+            pl = self._active_plate_record_locked(body.get("plate_id"))
+            if not pl:
+                raise ValueError("no active plate to slice")
+            f = pl["file"]
+            pn = pl["plate_num"]
+            src_key = self.plate_source_map.get(f, f)
+            sess = self.plate_sessions.get(src_key)
+            skip_objs = sess.get_skip_object_ids(pn) if sess else []
+            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            print_sig = self._file_sig(f)
+            snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
+            printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+            timelapse = bool(body.get("timelapse", False))
+            mapping = body.get("mapping") or []
+            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+            skey = print_pipeline.build_slice_key(print_sig, pn, bed_type, timelapse, skip_objs, prof_paths)
+            req = {
+                "slice_key": skey,
+                "print_sig": print_sig,
+                "plate_num": pn,
+                "bed_type": bed_type,
+                "timelapse": timelapse,
+                "skip_objects": skip_objs,
+                "resolved_filament_profiles": prof_paths,
+                "source_3mf": snap_src,
+                "live_source_3mf": f,
+            }
+        res = self.orchestrator.start_slice(req)
+        if res.get("state") == "done" and res.get("cached"):
+            cached_pkg = self.orchestrator._slice_cache.get(skey)
+            if cached_pkg:
+                self._publish_slice_result_if_current(f, pn, print_sig, skey, cached_pkg)
+        return res
+
+    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None):
+        """Return complete bootstrap payload for the Unified Print Drawer."""
+        pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
+        status = self.printer_mgr.get_status(pr, include_plug=True)
+        with self.lock:
+            pl = self._active_plate_record_locked(plate_id)
+            f = pl["file"] if pl else None
+            pn = pl["plate_num"] if pl else 1
+            src_key = self.plate_source_map.get(f, f) if f else None
+            sess = self.plate_sessions.get(src_key) if src_key else None
+            mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
+            parts = (mesh or {}).get("parts") or []
+            bed_type = sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
+            cached_sum = self.slice_summaries.get((f, pn)) if f else None
+            parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
+            lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
+            can_undo = bool(sess and sess.undo_stack)
+            can_redo = bool(sess and sess.redo_stack)
+            picks = manual_picks if manual_picks is not None else (self._manual_ams_picks.get(pl["id"] if pl else "") or {})
+
+        bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+        excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+        viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm)
+
+        if cached_sum is None and parsed is not None:
+            cached_sum = slice_summary.summarize_slice(
+                parsed, plate_parts=parts, source_path=f, plate_num=pn,
+                bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
+            )
+            if f:
+                with self.lock:
+                    self.slice_summaries[(f, pn)] = cached_sum
+
+        pre_est = slice_summary.pre_slice_estimate(f, pn) if f else {"estimated": True, "time_s": None, "total_g": None, "swaps": None}
+
+        # Derive model filaments from slice summary or loaded plate mesh
+        if cached_sum and cached_sum.get("by_filament"):
+            model_fils = cached_sum["by_filament"]
+        else:
+            seen_ext = {}
+            for p in parts:
+                if p.get("hidden") or p.get("parked"):
+                    continue
+                ext = int(p.get("extruder") or 1)
+                if ext not in seen_ext:
+                    seen_ext[ext] = {
+                        "model_idx": ext - 1,
+                        "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
+                        "material": p.get("material") or "PLA",
+                        "hex": p.get("color_hex") or "#888888",
+                        "total_g": 0.0,
+                    }
+            model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
+
+        mappings = filaments.auto_match_filaments(model_fils, status["trays"], manual_picks=picks)
+        mats = [m["model_material"] for m in mappings]
+        preheat_def = print_pipeline.default_preheat_for_materials(mats)
+
+        return {
+            "ok": True,
+            "plate": {
+                "id": pl["id"] if pl else None,
+                "plate_num": pn,
+                "name": pl["name"] if pl else "Plate 1",
+                "part_count": len([p for p in parts if not p.get("hidden") and not p.get("parked")]),
+            },
+            "printer": next((x for x in self.printer_mgr.list_public() if x["id"] == pr["id"]), None),
+            "printers": self.printer_mgr.list_public(),
+            "status": status,
+            "owned_wake": pr["id"] in self.orchestrator.owned_wake_printers,
+            "bed_type": bed_type,
+            "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
+            "slice_summary": cached_sum,
+            "pre_slice": pre_est,
+            "violations": viols,
+            "mappings": mappings,
+            "preheat_default": preheat_def,
+            "job": self.orchestrator.get_job(pr["id"]),
+            "can_undo": can_undo,
+            "can_redo": can_redo,
+        }
+
+    def start_print_job(self, body):
+        with self.lock:
+            pl = self._active_plate_record_locked(body.get("plate_id"))
+            if not pl:
+                raise ValueError("no active plate to print")
+            f = pl["file"]
+            pn = pl["plate_num"]
+            src_key = self.plate_source_map.get(f, f)
+            sess = self.plate_sessions.get(src_key)
+            skip_objs = sess.get_skip_object_ids(pn) if sess else []
+            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            print_sig = self._file_sig(f)
+            mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
+            parts = (mesh or {}).get("parts") or []
+            printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+            pr = self.printer_mgr.get(printer_id)
+            viols = layout.detect_plate_violations(
+                parts,
+                bed_mm=tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM),
+                exclude_mm=tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM),
+            )
+            cached_sum = self.slice_summaries.get((f, pn))
+            known_blocking = list(viols)
+            if cached_sum:
+                known_blocking.extend(e for e in (cached_sum.get("blocking_errors") or ()) if e["id"] not in {v["id"] for v in viols})
+
+            mapping = body.get("mapping") or []
+            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+            snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
+            req = {
+                "printer_id": printer_id,
+                "plate_num": pn,
+                "print_sig": print_sig,
+                "bed_type": bed_type,
+                "source_3mf": snap_src,
+                "live_source_3mf": f,
+                "mapping": mapping,
+                "options": body.get("options") or {},
+                "skip_objects": skip_objs,
+                "resolved_filament_profiles": prof_paths,
+                "blocking_errors": known_blocking,
+                "dry_run": bool(body.get("dry_run", False)),
+            }
+        return self.orchestrator.start_print(req)
+
 
 HUB = WorkspaceHub()
 
@@ -1415,6 +1972,42 @@ class Handler(BaseHTTPRequestHandler):
                 "catalog": cat,
             })
             return
+        if p == "/api/filaments/profiles":
+            mat = (qs.get("material", ["ALL"])[0] or "ALL")
+            profs = filaments.load_bambu_profiles(material=mat)
+            slim = [
+                {k: v for k, v in pr.items() if k != "resolved"}
+                for pr in profs
+            ]
+            self._send_json(200, {"ok": True, "material": mat, "count": len(slim), "profiles": slim})
+            return
+        if p == "/api/plates/violations":
+            pl_id = (qs.get("plate_id", [""])[0] or None)
+            self._send_json(200, {"ok": True, "violations": HUB.get_plate_violations(pl_id)})
+            return
+        if p == "/api/printers":
+            self._send_json(200, {
+                "ok": True,
+                "selected_printer_id": HUB.orchestrator.selected_printer_id,
+                "owned_wake_printers": sorted(HUB.orchestrator.owned_wake_printers),
+                "printers": HUB.printer_mgr.list_public(),
+            })
+            return
+        if p.startswith("/api/printers/") and p.endswith("/status"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/status")])
+            pr = HUB.printer_mgr.get(pr_id)
+            st = HUB.printer_mgr.get_status(pr, include_plug=True)
+            self._send_json(200, {"ok": True, "status": st, "job": HUB.orchestrator.get_job(pr["id"])})
+            return
+        if p == "/api/print/context":
+            pl_id = (qs.get("plate_id", [""])[0] or None)
+            pr_id = (qs.get("printer_id", [""])[0] or None)
+            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id))
+            return
+        if p == "/api/print/job":
+            pr_id = (qs.get("printer_id", [""])[0] or None)
+            self._send_json(200, {"ok": True, "job": HUB.orchestrator.get_job(pr_id)})
+            return
         self._serve_static(p)
 
     def do_POST(self):
@@ -1436,6 +2029,91 @@ class Handler(BaseHTTPRequestHandler):
                 st = HUB.select_plate(body["plate_id"])
                 self._send_json(200, {"ok": True, "state": st})
                 return
+            if p == "/api/plates/transform":
+                self._send_json(200, HUB.plate_edit("transform", self._read_json()))
+                return
+            if p == "/api/plates/duplicate":
+                self._send_json(200, HUB.plate_edit("duplicate", self._read_json()))
+                return
+            if p == "/api/plates/move-parts":
+                self._send_json(200, HUB.plate_edit("move_parts", self._read_json()))
+                return
+            if p == "/api/plates/parts/visibility":
+                self._send_json(200, HUB.plate_edit("visibility", self._read_json()))
+                return
+            if p == "/api/plates/parts/delete":
+                self._send_json(200, HUB.plate_edit("delete_parts", self._read_json()))
+                return
+            if p == "/api/plates/create":
+                self._send_json(200, HUB.plate_edit("create_plate", self._read_json()))
+                return
+            if p == "/api/plates/merge":
+                self._send_json(200, HUB.plate_edit("merge", self._read_json()))
+                return
+            if p == "/api/plates/consolidate":
+                self._send_json(200, HUB.plate_edit("consolidate", self._read_json()))
+                return
+            if p == "/api/plates/autofix":
+                self._send_json(200, HUB.plate_edit("autofix", self._read_json()))
+                return
+            if p == "/api/plates/bed-type":
+                self._send_json(200, HUB.plate_edit("bed_type", self._read_json()))
+                return
+            if p == "/api/plates/undo":
+                self._send_json(200, HUB.plate_edit("undo", self._read_json()))
+                return
+            if p == "/api/plates/redo":
+                self._send_json(200, HUB.plate_edit("redo", self._read_json()))
+                return
+            if p == "/api/slice/run":
+                self._send_json(200, HUB.start_background_slice(self._read_json()))
+                return
+            if p == "/api/print/start":
+                self._send_json(200, HUB.start_print_job(self._read_json()))
+                return
+            if p == "/api/print/cancel":
+                body = self._read_json()
+                self._send_json(200, HUB.orchestrator.cancel_print(body.get("printer_id")))
+                return
+            if p == "/api/print/manual-pick":
+                body = self._read_json()
+                pl_id = body.get("plate_id") or HUB.state.get("active_plate_id") or ""
+                with HUB.lock:
+                    HUB._manual_ams_picks.setdefault(pl_id, {})[str(body["model_idx"])] = str(body["slot"]).upper()
+                self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=body.get("printer_id")))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/wake"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/wake")])
+                self._send_json(200, HUB.orchestrator.wake_printer(pr_id))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/select"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/select")])
+                body = self._read_json()
+                self._send_json(200, HUB.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True))))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/cycle-plug")])
+                self._send_json(200, HUB.orchestrator.cycle_plug(pr_id))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/ams/override"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
+                body = self._read_json()
+                slot = body["slot"]
+                ov = filaments.save_ams_override(pr_id, slot, {
+                    "profile_id": body.get("profile_id"),
+                    "profile_name": body.get("profile_name"),
+                    "material": body.get("material"),
+                    "color_hex": body.get("color_hex"),
+                    "name": body.get("name"),
+                })
+                sync_res = None
+                if body.get("sync_printer") and not body.get("is_rfid"):
+                    pr = HUB.printer_mgr.get(pr_id)
+                    sync_res = HUB.printer_mgr.ams_set_best_effort(
+                        pr, slot, color_hex=body.get("color_hex"), preset=body.get("profile_name")
+                    )
+                self._send_json(200, {"ok": True, "override": ov, "sync": sync_res})
+                return
             if p == "/api/upload":
                 raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "dropped.3mf")
                 safe_name = os.path.basename(raw_name.replace("\\", "/")).strip() or "dropped.3mf"
@@ -1452,6 +2130,15 @@ class Handler(BaseHTTPRequestHandler):
                 dest = os.path.join(up_dir, safe_name)
                 with open(dest, "wb") as f:
                     f.write(data)
+                if ext == ".3mf":
+                    try:
+                        plate_ops.validate_3mf_zip(dest)
+                    except plate_ops.Unsafe3MFError:
+                        try:
+                            os.remove(dest)
+                        except OSError:
+                            pass
+                        raise
                 req_world = (self.headers.get("X-World") or "").strip().lower() or None
                 append_pl = (self.headers.get("X-Append-Plate") or "").strip().lower() in ("1", "true", "yes")
                 st = HUB.open_file(dest, world=req_world, append_plate=append_pl)

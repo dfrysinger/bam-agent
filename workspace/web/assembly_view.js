@@ -542,6 +542,34 @@ export class AssemblyView {
       const frontGeo = new THREE.BufferGeometry();
       frontGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-32, -0.04, 128, 32, -0.04, 128]), 3));
       this.scene.add(new THREE.LineSegments(frontGeo, new THREE.LineBasicMaterial({ color: 0x3da5ff, transparent: true, opacity: 0.9 })));
+
+      // P1S front-left 18x28 mm filament-cutter exclusion zone (CAD x:[0,18], y:[0,28] -> Three X:[-128,-110], Z:[100,128])
+      this.cutterZoneGroup = new THREE.Group();
+      const czFill = new THREE.Mesh(
+        new THREE.PlaneGeometry(18, 28),
+        new THREE.MeshBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false })
+      );
+      czFill.rotation.x = -Math.PI / 2;
+      czFill.position.set(-119, -0.02, 114);
+      const czEdgeVerts = new Float32Array([
+        -128, 0.02, 100, -110, 0.02, 100,
+        -110, 0.02, 100, -110, 0.02, 128,
+        -110, 0.02, 128, -128, 0.02, 128,
+        -128, 0.02, 128, -128, 0.02, 100,
+      ]);
+      const czEdgeGeo = new THREE.BufferGeometry();
+      czEdgeGeo.setAttribute('position', new THREE.BufferAttribute(czEdgeVerts, 3));
+      const czEdge = new THREE.LineSegments(czEdgeGeo, new THREE.LineBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.72 }));
+      this._cutterFillMat = czFill.material;
+      this._cutterEdgeMat = czEdge.material;
+      this.cutterZoneGroup.add(czFill, czEdge);
+      this.scene.add(this.cutterZoneGroup);
+
+      // 3D red violation highlight group & compact duplicate ghost preview group
+      this.violationGroup = new THREE.Group();
+      this.ghostGroup = new THREE.Group();
+      this.scene.add(this.violationGroup);
+      this.scene.add(this.ghostGroup);
     }
 
     this.modelRoot = new THREE.Group();
@@ -1485,8 +1513,16 @@ export class AssemblyView {
         this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: now });
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
 
-        // 2-finger pinch (pan + zoom about midpoint pivot)
+        // 2-finger pinch (or hold+tap multi-select ONLY after stationary hold has fired on finger 1!)
         if (this._touches.size === 2) {
+          if (this.buildPlateMode && this.view3dMode === 'model' && this._holdPartId && this._longPressFired && this.cb.onHoldTapMultiSelect) {
+            const tapPid = pickAssemblyPartAt(e.clientX, e.clientY);
+            if (tapPid && tapPid !== this._holdPartId) {
+              clearLongPress();
+              this.cb.onHoldTapMultiSelect(tapPid, e.clientX, e.clientY);
+              return;
+            }
+          }
           clearLongPress();
           clearSingleTap();
           setGestureBadge('');
@@ -1500,6 +1536,43 @@ export class AssemblyView {
           return;
         }
         if (this._touches.size > 2) return;
+
+        // Direct XY drag on already-selected part in Print Model view (no Edit Plate mode needed!)
+        const hitSelTouch = (this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0)
+          ? pickAssemblyPartAt(e.clientX, e.clientY)
+          : null;
+        if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
+          this._longPressFired = false;
+          this._holdPartId = hitSelTouch;
+          const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+          const startPositions = new Map();
+          for (const sid of this.selectedIds) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) startPositions.set(sid, rec.mesh.position.clone());
+          }
+          this._nav = {
+            mode: 'part_drag',
+            pointerId: e.pointerId,
+            isTouch: true,
+            x0: e.clientX, y0: e.clientY,
+            x: e.clientX, y: e.clientY,
+            startBedPt,
+            startPositions,
+            moved: false,
+          };
+          clearLongPress();
+          const sx = e.clientX, sy = e.clientY;
+          this._longPressTimer = setTimeout(() => {
+            this._longPressTimer = null;
+            if (this._touches.size === 1 && this._nav?.mode === 'part_drag' && !this._nav.moved) {
+              this._longPressFired = true;
+              if (navigator.vibrate) navigator.vibrate(15);
+              if (this.cb.onPartContextMenu) this.cb.onPartContextMenu(hitSelTouch, sx, sy, { isHolding: true });
+            }
+          }, 450);
+          return;
+        }
+        this._holdPartId = null;
 
         // 1-handed Tap + Tap-Hold-Drag (within ±24° of vertical = zoom, diagonals & horizontal = free 2D pan; quick release = double-tap zoom)
         const isSecondTap = (now - this._lastTap.t) < 320
@@ -1542,14 +1615,49 @@ export class AssemblyView {
             this._longPressFired = true;
             this._nav = null;
             this._hidePivotDot();
+            if (this.buildPlateMode && this.view3dMode === 'model' && this.cb.onPartContextMenu) {
+              const hitPid = pickAssemblyPartAt(sx, sy);
+              if (hitPid) {
+                this._holdPartId = hitPid;
+                if (navigator.vibrate) navigator.vibrate(15);
+                this.cb.onPartContextMenu(hitPid, sx, sy, { isHolding: true });
+                return;
+              }
+            }
             const info = this.pickPinAtClient(sx, sy);
             if (info) {
               if (navigator.vibrate) navigator.vibrate(15);
               this.cb.onDropPin(info);
             }
           }
-        }, 500);
+        }, 450);
         return;
+      }
+
+      // Desktop mouse: Direct XY drag on already-selected part in Print Model view (plain Left drag)
+      if (e.button === 0 && !e.shiftKey && this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0) {
+        const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
+        if (hitSel && this.selectedIds.has(hitSel)) {
+          const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+          const startPositions = new Map();
+          for (const sid of this.selectedIds) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) startPositions.set(sid, rec.mesh.position.clone());
+          }
+          this._nav = {
+            mode: 'part_drag',
+            pointerId: e.pointerId,
+            isTouch: false,
+            button: 0,
+            x0: e.clientX, y0: e.clientY,
+            x: e.clientX, y: e.clientY,
+            startBedPt,
+            startPositions,
+            moved: false,
+          };
+          try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+          return;
+        }
       }
 
       // Desktop mouse: Right/Middle drag or Shift+Left drag pans; plain Left drag orbits (short Right click drops pin)
@@ -1608,6 +1716,30 @@ export class AssemblyView {
 
       if (nav.pointerId !== e.pointerId) return;
 
+      if (nav.mode === 'part_drag') {
+        const thresh = nav.isTouch ? 8 : 4;
+        if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
+        clearLongPress();
+        nav.moved = true;
+        nav.x = e.clientX;
+        nav.y = e.clientY;
+        const curBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+        if (curBedPt && nav.startBedPt) {
+          const dx = curBedPt.x - nav.startBedPt.x;
+          const dz = curBedPt.z - nav.startBedPt.z;
+          for (const [sid, p0] of nav.startPositions) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) {
+              rec.mesh.position.x = p0.x + dx;
+              rec.mesh.position.z = p0.z + dz;
+            }
+          }
+          this._refreshSelectionBoxes();
+          if (this.cb.onPartDragLive) this.cb.onPartDragLive(dx, -dz);
+        }
+        return;
+      }
+
       if (nav.mode === 'taphold') {
         const dx = e.clientX - nav.x;
         const dy = e.clientY - nav.y;
@@ -1627,7 +1759,8 @@ export class AssemblyView {
         if (nav.lock === 'pan') {
           this._panScreen(dx, dy);
         } else {
-          this._zoomAboutPoint(nav.pivot, Math.pow(1.0085, -dy));
+          // Inverted 1-hand zoom: drag UP (dy < 0) zooms IN, drag DOWN (dy > 0) zooms OUT
+          this._zoomAboutPoint(nav.pivot, Math.pow(1.0085, dy));
           this._showPivotDot(nav.pivot, 0);
         }
         return;
@@ -1677,6 +1810,53 @@ export class AssemblyView {
       setGestureBadge('');
 
       if (cancelled) return;
+
+      if (nav.mode === 'part_drag') {
+        this._holdPartId = null;
+        if (nav.moved) {
+          const transforms = [];
+          const { cx, cy } = this.originOffset;
+          for (const [sid, p0] of nav.startPositions) {
+            const rec = this.partMeshes.get(sid);
+            if (!rec) continue;
+            const dX = rec.mesh.position.x - p0.x;
+            const dZ = rec.mesh.position.z - p0.z;
+            if (Math.hypot(dX, dZ) > 0.25) {
+              transforms.push({
+                part_id: sid,
+                object_id: rec.meta?.object_id,
+                x_mm: Number((rec.mesh.position.x + cx).toFixed(3)),
+                y_mm: Number((-rec.mesh.position.z + cy).toFixed(3)),
+                dx_mm: Number(dX.toFixed(3)),
+                dy_mm: Number((-dZ).toFixed(3)),
+              });
+            }
+          }
+          if (transforms.length && this.cb.onPartTransformCommit) {
+            // Capture per-drag rollback closure bound to exact mesh instances & pre-drag positions
+            const snapEntries = [];
+            for (const [sid, p0] of nav.startPositions) {
+              const rec = this.partMeshes.get(sid);
+              if (rec) snapEntries.push([sid, rec.mesh, p0.clone(), rec.mesh.position.clone()]);
+            }
+            const rollbackFn = () => {
+              let changed = false;
+              for (const [sid, meshRef, p0, pEnd] of snapEntries) {
+                const cur = this.partMeshes.get(sid);
+                if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4) {
+                  cur.mesh.position.copy(p0);
+                  changed = true;
+                }
+              }
+              if (changed) this._refreshSelectionBoxes();
+            };
+            this.cb.onPartTransformCommit(transforms, rollbackFn);
+          }
+          return;
+        }
+        handleTapOrClick(e.clientX, e.clientY, nav.isTouch, e.shiftKey || e.metaKey || e.ctrlKey);
+        return;
+      }
 
       if (nav.mode === 'taphold') {
         if (nav.moved) {
@@ -2015,13 +2195,54 @@ export class AssemblyView {
 
     // Pure perspective-preserving pan (no zoom, no rotation, exact same camera height above the layer!)
     if (opts.spanMm == null && !opts.dir && opts.fov == null) {
-      const p1 = target1.clone().addScaledVector(curDir, keepDist);
-      const c0Aligned = this.camera.position.clone().addScaledVector(curFwd, keepDist);
+      // Anchor height from any in-flight nozzle reframe's destination so rapid consecutive steps NEVER drift!
+      const baseCamPos = (this._anim && this._anim.isNozzleReframe && this._anim.p1)
+        ? this._anim.p1.clone()
+        : this.camera.position.clone();
+      const baseDist = (this._anim && this._anim.isNozzleReframe && this._anim.p1 && this._anim.c1)
+        ? Math.max(0.5, this._anim.p1.distanceTo(this._anim.c1))
+        : keepDist;
+
+      // Project optional look-ahead lead horizontally onto the active layer plane (y = worldPt.y) so
+      // reframing NEVER shifts vertically toward or away from the camera!
+      const flatFocus = worldPt.clone();
+      if (opts.lookAheadLead) {
+        const horizR = new THREE.Vector3(right1.x, 0, right1.z);
+        const horizU = new THREE.Vector3(up1.x, 0, up1.z);
+        if (horizR.lengthSq() > 1e-6) horizR.normalize(); else horizR.copy(right1);
+        if (horizU.lengthSq() > 1e-6) horizU.normalize(); else horizU.copy(up1);
+        const maxLeadR = vW * 0.24 * (2 * halfW1);
+        const maxLeadU = vH * 0.24 * (2 * halfH1);
+        const lr = THREE.MathUtils.clamp(opts.lookAheadLead.r || 0, -maxLeadR, maxLeadR);
+        const lu = THREE.MathUtils.clamp(opts.lookAheadLead.u || 0, -maxLeadU, maxLeadU);
+        flatFocus.addScaledVector(horizR, lr).addScaledVector(horizU, lu);
+      }
+
+      // Ray direction from camera through the unobstructed visible center (vCx, vCy):
+      // Solving p1 = flatFocus - rayDir * tRay with p1.y === baseCamPos.y keeps zoom & height 100% invariant!
+      const rayDir = curFwd.clone()
+        .addScaledVector(right1, ndcX * tan0 * aspect)
+        .addScaledVector(up1, ndcY * tan0);
+      let p1;
+      if (Math.abs(rayDir.y) > 0.08) {
+        const tRay = (flatFocus.y - baseCamPos.y) / rayDir.y;
+        if (tRay > 2 && tRay < 4000) {
+          p1 = flatFocus.clone().addScaledVector(rayDir, -tRay);
+        }
+      }
+      if (!p1) {
+        // Near-horizontal side-on view: preserve exact camera height & distance (horizontal translation only)
+        const tSide = Math.max(4, baseDist);
+        p1 = flatFocus.clone().addScaledVector(rayDir, -tSide);
+        p1.y = baseCamPos.y;
+      }
+      const p1Target = p1.clone().addScaledVector(curFwd, baseDist);
+      const c0Aligned = this.camera.position.clone().addScaledVector(curFwd, baseDist);
       if (!animate) {
         this._anim = null;
         this.camera.position.copy(p1);
-        this.controls.target.copy(target1);
-        this.camera.lookAt(target1);
+        this.controls.target.copy(p1Target);
+        this.camera.lookAt(p1Target);
         this._syncClipPlanes();
       } else {
         this._anim = {
@@ -2030,7 +2251,7 @@ export class AssemblyView {
           p0: this.camera.position.clone(),
           p1,
           c0: c0Aligned,
-          c1: target1,
+          c1: p1Target,
           isNozzleReframe: !!opts.onlyIfOutOfFrame,
         };
       }
@@ -2234,30 +2455,43 @@ export class AssemblyView {
       const nVerts = dv.getUint32(0, true);
       const nIdxs = dv.getUint32(4, true);
       const posArr = new Float32Array(ab, 8, nVerts * 3);
-      // Shift to centered origin and rotate Z-up -> Y-up
+      // Shift to centered origin and rotate Z-up -> Y-up.
+      // In buildPlateMode, center vertices around the part's own XY centroid and place mesh.position
+      // on the build plate so XY drag and Z-plane rotation happen cleanly around the part's center!
+      const pCx = this.buildPlateMode && p.center ? Number(p.center[0]) : cx;
+      const pCy = this.buildPlateMode && p.center ? Number(p.center[1]) : cy;
       const centered = new Float32Array(nVerts * 3);
       for (let i = 0; i < nVerts * 3; i += 3) {
-        centered[i] = posArr[i] - cx;
+        centered[i] = posArr[i] - pCx;
         centered[i + 1] = posArr[i + 2] - cz;
-        centered[i + 2] = -(posArr[i + 1] - cy);
+        centered[i + 2] = -(posArr[i + 1] - pCy);
       }
       const idxArr = nIdxs > 0 ? new Uint32Array(ab, 8 + nVerts * 12, nIdxs) : null;
       const { geo, edgesGeo } = buildCreaseGeometry(centered, idxArr, 35, 28);
 
       const pal = palette?.[p.id] || {};
       const mat = this._makeMaterial(pal.hex || p.color_hex, pal.finish || p.finish);
+      if (p.parked) {
+        mat.transparent = true;
+        mat.opacity = 0.62;
+      }
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      if (this.buildPlateMode && p.center) {
+        mesh.position.set(pCx - cx, 0, -(pCy - cy));
+      }
+      if (p.hidden) mesh.visible = false;
       mesh.userData.partId = p.id;
       this.modelRoot.add(mesh);
 
       const pCenter = new THREE.Vector3();
       geo.boundingBox.getCenter(pCenter);
+      pCenter.add(mesh.position);
       const dir = pCenter.clone().sub(asmCenterYUp);
       if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
       else dir.normalize();
-      this.partMeshes.set(p.id, { mesh, basePos: new THREE.Vector3(0, 0, 0), dir, meta: p, edgesGeo });
+      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo });
     };
 
     // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
@@ -3874,5 +4108,158 @@ export class AssemblyView {
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
     return new Promise((resolve) => this.renderer.domElement.toBlob((b) => resolve(b), 'image/png'));
+  }
+
+  // --- Phase 1 Build Plate Manipulation, Violation Highlights & Ghost Previews ---
+
+  _raycastBedPlane(clientX, clientY) {
+    const ndc = this._ndcFromEvent({ clientX, clientY });
+    this._raycaster.setFromCamera(ndc, this.camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const pt = new THREE.Vector3();
+    return this._raycaster.ray.intersectPlane(plane, pt) ? pt : null;
+  }
+
+  setCutterZoneAlert(alert) {
+    if (!this._cutterFillMat || !this._cutterEdgeMat) return;
+    const col = alert ? 0xff4848 : 0xf4c244;
+    this._cutterFillMat.color.setHex(col);
+    this._cutterFillMat.opacity = alert ? 0.34 : 0.14;
+    this._cutterEdgeMat.color.setHex(col);
+    this._cutterEdgeMat.opacity = alert ? 0.96 : 0.72;
+  }
+
+  clearViolationHighlight() {
+    if (!this.violationGroup) return;
+    while (this.violationGroup.children.length) {
+      const ch = this.violationGroup.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+    this.setCutterZoneAlert(false);
+  }
+
+  highlightViolation(partId, clipBbox, kind = 'out_of_bounds') {
+    this.clearViolationHighlight();
+    if (!this.violationGroup || !clipBbox || clipBbox.length < 6) return;
+    if (kind === 'cutter_zone') this.setCutterZoneAlert(true);
+    const [x0, y0, z0, x1, y1, z1] = clipBbox.map(Number);
+    const { cx, cy, cz } = this.originOffset;
+    const w = Math.max(2.0, x1 - x0);
+    const d = Math.max(2.0, y1 - y0);
+    const h = Math.max(2.0, z1 - z0);
+    const mx = (x0 + x1) * 0.5 - cx;
+    const my = (z0 + z1) * 0.5 - cz;
+    const mz = -((y0 + y1) * 0.5 - cy);
+
+    const boxGeo = new THREE.BoxGeometry(w + 0.8, h + 0.8, d + 0.8);
+    const fill = new THREE.Mesh(
+      boxGeo,
+      new THREE.MeshBasicMaterial({ color: 0xff3a3a, transparent: true, opacity: 0.42, depthTest: false })
+    );
+    fill.position.set(mx, my, mz);
+    fill.renderOrder = 950;
+    const edge = new THREE.LineSegments(
+      new THREE.EdgesGeometry(boxGeo),
+      new THREE.LineBasicMaterial({ color: 0xffb4b4, transparent: true, opacity: 0.98, depthTest: false })
+    );
+    edge.position.set(mx, my, mz);
+    edge.renderOrder = 951;
+    this.violationGroup.add(fill, edge);
+
+    if (partId && this.partMeshes.has(partId)) {
+      this.selectParts([partId]);
+      this.frameSelection(true);
+    }
+  }
+
+  clearDuplicateGhosts() {
+    if (!this.ghostGroup) return;
+    while (this.ghostGroup.children.length) {
+      const ch = this.ghostGroup.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+  }
+
+  setDuplicateGhosts(previews) {
+    this.clearDuplicateGhosts();
+    if (!this.ghostGroup || !Array.isArray(previews)) return;
+    const { cx, cy } = this.originOffset;
+    for (const pv of previews) {
+      const rec = this.partMeshes.get(pv.source_id);
+      if (!rec) continue;
+      rec.mesh.geometry.computeBoundingBox();
+      const bb = rec.mesh.geometry.boundingBox;
+      const sz = new THREE.Vector3();
+      const ct = new THREE.Vector3();
+      bb.getSize(sz);
+      bb.getCenter(ct);
+      const gGeo = new THREE.BoxGeometry(Math.max(2, sz.x), Math.max(2, sz.y), Math.max(2, sz.z));
+      const col = pv.parked ? 0xf4c244 : 0x3da5ff;
+      const fill = new THREE.Mesh(
+        gGeo,
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.18, depthWrite: false })
+      );
+      const wire = new THREE.LineSegments(
+        new THREE.EdgesGeometry(gGeo),
+        new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.85 })
+      );
+      const grp = new THREE.Group();
+      grp.add(fill, wire);
+      grp.position.set(Number(pv.x_mm) - cx, ct.y, -(Number(pv.y_mm) - cy));
+      grp.rotation.y = THREE.MathUtils.degToRad(Number(pv.rot_z_deg || 0));
+      this.ghostGroup.add(grp);
+    }
+  }
+
+  revertLastPartDrag() {
+    if (!this._lastDragStartPositions) return;
+    for (const [sid, p0] of this._lastDragStartPositions) {
+      const rec = this.partMeshes.get(sid);
+      if (rec) rec.mesh.position.copy(p0);
+    }
+    this._lastDragStartPositions = null;
+    this._refreshSelectionBoxes();
+  }
+
+  setLivePartRotation(partIds, deg) {
+    const rad = THREE.MathUtils.degToRad(Number(deg || 0));
+    for (const sid of partIds) {
+      const rec = this.partMeshes.get(sid);
+      if (rec) rec.mesh.rotation.y = rad;
+    }
+    this._refreshSelectionBoxes();
+  }
+
+  getSelectedScreenAnchor() {
+    if (!this.buildPlateMode || this.view3dMode !== 'model' || this.selectedIds.size === 0) return null;
+    const box = new THREE.Box3();
+    let count = 0;
+    for (const sid of this.selectedIds) {
+      const rec = this.partMeshes.get(sid);
+      if (rec && rec.mesh.visible) {
+        box.expandByObject(rec.mesh);
+        count++;
+      }
+    }
+    if (!count || box.isEmpty()) return null;
+    const topCenter = new THREE.Vector3(
+      (box.min.x + box.max.x) * 0.5,
+      box.max.y + 4,
+      (box.min.z + box.max.z) * 0.5
+    );
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const proj = (v) => {
+      const p = v.clone().project(this.camera);
+      return {
+        x: rect.left + (p.x * 0.5 + 0.5) * rect.width,
+        y: rect.top + (-p.y * 0.5 + 0.5) * rect.height,
+        visible: p.z >= -1 && p.z <= 1,
+      };
+    };
+    return { top: proj(topCenter), center: proj(center) };
   }
 }

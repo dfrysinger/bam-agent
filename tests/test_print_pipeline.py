@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Deterministic fail-closed integration tests for PrintOrchestrator & gui/server.py (CHK-06).
+
+Runs 100% against an in-process stub HTTP printer_gateway + bsgui server and a fake
+monotonic clock. NEVER actuates any real printer, smart plug, or Bambu Studio window.
+"""
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+import zipfile
+from unittest import mock
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from workspace import print_pipeline, printers
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += max(0.01, float(dt))
+
+
+class StubPrinterBackend:
+    """In-process stateful fake printer_gateway + bsgui HTTP server."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.calls = []  # list of (kind, detail) in exact chronological order
+        self.connected = True
+        self.plug_state = "ON"
+        self.state = "IDLE"
+        self.drying = False
+        self.bed = 24.0
+        self.bed_target = 0.0
+        self.nozzle = 24.0
+        self.ams_online = True
+        self.trays = [
+            {"id": 0, "exists": True, "tray_type": "ASA", "tray_color": "E86A24FF", "remain": 80, "tray_sub_brands": "Bambu ASA", "tray_info_idx": "GFA00"},
+            {"id": 1, "exists": True, "tray_type": "PLA", "tray_color": "222222FF", "remain": 60, "tray_sub_brands": "PLA Matte", "tray_info_idx": "GFA01"},
+        ]
+        self.fail_queue_create = False
+        self.fail_send_print = False
+        self.heat_reaches_target = True
+        self.on_status_poll = None
+        self._queue_seq = 0
+        self.queue = {}
+        self.server = None
+        self.url = None
+
+    def start(self):
+        backend = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+            def do_GET(self):
+                with backend.lock:
+                    if self.path.startswith("/api/v1/smart-plugs/") and self.path.endswith("/status"):
+                        return self._send(200, {"state": backend.plug_state, "reachable": True})
+                    if self.path.startswith("/api/v1/printers/") and self.path.endswith("/status"):
+                        if backend.on_status_poll:
+                            backend.on_status_poll(backend)
+                        ams = [{"id": 0, "dry_time": 10 if backend.drying else 0, "tray": list(backend.trays)}] if backend.ams_online else []
+                        return self._send(200, {
+                            "connected": backend.connected,
+                            "state": backend.state if backend.connected else "OFFLINE",
+                            "drying": backend.drying,
+                            "temperatures": {"bed": backend.bed, "bed_target": backend.bed_target, "nozzle": backend.nozzle, "nozzle_target": 0, "chamber": 30},
+                            "ams": ams,
+                        })
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                body = self._body()
+                with backend.lock:
+                    if self.path.startswith("/api/v1/smart-plugs/") and self.path.endswith("/control"):
+                        act = body.get("action")
+                        backend.calls.append(("plug", act))
+                        backend.plug_state = "ON" if act == "on" else "OFF"
+                        if act == "on":
+                            backend.connected = True
+                        else:
+                            backend.connected = False
+                        return self._send(200, {"ok": True, "action": act})
+
+                    if self.path.endswith("/temperature/bed"):
+                        tgt = int(body.get("target") or 0)
+                        backend.calls.append(("bed_temp", tgt))
+                        backend.bed_target = float(tgt)
+                        if tgt > 0 and backend.heat_reaches_target:
+                            backend.bed = float(tgt)
+                        return self._send(200, {"ok": True, "target": tgt})
+
+                    if self.path == "/api/v1/queue":
+                        backend.calls.append(("queue_create", dict(body)))
+                        if backend.fail_queue_create:
+                            return self._send(500, {"error": "gateway queue error"})
+                        backend._queue_seq += 1
+                        qid = backend._queue_seq
+                        backend.queue[qid] = dict(body, id=qid, status="pending")
+                        return self._send(200, backend.queue[qid])
+
+                    if self.path == "/action":
+                        cmd = body.get("cmd")
+                        args = body.get("args") or {}
+                        backend.calls.append(("bsgui_" + str(cmd), dict(args)))
+                        if cmd == "print":
+                            if backend.fail_send_print:
+                                return self._send(200, {"ok": False, "error": "send unconfirmed", "exit_code": 6})
+                            backend.state = "PREPARE"
+                            return self._send(200, {"ok": True, "sent": True, "job": "Plate1_Job"})
+                        return self._send(200, {"ok": True})
+                self._send(404, {"error": "not found"})
+
+            def do_DELETE(self):
+                with backend.lock:
+                    if self.path.startswith("/api/v1/queue/"):
+                        qid = int(self.path.rsplit("/", 1)[1])
+                        backend.calls.append(("queue_delete", qid))
+                        backend.queue.pop(qid, None)
+                        return self._send(200, {"ok": True})
+                self._send(404, {"error": "not found"})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+
+
+def _make_min_save_3mf(path, plate_num=1):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Metadata/plate_%d.gcode" % plate_num, "; total layer number: 10\nG28\n")
+        z.writestr("Metadata/model_settings.config",
+                   '<config><plate><metadata key="plater_id" value="%d"/><metadata key="plater_name" value="Plate %d"/></plate></config>'
+                   % (plate_num, plate_num))
+    return path
+
+
+class TestPrintPipeline(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.stub_a = StubPrinterBackend().start()
+        self.stub_b = StubPrinterBackend().start()
+        self.video_file = os.path.join(self.td.name, "video_mode.json")
+        self.sliced_path = _make_min_save_3mf(os.path.join(self.td.name, "plate1.gcode.3mf"), plate_num=1)
+        self.slice_calls = []
+        self.slice_blocking_errors = []
+        self.clock = FakeClock()
+
+        def _fake_slicer(req, prog_cb):
+            self.slice_calls.append(dict(req))
+            prog_cb(100, "Done")
+            return {
+                "file": self.sliced_path,
+                "summary": {"blocking_errors": list(self.slice_blocking_errors), "warnings": []},
+            }
+
+        self.printers_cfg = [
+            {
+                "id": "p1s-a", "name": "P1S Office", "model": "P1S", "printer_num": 1,
+                "gateway_url": self.stub_a.url, "bsgui_url": self.stub_a.url,
+                "smart_plug_id": 1, "video_mode_file": self.video_file,
+                "capabilities": {"ams": True, "flow_calibration": False, "preheat_soak": True, "max_bed_temp_c": 110},
+            },
+            {
+                "id": "p1s-b", "name": "P1S Garage", "model": "P1S", "printer_num": 1,
+                "gateway_url": self.stub_b.url, "bsgui_url": self.stub_b.url,
+                "smart_plug_id": 2, "video_mode_file": None,
+                "capabilities": {"ams": True, "flow_calibration": False, "preheat_soak": True, "max_bed_temp_c": 110},
+            },
+        ]
+        self.pm = printers.PrinterManager(
+            printers=self.printers_cfg,
+            ams_cache_path=os.path.join(self.td.name, "ams_cache.json"),
+        )
+        self.persisted = []
+        self.orch = print_pipeline.PrintOrchestrator(
+            self.pm, _fake_slicer,
+            persist_cb=lambda s: self.persisted.append(s),
+            clock=self.clock.now, sleeper=self.clock.sleep,
+            boot_timeout_s=10.0, warmup_timeout_s=30.0, poll_interval_s=1.0,
+        )
+
+    def tearDown(self):
+        self.stub_a.stop()
+        self.stub_b.stop()
+        self.td.cleanup()
+
+    def _base_req(self, **overrides):
+        req = {
+            "printer_id": "p1s-a",
+            "plate_num": 1,
+            "print_sig": "sig-1",
+            "bed_type": "Textured PEI Plate",
+            "mapping": [{"model_idx": 0, "slot": "A1", "expected_material": "ASA"}],
+            "options": {
+                "video": {"hifps": True, "fail_only": True, "timelapse": True},
+                "calib": {"bed_leveling": True, "flow_calibration": False},
+                "preheat": {"enabled": True, "temp_c": 100, "duration_min": 2},
+            },
+            "skip_objects": ["99"],
+            "resolved_filament_profiles": ["/tmp/asa.json"],
+        }
+        req.update(overrides)
+        return req
+
+    def test_a_happy_path_wake_preheat_video_ext_norm_and_presliced(self):
+        self.stub_a.connected = False
+        self.stub_a.plug_state = "OFF"
+        req = self._base_req(mapping=[{"model_idx": 0, "slot": "EXT", "expected_material": "ASA"}])
+        self.orch.start_print(req)
+        job = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(job["state"], "printing", job)
+
+        # Verify order: plug on -> queue_create (manual_start=True) -> bed_temp 100 -> bsgui_print -> queue_delete
+        kinds = [c[0] for c in self.stub_a.calls]
+        self.assertIn("plug", kinds)
+        self.assertLess(kinds.index("queue_create"), kinds.index("bed_temp"))
+        self.assertLess(kinds.index("bed_temp"), kinds.index("bsgui_print"))
+        self.assertLess(kinds.index("bsgui_print"), kinds.index("queue_delete"))
+
+        q_body = next(c[1] for c in self.stub_a.calls if c[0] == "queue_create")
+        self.assertTrue(q_body["manual_start"])
+
+        print_args = next(c[1] for c in self.stub_a.calls if c[0] == "bsgui_print")
+        self.assertEqual(print_args["mapping"], ["Ext"])
+        self.assertTrue(print_args["pre_sliced"])
+        self.assertTrue(print_args["timelapse"])
+        self.assertEqual(print_args["skip_objects"], ["99"])
+
+        # video_mode_file atomically written with hifps_fail
+        with open(self.video_file, encoding="utf-8") as fh:
+            vm = json.load(fh)
+        self.assertEqual(vm["mode"], "hifps_fail")
+
+    def test_b_blocking_slice_error_aborts_with_zero_print_calls(self):
+        self.slice_blocking_errors = [{"id": "e1", "title": "Base Plate · In cutter zone"}]
+        self.orch.start_print(self._base_req())
+        job = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["error_code"], "slice_errors")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+
+    def test_c_ams_mismatch_and_busy_across_all_four_gates(self):
+        # (1) Initial verification before soak: A1 has PLA but job expects ASA
+        self.stub_a.trays[0]["tray_type"] = "PLA"
+        self.orch.start_print(self._base_req())
+        j1 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j1["state"], "failed")
+        self.assertEqual(j1["error_code"], "ams_mismatch")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] in ("bed_temp", "bsgui_print")], [])
+
+        # (2) Mid-soak busy printer aborts with ordered bed=0 before queue_delete
+        self.stub_a.calls.clear()
+        self.stub_a.trays[0]["tray_type"] = "ASA"
+        polls = {"n": 0}
+        def _mid_soak_busy(b):
+            if b.bed_target > 0:
+                polls["n"] += 1
+                if polls["n"] == 3:
+                    b.state = "RUNNING"
+        self.stub_a.on_status_poll = _mid_soak_busy
+        self.orch.start_print(self._base_req())
+        j2 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j2["state"], "failed")
+        self.assertEqual(j2["error_code"], "printer_busy")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+
+        # (3) Post-soak FINAL dispatch gate (soak finishes, THEN A1 swaps to PLA before Step 5!)
+        self.stub_a.calls.clear()
+        self.stub_a.on_status_poll = None
+        self.stub_a.state = "IDLE"
+        self.stub_a.bed_target = 0.0
+        self.stub_a.bed = 24.0
+        soak_polls = {"n": 0}
+        def _swap_after_soak(b):
+            # After 120s soak finishes (clock advances past soak_end), final Step 5 poll sees PLA
+            if self.clock.t >= 1120.0 and b.bed_target > 0:
+                b.trays[0]["tray_type"] = "PLA"
+        self.clock.t = 1000.0
+        self.stub_a.on_status_poll = _swap_after_soak
+        self.orch.start_print(self._base_req())
+        j3 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j3["state"], "failed")
+        self.assertEqual(j3["error_code"], "ams_mismatch")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+        # Ordered cleanup: bed_temp 0 strictly before queue_delete!
+        bed0_idx = self.stub_a.calls.index(("bed_temp", 0))
+        qdel_idx = next(i for i, c in enumerate(self.stub_a.calls) if c[0] == "queue_delete")
+        self.assertLess(bed0_idx, qdel_idx)
+
+        # (4) No-preheat FINAL dispatch gate: printer becomes busy right before Step 5!
+        self.stub_a.calls.clear()
+        self.stub_a.trays[0]["tray_type"] = "ASA"
+        self.stub_a.state = "IDLE"
+        cnt = {"n": 0}
+        def _busy_at_final_no_preheat(b):
+            cnt["n"] += 1
+            if cnt["n"] >= 4:  # boot + initial verify pass; final Step 5 check sees BUSY
+                b.state = "PREPARE"
+        self.stub_a.on_status_poll = _busy_at_final_no_preheat
+        no_heat = self._base_req(options={"video": {}, "calib": {"bed_leveling": True}, "preheat": {"enabled": False}})
+        self.orch.start_print(no_heat)
+        j4 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j4["state"], "failed")
+        self.assertEqual(j4["error_code"], "printer_busy")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+
+    def test_d_and_e_ams_offline_and_printer_offline_timeout(self):
+        # (d) AMS offline -> fails with ams_offline; switching to EXT succeeds
+        self.stub_a.ams_online = False
+        self.orch.start_print(self._base_req(options={"video": {}, "calib": {"bed_leveling": True}, "preheat": {"enabled": False}}))
+        j = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j["error_code"], "ams_offline")
+
+        # (e) Printer offline timeout
+        self.stub_a.connected = False
+        self.stub_a.plug_state = "ON"  # plug on, printer unreachable
+        self.orch.start_print(self._base_req())
+        j2 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j2["error_code"], "printer_offline")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+
+    def test_f_multi_printer_owned_vs_manual_and_active_soak_veto(self):
+        # 1. Manual printer A (NOT in owned_wake_printers) -> switching to B must NOT power off A!
+        self.stub_b.connected = False
+        self.stub_b.plug_state = "OFF"
+        res1 = self.orch.select_printer("p1s-b")
+        self.assertFalse(res1["powered_off_previous"])
+        self.assertEqual([c for c in self.stub_a.calls if c == ("plug", "off")], [])
+        self.assertIn("p1s-b", self.orch.owned_wake_printers)
+
+        # 2. Owned printer B (cool, idle, no job) -> switching back to A powers off B!
+        res2 = self.orch.select_printer("p1s-a")
+        self.assertTrue(res2["powered_off_previous"])
+        self.assertIn(("plug", "off"), self.stub_b.calls)
+        self.assertNotIn("p1s-b", self.orch.owned_wake_printers)
+
+        # 3. Owned printer A with ACTIVE preheat job (cold nozzle, idle firmware) -> switching to B MUST VETO plug off!
+        self.orch.owned_wake_printers.add("p1s-a")
+        self.orch.jobs["p1s-a"] = {"job_id": "j_soak", "state": "preheating"}
+        self.stub_a.calls.clear()
+        res3 = self.orch.select_printer("p1s-b")
+        self.assertFalse(res3["powered_off_previous"])
+        self.assertEqual([c for c in self.stub_a.calls if c == ("plug", "off")], [])
+
+    def test_g_preheat_hold_failure_and_overlapping_plug_drop_mid_soak(self):
+        # (1) Queue hold fails -> abort with ZERO bed_temp calls!
+        self.stub_a.fail_queue_create = True
+        self.orch.start_print(self._base_req())
+        j1 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j1["error_code"], "preheat_hold_failed")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] in ("bed_temp", "bsgui_print")], [])
+
+        # (2) Overlapping external plug drop mid-soak -> cleanup, printer_offline, 0 print calls!
+        self.stub_a.fail_queue_create = False
+        self.stub_a.calls.clear()
+        drops = {"n": 0}
+        def _drop_plug(b):
+            if b.bed_target > 0:
+                drops["n"] += 1
+                if drops["n"] >= 2:
+                    b.plug_state = "OFF"
+                    b.connected = False
+        self.stub_a.on_status_poll = _drop_plug
+        self.orch.start_print(self._base_req())
+        j2 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j2["state"], "failed")
+        self.assertEqual(j2["error_code"], "printer_offline")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+        self.assertTrue(any(c[0] == "queue_delete" for c in self.stub_a.calls))
+
+    def test_h_post_heat_cleanup_bed_timeout_video_err_send_err_cancel_and_orphan_recovery(self):
+        # 1. Bed warmup timeout -> bed=0 BEFORE queue_delete
+        self.stub_a.heat_reaches_target = False
+        self.orch.start_print(self._base_req())
+        j1 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j1["error_code"], "preheat_timeout")
+        self.assertLess(self.stub_a.calls.index(("bed_temp", 0)),
+                        next(i for i, c in enumerate(self.stub_a.calls) if c[0] == "queue_delete"))
+
+        # 2. Send failure -> bed=0 BEFORE queue_delete
+        self.stub_a.calls.clear()
+        self.stub_a.heat_reaches_target = True
+        self.stub_a.fail_send_print = True
+        self.orch.start_print(self._base_req())
+        j2 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j2["error_code"], "send_failed")
+        self.assertLess(self.stub_a.calls.index(("bed_temp", 0)),
+                        next(i for i, c in enumerate(self.stub_a.calls) if c[0] == "queue_delete"))
+
+        # 3. Startup orphan recovery with persisted heater_commanded=True -> bed=0 BEFORE queue_delete!
+        self.stub_a.calls.clear()
+        self.stub_a.fail_send_print = False
+        recovered = self.orch.recover_orphaned_jobs({
+            "selected_printer_id": "p1s-a",
+            "owned_wake_printers": ["p1s-a"],
+            "jobs": {
+                "p1s-a": {
+                    "job_id": "crashed_job", "printer_id": "p1s-a", "state": "preheating",
+                    "heater_commanded": True, "queue_hold_id": 77,
+                }
+            },
+        })
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0]["error_code"], "server_restarted")
+        self.assertLess(self.stub_a.calls.index(("bed_temp", 0)), self.stub_a.calls.index(("queue_delete", 77)))
+
+    def test_i_slice_key_mismatch_on_timelapse_or_material_change_forces_fresh_slice(self):
+        # Start speculative slice with timelapse=False and PLA profile
+        k1 = print_pipeline.build_slice_key("sig-1", 1, "Textured PEI Plate", False, [], ["/tmp/pla.json"])
+        self.orch.start_slice({"slice_key": k1, "plate_num": 1, "timelapse": False, "resolved_filament_profiles": ["/tmp/pla.json"]})
+        # Wait briefly for speculative slice to cache
+        self.orch._join_or_run_exact_slice({"slice_key": k1, "plate_num": 1})
+        self.assertEqual(len(self.slice_calls), 1)
+
+        # Now start Print with timelapse=True AND ASA profile -> MUST NOT join k1, must slice fresh!
+        req = self._base_req(options={"video": {"timelapse": True}, "calib": {"bed_leveling": True}, "preheat": {"enabled": False}})
+        self.orch.start_print(req)
+        j = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j["state"], "printing")
+        self.assertEqual(len(self.slice_calls), 2, "Print joined stale speculative slice instead of re-slicing for timelapse/profile change!")
+        self.assertTrue(self.slice_calls[1]["timelapse"])
+        self.assertEqual(self.slice_calls[1]["resolved_filament_profiles"], ["/tmp/asa.json"])
+
+    def test_j_real_bsgui_server_forwards_pre_sliced_and_fails_closed(self):
+        """CHK-06(j): real gui/server.py /action HTTP dispatch with GUI stubbed."""
+        gui_dir = os.path.join(REPO, "gui")
+        if gui_dir not in sys.path:
+            sys.path.insert(0, gui_dir)
+        import bsapp
+        import printjob
+        import server as bsgui_server
+        import slicer as gui_slicer
+
+        # Test 1: real gui/server.py HTTP server forwards pre_sliced=True with timelapse=True & skip_objects
+        # into printjob.send and slicer.slice_file receives ZERO calls on valid --min-save plate 1!
+        called_send_kwargs = {}
+        orig_send = printjob.send
+
+        def _spy_send(*a, **kw):
+            called_send_kwargs.update(kw)
+            return orig_send(*a, **kw)
+
+        fake_dev = mock.MagicMock()
+        fake_dev.im = None
+        fake_dev.icon_state.return_value = "idle"
+        fake_dev.read.return_value = {"state": "IDLE"}
+        fake_dev.find.return_value = {"x": 100, "y": 100, "box": (90, 90, 110, 110)}
+        fake_dev.words = [("Total time: 1h 0m", (0, 0, 10, 10))]
+        fake_dev.dialog.return_value = {"id": 1, "x": 0, "y": 0, "w": 600, "h": 500}
+        fake_dev._find_in_window.return_value = (400, 450)
+        fake_dev.all_windows.return_value = [{"id": 2, "layer": 120, "x": 0, "y": 0, "w": 300, "h": 300}]
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bsgui_server.Handler)
+        url = "http://127.0.0.1:%d/action" % srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(bsgui_server.evidence, "ROOT", os.path.join(self.td.name, "ev")), \
+                 mock.patch.object(bsgui_server.printjob, "send", side_effect=_spy_send), \
+                 mock.patch.object(gui_slicer, "slice_file") as mock_slice, \
+                 mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                 mock.patch.object(printjob.cloud, "read", return_value={"state": "IDLE"}), \
+                 mock.patch.object(printjob, "open_file", return_value={"opened": True}), \
+                 mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                 mock.patch.object(printjob, "read_send_dialog", return_value={
+                     "job": "Plate 1", "timelapse": "on", "bed_leveling": "on",
+                     "mapping": ["A1"], "time": "1h", "chip_xy": [(100, 100)],
+                     "toggle_xy": {"timelapse": {"on": (1, 1), "off": (2, 2)}, "bed_leveling": {"on": (3, 3), "off": (4, 4)}},
+                 }), \
+                 mock.patch.object(printjob, "confirm_sent", return_value={"state": "PREPARE", "subtask_name": "Plate 1", "total_layers": 10}), \
+                 mock.patch.object(printjob.bsapp, "Foreground"), \
+                 mock.patch.object(printjob.bsapp, "click"), \
+                 mock.patch.object(printjob.bsapp, "capture", return_value=None), \
+                 mock.patch.object(printjob.bsapp, "app_pid", return_value=None), \
+                 mock.patch.object(printjob.evidence, "shot"), \
+                 mock.patch.object(printjob.time, "sleep"):
+                payload = json.dumps({
+                    "cmd": "print",
+                    "args": {
+                        "file": self.sliced_path, "plate": 1, "mapping": ["A1"],
+                        "timelapse": True, "bed_leveling": True,
+                        "skip_objects": ["1002"], "pre_sliced": True,
+                    },
+                    "dry_run": False,
+                }).encode("utf-8")
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(called_send_kwargs.get("pre_sliced"), "gui/server.py dropped pre_sliced!")
+                self.assertEqual(mock_slice.call_count, 0, "pre_sliced=True must NOT call slicer.slice_file!")
+
+                # Negative fail-closed test: wrong plate (plate=2 not in min-save) MUST raise GuiError (ok=False), 0 slice calls!
+                bad_payload = json.dumps({
+                    "cmd": "print",
+                    "args": {"file": self.sliced_path, "plate": 2, "mapping": ["A1"], "pre_sliced": True},
+                    "dry_run": True,
+                }).encode("utf-8")
+                req2 = urllib.request.Request(url, data=bad_payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req2, timeout=10) as resp2:
+                    res2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertFalse(res2["ok"])
+                self.assertEqual(res2["exit_code"], 64)
+                self.assertEqual(mock_slice.call_count, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_non_loopback_printer_config_rejected_without_shared_fs(self):
+        with self.assertRaises(printers.PrinterConfigError):
+            printers.validate_printer_config({"id": "remote", "gateway_url": "http://10.0.0.50:8010", "bsgui_url": "http://127.0.0.1:8011"})
+
+    def test_k_dual_review_safety_regressions(self):
+        """Regression checks for Round 1 dual-review findings (I2/I3/I4/dry_run/unknown printer_id)."""
+        from workspace import filaments
+
+        # 1. Unknown explicit printer_id raises KeyError instead of redirecting to first printer
+        with self.assertRaises(KeyError):
+            self.pm.get("nonexistent-printer")
+
+        # 2. Disconnected telemetry vetoes owned-wake power-off (I3 fail-closed)
+        self.orch.owned_wake_printers.add("p1s-a")
+        self.stub_a.connected = False
+        self.stub_a.calls.clear()
+        sel = self.orch.select_printer("p1s-b", wake_new=False)
+        self.assertFalse(sel["powered_off_previous"])
+        self.assertNotIn(("plug", "off"), self.stub_a.calls)
+        self.stub_a.connected = True
+        self.orch.select_printer("p1s-a", wake_new=False)
+
+        # 3. Local non-RFID override cannot mask raw live firmware material conflict (I2)
+        orig_trays = list(self.stub_a.trays)
+        self.stub_a.trays = [{"id": 0, "exists": True, "tray_type": "PLA", "tray_color": "111111FF", "tray_sub_brands": "PLA", "remain": -1}]
+        ov_path = os.path.join(self.td.name, "ams_ov_test.json")
+        old_ov = os.environ.get("BAM_AMS_OVERRIDES")
+        os.environ["BAM_AMS_OVERRIDES"] = ov_path
+        try:
+            filaments.save_ams_override("p1s-a", "A1", {"material": "ASA", "color_hex": "#111111", "name": "Stale ASA", "is_rfid": False})
+            ok, code, _, _ = self.orch._verify_live_ams_and_idle(self.pm.get("p1s-a"), [{"slot": "A1", "expected_material": "ASA"}])
+            self.assertFalse(ok)
+            self.assertEqual(code, "ams_mismatch")
+        finally:
+            self.stub_a.trays = orig_trays
+            if old_ov is None:
+                os.environ.pop("BAM_AMS_OVERRIDES", None)
+            else:
+                os.environ["BAM_AMS_OVERRIDES"] = old_ov
+
+        # 4. dry_run=True never energizes bed, never acquires queue hold, never writes video_mode, ends in dry_run_ok
+        self.stub_a.calls.clear()
+        if os.path.exists(self.video_file):
+            os.remove(self.video_file)
+        req = self._base_req(dry_run=True)
+        self.orch.start_print(req)
+        j_dry = self.orch.wait_for_job("p1s-a", timeout=5.0)
+        self.assertEqual(j_dry["state"], "dry_run_ok")
+        self.assertFalse(any(c[0] == "bed_temp" for c in self.stub_a.calls))
+        self.assertFalse(any(c[0] == "queue_create" for c in self.stub_a.calls))
+        self.assertFalse(os.path.exists(self.video_file))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -114,7 +114,8 @@ def info(path, timeout=60):
     return out
 
 
-def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None, timeout=300):
+def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
+               load_filaments=None, load_settings=None, progress_cb=None, timeout=300):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
 
     Returns dict with output `file`, `plate`, `plate_name`, `layers`, `estimated_seconds`, `estimated_time`,
@@ -160,23 +161,36 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         ids = ",".join(str(x).strip() for x in skip_objects if str(x).strip())
         if ids:
             cmd += ["--skip-objects", ids]
+    if load_settings:
+        s_paths = [os.path.abspath(x) for x in load_settings if x and os.path.isfile(x)]
+        if s_paths:
+            cmd += ["--load-settings", ";".join(s_paths)]
+    if load_filaments:
+        f_paths = [os.path.abspath(x) for x in load_filaments if x and os.path.isfile(x)]
+        if f_paths:
+            cmd += ["--load-filaments", ";".join(f_paths)]
     cmd.append(path)
 
+    if progress_cb:
+        progress_cb(10, "Preparing slicer")
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise SlicerError("BambuStudio CLI slice timed out after %ds" % timeout, exit_code=6)
+    if progress_cb:
+        progress_cb(85, "Parsing slice output")
 
     res_path = os.path.join(out_dir, "result.json")
     res = {}
+    res_err = None
     try:
         with open(res_path) as f:
             res = json.load(f)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as e:
+        res_err = str(e)
 
     if p.returncode != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
-        err = res.get("error_string") or (p.stderr or p.stdout or "exit %d" % p.returncode).strip()[-300:]
+        err = res.get("error_string") or (p.stderr or p.stdout or res_err or "exit %d" % p.returncode).strip()[-300:]
         raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
 
     sp = next((x for x in res.get("sliced_plates") or [] if x.get("id") == target_plate), None)
@@ -208,3 +222,24 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         "min_save": bool(min_save),
         "temp_dir": temp_dir,
     }
+
+
+def arrange_file(path, out_path, timeout=120):
+    """Run BambuStudio CLI `--arrange 1` as optional secondary consolidation engine."""
+    path = os.path.abspath(path)
+    out_abs = os.path.abspath(os.path.expanduser(out_path))
+    if not os.path.isfile(path):
+        raise SlicerError("no such file: %s" % path, exit_code=64)
+    if not os.path.isfile(BINARY):
+        raise SlicerError("Bambu Studio CLI binary not found at %s" % BINARY, exit_code=3)
+    out_dir = os.path.dirname(out_abs) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [BINARY, "--arrange", "1", "--outputdir", out_dir, "--export-3mf", os.path.basename(out_abs), path]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SlicerError("BambuStudio CLI arrange timed out after %ds" % timeout, exit_code=6)
+    if p.returncode != 0 or not os.path.isfile(out_abs):
+        err = (p.stderr or p.stdout or "exit %d" % p.returncode).strip()[-300:]
+        raise SlicerError("CLI arrange failed: %s" % err, exit_code=6)
+    return {"ok": True, "file": out_abs}

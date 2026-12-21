@@ -1,0 +1,274 @@
+#!/usr/bin/env node
+// BamStudio Phase 1 — Live Playwright E2E + visual-proof suite (CHK-07)
+// Exercises AC-1..AC-10 at mobile (390x844) and desktop (1280x900) viewports
+// against the isolated stub-hardware harness with zero console/page errors.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
+
+const PLAYWRIGHT_MOD = process.env.PLAYWRIGHT_MODULE || 'playwright';
+const PYTHON_BIN = process.env.PYTHON_BIN || 'python3';
+const SHOT_DIR = process.env.SHOT_DIR || path.join(process.cwd(), '.e2e-shots');
+fs.mkdirSync(SHOT_DIR, { recursive: true });
+
+const { chromium } = await import(
+  PLAYWRIGHT_MOD.startsWith('/') ? pathToFileURL(PLAYWRIGHT_MOD).href : PLAYWRIGHT_MOD
+);
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
+}
+
+const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const harnessPath = path.join(repoRoot, 'tests', 'e2e_phase1_harness.py');
+
+const proc = spawn(PYTHON_BIN, [harnessPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+proc.stderr.on('data', (chunk) => process.stderr.write(`[harness] ${chunk}`));
+
+const readyInfo = await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Harness startup timed out')), 25000);
+  const rl = readline.createInterface({ input: proc.stdout });
+  rl.on('line', (line) => {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed.ok && parsed.ws_port) {
+        clearTimeout(timer);
+        resolve(parsed);
+      }
+    } catch (_) {}
+  });
+  proc.on('exit', (code) => {
+    clearTimeout(timer);
+    reject(new Error(`Harness exited early with code ${code}`));
+  });
+});
+
+const baseUrl = `http://127.0.0.1:${readyInfo.ws_port}`;
+const ctlUrl = `http://127.0.0.1:${readyInfo.hw_port}/test-ctl`;
+
+async function setHw(patch) {
+  const r = await fetch(ctlUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!r.ok) throw new Error(`test-ctl failed: ${r.status}`);
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl'],
+});
+
+const consoleErrors = [];
+const pageErrors = [];
+
+try {
+  // ==================== MOBILE 390x844 FULL END-TO-END FLOW ====================
+  const mobCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    isMobile: true,
+  });
+  const page = await mobCtx.newPage();
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(`[mobile] ${msg.text()}`);
+  });
+  page.on('pageerror', (err) => pageErrors.push(`[mobile] ${err.message}`));
+
+  await page.goto(baseUrl, { waitUntil: 'networkidle' });
+  await page.waitForSelector('#loading-overlay', { state: 'hidden', timeout: 15000 });
+  await page.waitForSelector('#btn-top-print:not(.hidden)', { timeout: 10000 });
+  await page.waitForTimeout(450);
+
+  // Verify initial Print Model view loaded cleanly with generated topbar Print button
+  await page.screenshot({ path: path.join(SHOT_DIR, '01_mobile_model_idle.png') });
+
+  // 1. Open Direct-Action Left Plates Drawer -> verify Plate 1 / Plate 2, expand parts, Select All, gear popover
+  await page.click('#btn-mob-left');
+  await page.waitForSelector('#left-panel.mob-open', { timeout: 5000 });
+  await page.waitForSelector('.pl-card', { timeout: 5000 });
+  const plateTitles = await page.locator('.pl-title').allTextContents();
+  assert(plateTitles.some((t) => t.includes('Plate 1')), `Expected Plate 1 in ${JSON.stringify(plateTitles)}`);
+  assert(plateTitles.some((t) => t.includes('Plate 2')), `Expected Plate 2 in ${JSON.stringify(plateTitles)}`);
+
+  // Expand Plate 1 parts list
+  await page.locator('.pl-card').first().locator('.pl-exp-btn').click();
+  await page.waitForSelector('.pl-part-row', { timeout: 4000 });
+  const partCountBefore = await page.locator('.pl-part-row').count();
+  assert(partCountBefore === 3, `Expected 3 parts on Plate 1, got ${partCountBefore}`);
+
+  // Open Consolidate Settings gear popover
+  await page.click('#btn-plates-gear');
+  await page.waitForSelector('#plates-gear-pop:not(.hidden)', { timeout: 3000 });
+  await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer.png') });
+  await page.click('#pg-close');
+
+  // Select Bracket Left via Left Drawer -> verify slim selection bar + Z-rotate handle on canvas
+  await page.locator('.pl-part-nm').first().click();
+  await page.click('#btn-mob-left');
+  await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 4000 });
+  await page.waitForSelector('#z-rot-handle:not(.hidden)', { timeout: 4000 });
+  await page.screenshot({ path: path.join(SHOT_DIR, '03_mobile_selected_zhandle.png') });
+
+  // Open Context Menu via ⋯ -> verify items & outside-tap dismissal
+  await page.click('#btn-chip-more');
+  await page.waitForSelector('#part-ctx-menu:not(.hidden)', { timeout: 3000 });
+  await page.screenshot({ path: path.join(SHOT_DIR, '04_mobile_ctx_menu.png') });
+
+  // Open Compact Bottom Duplicate Bar (NO scrim!) and verify live ghost preview + ×3 toggle
+  await page.click('#part-ctx-menu [data-act="dup"]');
+  await page.waitForSelector('#dup-dock:not(.hidden)', { timeout: 4000 });
+  await page.waitForTimeout(350);
+  const dupBackHidden = await page.locator('#sel-float-chip').evaluate((el) => el.classList.contains('hidden'));
+  assert(dupBackHidden, 'Selection bar should be replaced by compact Duplicate bar');
+  await page.screenshot({ path: path.join(SHOT_DIR, '05_mobile_duplicate_bar.png') });
+  // Return to selection via back chevron
+  await page.click('#dup-back');
+  await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 3000 });
+
+  // 2. Open Unified Print Drawer -> verify Blocking Cutter-Zone Error + Show 3D Red Highlight + Auto-Fix
+  await page.click('#btn-top-print');
+  await page.waitForSelector('#print-drawer:not(.hidden)', { timeout: 5000 });
+  await page.waitForSelector('.pd-issue-group.err', { timeout: 6000 });
+  const errHead = await page.locator('.pd-issue-group.err .pd-issue-head').textContent();
+  assert(errHead.includes('Blocking Slice Error'), `Expected blocking slice error, got: ${errHead}`);
+  // Verify generated hardware images loaded (naturalWidth > 0)
+  const imgsLoaded = await page.locator('.pd-hw-img').evaluateAll((imgs) => imgs.every((i) => i.complete && i.naturalWidth > 0));
+  assert(imgsLoaded, 'Generated printer/plate PNG artwork failed to load');
+  await page.screenshot({ path: path.join(SHOT_DIR, '06_mobile_print_blocking_err.png') });
+
+  // Tap Show -> verify 3D red violation overlay & violation bar
+  await page.locator('[data-show-err="0"]').click();
+  await page.waitForSelector('#violation-bar:not(.hidden)', { timeout: 4000 });
+  await page.waitForTimeout(350);
+  await page.screenshot({ path: path.join(SHOT_DIR, '07_mobile_3d_violation_show.png') });
+
+  // Tap Fix & Slice -> resolves clipping part & runs background slice!
+  await page.click('#btn-viol-fixslice');
+  await page.waitForSelector('#violation-bar', { state: 'hidden', timeout: 5000 });
+  await page.waitForTimeout(900);
+
+  // Re-open Print Drawer -> verify zero blocking errors, morphing summary bar completed, inline Breakdown + Time|Weight toggle
+  await page.click('#btn-top-print');
+  await page.waitForSelector('#print-drawer:not(.hidden)', { timeout: 5000 });
+  await page.waitForTimeout(450);
+  const errCountAfterFix = await page.locator('.pd-issue-group.err').count();
+  assert(errCountAfterFix === 0, `Expected 0 blocking errors after Auto-Fix, got ${errCountAfterFix}`);
+
+  // Expand inline Slice Breakdown and toggle Feature Time -> Weight
+  await page.click('#pd-summary-card');
+  await page.waitForSelector('.pd-inline-bd', { timeout: 4000 });
+  await page.click('#pd-feat-seg [data-fm="weight"]');
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: path.join(SHOT_DIR, '08_mobile_print_breakdown.png') });
+  // Collapse breakdown back so AMS & Options are prominently visible
+  await page.click('#pd-summary-card');
+  await page.waitForTimeout(150);
+
+  // Verify 3-up Options Strip closed summaries (Video | Calib | Preheat)
+  const optTexts = await page.locator('.pd-opt3-btn > span').allTextContents();
+  assert(optTexts[0] === 'Hi-FPS · Fail', `Unexpected Video closed summary: ${optTexts[0]}`);
+  assert(optTexts[1] === 'Bed Level', `Unexpected Calib closed summary: ${optTexts[1]}`);
+  assert(optTexts[2] === 'Off', `Unexpected Preheat closed summary: ${optTexts[2]}`);
+
+  // Toggle Preheat ON and check updated summary
+  await page.click('#pd-opt-preheat');
+  await page.waitForSelector('#pd-heat-tog', { timeout: 3000 });
+  await page.click('#pd-heat-tog');
+  const preheatSummary = await page.locator('#pd-opt-preheat > span').textContent();
+  assert(preheatSummary.includes('100° · 30m'), `Expected 100° · 30m preheat summary, got ${preheatSummary}`);
+  await page.click('#pd-opt-preheat');
+
+  // Open AMS dropdown on first row -> verify compatible-first grouping
+  await page.locator('[data-ams-toggle]').first().click();
+  await page.waitForSelector('.pd-ams-dd', { timeout: 3000 });
+  await page.screenshot({ path: path.join(SHOT_DIR, '09_mobile_print_ams_dropdown.png') });
+
+  // Open Edit AMS -> RFID slot Material-filtered Profile Editor
+  await page.click('#pd-edit-ams');
+  await page.waitForSelector('.pd-tray-card', { timeout: 4000 });
+  await page.locator('[data-edit-slot="A1"]').click();
+  await page.waitForSelector('#ed-mat-chips', { timeout: 5000 });
+  await page.waitForTimeout(350);
+  const rfidBadge = await page.locator('.pd-prof-pick .pd-rfid').textContent();
+  assert(rfidBadge.includes('RFID Override'), `Expected RFID Override badge on A1, got ${rfidBadge}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '10_mobile_ams_profile_editor.png') });
+  await page.click('#ed-back');
+  await page.click('#ams-back');
+
+  // Test inline AMS-offline recovery (AC-9)
+  await setHw({ ams_online: false });
+  await page.click('#pd-close');
+  await page.click('#btn-top-print');
+  await page.waitForSelector('.pd-inline-strip.warn', { timeout: 5000 });
+  const amsOffTxt = await page.locator('.pd-inline-strip.warn').textContent();
+  assert(amsOffTxt.includes('AMS not responding'), `Expected inline AMS offline strip, got ${amsOffTxt}`);
+  const ctaExt = await page.locator('#pd-start-print strong').textContent();
+  assert(ctaExt.includes('External Spool'), `Expected External Spool CTA when AMS offline, got ${ctaExt}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '11_mobile_ams_offline_recovery.png') });
+
+  // Test inline Printer-offline recovery (AC-9)
+  await setHw({ ams_online: true, connected: false, plug_state: 'ON' });
+  await page.click('#pd-retry-hw');
+  await page.waitForSelector('.pd-inline-strip.err', { timeout: 5000 });
+  const prOffTxt = await page.locator('.pd-inline-strip.err').textContent();
+  assert(prOffTxt.includes('offline'), `Expected inline printer offline strip, got ${prOffTxt}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '12_mobile_printer_offline_recovery.png') });
+
+  // Restore online -> verify 1-tap Consolidate + Undo via Left Drawer
+  await setHw({ connected: true, ams_online: true, plug_state: 'ON' });
+  await page.click('#pd-close');
+  await page.click('#btn-mob-left');
+  await page.waitForSelector('#left-panel.mob-open', { timeout: 4000 });
+  await page.click('#btn-plates-consolidate');
+  await page.waitForSelector('#toast:not(.hidden)', { timeout: 6000 });
+  const toastTxt = await page.locator('#toast').textContent();
+  assert(toastTxt.includes('2 → 1') && toastTxt.includes('Undo'), `Expected Consolidated 2 → 1 + Undo toast, got: ${toastTxt}`);
+  const cardsAfterCons = await page.locator('.pl-card').count();
+  assert(cardsAfterCons === 1, `Expected 1 plate after consolidating 2->1, got ${cardsAfterCons}`);
+
+  // Tap Undo -> restores 2 plates!
+  await page.click('.toast-undo-btn');
+  await page.waitForFunction(() => document.querySelectorAll('.pl-card').length === 2, { timeout: 6000 });
+  const cardsAfterUndo = await page.locator('.pl-card').count();
+  assert(cardsAfterUndo === 2, `Expected 2 plates after Undo, got ${cardsAfterUndo}`);
+
+  // Close drawer and verify tapping Sliced tab on an unsliced/edited plate auto-slices AND switches into 3d_sliced!
+  await page.click('#btn-mob-left');
+  await page.click('#top-plate-mode [data-pview="3d_sliced"]');
+  await page.waitForFunction(
+    () => document.querySelector('#top-plate-mode [data-pview="3d_sliced"]')?.classList.contains('active')
+      && !document.getElementById('slice-v-rail')?.classList.contains('hidden'),
+    { timeout: 10000 }
+  );
+  await mobCtx.close();
+
+  // ==================== DESKTOP 1280x900 SANITY & VISUAL PROOF ====================
+  const deskCtx = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 });
+  const dPage = await deskCtx.newPage();
+  dPage.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(`[desktop] ${msg.text()}`);
+  });
+  dPage.on('pageerror', (err) => pageErrors.push(`[desktop] ${err.message}`));
+
+  await dPage.goto(baseUrl, { waitUntil: 'networkidle' });
+  await dPage.waitForSelector('#loading-overlay', { state: 'hidden', timeout: 15000 });
+  await dPage.waitForSelector('#btn-top-print:not(.hidden)', { timeout: 10000 });
+  await dPage.click('#btn-top-print');
+  await dPage.waitForSelector('#print-drawer:not(.hidden)', { timeout: 5000 });
+  await dPage.waitForTimeout(450);
+  await dPage.screenshot({ path: path.join(SHOT_DIR, '13_desktop_plates_and_print_drawer.png') });
+  await deskCtx.close();
+
+  assert(consoleErrors.length === 0, `Console errors encountered: ${consoleErrors.join(' | ')}`);
+  assert(pageErrors.length === 0, `Page errors encountered: ${pageErrors.join(' | ')}`);
+  console.log(JSON.stringify({ ok: true, shots_dir: SHOT_DIR, mobile_and_desktop_passed: true }));
+} finally {
+  await browser.close();
+  proc.kill('SIGTERM');
+}

@@ -1,0 +1,885 @@
+"""Non-destructive working-copy .3mf plate editing, cloning, consolidation & undo stack.
+
+Invariant I1: The user's original source .3mf file is NEVER overwritten in place.
+Every mutation operates on an atomic working copy (`working.3mf.tmp` -> `os.replace`
+-> `working.3mf`) inside a dedicated session work directory, retaining a bounded
+undo/redo snapshot history.
+"""
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import xml.etree.ElementTree as ET
+import zipfile
+
+from workspace import assembly, layout
+
+MAX_ZIP_ENTRIES = 2000
+MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_UNDO_DEPTH = 20
+PLATE_STRIDE_MM = 307.2  # 256 mm bed * 1.2 Bambu Studio plate spacing
+
+BED_TYPES = {
+    "Textured PEI Plate": {"label": "Textured PEI", "default_temp_c": 55, "asset": "plate-textured-pei.png"},
+    "Smooth PEI Plate / High Temp Plate": {"label": "Smooth PEI", "default_temp_c": 55, "asset": "plate-smooth-pei.png"},
+    "Cool Plate SuperTack": {"label": "SuperTack", "default_temp_c": 45, "asset": "plate-supertack.png"},
+    "Engineering Plate": {"label": "Engineering", "default_temp_c": 100, "asset": "plate-engineering.png"},
+}
+
+NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+ET.register_namespace("", NS_CORE)
+ET.register_namespace("p", NS_PROD)
+
+
+class Unsafe3MFError(ValueError):
+    """Raised when an untrusted .3mf fails zip-slip, symlink, or size bounds."""
+
+
+def validate_3mf_zip(path):
+    """Validate an untrusted .3mf ZIP archive before reading or copying (fail-closed)."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(ap):
+        raise Unsafe3MFError("file not found: %s" % path)
+    if not zipfile.is_zipfile(ap):
+        raise Unsafe3MFError("not a valid .3mf ZIP archive")
+    with zipfile.ZipFile(ap, "r") as z:
+        infos = z.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise Unsafe3MFError("archive exceeds max entry count (%d)" % MAX_ZIP_ENTRIES)
+        total_bytes = 0
+        for info in infos:
+            fn = info.filename
+            norm = os.path.normpath(fn).replace("\\", "/")
+            if fn.startswith("/") or fn.startswith("\\") or norm.startswith("..") or "/../" in ("/" + norm + "/"):
+                raise Unsafe3MFError("unsafe archive path traversal: %s" % fn)
+            # Reject Unix symlinks inside ZIP (S_IFLNK = 0o120000 in upper 16 bits of external_attr)
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise Unsafe3MFError("symlinks forbidden in archive: %s" % fn)
+            total_bytes += info.file_size
+            if total_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise Unsafe3MFError("archive exceeds max uncompressed size (250 MB)")
+        if "3D/3dmodel.model" not in set(z.namelist()):
+            raise Unsafe3MFError("missing 3D/3dmodel.model")
+    return True
+
+
+def _format_3mf_transform(m):
+    """Convert 4x4 column-vector matrix list[16] to 3MF 12-float row-vector transform string."""
+    # _parse_3mf_transform maps row-vector [m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32]
+    # to column-vector [m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, 0,0,0,1]
+    vals = [
+        m[0], m[4], m[8],
+        m[1], m[5], m[9],
+        m[2], m[6], m[10],
+        m[3], m[7], m[11],
+    ]
+    return " ".join("%.6g" % (0.0 if abs(v) < 1e-9 else v) for v in vals)
+
+
+def _mat_translate(dx, dy, dz=0.0):
+    return [
+        1.0, 0.0, 0.0, float(dx),
+        0.0, 1.0, 0.0, float(dy),
+        0.0, 0.0, 1.0, float(dz),
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _mat_rot_z(deg):
+    r = math.radians(float(deg))
+    c, s = math.cos(r), math.sin(r)
+    return [
+        c, -s, 0.0, 0.0,
+        s,  c, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _mat_scale(sx, sy, sz):
+    return [
+        float(sx), 0.0, 0.0, 0.0,
+        0.0, float(sy), 0.0, 0.0,
+        0.0, 0.0, float(sz), 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _plate_grid_origin(plate_num):
+    """Bambu Studio multi-plate grid origin (plate 1 at (0,0), plate 2 at (307.2, 0), etc.)."""
+    idx = max(0, int(plate_num) - 1)
+    col = idx % 3
+    row = idx // 3
+    return (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
+
+
+def _ensure_model_settings_xml(raw_bytes, build_items):
+    """Parse Metadata/model_settings.config or synthesize a valid <config> root."""
+    if raw_bytes:
+        try:
+            root = ET.fromstring(raw_bytes)
+        except ET.ParseError:
+            root = ET.Element("config")
+    else:
+        root = ET.Element("config")
+    # Ensure at least one <plate> exists
+    if not root.findall("plate"):
+        pl = ET.SubElement(root, "plate")
+        _set_meta(pl, "plater_id", "1")
+        _set_meta(pl, "plater_name", "Plate 1")
+        for it in build_items:
+            mi = ET.SubElement(pl, "model_instance")
+            _set_meta(mi, "object_id", str(it.get("objectid")))
+            _set_meta(mi, "instance_id", "0")
+    return root
+
+
+def _set_meta(elem, key, value):
+    for m in elem.findall("metadata"):
+        if m.get("key") == key:
+            m.set("value", str(value))
+            return
+    m = ET.SubElement(elem, "metadata")
+    m.set("key", str(key))
+    m.set("value", str(value))
+
+
+def _get_meta(elem, key, default=None):
+    for m in elem.findall("metadata"):
+        if m.get("key") == key:
+            return m.get("value")
+    return default
+
+
+def _del_meta(elem, key):
+    for m in list(elem.findall("metadata")):
+        if m.get("key") == key:
+            elem.remove(m)
+
+
+def _strip_plate_gcode(names_to_drop, plate_nums):
+    for pn in plate_nums:
+        names_to_drop.add("Metadata/plate_%d.gcode" % int(pn))
+        names_to_drop.add("Metadata/plate_%d.gcode.md5" % int(pn))
+        names_to_drop.add("Metadata/plate_%d.json" % int(pn))
+
+
+def _atomic_rewrite_3mf(src_path, dst_path, overrides, drop_names=None):
+    """Rewrite a .3mf ZIP atomically (`dst.tmp` -> `os.replace`) with updated entries."""
+    drop = set(drop_names or ())
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)) or ".", exist_ok=True)
+    tmp_path = dst_path + ".tmp.%d" % os.getpid()
+    written = set()
+    try:
+        with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                fn = info.filename
+                if fn in drop:
+                    continue
+                if fn in overrides:
+                    zout.writestr(fn, overrides[fn])
+                    written.add(fn)
+                else:
+                    zout.writestr(info, zin.read(fn))
+            for fn, data in overrides.items():
+                if fn not in written and fn not in drop:
+                    zout.writestr(fn, data)
+        os.replace(tmp_path, dst_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _next_numeric_id(used_ids):
+    nums = []
+    for x in used_ids:
+        try:
+            nums.append(int(x))
+        except (TypeError, ValueError):
+            pass
+    return str((max(nums) if nums else 100) + 1)
+
+
+def _read_3mf_parts_for_layout(path, plate_num):
+    """Load a plate's parts with compact 2D triangle projections for layout.py."""
+    asm = assembly.load(path, plate_num=plate_num)
+    with zipfile.ZipFile(path, "r") as z:
+        names = set(z.namelist())
+        cfg = {}
+        if "Metadata/project_settings.config" in names:
+            try:
+                cfg = json.loads(z.read("Metadata/project_settings.config"))
+            except ValueError:
+                pass
+        fil_types = cfg.get("filament_type") or []
+        ms_root = ET.fromstring(z.read("Metadata/model_settings.config")) if "Metadata/model_settings.config" in names else None
+
+    obj_flags = {}
+    if ms_root is not None:
+        for obj in ms_root.findall("object"):
+            oid = str(obj.get("id") or "")
+            obj_flags[oid] = {
+                "hidden": _get_meta(obj, "bam_hidden") == "true",
+                "parked": _get_meta(obj, "bam_parked") == "true",
+            }
+
+    out = []
+    buffers = asm["buffers"]
+    import struct
+    for p in asm["parts"]:
+        oid = str(p.get("object_id") or "")
+        ext = p.get("extruder")
+        mat = fil_types[ext - 1] if (ext and 1 <= ext <= len(fil_types)) else "PLA"
+        flags = obj_flags.get(oid) or {}
+        # Extract 2D projected triangles from binary buffer
+        buf = buffers.get(p["id"])
+        tris_2d = []
+        if buf and len(buf) >= 8:
+            nv, ni = struct.unpack_from("<II", buf, 0)
+            v_off = 8
+            v_end = v_off + nv * 12
+            if len(buf) >= v_end:
+                import array
+                verts = array.array("f")
+                verts.frombytes(buf[v_off:v_end])
+                if ni > 0 and len(buf) >= v_end + ni * 4:
+                    idxs = array.array("I")
+                    idxs.frombytes(buf[v_end:v_end + ni * 4])
+                    step = max(1, (ni // 3) // 1500)  # cap at ~1500 sampled triangles for fast rasterization
+                    for ti in range(0, ni - 2, 3 * step):
+                        i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
+                        if i0 < nv and i1 < nv and i2 < nv:
+                            tris_2d.append([
+                                (verts[i0 * 3], verts[i0 * 3 + 1]),
+                                (verts[i1 * 3], verts[i1 * 3 + 1]),
+                                (verts[i2 * 3], verts[i2 * 3 + 1]),
+                            ])
+                else:
+                    nt = nv // 3
+                    step = max(1, nt // 1500)
+                    for ti in range(0, nt, step):
+                        b = ti * 9
+                        tris_2d.append([
+                            (verts[b], verts[b + 1]),
+                            (verts[b + 3], verts[b + 4]),
+                            (verts[b + 6], verts[b + 7]),
+                        ])
+        rec = dict(p)
+        rec["material"] = str(mat)
+        rec["hidden"] = bool(flags.get("hidden"))
+        rec["parked"] = bool(flags.get("parked"))
+        rec["triangles_2d"] = tris_2d
+        out.append(rec)
+    return out
+
+
+class PlateWorkingSession:
+    """Manages a non-destructive working copy of a .3mf file with atomic writes and undo/redo."""
+
+    def __init__(self, source_path, work_root=None):
+        validate_3mf_zip(source_path)
+        self.source_path = os.path.abspath(os.path.expanduser(source_path))
+        root = os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work")
+        key = hashlib.sha256(self.source_path.encode("utf-8")).hexdigest()[:12]
+        self.work_dir = os.path.join(root, key)
+        os.makedirs(self.work_dir, exist_ok=True)
+        self.working_path = os.path.join(self.work_dir, "working.3mf")
+        shutil.copy2(self.source_path, self.working_path)
+        self.undo_stack = []   # list of (snapshot_path, label)
+        self.redo_stack = []   # list of (snapshot_path, label)
+        self._snap_seq = 0
+        self.revision = 1
+
+    def _push_undo(self, label):
+        self._snap_seq += 1
+        snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+        shutil.copy2(self.working_path, snap)
+        self.undo_stack.append((snap, label))
+        while len(self.undo_stack) > MAX_UNDO_DEPTH:
+            old_snap, _ = self.undo_stack.pop(0)
+            try:
+                os.remove(old_snap)
+            except OSError:
+                pass
+        # Clear redo branch on new mutation
+        for rs, _ in self.redo_stack:
+            try:
+                os.remove(rs)
+            except OSError:
+                pass
+        self.redo_stack.clear()
+
+    def undo(self):
+        if not self.undo_stack:
+            return {"ok": False, "error": "nothing to undo"}
+        self._snap_seq += 1
+        cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+        shutil.copy2(self.working_path, cur_snap)
+        snap, label = self.undo_stack.pop()
+        self.redo_stack.append((cur_snap, label))
+        os.replace(snap, self.working_path)
+        self.revision += 1
+        return {"ok": True, "label": label, "revision": self.revision,
+                "can_undo": bool(self.undo_stack), "can_redo": bool(self.redo_stack)}
+
+    def redo(self):
+        if not self.redo_stack:
+            return {"ok": False, "error": "nothing to redo"}
+        self._snap_seq += 1
+        cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+        shutil.copy2(self.working_path, cur_snap)
+        snap, label = self.redo_stack.pop()
+        self.undo_stack.append((cur_snap, label))
+        os.replace(snap, self.working_path)
+        self.revision += 1
+        return {"ok": True, "label": label, "revision": self.revision,
+                "can_undo": bool(self.undo_stack), "can_redo": bool(self.redo_stack)}
+
+    def _read_xml_state(self):
+        with zipfile.ZipFile(self.working_path, "r") as z:
+            names = set(z.namelist())
+            model_root = ET.fromstring(z.read("3D/3dmodel.model"))
+            build_el = None
+            res_el = None
+            for ch in model_root:
+                tag = assembly._local(ch.tag)
+                if tag == "build":
+                    build_el = ch
+                elif tag == "resources":
+                    res_el = ch
+            build_items = list(build_el) if build_el is not None else []
+            ms_raw = z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
+            ms_root = _ensure_model_settings_xml(ms_raw, build_items)
+            cfg = {}
+            if "Metadata/project_settings.config" in names:
+                try:
+                    cfg = json.loads(z.read("Metadata/project_settings.config"))
+                except ValueError:
+                    pass
+        return model_root, res_el, build_el, ms_root, cfg
+
+    def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None):
+        self._push_undo(label)
+        overrides = {}
+        if model_root is not None:
+            overrides["3D/3dmodel.model"] = ET.tostring(model_root, encoding="utf-8", xml_declaration=True)
+        if ms_root is not None:
+            overrides["Metadata/model_settings.config"] = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
+        if cfg is not None:
+            overrides["Metadata/project_settings.config"] = json.dumps(cfg, indent=4).encode("utf-8")
+        drop = set()
+        if invalidate_plates:
+            _strip_plate_gcode(drop, invalidate_plates)
+        _atomic_rewrite_3mf(self.working_path, self.working_path, overrides, drop_names=drop)
+        self.revision += 1
+        return self.revision
+
+    def get_plate_parts(self, plate_num):
+        return _read_3mf_parts_for_layout(self.working_path, plate_num)
+
+    def get_skip_object_ids(self, plate_num):
+        """Return object IDs that are hidden OR overflow-parked on `plate_num`."""
+        parts = self.get_plate_parts(plate_num)
+        skip = []
+        seen = set()
+        for p in parts:
+            if p.get("hidden") or p.get("parked"):
+                oid = str(p.get("object_id") or "")
+                if oid and oid not in seen:
+                    seen.add(oid)
+                    skip.append(oid)
+        return skip
+
+    def get_bed_type(self):
+        _, _, _, _, cfg = self._read_xml_state()
+        return str(cfg.get("curr_bed_type") or "Textured PEI Plate")
+
+    def set_bed_type(self, bed_type):
+        if bed_type not in BED_TYPES:
+            raise ValueError("unsupported bed_type: %s" % bed_type)
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg["curr_bed_type"] = bed_type
+        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        rev = self._commit_xml("Change plate to %s" % bed_type, cfg=cfg, invalidate_plates=plate_nums)
+        return {"ok": True, "bed_type": bed_type, "revision": rev}
+
+    def transform_parts(self, plate_num, transforms, bed_mm=layout.DEFAULT_BED_MM):
+        """Apply XY/Z translations, Z rotation, and optional scale to parts on `plate_num`.
+
+        Each transform entry supports:
+          {part_id|object_id, x_mm?, y_mm?, dx_mm?, dy_mm?, rot_z_deg?, scale?}
+        Dragging a parked part back inside [0..bed_w, 0..bed_h] automatically clears `bam_parked`.
+        """
+        parts = self.get_plate_parts(plate_num)
+        by_pid = {p["id"]: p for p in parts}
+        by_oid = {str(p.get("object_id") or ""): p for p in parts}
+
+        model_root, _, build_el, ms_root, _ = self._read_xml_state()
+        if build_el is None:
+            raise ValueError("3D/3dmodel.model has no <build> element")
+
+        # Determine current plate grid offset from existing build items on this plate
+        target_oids = set()
+        for pl in ms_root.findall("plate"):
+            if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
+                for mi in pl.findall("model_instance"):
+                    oid = _get_meta(mi, "object_id")
+                    if oid:
+                        target_oids.add(str(oid))
+
+        plate_items = [it for it in build_el if not target_oids or str(it.get("objectid")) in target_oids]
+        po_x, po_y = (0.0, 0.0)
+        if plate_items:
+            xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in plate_items]
+            ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in plate_items]
+            col = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM)
+            row = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM)
+            po_x, po_y = col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM
+
+        ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
+        updated = 0
+        for tr in transforms:
+            p = by_pid.get(tr.get("part_id")) or by_oid.get(str(tr.get("object_id") or ""))
+            if not p:
+                continue
+            oid = str(p.get("object_id") or "")
+            item = next((it for it in build_el if str(it.get("objectid")) == oid), None)
+            if item is None:
+                continue
+            cur_m = assembly._parse_3mf_transform(item.get("transform"))
+            cx, cy = float(p["center"][0]), float(p["center"][1])
+            target_x = float(tr["x_mm"]) if tr.get("x_mm") is not None else (cx + float(tr.get("dx_mm") or 0.0))
+            target_y = float(tr["y_mm"]) if tr.get("y_mm") is not None else (cy + float(tr.get("dy_mm") or 0.0))
+            rot_z = float(tr.get("rot_z_deg") or 0.0)
+            sc = float(tr.get("scale") or 1.0)
+
+            # Rotate/scale about part's current world XY center (cx + po_x, cy + po_y), then translate to target
+            w_cx, w_cy = cx + po_x, cy + po_y
+            w_tx, w_ty = target_x + po_x, target_y + po_y
+            m = assembly._mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), cur_m)
+            if abs(sc - 1.0) > 1e-6:
+                m = assembly._mat_mul(_mat_scale(sc, sc, sc), m)
+            if abs(rot_z) > 1e-6:
+                m = assembly._mat_mul(_mat_rot_z(rot_z), m)
+            m = assembly._mat_mul(_mat_translate(w_tx, w_ty, 0.0), m)
+            item.set("transform", _format_3mf_transform(m))
+
+            # Clear parked flag if part is explicitly moved back inside legal bed
+            if oid in ms_objs:
+                if tr.get("parked") is True:
+                    _set_meta(ms_objs[oid], "bam_parked", "true")
+                elif 0.0 <= target_x <= bed_mm[0] and 0.0 <= target_y <= bed_mm[1]:
+                    _del_meta(ms_objs[oid], "bam_parked")
+            updated += 1
+
+        rev = self._commit_xml("Transform %d part(s)" % updated, model_root=model_root, ms_root=ms_root,
+                               invalidate_plates=[plate_num])
+        return {"ok": True, "updated": updated, "revision": rev}
+
+    def set_parts_visibility(self, plate_num, part_ids, hidden):
+        parts = self.get_plate_parts(plate_num)
+        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        _, _, _, ms_root, _ = self._read_xml_state()
+        ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
+        changed = 0
+        for oid in oids:
+            if oid not in ms_objs:
+                o = ET.SubElement(ms_root, "object", {"id": oid})
+                ms_objs[oid] = o
+            if hidden:
+                _set_meta(ms_objs[oid], "bam_hidden", "true")
+            else:
+                _del_meta(ms_objs[oid], "bam_hidden")
+            changed += 1
+        rev = self._commit_xml(("Hide" if hidden else "Show") + " parts", ms_root=ms_root, invalidate_plates=[plate_num])
+        return {"ok": True, "changed": changed, "hidden": bool(hidden), "revision": rev}
+
+    def delete_parts(self, plate_num, part_ids):
+        parts = self.get_plate_parts(plate_num)
+        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        if not oids:
+            return {"ok": True, "deleted": 0, "revision": self.revision}
+        model_root, res_el, build_el, ms_root, _ = self._read_xml_state()
+        deleted = 0
+        if build_el is not None:
+            for it in list(build_el):
+                if str(it.get("objectid")) in oids:
+                    build_el.remove(it)
+                    deleted += 1
+        if res_el is not None:
+            for obj in list(res_el):
+                if assembly._local(obj.tag) == "object" and str(obj.get("id")) in oids:
+                    res_el.remove(obj)
+        for obj in list(ms_root.findall("object")):
+            if str(obj.get("id")) in oids:
+                ms_root.remove(obj)
+        for pl in ms_root.findall("plate"):
+            for mi in list(pl.findall("model_instance")):
+                if str(_get_meta(mi, "object_id")) in oids:
+                    pl.remove(mi)
+        rev = self._commit_xml("Delete %d part(s)" % deleted, model_root=model_root, ms_root=ms_root,
+                               invalidate_plates=[plate_num])
+        return {"ok": True, "deleted": deleted, "revision": rev}
+
+    def create_plate(self, name=None):
+        _, _, _, ms_root, _ = self._read_xml_state()
+        existing_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        new_num = (max(existing_nums) if existing_nums else 0) + 1
+        pl = ET.SubElement(ms_root, "plate")
+        _set_meta(pl, "plater_id", str(new_num))
+        _set_meta(pl, "plater_name", (name or "").strip() or ("Plate %d" % new_num))
+        rev = self._commit_xml("Create Plate %d" % new_num, ms_root=ms_root)
+        return {"ok": True, "plate_num": new_num, "name": _get_meta(pl, "plater_name"), "revision": rev}
+
+    def delete_plate(self, plate_num):
+        model_root, res_el, build_el, ms_root, _ = self._read_xml_state()
+        target = None
+        for pl in ms_root.findall("plate"):
+            if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
+                target = pl
+                break
+        if target is None:
+            return {"ok": False, "error": "plate %s not found" % plate_num}
+        oids = {str(_get_meta(mi, "object_id")) for mi in target.findall("model_instance") if _get_meta(mi, "object_id")}
+        ms_root.remove(target)
+        if build_el is not None:
+            for it in list(build_el):
+                if str(it.get("objectid")) in oids:
+                    build_el.remove(it)
+        if res_el is not None:
+            for obj in list(res_el):
+                if assembly._local(obj.tag) == "object" and str(obj.get("id")) in oids:
+                    res_el.remove(obj)
+        for obj in list(ms_root.findall("object")):
+            if str(obj.get("id")) in oids:
+                ms_root.remove(obj)
+        rev = self._commit_xml("Delete Plate %d" % int(plate_num), model_root=model_root, ms_root=ms_root,
+                               invalidate_plates=[plate_num])
+        return {"ok": True, "deleted_plate": int(plate_num), "revision": rev}
+
+    def move_parts_to_plate(self, source_plate_num, part_ids, target_plate_num):
+        parts = self.get_plate_parts(source_plate_num)
+        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        if not oids:
+            return {"ok": True, "moved": 0, "revision": self.revision}
+        model_root, _, build_el, ms_root, _ = self._read_xml_state()
+        if target_plate_num == "new":
+            existing_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+            target_plate_num = (max(existing_nums) if existing_nums else 0) + 1
+            tpl = ET.SubElement(ms_root, "plate")
+            _set_meta(tpl, "plater_id", str(target_plate_num))
+            _set_meta(tpl, "plater_name", "Plate %d" % target_plate_num)
+        else:
+            target_plate_num = int(target_plate_num)
+            tpl = next((pl for pl in ms_root.findall("plate") if int(_get_meta(pl, "plater_id", 1)) == target_plate_num), None)
+            if tpl is None:
+                tpl = ET.SubElement(ms_root, "plate")
+                _set_meta(tpl, "plater_id", str(target_plate_num))
+                _set_meta(tpl, "plater_name", "Plate %d" % target_plate_num)
+
+        src_ox, src_oy = _plate_grid_origin(source_plate_num)
+        dst_ox, dst_oy = _plate_grid_origin(target_plate_num)
+        dx, dy = dst_ox - src_ox, dst_oy - src_oy
+
+        for pl in ms_root.findall("plate"):
+            for mi in list(pl.findall("model_instance")):
+                if str(_get_meta(mi, "object_id")) in oids:
+                    pl.remove(mi)
+        for oid in sorted(oids):
+            mi = ET.SubElement(tpl, "model_instance")
+            _set_meta(mi, "object_id", oid)
+            _set_meta(mi, "instance_id", "0")
+            if build_el is not None:
+                for it in build_el:
+                    if str(it.get("objectid")) == oid:
+                        m = assembly._parse_3mf_transform(it.get("transform"))
+                        m[3] += dx
+                        m[7] += dy
+                        it.set("transform", _format_3mf_transform(m))
+
+        rev = self._commit_xml("Move %d part(s) to Plate %d" % (len(oids), target_plate_num),
+                               model_root=model_root, ms_root=ms_root,
+                               invalidate_plates=[source_plate_num, target_plate_num])
+        return {"ok": True, "moved": len(oids), "target_plate_num": target_plate_num, "revision": rev}
+
+    def duplicate_parts(self, plate_num, part_ids, count, auto_pack=True, dry_run=False,
+                        spacing_mm=4.0, add_brim=False, auto_rotate=True,
+                        split_by_material=True, split_by_color=False,
+                        bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM):
+        """Duplicate selected parts to `count` total copies, placing collision-free."""
+        parts = self.get_plate_parts(plate_num)
+        sel = [p for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)]
+        if not sel:
+            raise ValueError("no matching parts selected to duplicate")
+
+        plan = layout.place_duplicates(
+            parts, sel, count=count, auto_pack=auto_pack,
+            bed_mm=bed_mm, exclude_mm=exclude_mm,
+            spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
+            split_by_material=split_by_material, split_by_color=split_by_color,
+        )
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "plates_needed": max(1, len(plan["plates"])) if auto_pack else 1,
+                "parked_count": plan["parked_count"],
+                "previews": plan["new_placements"],
+            }
+
+        model_root, res_el, build_el, ms_root, _ = self._read_xml_state()
+        if res_el is None or build_el is None:
+            raise ValueError("3D/3dmodel.model missing resources/build")
+
+        used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
+        used_oids |= {str(it.get("objectid")) for it in build_el}
+        res_by_oid = {str(o.get("id")): o for o in res_el if assembly._local(o.tag) == "object"}
+        build_by_oid = {str(it.get("objectid")): it for it in build_el}
+        ms_by_oid = {str(o.get("id")): o for o in ms_root.findall("object")}
+        part_by_pid = {p["id"]: p for p in parts}
+
+        # Map existing plate number -> <plate> element
+        plate_els = {}
+        for pl in ms_root.findall("plate"):
+            pn = int(_get_meta(pl, "plater_id", 1))
+            plate_els[pn] = pl
+
+        def get_or_create_plate(pn):
+            if pn not in plate_els:
+                pl = ET.SubElement(ms_root, "plate")
+                _set_meta(pl, "plater_id", str(pn))
+                _set_meta(pl, "plater_name", "Plate %d" % pn)
+                plate_els[pn] = pl
+            return plate_els[pn]
+
+        src_po_x, src_po_y = _plate_grid_origin(plate_num)
+        created_oids = []
+
+        # Resolve packed group indices (1..k) -> actual destination plate numbers ONCE:
+        # group 1 stays on plate_num; overflow groups 2..k ALWAYS get brand-new empty plate numbers
+        # (never colliding with existing occupied plates!).
+        group_to_dest_pn = {1: plate_num}
+        if auto_pack and plan["plates"]:
+            next_free_pn = max(plate_els.keys() or [plate_num])
+            for pi in range(2, len(plan["plates"]) + 1):
+                next_free_pn += 1
+                group_to_dest_pn[pi] = next_free_pn
+
+        # Create XML clones for each new placement
+        dup_oid_map = {}  # (source_id, copy_index) -> new_oid
+        for np_item in plan["new_placements"]:
+            src_part = part_by_pid[np_item["source_id"]]
+            src_oid = str(src_part.get("object_id") or "")
+            if src_oid not in res_by_oid or src_oid not in build_by_oid:
+                continue
+            new_oid = _next_numeric_id(used_oids)
+            used_oids.add(new_oid)
+            dup_oid_map[(np_item["source_id"], np_item["copy_index"])] = new_oid
+            created_oids.append(new_oid)
+
+            # Deep-copy resource object with new unique ID (referencing same 3D/Objects/*.model!)
+            new_res = copy.deepcopy(res_by_oid[src_oid])
+            new_res.set("id", new_oid)
+            res_el.append(new_res)
+
+            # Deep-copy build item & place at target (x_mm, y_mm, rot_z_deg) on resolved destination plate
+            new_it = copy.deepcopy(build_by_oid[src_oid])
+            new_it.set("objectid", new_oid)
+            tgt_pn = plate_num if not auto_pack else group_to_dest_pn.get(int(np_item["plate_num"]), plate_num)
+            dst_ox, dst_oy = _plate_grid_origin(tgt_pn)
+            cur_m = assembly._parse_3mf_transform(new_it.get("transform"))
+            cx, cy = float(src_part["center"][0]) + src_po_x, float(src_part["center"][1]) + src_po_y
+            m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+            if abs(float(np_item["rot_z_deg"])) > 1e-6:
+                m = assembly._mat_mul(_mat_rot_z(np_item["rot_z_deg"]), m)
+            m = assembly._mat_mul(_mat_translate(np_item["x_mm"] + dst_ox, np_item["y_mm"] + dst_oy, 0.0), m)
+            new_it.set("transform", _format_3mf_transform(m))
+            build_el.append(new_it)
+
+            # Copy model_settings <object> metadata with new unique ID
+            if src_oid in ms_by_oid:
+                new_ms = copy.deepcopy(ms_by_oid[src_oid])
+                new_ms.set("id", new_oid)
+                base_nm = _get_meta(new_ms, "name") or src_part.get("name") or ("part_%s" % new_oid)
+                _set_meta(new_ms, "name", "%s (%d)" % (base_nm, np_item["copy_index"] + 1))
+                _del_meta(new_ms, "bam_hidden")
+                if np_item.get("parked"):
+                    _set_meta(new_ms, "bam_parked", "true")
+                else:
+                    _del_meta(new_ms, "bam_parked")
+                ms_root.append(new_ms)
+            else:
+                new_ms = ET.SubElement(ms_root, "object", {"id": new_oid})
+                _set_meta(new_ms, "name", "%s (%d)" % (src_part.get("name") or "Part", np_item["copy_index"] + 1))
+                if np_item.get("parked"):
+                    _set_meta(new_ms, "bam_parked", "true")
+
+            if not auto_pack:
+                tpl = get_or_create_plate(plate_num)
+                mi = ET.SubElement(tpl, "model_instance")
+                _set_meta(mi, "object_id", new_oid)
+                _set_meta(mi, "instance_id", "0")
+
+        # When auto_pack=True, also reposition existing parts onto the resolved destination plates
+        touched_plates = {plate_num}
+        if auto_pack and plan["plates"]:
+            # Remove existing plate's moved instances and re-assign per packed plates
+            src_oids = {str(p.get("object_id") or "") for p in parts if not p.get("hidden") and not p.get("parked")}
+            for pl in ms_root.findall("plate"):
+                for mi in list(pl.findall("model_instance")):
+                    if str(_get_meta(mi, "object_id")) in src_oids:
+                        pl.remove(mi)
+
+            for pi, pl_data in enumerate(plan["plates"], 1):
+                tgt_pn = group_to_dest_pn[pi]
+                tpl = get_or_create_plate(tgt_pn)
+                dst_ox, dst_oy = _plate_grid_origin(tgt_pn)
+                touched_plates.add(tgt_pn)
+                for item_pos in pl_data["items"]:
+                    pid = item_pos["part_id"]
+                    if "__dup_" in pid:
+                        src_pid, cidx_s = pid.rsplit("__dup_", 1)
+                        oid = dup_oid_map.get((src_pid, int(cidx_s)))
+                    else:
+                        p_orig = part_by_pid.get(pid)
+                        oid = str(p_orig.get("object_id") or "") if p_orig else None
+                        if oid and oid in build_by_oid:
+                            cur_m = assembly._parse_3mf_transform(build_by_oid[oid].get("transform"))
+                            cx = float(p_orig["center"][0]) + src_po_x
+                            cy = float(p_orig["center"][1]) + src_po_y
+                            m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+                            if abs(float(item_pos["rot_z_deg"])) > 1e-6:
+                                m = assembly._mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
+                            m = assembly._mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
+                            build_by_oid[oid].set("transform", _format_3mf_transform(m))
+                    if oid:
+                        mi = ET.SubElement(tpl, "model_instance")
+                        _set_meta(mi, "object_id", oid)
+                        _set_meta(mi, "instance_id", "0")
+
+        rev = self._commit_xml(
+            "Duplicate ×%d (%d new)" % (int(count), len(created_oids)),
+            model_root=model_root, ms_root=ms_root, invalidate_plates=touched_plates,
+        )
+        return {
+            "ok": True,
+            "created": len(created_oids),
+            "parked_count": plan["parked_count"],
+            "plates_after": len(touched_plates),
+            "revision": rev,
+        }
+
+    def consolidate(self, plate_nums=None, part_ids=None, spacing_mm=4.0, add_brim=False,
+                    auto_rotate=True, split_by_material=True, split_by_color=False,
+                    bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM):
+        """Pack parts from specified plates (or all plates) onto the fewest possible plates."""
+        plates_info = assembly.inspect_3mf_plates(self.working_path)
+        target_pnums = [int(x) for x in plate_nums] if plate_nums else [p["plate_num"] for p in plates_info]
+        if not target_pnums:
+            target_pnums = [1]
+
+        all_parts = []
+        part_src_plate = {}
+        for pn in target_pnums:
+            for p in self.get_plate_parts(pn):
+                if part_ids and p["id"] not in set(part_ids) and str(p.get("object_id") or "") not in set(part_ids):
+                    continue
+                if not p.get("hidden") and not p.get("parked"):
+                    all_parts.append(p)
+                    part_src_plate[p["id"]] = pn
+
+        if not all_parts:
+            return {"ok": True, "plates_before": len(target_pnums), "plates_after": len(target_pnums),
+                    "utilization_pct": 0, "revision": self.revision}
+
+        packed = layout.pack_parts(
+            all_parts, bed_mm=bed_mm, exclude_mm=exclude_mm,
+            spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
+            split_by_material=split_by_material, split_by_color=split_by_color,
+        )
+
+        model_root, _, build_el, ms_root, _ = self._read_xml_state()
+        build_by_oid = {str(it.get("objectid")): it for it in build_el}
+        part_by_pid = {p["id"]: p for p in all_parts}
+        moved_oids = {str(p.get("object_id") or "") for p in all_parts}
+
+        # Remove moved objects from their old plates
+        for pl in ms_root.findall("plate"):
+            for mi in list(pl.findall("model_instance")):
+                if str(_get_meta(mi, "object_id")) in moved_oids:
+                    pl.remove(mi)
+
+        # Assign packed groups into target_pnums (creating extra plates if needed)
+        plate_els = {int(_get_meta(pl, "plater_id", i)): pl for i, pl in enumerate(ms_root.findall("plate"), 1)}
+        dest_pnums = list(target_pnums)
+        while len(dest_pnums) < len(packed):
+            nxt = max(list(plate_els.keys()) + dest_pnums + [0]) + 1
+            dest_pnums.append(nxt)
+
+        used_pnums = []
+        for idx, pl_data in enumerate(packed):
+            pn = dest_pnums[idx]
+            used_pnums.append(pn)
+            if pn not in plate_els:
+                pl = ET.SubElement(ms_root, "plate")
+                _set_meta(pl, "plater_id", str(pn))
+                _set_meta(pl, "plater_name", "Plate %d" % pn)
+                plate_els[pn] = pl
+            tpl = plate_els[pn]
+            dst_ox, dst_oy = _plate_grid_origin(pn)
+            for item_pos in pl_data["items"]:
+                p = part_by_pid[item_pos["part_id"]]
+                oid = str(p.get("object_id") or "")
+                src_ox, src_oy = _plate_grid_origin(part_src_plate[p["id"]])
+                if oid in build_by_oid:
+                    cur_m = assembly._parse_3mf_transform(build_by_oid[oid].get("transform"))
+                    cx = float(p["center"][0]) + src_ox
+                    cy = float(p["center"][1]) + src_oy
+                    m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+                    if abs(float(item_pos["rot_z_deg"])) > 1e-6:
+                        m = assembly._mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
+                    m = assembly._mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
+                    build_by_oid[oid].set("transform", _format_3mf_transform(m))
+                mi = ET.SubElement(tpl, "model_instance")
+                _set_meta(mi, "object_id", oid)
+                _set_meta(mi, "instance_id", "0")
+
+        # Prune now-empty plates that were part of target_pnums
+        for pl in list(ms_root.findall("plate")):
+            pn = int(_get_meta(pl, "plater_id", 1))
+            if pn in target_pnums and pn not in used_pnums and len(pl.findall("model_instance")) == 0:
+                ms_root.remove(pl)
+
+        rev = self._commit_xml(
+            "Consolidate %d -> %d plate(s)" % (len(target_pnums), len(used_pnums)),
+            model_root=model_root, ms_root=ms_root, invalidate_plates=set(target_pnums) | set(used_pnums),
+        )
+        util = packed[0]["utilization_pct"] if packed else 0
+        return {
+            "ok": True,
+            "plates_before": len(target_pnums),
+            "plates_after": len(used_pnums),
+            "plate_nums": used_pnums,
+            "utilization_pct": util,
+            "revision": rev,
+        }
+
+    def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
+                      exclude_mm=layout.DEFAULT_EXCLUDE_MM):
+        parts = self.get_plate_parts(plate_num)
+        fixes = layout.compute_autofix_transforms(
+            parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
+        )
+        if not fixes:
+            return {"ok": True, "fixed": 0, "revision": self.revision}
+        res = self.transform_parts(plate_num, fixes, bed_mm=bed_mm)
+        res["fixed"] = len(fixes)
+        return res

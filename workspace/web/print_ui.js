@@ -1,0 +1,1162 @@
+// BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
+
+const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
+const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
+
+function fmtTime(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return '—';
+  const s = Math.max(0, Math.round(Number(sec)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export function createPrintUI(ctx) {
+  const {
+    $, getState, toast, onStateUpdated, onShowViolation3D, onSplitByColor,
+    onSwitchToSliced, onOpenPlateEditRefresh,
+  } = ctx;
+
+  let drawerOpen = false;
+  let subView = 'main'; // 'main' | 'ams_list' | 'ams_edit' | 'printers'
+  let editSlot = null;
+  let editState = { material: 'ALL', profile_id: '', profile_name: '', color_hex: '#5A6578', name: '', is_rfid: false, search: '' };
+  let profilesCache = [];
+  let printCtx = null;
+  let breakdownOpen = false;
+  let featureMode = 'time'; // 'time' | 'weight'
+  let warningsOpen = false;
+  let openAmsDropdownIdx = null;
+  let openOptPop = null; // null | 'video' | 'calib' | 'preheat' | 'plate'
+  let sliceProgress = { state: 'idle', pct: 0, stage: '' };
+  let activeJob = null;
+  let pollTimer = null;
+
+  const opts = {
+    video: { hifps: true, fail_only: true, timelapse: false },
+    calib: { bed_leveling: true, flow_calibration: false },
+    preheat: { enabled: false, temp_c: 100, duration_min: 30, touched: false },
+  };
+
+  async function apiGet(url) {
+    const r = await fetch(url);
+    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+
+  async function apiPost(url, body = {}) {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  }
+
+  // ==================== CLOSED-FORM OPTION SUMMARIES (AC-8) ====================
+
+  function videoClosedLabel() {
+    const hostCap = Boolean(printCtx?.printer?.capabilities?.host_video_capture);
+    const hi = hostCap && opts.video.hifps;
+    const fo = hi && opts.video.fail_only;
+    const tl = opts.video.timelapse;
+    if (hi && fo && tl) return 'Fail + TL';
+    if (hi && tl) return 'Hi-FPS + TL';
+    if (hi && fo) return 'Hi-FPS · Fail';
+    if (hi) return 'Hi-FPS';
+    if (tl) return 'Timelapse';
+    return 'Off';
+  }
+
+  function calibClosedLabel() {
+    const flowCap = Boolean(printCtx?.printer?.capabilities?.flow_calibration);
+    const bed = opts.calib.bed_leveling;
+    const fl = flowCap && opts.calib.flow_calibration;
+    if (bed && fl) return 'Bed + Flow';
+    if (bed) return 'Bed Level';
+    if (fl) return 'Flow';
+    return 'Off';
+  }
+
+  function preheatClosedLabel() {
+    return opts.preheat.enabled ? `${opts.preheat.temp_c}° · ${opts.preheat.duration_min}m` : 'Off';
+  }
+
+  // ==================== TOPBAR PRINT BUTTON & AUTO-SLICE PILL ====================
+
+  function updateTopbarPrintBtn() {
+    const btn = $('btn-top-print');
+    if (!btn) return;
+    const st = getState();
+    const inPrint = Boolean(st && st.world === 'print');
+    btn.classList.toggle('hidden', !inPrint);
+    if (!inPrint) return;
+
+    btn.classList.remove('print-active', 'print-err', 'print-ready');
+    const j = activeJob;
+    if (j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state)) {
+      btn.classList.add('print-active');
+      btn.innerHTML = `<span class="pd-mini-spin white"></span><span>${esc(j.verb || 'Starting…')}</span>`;
+    } else if (j && j.state === 'failed') {
+      btn.classList.add('print-err');
+      btn.innerHTML = `<span>Print</span><span class="pd-err-badge">!</span>`;
+    } else if (st.has_slice && st.plate_view === '3d_sliced') {
+      btn.classList.add('print-ready');
+      btn.innerHTML = `<span>Print</span>`;
+    } else {
+      btn.innerHTML = `<span>Print</span>`;
+    }
+  }
+
+  function updateAutoSlicePill() {
+    const pill = $('autoslice-pill');
+    if (!pill) return;
+    const show = !drawerOpen && sliceProgress.state === 'running';
+    pill.classList.toggle('hidden', !show);
+    if (show) {
+      const fill = pill.querySelector('.as-fill');
+      const pct = pill.querySelector('.as-pct');
+      if (fill) fill.style.width = `${Math.max(8, Math.min(100, sliceProgress.pct))}%`;
+      if (pct) pct.textContent = `${Math.round(sliceProgress.pct)}%`;
+    }
+  }
+
+  // ==================== OPEN / CLOSE & POLLING ====================
+
+  async function openDrawer({ speculative = true } = {}) {
+    drawerOpen = true;
+    subView = 'main';
+    openAmsDropdownIdx = null;
+    openOptPop = null;
+    // Never render a previous plate's retained Print context while fetching the newly active plate!
+    const curPlateId = getState()?.active_plate_id || null;
+    if (!printCtx || printCtx.plate?.id !== curPlateId) {
+      printCtx = null;
+    }
+    $('print-drawer')?.classList.remove('hidden');
+    $('print-drawer-scrim')?.classList.remove('hidden');
+    renderDrawer();
+
+    try {
+      await refreshContext();
+      // Parallel auto-wake if printer is OFF on smart plug + speculative background slice!
+      const pr = printCtx?.printer;
+      if (pr && !printCtx.status?.connected && printCtx.status?.plug_state === 'OFF') {
+        apiPost(`/api/printers/${encodeURIComponent(pr.id)}/wake`, {}).then(() => refreshContext()).catch(() => {});
+      }
+      if (speculative && !printCtx?.slice_summary && !(printCtx?.violations?.length)) {
+        triggerSpeculativeSlice();
+      }
+    } catch (e) {
+      toast(`Could not load Print Drawer: ${e.message}`, 3000);
+    }
+    startPolling();
+  }
+
+  function closeDrawer() {
+    drawerOpen = false;
+    subView = 'main';
+    openAmsDropdownIdx = null;
+    openOptPop = null;
+    $('print-drawer')?.classList.add('hidden');
+    $('print-drawer-scrim')?.classList.add('hidden');
+    stopPolling();
+    updateAutoSlicePill();
+  }
+
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => {
+      if (!drawerOpen) return;
+      if (!printCtx?.status?.connected || (activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state))) {
+        refreshContext().catch(() => {});
+      }
+    }, 3000);
+  }
+
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+
+  async function refreshContext(printerId = null) {
+    const st = getState();
+    const qs = new URLSearchParams();
+    if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
+    if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
+    const data = await apiGet(`/api/print/context?${qs.toString()}`);
+    printCtx = data;
+    if (data.job) activeJob = data.job;
+    if (!opts.preheat.touched && data.preheat_default) {
+      opts.preheat.enabled = Boolean(data.preheat_default.enabled);
+      opts.preheat.temp_c = data.preheat_default.temp_c || 100;
+      opts.preheat.duration_min = data.preheat_default.duration_min || 30;
+    }
+    if (data.slice_summary) {
+      sliceProgress = { state: 'done', pct: 100, stage: '' };
+    }
+    updateTopbarPrintBtn();
+    if (drawerOpen) renderDrawer();
+  }
+
+  function buildMappingPayload() {
+    const maps = printCtx?.mappings || [];
+    const amsOff = printCtx?.status?.connected && !printCtx?.status?.ams_online;
+    return maps.map((m) => {
+      const slot = amsOff ? 'EXT' : (m.slot || 'EXT');
+      const tray = m.tray || {};
+      return {
+        model_idx: m.model_idx,
+        slot,
+        expected_material: tray.material || m.model_material || 'PLA',
+        expected_hex: tray.color_hex || m.model_hex || '#888888',
+        profile_id: tray.profile_id || null,
+        profile_name: tray.profile_name || null,
+        requires_reslice: Boolean(m.material_mismatch_warn),
+      };
+    });
+  }
+
+  async function triggerSpeculativeSlice() {
+    const st = getState();
+    if (!st?.active_plate_id) return;
+    sliceProgress = { state: 'running', pct: 12, stage: 'Slicing…' };
+    if (drawerOpen) renderDrawer();
+    updateAutoSlicePill();
+    try {
+      const res = await apiPost('/api/slice/run', {
+        plate_id: st.active_plate_id,
+        printer_id: printCtx?.printer?.id,
+        speculative: true,
+        timelapse: opts.video.timelapse,
+        mapping: buildMappingPayload(),
+      });
+      if (res.state === 'done') {
+        sliceProgress = { state: 'done', pct: 100, stage: '' };
+        updateAutoSlicePill();
+        if (drawerOpen) await refreshContext();
+        if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh();
+      }
+    } catch (e) {
+      sliceProgress = { state: 'error', pct: 0, stage: e.message };
+      if (drawerOpen) renderDrawer();
+      updateAutoSlicePill();
+    }
+  }
+
+  async function loadProfiles(material = 'ALL') {
+    const res = await apiGet(`/api/filaments/profiles?material=${encodeURIComponent(material)}`);
+    profilesCache = res.profiles || [];
+    return profilesCache;
+  }
+
+  // ==================== RENDER DISPATCHER ====================
+
+  function renderDrawer() {
+    const el = $('print-drawer');
+    if (!el) return;
+    if (!printCtx) {
+      el.innerHTML = `<div class="pd-head"><h3>Print</h3><button class="pd-x" id="pd-close">×</button></div><div class="pd-loading"><span class="pd-mini-spin"></span> Loading printer &amp; plate…</div>`;
+      el.querySelector('#pd-close').onclick = closeDrawer;
+      return;
+    }
+
+    // Active host-owned print pipeline screen when a job is in flight
+    if (activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state)) {
+      renderActivePipeline(el);
+      return;
+    }
+    if (subView === 'ams_list') { renderAmsListView(el); return; }
+    if (subView === 'ams_edit') { renderAmsEditView(el); return; }
+    if (subView === 'printers') { renderPrintersView(el); return; }
+    renderMainPrintView(el);
+  }
+
+  // ==================== MAIN UNIFIED PRINT DRAWER ====================
+
+  function renderMainPrintView(el) {
+    const pl = printCtx.plate || {};
+    const pr = printCtx.printer || { name: 'P1S', asset: 'printer-p1s.png', capabilities: {} };
+    const st = printCtx.status || {};
+    const sum = printCtx.slice_summary;
+    const pre = printCtx.pre_slice || {};
+    const isSlicing = sliceProgress.state === 'running';
+
+    const blockingErrors = (sum?.blocking_errors?.length ? sum.blocking_errors : (printCtx.violations || []));
+    const lintWarnings = [...(sum?.warnings || [])];
+    // Include AMS mismatch / low-weight items inside collapsible warnings count for visibility
+    for (const m of (printCtx.mappings || [])) {
+      if (m.low_weight_warn) {
+        lintWarnings.push({
+          id: `ams_low_${m.model_idx}`,
+          kind: 'LOW_FILAMENT',
+          title: `${m.slot} ${m.tray?.name || ''} low`,
+          detail: `~${m.tray?.remain_g}g left · needs ${m.needed_g}g`,
+          swapIdx: m.model_idx,
+        });
+      }
+      if (m.color_mismatch_warn) {
+        lintWarnings.push({
+          id: `ams_col_${m.model_idx}`,
+          kind: 'COLOR_MATCH',
+          title: `${m.model_name} → ${m.tray?.name || m.slot}`,
+          detail: `Auto-picked closest ${m.model_material}`,
+          swapIdx: m.model_idx,
+        });
+      }
+    }
+
+    const plateTitle = `Plate ${pl.plate_num || 1}${pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : ''}`;
+    const timeTxt = sum ? fmtTime(sum.time_s) : (pre.time_s ? `~${fmtTime(pre.time_s)}` : '—');
+    const wtTxt = sum ? `${Number(sum.total_g).toFixed(1)}g` : (pre.total_g ? `~${pre.total_g}g` : '—');
+    const swapTxt = sum ? String(sum.swaps ?? 0) : (pre.swaps != null ? `~${pre.swaps}` : '—');
+
+    const totalG = Math.max(0.01, Number(sum?.total_g || 0));
+    const modPct = sum ? Math.round((sum.model_g / totalG) * 100) : 0;
+    const fluPct = sum ? Math.round((sum.flushed_g / totalG) * 100) : 0;
+    const towPct = sum ? Math.max(0, 100 - modPct - fluPct) : 0;
+
+    const isBooting = !st.connected && st.plug_state === 'ON' && printCtx.owned_wake;
+    const isOffline = !st.connected && !isBooting;
+    const amsOffline = Boolean(st.connected && !st.ams_online);
+    const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
+      label: 'Textured PEI', asset: 'plate-textured-pei.png', default_temp_c: 55,
+    };
+    const bedTemp = sum?.bed_temp_c || bedInfo.default_temp_c || 55;
+    const multiPrinter = (printCtx.printers || []).length > 1;
+
+    // Build CTA state
+    let ctaDisabled = false;
+    let ctaTitle = amsOffline ? 'Print via External Spool' : `Print on ${pr.name}`;
+    let ctaSub = opts.preheat.enabled
+      ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
+      : (isSlicing || isBooting ? 'Starts automatically once ready' : `${pr.name} ${st.state || 'Ready'}`);
+    if (blockingErrors.length > 0) {
+      ctaDisabled = true;
+      ctaTitle = `Fix ${blockingErrors.length} Error${blockingErrors.length === 1 ? '' : 's'} to Print`;
+      ctaSub = 'Warnings alone never block printing';
+    } else if (isOffline && st.plug_state !== 'OFF') {
+      ctaDisabled = true;
+      ctaTitle = 'Retry Connection to Print';
+      ctaSub = `Tap ↻ Retry after checking ${pr.name}`;
+    } else if (lintWarnings.length > 0 && !opts.preheat.enabled) {
+      ctaSub = `${lintWarnings.length} warning${lintWarnings.length === 1 ? '' : 's'}`;
+    }
+
+    el.innerHTML = `
+      <div class="pd-head">
+        <h3>${esc(plateTitle)}</h3>
+        <button class="pd-x" id="pd-close" aria-label="Close">×</button>
+      </div>
+
+      <!-- Morphing Summary Card + Inline Expanded Slice Breakdown -->
+      <div class="pd-telemetry ${breakdownOpen ? 'expanded' : ''}" id="pd-summary-card">
+        <div class="pd-stat-row">
+          <div class="pd-stat"><strong class="${sum ? '' : 'est'}">${esc(timeTxt)}</strong><span>Time</span></div>
+          <div class="pd-stat"><strong class="${sum ? '' : 'est'}">${esc(wtTxt)}</strong><span>Total</span></div>
+          <div class="pd-stat"><strong class="${sum ? (sum.swaps > 0 ? 'warn' : '') : 'est'}">${esc(swapTxt)}</strong><span>Swaps</span></div>
+          <span class="pd-chev">${breakdownOpen ? '⌄' : '›'}</span>
+        </div>
+        <div class="pd-morph-track">
+          ${isSlicing
+            ? `<div class="pd-morph-slice" style="width:${Math.max(10, sliceProgress.pct)}%"></div>`
+            : (sum
+              ? `<div style="width:${modPct}%;background:var(--accent)"></div><div style="width:${fluPct}%;background:var(--warn)"></div><div style="width:${towPct}%;background:#a78bfa"></div>`
+              : `<div class="pd-morph-slice" style="width:0%"></div>`)}
+        </div>
+        ${isSlicing
+          ? `<div class="pd-morph-sub"><span>Slicing…</span><span style="color:var(--accent)">${Math.round(sliceProgress.pct)}%</span></div>`
+          : (sum && !breakdownOpen
+            ? `<div class="pd-morph-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g</span><span>Details ›</span></div>`
+            : (!sum ? `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>` : ''))}
+        ${sum && breakdownOpen ? renderInlineBreakdownHtml(sum, modPct, fluPct, towPct) : ''}
+      </div>
+
+      <!-- Severity-Stacked Blocking Slice Errors (always expanded) -->
+      ${blockingErrors.length > 0 ? `
+        <div class="pd-issue-group err">
+          <div class="pd-issue-head">
+            <span>⛔ ${blockingErrors.length} Blocking Slice Error${blockingErrors.length === 1 ? '' : 's'}</span>
+            ${blockingErrors.some((e) => e.autofix_kind === 'move_inside') ? `<button class="pd-strip-btn" id="pd-fix-all">Fix all</button>` : ''}
+          </div>
+          <div class="pd-issue-body">
+            ${blockingErrors.map((err, i) => `
+              <div class="pd-issue-row">
+                <div class="pd-issue-txt"><strong>${esc(err.title)}</strong><span>${esc(err.detail)}</span></div>
+                <div class="pd-issue-acts">
+                  ${err.clip_bbox || err.bbox ? `<button class="pd-strip-btn" data-show-err="${i}">Show</button>` : ''}
+                  ${err.autofix_kind === 'move_inside' ? `<button class="pd-strip-btn primary" data-fix-err="${i}">Auto-Fix</button>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <!-- Non-Blocking Lint Warnings (collapsible summary when >1) -->
+      ${lintWarnings.length > 0 ? `
+        <div class="pd-issue-group warn ${warningsOpen ? 'open' : ''}" id="pd-warn-group">
+          <div class="pd-issue-head" id="pd-warn-toggle">
+            <span>⚠ ${lintWarnings.length} Lint Warning${lintWarnings.length === 1 ? '' : 's'}</span>
+            <span>${warningsOpen ? '▴' : '▾'}</span>
+          </div>
+          <div class="pd-issue-body">
+            ${lintWarnings.map((w, i) => `
+              <div class="pd-issue-row">
+                <div class="pd-issue-txt"><strong>${esc(w.title)}</strong><span>${esc(w.detail)}</span></div>
+                <div class="pd-issue-acts">
+                  ${w.swapIdx != null ? `<button class="pd-strip-btn" data-swap-warn="${w.swapIdx}">Swap</button>` : (w.bbox ? `<button class="pd-strip-btn" data-show-warn="${i}">Show</button>` : '')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <!-- 2-Up Hardware Cards (Bespoke Generated Art: Printer + Build Plate) -->
+      <div class="pd-hw-grid">
+        <div class="pd-hw-card ${isBooting ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
+          <div class="pd-hw-top">
+            <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
+            <div class="pd-hw-meta">
+              <strong>${esc(pr.name)}</strong>
+              <span class="${isBooting ? 'warn' : (isOffline ? 'err' : 'ok')}">
+                ${isBooting ? 'Booting…' : (isOffline ? (st.plug_state === 'OFF' ? 'Plug OFF' : 'Not responding') : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`)}
+              </span>
+            </div>
+            ${multiPrinter ? `<span class="pd-chev">▾</span>` : ''}
+          </div>
+          ${isBooting
+            ? `<div class="pd-boot-track"><div class="pd-boot-fill"></div></div>`
+            : `<div class="pd-hw-sub ${amsOffline ? 'warn' : (isOffline ? 'err' : '')}">${amsOffline ? '⚠ AMS offline' : (isOffline ? (st.plug_state === 'OFF' ? 'Wakes on Print' : 'Plug ON · timeout') : 'AMS online')}</div>`}
+        </div>
+        <div class="pd-hw-card clickable" id="pd-plate-card">
+          <div class="pd-hw-top">
+            <img class="pd-hw-img" src="/assets/${esc(bedInfo.asset)}" alt="${esc(bedInfo.label)}" />
+            <div class="pd-hw-meta">
+              <strong>${esc(bedInfo.label)}</strong>
+              <span>${bedTemp}°C bed</span>
+            </div>
+            <span class="pd-chev">▾</span>
+          </div>
+          <div class="pd-hw-sub">${sum?.layers ? `${sum.layers} layers` : `${Math.round(pr.bed_mm?.[0] || 256)}×${Math.round(pr.bed_mm?.[1] || 256)}mm`}</div>
+        </div>
+      </div>
+
+      ${openOptPop === 'plate' ? renderPlateTypePopoverHtml() : ''}
+
+      <!-- Inline Hardware Recovery Strips -->
+      ${amsOffline ? `
+        <div class="pd-inline-strip warn">
+          <span><strong>AMS not responding</strong> · Using External</span>
+          <button class="pd-strip-btn" id="pd-retry-hw">Retry</button>
+        </div>
+      ` : ''}
+      ${isOffline && st.plug_state !== 'OFF' ? `
+        <div class="pd-inline-strip err">
+          <span><strong>${esc(pr.name)} offline</strong></span>
+          <div class="pd-issue-acts">
+            <button class="pd-strip-btn" id="pd-retry-hw">↻ Retry</button>
+            ${pr.has_smart_plug ? `<button class="pd-strip-btn" id="pd-cycle-plug">Cycle Plug</button>` : ''}
+          </div>
+        </div>
+      ` : ''}
+
+      <!-- Gestalt AMS-First Filament Mapping -->
+      <div class="pd-sec-row">
+        <span class="pd-sec-title">AMS Filaments ${isBooting || st.ams_cached ? '<span class="pd-mini-spin"></span>' : ''}</span>
+        <button class="pd-link" id="pd-edit-ams">Edit AMS</button>
+      </div>
+      <div class="pd-map-list">
+        ${(printCtx.mappings || []).map((m) => renderAmsMappingCardHtml(m, amsOffline)).join('')}
+      </div>
+
+      <!-- 3-Up Options Strip (Approved Frequency Order: Video | Calib | Preheat) -->
+      <div class="pd-opt3-strip">
+        <button class="pd-opt3-btn ${openOptPop === 'video' ? 'open' : ''}" id="pd-opt-video">
+          <strong>Video <span>${openOptPop === 'video' ? '▴' : '▾'}</span></strong>
+          <span>${esc(videoClosedLabel())}</span>
+        </button>
+        <button class="pd-opt3-btn ${openOptPop === 'calib' ? 'open' : ''}" id="pd-opt-calib">
+          <strong>Calib <span>${openOptPop === 'calib' ? '▴' : '▾'}</span></strong>
+          <span>${esc(calibClosedLabel())}</span>
+        </button>
+        <button class="pd-opt3-btn ${opts.preheat.enabled ? 'heat-on' : ''} ${openOptPop === 'preheat' ? 'open' : ''}" id="pd-opt-preheat">
+          <strong>Preheat <span>${openOptPop === 'preheat' ? '▴' : '▾'}</span></strong>
+          <span>${esc(preheatClosedLabel())}</span>
+        </button>
+      </div>
+
+      ${openOptPop === 'video' ? renderVideoPopoverHtml() : ''}
+      ${openOptPop === 'calib' ? renderCalibPopoverHtml() : ''}
+      ${openOptPop === 'preheat' ? renderPreheatPopoverHtml() : ''}
+
+      ${activeJob?.state === 'failed' ? `
+        <div class="pd-inline-strip err">
+          <span><strong>Last job failed:</strong> ${esc(activeJob.error || activeJob.error_code)}</span>
+        </div>
+      ` : ''}
+
+      <!-- Primary Direct Print CTA -->
+      <div class="pd-cta-stack">
+        <button class="pd-btn-hero ${ctaDisabled ? 'disabled' : ''}" id="pd-start-print" ${ctaDisabled ? 'disabled' : ''}>
+          <strong>${esc(ctaTitle)}</strong>
+          <span>${esc(ctaSub)}</span>
+        </button>
+      </div>
+    `;
+
+    bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
+  }
+
+  function renderInlineBreakdownHtml(sum, modPct, fluPct, towPct) {
+    const feats = sum.by_feature || [];
+    const maxF = Math.max(1, ...feats.map((f) => (featureMode === 'time' ? f.time_pct : f.weight_pct)));
+    return `
+      <div class="pd-inline-bd">
+        <div class="pd-b-list">
+          <div class="pd-b-row"><span class="pd-b-dot" style="background:var(--accent)"></span><span class="pd-b-lbl">Model Parts</span><span class="pd-b-val">${sum.model_g}g</span><span class="pd-b-pct">${modPct}%</span></div>
+          <div class="pd-b-row"><span class="pd-b-dot" style="background:var(--warn)"></span><span class="pd-b-lbl">Flushed</span><span class="pd-b-val">${sum.flushed_g}g</span><span class="pd-b-pct">${fluPct}%</span></div>
+          <div class="pd-b-row"><span class="pd-b-dot" style="background:#a78bfa"></span><span class="pd-b-lbl">Prime Tower</span><span class="pd-b-val">${sum.tower_g}g</span><span class="pd-b-pct">${towPct}%</span></div>
+        </div>
+        ${sum.split_color_tip ? `
+          <div class="pd-tip-strip">
+            <span>${esc(sum.split_color_tip.message)}</span>
+            <button class="pd-tip-act" id="pd-split-color-tip">Split by Color</button>
+          </div>
+        ` : ''}
+        <div class="pd-bd-sec">
+          <div class="pd-sec-row"><span class="pd-sec-title">By Filament</span><span class="pd-mono-muted">Solid · Striped flush</span></div>
+          ${(sum.by_filament || []).map((bf) => {
+            const tot = Math.max(0.01, bf.total_g);
+            const mPct = Math.round((bf.model_g / tot) * 100);
+            const fPct = Math.max(0, 100 - mPct);
+            return `
+              <div class="pd-spool-bd">
+                <div class="pd-spool-bd-top">
+                  <span class="pd-sw-sm" style="background:${bf.hex}"></span>
+                  <span class="pd-spool-bd-nm">${esc(bf.name)} <span class="pd-mat-tag">${esc(bf.material)}</span></span>
+                  <strong class="pd-mono-val">${bf.total_g}g</strong>
+                </div>
+                <div class="pd-spool-bar">
+                  <div style="width:${mPct}%;background:${bf.hex}"></div>
+                  <div class="pd-hatch" style="width:${fPct}%;--hatch-col:${bf.hex}"></div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <div class="pd-bd-sec">
+          <div class="pd-sec-row">
+            <span class="pd-sec-title">By Feature</span>
+            <div class="pd-mini-seg" id="pd-feat-seg">
+              <button type="button" class="${featureMode === 'time' ? 'active' : ''}" data-fm="time">Time</button>
+              <button type="button" class="${featureMode === 'weight' ? 'active' : ''}" data-fm="weight">Weight</button>
+            </div>
+          </div>
+          ${feats.slice(0, 5).map((f) => {
+            const pct = featureMode === 'time' ? f.time_pct : f.weight_pct;
+            const val = featureMode === 'time' ? `${fmtTime(f.time_s)} · ${pct}%` : `${f.weight_g}g · ${pct}%`;
+            return `
+              <div class="pd-ft-row">
+                <div class="pd-ft-top"><span><i class="pd-b-dot" style="background:${f.color_hex}"></i>${esc(f.name)}</span><strong>${val}</strong></div>
+                <div class="pd-ft-track"><div class="pd-ft-fill" style="width:${Math.round((pct / maxF) * 100)}%;background:${f.color_hex}"></div></div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAmsMappingCardHtml(m, amsOffline) {
+    const slot = amsOffline ? 'EXT' : (m.slot || 'EXT');
+    const tray = m.tray || {};
+    const isOpen = openAmsDropdownIdx === m.model_idx;
+    const remTxt = (!amsOffline && tray.remain_g != null) ? `${m.low_weight_warn ? '⚠ ' : ''}~${tray.remain_g}g` : '';
+    const compatOpts = (m.options || []).filter((o) => o.compatible);
+    const otherOpts = (m.options || []).filter((o) => !o.compatible);
+
+    return `
+      <div class="pd-ams-card ${isOpen ? 'open' : ''}">
+        <div class="pd-ams-row" data-ams-toggle="${m.model_idx}">
+          <span class="pd-slot-tag ${slot === 'EXT' ? 'ext' : ''}">${esc(slot)}</span>
+          <span class="pd-sw" style="background:${tray.color_hex || '#5a6578'}"></span>
+          <span class="pd-name-mat">
+            <span class="pd-spool-nm">${esc(amsOffline ? 'External Spool' : (tray.name || slot))}</span>
+            <span class="pd-mat-tag ${m.material_match ? 'match' : 'mismatch'}">${esc(tray.material || m.model_material)}</span>
+          </span>
+          <span class="pd-grams-col ${m.low_weight_warn ? 'low' : ''}">${esc(remTxt)}</span>
+          <span class="pd-chev">${isOpen ? '▴' : '▾'}</span>
+        </div>
+        <div class="pd-model-row">
+          <span class="pd-model-gutter">
+            <span class="pd-arrow-sub">↳</span>
+            ${m.color_mismatch_warn ? `<span class="pd-warn-sm" title="Auto-matched color differs">!</span>` : ''}
+          </span>
+          <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${m.model_hex}"></span></span>
+          <span class="pd-name-mat"><span>${esc(m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
+          <span class="pd-grams-col">${m.needed_g > 0 ? `${m.needed_g}g` : ''}</span>
+          <span class="pd-chev"></span>
+        </div>
+        ${isOpen ? `
+          <div class="pd-ams-dd">
+            ${compatOpts.length ? `<div class="pd-dd-sec">Matching ${esc(m.model_material)}</div>` : ''}
+            ${compatOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, false)).join('')}
+            ${otherOpts.length ? `<div class="pd-dd-sec">Other Materials (Requires Re-Slice)</div>` : ''}
+            ${otherOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, true)).join('')}
+            <button class="pd-dd-foot" data-open-ams-edit="1"><span>Edit AMS Spools &amp; Profiles…</span><span>›</span></button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function renderAmsDropdownItemHtml(modelIdx, o, isSel, dimmed) {
+    const remTxt = o.remain_g != null ? `~${o.remain_g}g` : '';
+    return `
+      <button class="pd-dd-item ${isSel ? 'sel' : ''} ${dimmed ? 'dimmed' : ''}" data-pick-midx="${modelIdx}" data-pick-slot="${esc(o.slot)}">
+        <span class="pd-sel-chk">${isSel ? '✓' : ''}</span>
+        <span class="pd-slot-tag ${o.slot === 'EXT' ? 'ext' : ''}">${esc(o.slot)}</span>
+        <span class="pd-sw-sm" style="background:${o.color_hex || '#5a6578'}"></span>
+        <span class="pd-name-mat"><span class="pd-spool-nm">${esc(o.name)}</span><span class="pd-mat-tag ${o.compatible ? 'match' : ''}">${esc(o.material)}</span></span>
+        <span class="pd-grams-col">${esc(remTxt)}</span>
+      </button>
+    `;
+  }
+
+  function renderPlateTypePopoverHtml() {
+    return `
+      <div class="pd-chk-pop">
+        ${(printCtx.bed_types || []).map((b) => `
+          <button class="pd-dd-item ${b.key === printCtx.bed_type ? 'sel' : ''}" data-pick-bed="${esc(b.key)}">
+            <span class="pd-sel-chk">${b.key === printCtx.bed_type ? '✓' : ''}</span>
+            <img class="pd-hw-img-sm" src="/assets/${esc(b.asset)}" alt="" />
+            <span class="pd-name-mat"><span class="pd-spool-nm">${esc(b.label)}</span></span>
+            <span class="pd-grams-col">${b.default_temp_c}°C</span>
+          </button>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  function renderVideoPopoverHtml() {
+    const hostCap = Boolean(printCtx?.printer?.capabilities?.host_video_capture);
+    return `
+      <div class="pd-chk-pop">
+        ${hostCap ? `
+          <div class="pd-chk-row" data-vopt="hifps"><span class="pl-chk ${opts.video.hifps ? 'on' : ''}">${opts.video.hifps ? '✓' : ''}</span><div><strong>High-FPS Video</strong><small>Continuous host camera capture</small></div></div>
+          <div class="pd-chk-row sub" data-vopt="fail_only"><span class="pl-chk ${opts.video.fail_only ? 'on' : ''}">${opts.video.fail_only ? '✓' : ''}</span><div><strong>Keep Only on Failure</strong><small>Auto-deletes if print succeeds</small></div></div>
+        ` : ''}
+        <div class="pd-chk-row" data-vopt="timelapse"><span class="pl-chk ${opts.video.timelapse ? 'on' : ''}">${opts.video.timelapse ? '✓' : ''}</span><div><strong>Bambu SD Timelapse</strong><small>On-printer layer timelapse</small></div></div>
+      </div>
+    `;
+  }
+
+  function renderCalibPopoverHtml() {
+    const flowCap = Boolean(printCtx?.printer?.capabilities?.flow_calibration);
+    return `
+      <div class="pd-chk-pop">
+        <div class="pd-chk-row" data-copt="bed_leveling"><span class="pl-chk ${opts.calib.bed_leveling ? 'on' : ''}">${opts.calib.bed_leveling ? '✓' : ''}</span><div><strong>Auto Bed Leveling</strong><small>Mesh probe before print</small></div></div>
+        ${flowCap ? `<div class="pd-chk-row" data-copt="flow_calibration"><span class="pl-chk ${opts.calib.flow_calibration ? 'on' : ''}">${opts.calib.flow_calibration ? '✓' : ''}</span><div><strong>Flow Calibration</strong><small>Auto K-factor check</small></div></div>` : ''}
+      </div>
+    `;
+  }
+
+  function renderPreheatPopoverHtml() {
+    return `
+      <div class="pd-chk-pop heat">
+        <div class="pg-row">
+          <div><strong>Preheat Bed Before Print</strong><small>Auto-on for ASA / ABS / PA / PC</small></div>
+          <button class="pg-tog heat ${opts.preheat.enabled ? 'on' : ''}" id="pd-heat-tog"></button>
+        </div>
+        <div class="pd-heat-sec">
+          <div class="pd-sec-title">Bed Temperature</div>
+          <div class="pg-chips">
+            ${[90, 100, 105, 110].map((t) => `<button class="pg-chip ${opts.preheat.temp_c === t ? 'on' : ''}" data-htemp="${t}">${t}°C</button>`).join('')}
+          </div>
+        </div>
+        <div class="pd-heat-sec">
+          <div class="pd-sec-title">Soak Duration</div>
+          <div class="pg-chips">
+            ${[15, 30, 45, 60].map((m) => `<button class="pg-chip ${opts.preheat.duration_min === m ? 'on' : ''}" data-hmin="${m}">${m}m</button>`).join('')}
+          </div>
+        </div>
+        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${opts.preheat.temp_c}°C for ${opts.preheat.duration_min}m</strong> before printing.` : 'Bed preheat soak disabled.'}</div>
+      </div>
+    `;
+  }
+
+  function bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter) {
+    el.querySelector('#pd-close').onclick = closeDrawer;
+    el.querySelector('#pd-summary-card').onclick = (e) => {
+      if (e.target.closest('button') || e.target.closest('#pd-slice-now')) return;
+      if (printCtx.slice_summary) { breakdownOpen = !breakdownOpen; renderDrawer(); }
+    };
+    el.querySelector('#pd-slice-now')?.addEventListener('click', (e) => { e.stopPropagation(); triggerSpeculativeSlice(); });
+    el.querySelectorAll('#pd-feat-seg button').forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); featureMode = b.dataset.fm; renderDrawer(); };
+    });
+    el.querySelector('#pd-split-color-tip')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (onSplitByColor) {
+        await onSplitByColor();
+        await refreshContext();
+      }
+    });
+
+    // Blocking errors Show / Auto-Fix / Fix All
+    el.querySelector('#pd-fix-all')?.addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/plates/autofix', { plate_id: printCtx.plate?.id || getState()?.active_plate_id });
+        if (res.state) await onStateUpdated(res.state);
+        await refreshContext();
+        triggerSpeculativeSlice();
+      } catch (e) { toast(`Fix all failed: ${e.message}`, 3000); }
+    });
+    el.querySelectorAll('[data-show-err]').forEach((b) => {
+      b.onclick = () => {
+        const err = blockingErrors[Number(b.dataset.showErr)];
+        closeDrawer();
+        if (onShowViolation3D) onShowViolation3D(err);
+      };
+    });
+    el.querySelectorAll('[data-fix-err]').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const err = blockingErrors[Number(b.dataset.fixErr)];
+          const res = await apiPost('/api/plates/autofix', {
+            plate_id: printCtx.plate?.id || getState()?.active_plate_id,
+            part_ids: err.part_id ? [err.part_id] : undefined,
+          });
+          if (res.state) await onStateUpdated(res.state);
+          await refreshContext();
+          triggerSpeculativeSlice();
+        } catch (e) { toast(`Auto-Fix failed: ${e.message}`, 3000); }
+      };
+    });
+    el.querySelector('#pd-warn-toggle')?.addEventListener('click', () => { warningsOpen = !warningsOpen; renderDrawer(); });
+    el.querySelectorAll('[data-swap-warn]').forEach((b) => {
+      b.onclick = () => { openAmsDropdownIdx = Number(b.dataset.swapWarn); renderDrawer(); };
+    });
+
+    // Hardware cards & inline recovery
+    if (multiPrinter) {
+      el.querySelector('#pd-printer-card').onclick = () => { subView = 'printers'; renderDrawer(); };
+    }
+    el.querySelector('#pd-plate-card').onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
+    el.querySelectorAll('[data-pick-bed]').forEach((b) => {
+      b.onclick = async () => {
+        openOptPop = null;
+        try {
+          const res = await apiPost('/api/plates/bed-type', { bed_type: b.dataset.pickBed });
+          if (res.state) await onStateUpdated(res.state);
+          await refreshContext();
+          triggerSpeculativeSlice();
+        } catch (e) { toast(`Bed type change failed: ${e.message}`, 3000); }
+      };
+    });
+    el.querySelector('#pd-retry-hw')?.addEventListener('click', () => refreshContext().catch((e) => toast(e.message, 2600)));
+    el.querySelector('#pd-cycle-plug')?.addEventListener('click', async () => {
+      try {
+        toast('Cycling smart plug…', 2500);
+        await apiPost(`/api/printers/${encodeURIComponent(printCtx.printer.id)}/cycle-plug`, {});
+        await refreshContext();
+      } catch (e) { toast(e.message, 2800); }
+    });
+
+    // AMS rows & dropdown
+    el.querySelector('#pd-edit-ams').onclick = () => { subView = 'ams_list'; renderDrawer(); };
+    el.querySelectorAll('[data-ams-toggle]').forEach((row) => {
+      row.onclick = () => {
+        const idx = Number(row.dataset.amsToggle);
+        openAmsDropdownIdx = openAmsDropdownIdx === idx ? null : idx;
+        renderDrawer();
+      };
+    });
+    el.querySelectorAll('[data-pick-slot]').forEach((b) => {
+      b.onclick = async () => {
+        const midx = Number(b.dataset.pickMidx);
+        const slot = b.dataset.pickSlot;
+        openAmsDropdownIdx = null;
+        try {
+          const data = await apiPost('/api/print/manual-pick', {
+            plate_id: printCtx.plate?.id || getState()?.active_plate_id,
+            printer_id: printCtx.printer.id,
+            model_idx: midx,
+            slot,
+          });
+          printCtx = data;
+          renderDrawer();
+          const m = (data.mappings || []).find((x) => x.model_idx === midx);
+          if (m && m.material_mismatch_warn) triggerSpeculativeSlice();
+        } catch (e) { toast(`Tray pick failed: ${e.message}`, 2800); }
+      };
+    });
+    el.querySelectorAll('[data-open-ams-edit]').forEach((b) => {
+      b.onclick = () => { openAmsDropdownIdx = null; subView = 'ams_list'; renderDrawer(); };
+    });
+
+    // 3-Up Options Strip
+    el.querySelector('#pd-opt-video').onclick = () => { openOptPop = openOptPop === 'video' ? null : 'video'; renderDrawer(); };
+    el.querySelector('#pd-opt-calib').onclick = () => { openOptPop = openOptPop === 'calib' ? null : 'calib'; renderDrawer(); };
+    el.querySelector('#pd-opt-preheat').onclick = () => { openOptPop = openOptPop === 'preheat' ? null : 'preheat'; renderDrawer(); };
+
+    el.querySelectorAll('[data-vopt]').forEach((row) => {
+      row.onclick = () => {
+        const k = row.dataset.vopt;
+        opts.video[k] = !opts.video[k];
+        if (k === 'hifps' && !opts.video.hifps) opts.video.fail_only = false;
+        if (k === 'fail_only' && opts.video.fail_only) opts.video.hifps = true;
+        renderDrawer();
+        if (k === 'timelapse') triggerSpeculativeSlice();
+      };
+    });
+    el.querySelectorAll('[data-copt]').forEach((row) => {
+      row.onclick = () => { opts.calib[row.dataset.copt] = !opts.calib[row.dataset.copt]; renderDrawer(); };
+    });
+    el.querySelector('#pd-heat-tog')?.addEventListener('click', () => {
+      opts.preheat.touched = true;
+      opts.preheat.enabled = !opts.preheat.enabled;
+      renderDrawer();
+    });
+    el.querySelectorAll('[data-htemp]').forEach((b) => {
+      b.onclick = () => { opts.preheat.touched = true; opts.preheat.enabled = true; opts.preheat.temp_c = Number(b.dataset.htemp); renderDrawer(); };
+    });
+    el.querySelectorAll('[data-hmin]').forEach((b) => {
+      b.onclick = () => { opts.preheat.touched = true; opts.preheat.enabled = true; opts.preheat.duration_min = Number(b.dataset.hmin); renderDrawer(); };
+    });
+
+    // Start Print (always submit the exact plate_id & mapping validated in the displayed printCtx!)
+    el.querySelector('#pd-start-print')?.addEventListener('click', async () => {
+      if (!printCtx?.plate?.id) return;
+      try {
+        const res = await apiPost('/api/print/start', {
+          printer_id: printCtx.printer.id,
+          plate_id: printCtx.plate.id,
+          mapping: buildMappingPayload(),
+          options: {
+            video: opts.video,
+            calib: opts.calib,
+            preheat: { enabled: opts.preheat.enabled, temp_c: opts.preheat.temp_c, duration_min: opts.preheat.duration_min },
+          },
+        });
+        activeJob = res.job;
+        updateTopbarPrintBtn();
+        renderDrawer();
+      } catch (e) {
+        toast(`Print blocked: ${e.message}`, 3500);
+      }
+    });
+  }
+
+  // ==================== AMS TRAYS & MATERIAL-FILTERED PROFILE EDITOR ====================
+
+  function renderAmsListView(el) {
+    const trays = printCtx?.status?.trays || [];
+    el.innerHTML = `
+      <div class="pd-head">
+        <button class="pd-back-title" id="ams-back">‹ AMS Spools</button>
+        <button class="pd-link" id="ams-sync">↻ Sync</button>
+      </div>
+      <div class="pd-tray-list">
+        ${trays.map((t) => `
+          <div class="pd-tray-card">
+            <span class="pd-slot-tag ${t.slot === 'EXT' ? 'ext' : ''}">${esc(t.slot)}</span>
+            <span class="pd-sw" style="background:${t.color_hex || '#2a3140'}"></span>
+            <div class="pd-tray-info">
+              <div class="pd-tray-top"><span class="pd-spool-nm">${esc(t.name || t.slot)}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
+              <div class="pd-tray-sub">${esc(t.profile_name || t.material || 'Unset')}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>
+            </div>
+            <button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    el.querySelector('#ams-back').onclick = () => { subView = 'main'; renderDrawer(); };
+    el.querySelector('#ams-sync').onclick = () => refreshContext();
+    el.querySelectorAll('[data-edit-slot]').forEach((b) => {
+      b.onclick = async () => {
+        const slot = b.dataset.editSlot;
+        const tr = trays.find((x) => x.slot === slot) || { slot, material: 'PLA', color_hex: '#5A6578', name: slot };
+        editSlot = slot;
+        editState = {
+          material: (tr.material || 'ALL').toUpperCase(),
+          profile_id: tr.profile_id || '',
+          profile_name: tr.profile_name || '',
+          color_hex: tr.color_hex || '#5A6578',
+          name: tr.name || slot,
+          is_rfid: Boolean(tr.is_rfid),
+          search: '',
+        };
+        if (!MATERIAL_FILTERS.includes(editState.material)) editState.material = 'ALL';
+        subView = 'ams_edit';
+        renderDrawer();
+        try {
+          await loadProfiles(editState.material);
+          renderDrawer();
+        } catch (err) {
+          toast(`Failed loading profiles: ${err.message}`, 2800);
+        }
+      };
+    });
+  }
+
+  function renderAmsEditView(el) {
+    const q = (editState.search || '').trim().toLowerCase();
+    const filtered = profilesCache.filter((p) => !q || p.name.toLowerCase().includes(q) || (p.vendor || '').toLowerCase().includes(q));
+    const selProf = profilesCache.find((p) => p.id === editState.profile_id) || filtered[0];
+
+    el.innerHTML = `
+      <div class="pd-head">
+        <button class="pd-back-title" id="ed-back">‹ Edit Slot ${esc(editSlot)}</button>
+        <button class="pd-x" id="ed-close">×</button>
+      </div>
+      <div class="pg-chips" id="ed-mat-chips">
+        ${MATERIAL_FILTERS.map((m) => `<button class="pg-chip ${editState.material === m ? 'on' : ''}" data-mat="${m}">${m === 'ALL' ? 'All' : m}</button>`).join('')}
+      </div>
+      <div class="pd-prof-pick">
+        <div>
+          <strong>${esc(editState.profile_name || selProf?.name || 'Select Profile')}</strong>
+          <span>${selProf ? `${selProf.nozzle_temp || '—'}°C nozzle · ${selProf.bed_temp || '—'}°C bed${selProf.max_volumetric_speed ? ` · ${selProf.max_volumetric_speed} mm³/s` : ''}` : 'Choose a filament profile below'}</span>
+        </div>
+        ${editState.is_rfid ? '<span class="pd-rfid">RFID Override</span>' : ''}
+      </div>
+      ${!editState.is_rfid ? `
+        <div class="pd-swatch-grid">
+          ${QUICK_SWATCHES.map((hx) => `<button class="pd-sw-pick ${editState.color_hex.toUpperCase() === hx ? 'on' : ''}" data-hx="${hx}" style="background:${hx}"></button>`).join('')}
+          <input type="color" id="ed-custom-color" value="${esc(editState.color_hex)}" title="Custom color" class="pd-sw-color-input" />
+        </div>
+      ` : ''}
+      <input type="search" id="ed-search" class="pd-search" placeholder="Search ${editState.material === 'ALL' ? 'all' : editState.material} profiles…" value="${esc(editState.search)}" />
+      <div class="pd-sec-row"><span class="pd-sec-title">${editState.material === 'ALL' ? 'All' : esc(editState.material)} Profiles (${filtered.length})</span></div>
+      <div class="pd-prof-list">
+        ${filtered.slice(0, 40).map((p) => `
+          <button class="pd-lib-row ${p.id === editState.profile_id ? 'on' : ''}" data-prof-id="${esc(p.id)}">
+            <div style="flex:1;min-width:0;text-align:left">
+              <strong>${esc(p.name)}</strong>
+              <small>${p.source === 'user' ? 'User' : 'System'} · ${p.nozzle_temp || '—'}° / ${p.bed_temp || '—'}°C</small>
+            </div>
+            ${p.id === editState.profile_id ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}
+          </button>
+        `).join('')}
+      </div>
+      <div class="pd-cta-row">
+        <button class="pd-btn-sec" id="ed-cancel">Cancel</button>
+        <button class="pd-btn-cta" id="ed-save">Save to ${esc(editSlot)}</button>
+      </div>
+    `;
+    el.querySelector('#ed-back').onclick = () => { subView = 'ams_list'; renderDrawer(); };
+    el.querySelector('#ed-cancel').onclick = () => { subView = 'ams_list'; renderDrawer(); };
+    el.querySelector('#ed-close').onclick = closeDrawer;
+    el.querySelectorAll('#ed-mat-chips [data-mat]').forEach((b) => {
+      b.onclick = async () => {
+        editState.material = b.dataset.mat;
+        try {
+          await loadProfiles(editState.material);
+          renderDrawer();
+        } catch (err) {
+          toast(`Failed loading profiles: ${err.message}`, 2800);
+        }
+      };
+    });
+    el.querySelectorAll('[data-hx]').forEach((b) => {
+      b.onclick = () => { editState.color_hex = b.dataset.hx; renderDrawer(); };
+    });
+    el.querySelector('#ed-custom-color')?.addEventListener('input', (e) => {
+      editState.color_hex = e.target.value.toUpperCase();
+    });
+    el.querySelector('#ed-search').oninput = (e) => {
+      editState.search = e.target.value;
+      const qNow = (editState.search || '').trim().toLowerCase();
+      const flt = profilesCache.filter((p) => !qNow || p.name.toLowerCase().includes(qNow) || (p.vendor || '').toLowerCase().includes(qNow));
+      const cntEl = el.querySelector('.pd-sec-title');
+      if (cntEl) cntEl.textContent = `${editState.material === 'ALL' ? 'All' : editState.material} Profiles (${flt.length})`;
+      const listEl = el.querySelector('.pd-prof-list');
+      if (listEl) {
+        listEl.innerHTML = flt.slice(0, 40).map((p) => `
+          <button class="pd-lib-row ${p.id === editState.profile_id ? 'on' : ''}" data-prof-id="${esc(p.id)}">
+            <div style="flex:1;min-width:0;text-align:left">
+              <strong>${esc(p.name)}</strong>
+              <small>${p.source === 'user' ? 'User' : 'System'} · ${p.nozzle_temp || '—'}° / ${p.bed_temp || '—'}°C</small>
+            </div>
+            ${p.id === editState.profile_id ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}
+          </button>
+        `).join('');
+        listEl.querySelectorAll('[data-prof-id]').forEach((b) => {
+          b.onclick = () => {
+            const p = profilesCache.find((x) => x.id === b.dataset.profId);
+            if (p) {
+              editState.profile_id = p.id;
+              editState.profile_name = p.name;
+              if (!editState.is_rfid) editState.name = p.name;
+              renderDrawer();
+            }
+          };
+        });
+      }
+    };
+    el.querySelectorAll('[data-prof-id]').forEach((b) => {
+      b.onclick = () => {
+        const p = profilesCache.find((x) => x.id === b.dataset.profId);
+        if (p) {
+          editState.profile_id = p.id;
+          editState.profile_name = p.name;
+          if (!editState.is_rfid) editState.name = p.name;
+          renderDrawer();
+        }
+      };
+    });
+    el.querySelector('#ed-save').onclick = async () => {
+      try {
+        await apiPost(`/api/printers/${encodeURIComponent(printCtx.printer.id)}/ams/override`, {
+          slot: editSlot,
+          profile_id: editState.profile_id,
+          profile_name: editState.profile_name,
+          material: editState.material === 'ALL' ? (selProf?.material || 'PLA') : editState.material,
+          color_hex: editState.color_hex,
+          name: editState.name,
+          is_rfid: editState.is_rfid,
+          sync_printer: !editState.is_rfid,
+        });
+        subView = 'main';
+        await refreshContext();
+        triggerSpeculativeSlice();
+        toast(`Saved profile to ${editSlot}`, 1800);
+      } catch (e) { toast(e.message, 2800); }
+    };
+  }
+
+  // ==================== MULTI-PRINTER SELECTOR ====================
+
+  function renderPrintersView(el) {
+    const list = printCtx?.printers || [];
+    const curId = printCtx?.printer?.id;
+    el.innerHTML = `
+      <div class="pd-head">
+        <button class="pd-back-title" id="pr-back">‹ Select Printer</button>
+        <button class="pd-x" id="pr-close">×</button>
+      </div>
+      <div class="pd-tray-list">
+        ${list.map((p) => `
+          <div class="pd-tray-card ${p.id === curId ? 'editing' : ''}">
+            <img class="pd-hw-img" src="/assets/${esc(p.asset || 'printer-p1s.png')}" alt="" />
+            <div class="pd-tray-info">
+              <strong>${esc(p.name)}</strong>
+              <div class="pd-tray-sub">${esc(p.model)}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
+            </div>
+            ${p.id === curId ? '<span class="pd-rfid">Selected</span>' : `<button class="pd-edit-btn" data-sel-pr="${esc(p.id)}">Use</button>`}
+          </div>
+        `).join('')}
+      </div>
+    `;
+    el.querySelector('#pr-back').onclick = () => { subView = 'main'; renderDrawer(); };
+    el.querySelector('#pr-close').onclick = closeDrawer;
+    el.querySelectorAll('[data-sel-pr]').forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await apiPost(`/api/printers/${encodeURIComponent(b.dataset.selPr)}/select`, { wake: true });
+          subView = 'main';
+          await refreshContext(b.dataset.selPr);
+        } catch (e) { toast(e.message, 2800); }
+      };
+    });
+  }
+
+  // ==================== ACTIVE HOST-OWNED PRINT PIPELINE VIEW ====================
+
+  function renderActivePipeline(el) {
+    const j = activeJob;
+    const stepIdx = { booting: 0, slicing: 1, verifying_ams: 1, preheating: 2, sending: 3 }[j.state] ?? 0;
+    const ico = (i) => (i < stepIdx ? '<span class="pd-step-ico done">✓</span>' : (i === stepIdx ? '<span class="pd-step-ico run"><span class="pd-mini-spin"></span></span>' : `<span class="pd-step-ico wait">${i + 1}</span>`));
+
+    el.innerHTML = `
+      <div class="pd-head">
+        <h3>Starting Print · Plate ${j.plate_num || 1}</h3>
+        <button class="pd-x" id="pd-close">×</button>
+      </div>
+      <div class="pd-pipe-card">
+        <div class="pd-pipe-step">${ico(0)}<div><strong>${esc(j.printer_name || 'Printer')} Online &amp; AMS</strong><small>${stepIdx > 0 ? 'Verified' : esc(j.detail || 'Waking…')}</small></div></div>
+        <div class="pd-pipe-step">${ico(1)}<div><strong>Slice &amp; Preflight</strong><small>${stepIdx > 1 ? 'Passed' : esc(j.verb)}</small></div></div>
+        ${j.preheat_enabled ? `<div class="pd-pipe-step">${ico(2)}<div><strong>${stepIdx === 2 ? esc(j.verb) : `Bed Preheat (${j.preheat_temp_c}°C · ${j.preheat_duration_min}m)`}</strong><small>${stepIdx === 2 ? esc(j.detail) : 'Chamber soak before start'}</small></div></div>` : ''}
+        <div class="pd-pipe-step">${ico(3)}<div><strong>Send Print${j.video_mode && j.video_mode !== 'off' ? ' &amp; Video' : ''}</strong><small>Handled on host computer</small></div></div>
+      </div>
+      <div class="pd-safe-banner">
+        <strong>Safe to close app</strong> — your host computer finishes preparing and starts the print automatically.
+      </div>
+      <div class="pd-cta-stack">
+        <button class="pd-btn-sec danger" id="pd-cancel-print">Cancel Print</button>
+      </div>
+    `;
+    el.querySelector('#pd-close').onclick = closeDrawer;
+    el.querySelector('#pd-cancel-print').onclick = async () => {
+      try {
+        await apiPost('/api/print/cancel', { printer_id: j.printer_id });
+        toast('Canceling print…', 1800);
+      } catch (e) { toast(e.message, 2500); }
+    };
+  }
+
+  // ==================== SSE EVENT HANDLERS & INIT ====================
+
+  $('btn-top-print')?.addEventListener('click', () => {
+    if (drawerOpen) closeDrawer();
+    else openDrawer({ speculative: true });
+  });
+  $('print-drawer-scrim')?.addEventListener('click', closeDrawer);
+  $('btn-autoslice-cancel')?.addEventListener('click', () => {
+    sliceProgress = { state: 'idle', pct: 0, stage: '' };
+    updateAutoSlicePill();
+  });
+
+  return {
+    openDrawer,
+    closeDrawer,
+    isDrawerOpen: () => drawerOpen,
+    updateTopbarPrintBtn,
+    triggerSpeculativeSlice,
+    async autoSliceForSlicedTab() {
+      await triggerSpeculativeSlice();
+    },
+    onSliceProgressEvent(ev) {
+      if (ev.state === 'running') {
+        sliceProgress = { state: 'running', pct: ev.pct || 25, stage: ev.stage || 'Slicing…' };
+        updateAutoSlicePill();
+        if (drawerOpen) renderDrawer();
+      } else if (ev.state === 'done') {
+        sliceProgress = { state: 'done', pct: 100, stage: '' };
+        updateAutoSlicePill();
+        if (drawerOpen) refreshContext().catch(() => {});
+        if (onOpenPlateEditRefresh) onOpenPlateEditRefresh();
+      } else if (ev.state === 'error') {
+        sliceProgress = { state: 'error', pct: 0, stage: ev.error || 'Slice failed' };
+        updateAutoSlicePill();
+        toast(`Slice error: ${ev.error || 'failed'}`, 3500);
+        if (drawerOpen) renderDrawer();
+      }
+    },
+    onPrintJobEvent(job) {
+      activeJob = job;
+      updateTopbarPrintBtn();
+      if (job.state === 'printing') {
+        toast(`Started print on ${job.printer_name || 'printer'}`, 3000);
+      } else if (job.state === 'failed') {
+        toast(`Print failed: ${job.error || job.error_code}`, 4500);
+      }
+      if (drawerOpen) {
+        if (['failed', 'canceled', 'printing'].includes(job.state)) {
+          refreshContext().catch(() => {});
+        } else {
+          renderDrawer();
+        }
+      }
+    },
+  };
+}
