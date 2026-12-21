@@ -369,25 +369,50 @@ def _read_3mf_parts_for_layout(path, plate_num):
                 if ni > 0 and len(buf) >= v_end + ni * 4:
                     idxs = array.array("I")
                     idxs.frombytes(buf[v_end:v_end + ni * 4])
-                    step = max(1, (ni // 3) // 900)
-                    for ti in range(0, ni - 2, 3 * step):
+                    # Never drop large flat/horizontal triangles (e.g., solid center discs of high-poly meshes)!
+                    # Filter out vertical wall faces (2D area ~ 0), keep ALL triangles >= 0.25 mm^2 unconditionally,
+                    # and cap only tiny sub-millimeter bevel triangles so rasterization stays fast AND hole-free.
+                    large_tris = []
+                    small_tris = []
+                    for ti in range(0, ni - 2, 3):
                         i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
                         if i0 < nv and i1 < nv and i2 < nv:
-                            tris_2d.append([
-                                (verts[i0 * 3], verts[i0 * 3 + 1]),
-                                (verts[i1 * 3], verts[i1 * 3 + 1]),
-                                (verts[i2 * 3], verts[i2 * 3 + 1]),
-                            ])
+                            x0, y0 = verts[i0 * 3], verts[i0 * 3 + 1]
+                            x1, y1 = verts[i1 * 3], verts[i1 * 3 + 1]
+                            x2, y2 = verts[i2 * 3], verts[i2 * 3 + 1]
+                            area2 = abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0))
+                            if area2 < 0.01:
+                                continue
+                            tri = [(x0, y0), (x1, y1), (x2, y2)]
+                            if area2 >= 0.5:
+                                large_tris.append(tri)
+                            else:
+                                small_tris.append(tri)
+                    if len(small_tris) > 4000:
+                        s_step = max(1, len(small_tris) // 4000)
+                        small_tris = small_tris[::s_step]
+                    tris_2d = large_tris + small_tris
                 else:
                     nt = nv // 3
-                    step = max(1, nt // 900)
-                    for ti in range(0, nt, step):
+                    large_tris = []
+                    small_tris = []
+                    for ti in range(nt):
                         b = ti * 9
-                        tris_2d.append([
-                            (verts[b], verts[b + 1]),
-                            (verts[b + 3], verts[b + 4]),
-                            (verts[b + 6], verts[b + 7]),
-                        ])
+                        x0, y0 = verts[b], verts[b + 1]
+                        x1, y1 = verts[b + 3], verts[b + 4]
+                        x2, y2 = verts[b + 6], verts[b + 7]
+                        area2 = abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0))
+                        if area2 < 0.01:
+                            continue
+                        tri = [(x0, y0), (x1, y1), (x2, y2)]
+                        if area2 >= 0.5:
+                            large_tris.append(tri)
+                        else:
+                            small_tris.append(tri)
+                    if len(small_tris) > 4000:
+                        s_step = max(1, len(small_tris) // 4000)
+                        small_tris = small_tris[::s_step]
+                    tris_2d = large_tris + small_tris
 
         col_hex = str(p.get("color_hex") or "#60708A")
         if key not in grouped:
@@ -1371,8 +1396,32 @@ class PlateWorkingSession:
                     part_src_plate[p["id"]] = pn
 
         if not all_parts:
+            if len(target_pnums) > 1:
+                model_root, _, _, ms_root, _ = self._read_xml_state()
+                keep_pn = target_pnums[0]
+                drop_set = set(target_pnums[1:])
+                dropped = []
+                for pl in list(ms_root.findall("plate")):
+                    pn_i = int(_get_meta(pl, "plater_id", 1))
+                    if pn_i in drop_set and len(pl.findall("model_instance")) == 0:
+                        ms_root.remove(pl)
+                        dropped.append(pn_i)
+                if dropped:
+                    rev = self._commit_xml(
+                        "Consolidate %d -> 1 empty plate" % len(target_pnums),
+                        model_root=model_root, ms_root=ms_root,
+                        invalidate_plates=set(target_pnums),
+                    )
+                    return {
+                        "ok": True,
+                        "plates_before": len(target_pnums),
+                        "plates_after": max(1, len(target_pnums) - len(dropped)),
+                        "plate_nums": [keep_pn],
+                        "utilization_pct": 0,
+                        "revision": rev,
+                    }
             return {"ok": True, "plates_before": len(target_pnums), "plates_after": len(target_pnums),
-                    "utilization_pct": 0, "revision": self.revision}
+                    "plate_nums": [target_pnums[0]], "utilization_pct": 0, "revision": self.revision}
 
         packed = layout.pack_parts(
             all_parts, bed_mm=bed_mm, exclude_mm=exclude_mm,

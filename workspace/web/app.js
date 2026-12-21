@@ -47,7 +47,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v3';
+const CACHE_SCHEMA_VER = 'v4';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -569,15 +569,17 @@ const printView = new AssemblyView($('print-host'), {
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200),
   onSelectPart: (pid, additive = false) => {
     platesUI?.closeContextMenu();
+    const groupIds = pid ? (platesUI?.expandObjectIds ? platesUI.expandObjectIds(pid) : [pid]) : [];
     if (!pid) {
       printView.selectParts([]);
     } else if (additive) {
       const next = new Set(printView.selectedIds);
-      if (next.has(pid)) next.delete(pid);
-      else next.add(pid);
+      const anySelected = groupIds.some((id) => next.has(id));
+      if (anySelected) groupIds.forEach((id) => next.delete(id));
+      else groupIds.forEach((id) => next.add(id));
       printView.selectParts([...next]);
     } else {
-      printView.selectParts([pid]);
+      printView.selectParts(groupIds);
     }
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
@@ -1507,22 +1509,25 @@ function renderContextChip() {
   // 2. Print World -> 3D Model View: slim [Dot · Part Name | + | ⋯ | ×] (hidden when Duplicate bar or multi-select bar is open)
   if (state.world === 'print' && state.plate_view === '3d_model') {
     const ids = [...printView.selectedIds];
-    if (platesUI?.isDupDockOpen() || platesUI?.hasActiveViolation() || ids.length > 1) {
+    const selObjs = platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
+    if (platesUI?.isDupDockOpen() || platesUI?.hasActiveViolation() || selObjs.length > 1 || (selObjs.length === 0 && ids.length > 1)) {
       chip.classList.add('hidden');
       return;
     }
-    if (ids.length === 1) {
-      const part0 = (printMeta?.parts || []).find((p) => p.id === ids[0]);
-      const isHid = Boolean(part0?.hidden) || printHiddenParts.has(ids[0]);
-      const baseTitle = part0?.name || ids[0];
+    if (selObjs.length === 1 || ids.length === 1) {
+      const obj0 = selObjs[0];
+      const part0 = (printMeta?.parts || []).find((p) => p.id === (obj0?.id || ids[0]));
+      const objIds = obj0 ? [...obj0.part_ids] : [ids[0]];
+      const isHid = Boolean(obj0?.hidden ?? part0?.hidden) || objIds.every((id) => printHiddenParts.has(id));
+      const baseTitle = obj0?.name || part0?.name || ids[0];
       const titleText = isHid ? `${baseTitle} (hidden)` : baseTitle;
       showChip({
-        dotBg: part0?.color_hex || '#8e9089',
+        dotBg: (obj0?.colors && obj0.colors[0]) || part0?.color_hex || '#8e9089',
         label: titleText,
         onFocus: isHid ? null : () => printView.frameSelection(true),
         focusTitle: isHid ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
-        onDup: () => platesUI?.openDupDock([ids[0]]),
-        onMore: () => platesUI?.openContextMenu(ids[0], 0, 0),
+        onDup: () => platesUI?.openDupDock(objIds),
+        onMore: () => platesUI?.openContextMenu(objIds[0], 0, 0),
         onClear: () => {
           printView.selectParts([]);
           platesUI?.renderSelectionUI();

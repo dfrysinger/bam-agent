@@ -384,7 +384,10 @@ class WorkspaceHub:
             try:
                 pl["_loaded_mesh"] = assembly.load(pl["file"], plate_num=pl["plate_num"])
                 if pl["object_count"] is None:
-                    pl["object_count"] = len(pl["_loaded_mesh"]["parts"])
+                    pl["object_count"] = len({
+                        str(p.get("object_id") or p.get("id"))
+                        for p in (pl["_loaded_mesh"].get("parts") or [])
+                    })
             except Exception:
                 pl["has_mesh"] = False
         if pl["has_gcode"] and pl["_parsed_slice"] is None:

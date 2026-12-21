@@ -173,6 +173,19 @@ export function createPlatesUI(ctx) {
     return out;
   }
 
+  function expandObjectIds(pid) {
+    const parts = getPrintMeta()?.parts || [];
+    const objs = groupPlateObjects(parts);
+    const hit = objs.find((o) => o.part_ids.includes(pid));
+    return hit ? [...hit.part_ids] : (pid ? [pid] : []);
+  }
+
+  function getSelectedObjects(idList = null) {
+    const idSet = new Set(idList || printView.selectedIds);
+    const parts = getPrintMeta()?.parts || [];
+    return groupPlateObjects(parts).filter((o) => o.part_ids.some((id) => idSet.has(id)));
+  }
+
   function swatchStyleForColors(colors) {
     if (!colors || colors.length <= 1) return `background:${(colors && colors[0]) || '#60708a'}`;
     const cols = colors.slice(0, 4);
@@ -359,7 +372,8 @@ export function createPlatesUI(ctx) {
       const isBusy = busyPlateId === pl.id;
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
-      const partCount = isAct ? activeObjs.length : (pl.object_count ?? '?');
+      const metaMatches = Boolean(meta && (!meta.plate_id || meta.plate_id === pl.id));
+      const partCount = (isAct && metaMatches) ? activeObjs.length : (pl.object_count ?? '?');
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
       const card = document.createElement('div');
@@ -602,12 +616,10 @@ export function createPlatesUI(ctx) {
   }
 
   function initPlatesToolbar() {
-    const btnCons = $('btn-plates-consolidate');
     const btnGear = $('btn-plates-gear');
     const gearPop = $('plates-gear-pop');
     const btnNew = $('btn-new-plate');
 
-    if (btnCons) btnCons.onclick = () => runConsolidate({ part_ids: null });
     if (btnNew) {
       btnNew.onclick = async () => {
         await withPlateBusy('Creating plate…', async () => {
@@ -829,7 +841,7 @@ export function createPlatesUI(ctx) {
       return;
     }
 
-    const ids = [...printView.selectedIds];
+    const selObjs = getSelectedObjects();
     if (dupBarOpen) {
       if (zHandle) zHandle.classList.add('hidden');
       if (bulkChip) bulkChip.classList.add('hidden');
@@ -841,10 +853,10 @@ export function createPlatesUI(ctx) {
     }
     if (dupDock) dupDock.classList.add('hidden');
 
-    if (ids.length > 1) {
+    if (selObjs.length > 1) {
       if (bulkChip) {
         bulkChip.classList.remove('hidden');
-        $('pbc-title').textContent = `${ids.length} parts selected`;
+        $('pbc-title').textContent = `${selObjs.length} parts selected`;
       }
     } else if (bulkChip) {
       bulkChip.classList.add('hidden');
@@ -959,11 +971,13 @@ export function createPlatesUI(ctx) {
     const meta = getPrintMeta();
     const ids = printView.selectedIds.size > 0 && printView.selectedIds.has(partId)
       ? [...printView.selectedIds]
-      : (partId ? [partId] : [...printView.selectedIds]);
+      : (partId ? expandObjectIds(partId) : [...printView.selectedIds]);
     if (!ids.length) return;
     printView.selectParts(ids);
+    const selObjs = getSelectedObjects(ids);
+    const obj0 = selObjs[0];
     const p0 = (meta?.parts || []).find((p) => p.id === ids[0]);
-    const title = ids.length > 1 ? `${ids.length} parts` : (p0?.name || 'Part');
+    const title = selObjs.length > 1 ? `${selObjs.length} parts` : (obj0?.name || p0?.name || 'Part');
 
     menu.innerHTML = `
       <div class="pcm-head"><strong>${escapeHtml(title)}</strong><span>Plate ${getState()?.plate || 1}</span></div>
@@ -973,8 +987,8 @@ export function createPlatesUI(ctx) {
       <button class="pcm-item" data-act="arrange"><span>Auto-Arrange Plate</span><span class="pcm-hint">⊞</span></button>
       <button class="pcm-item sep" data-act="rot90"><span>Rotate Z +90°</span><span class="pcm-hint">↻</span></button>
       <button class="pcm-item" data-act="pin"><span>Drop Pin Here</span><span class="pcm-hint">📍</span></button>
-      <button class="pcm-item sep" data-act="hide"><span>${p0?.hidden ? 'Show Part' : 'Hide Part'}</span><span class="pcm-hint">👁</span></button>
-      <button class="pcm-item danger" data-act="del"><span>Delete Part${ids.length > 1 ? 's' : ''}</span><span class="pcm-hint">⌫</span></button>
+      <button class="pcm-item sep" data-act="hide"><span>${(obj0?.hidden ?? p0?.hidden) ? 'Show Part' : 'Hide Part'}</span><span class="pcm-hint">👁</span></button>
+      <button class="pcm-item danger" data-act="del"><span>Delete Part${selObjs.length > 1 ? 's' : ''}</span><span class="pcm-hint">⌫</span></button>
     `;
     menu.classList.remove('hidden');
     ctxMenuOpen = true;
@@ -1095,11 +1109,14 @@ export function createPlatesUI(ctx) {
     const dock = $('dup-dock');
     if (!dock) return;
     const meta = getPrintMeta();
+    const selObjs = getSelectedObjects(dupPrevSelected);
+    const obj0 = selObjs[0];
     const p0 = (meta?.parts || []).find((p) => p.id === dupPrevSelected[0]);
-    const title = dupPrevSelected.length > 1
-      ? `Duplicate · ${dupPrevSelected.length} parts`
-      : `Duplicate · ${p0?.name || 'Part'}`;
-    const totalParts = dupPrevSelected.length * dupCount;
+    const objCount = Math.max(1, selObjs.length);
+    const title = objCount > 1
+      ? `Duplicate · ${objCount} parts`
+      : `Duplicate · ${obj0?.name || p0?.name || 'Part'}`;
+    const totalParts = objCount * dupCount;
 
     dock.innerHTML = `
       <div class="dup-head">
@@ -1244,6 +1261,8 @@ export function createPlatesUI(ctx) {
     closeDupDock,
     isDupDockOpen: () => dupBarOpen,
     hasActiveViolation: () => Boolean(activeViolation),
+    expandObjectIds,
+    getSelectedObjects,
     runConsolidate,
     showViolationOn3D,
     clearViolation,
@@ -1251,11 +1270,13 @@ export function createPlatesUI(ctx) {
     doPlateRedo,
     handleHoldTapMultiSelect(partId) {
       closeContextMenu();
+      const groupIds = expandObjectIds(partId);
       const next = new Set(printView.selectedIds);
-      if (next.has(partId)) next.delete(partId);
-      else next.add(partId);
+      const anySelected = groupIds.some((id) => next.has(id));
+      if (anySelected) groupIds.forEach((id) => next.delete(id));
+      else groupIds.forEach((id) => next.add(id));
       printView.selectParts([...next]);
-      if (next.size > 1) selectMode = true;
+      if (getSelectedObjects([...next]).length > 1) selectMode = true;
       renderPlatesDrawer();
       renderSelectionUI();
       if (ctx.renderContextChip) ctx.renderContextChip();

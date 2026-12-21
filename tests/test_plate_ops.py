@@ -344,6 +344,29 @@ class TestPlateOps(unittest.TestCase):
             png = z.read("Metadata/plate_1_small.png")
             self.assertTrue(png.startswith(b"\x89PNG"))
 
+    def test_consolidate_empty_plates_and_bulk_delete(self):
+        sess = plate_ops.PlateWorkingSession(self.src, work_root=os.path.join(self.td.name, "work_empty"))
+        p2 = sess.create_plate()["plate_num"]
+        p3 = sess.create_plate()["plate_num"]
+        p4 = sess.create_plate()["plate_num"]
+        self.assertEqual(len(assembly.inspect_3mf_plates(sess.working_path)), 4)
+
+        # Consolidating multiple empty plates collapses them to 1 empty plate
+        res = sess.consolidate(plate_nums=[p2, p3, p4])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["plates_before"], 3)
+        self.assertEqual(res["plates_after"], 1)
+        self.assertEqual(res["plate_nums"], [p2])
+        pnums = [p["plate_num"] for p in assembly.inspect_3mf_plates(sess.working_path)]
+        self.assertEqual(pnums, [1, p2])
+
+        # Atomic bulk delete removes multiple empty plates in 1 commit
+        p5 = sess.create_plate()["plate_num"]
+        dres = sess.delete_plates([p2, p5])
+        self.assertTrue(dres["ok"])
+        self.assertEqual(sorted(dres["deleted_plates"]), sorted([p2, p5]))
+        self.assertEqual([p["plate_num"] for p in assembly.inspect_3mf_plates(sess.working_path)], [1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

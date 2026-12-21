@@ -370,12 +370,16 @@ try {
   assert(busyCta.includes('is Printing'), `Expected Printing busy CTA, got ${busyCta}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '12b_mobile_printer_busy.png') });
 
-  // Restore online IDLE -> verify 1-tap Consolidate + Undo via Left Drawer
+  // Restore online IDLE -> verify Plate Select -> Select All -> Consolidate + Undo via Left Drawer
   await setHw({ connected: true, ams_online: true, plug_state: 'ON', state: 'IDLE', progress: 0 });
   await page.click('#pd-close');
   await page.click('#btn-mob-left');
   await page.waitForSelector('#left-panel.mob-open', { timeout: 4000 });
-  await page.click('#btn-plates-consolidate');
+  await page.click('#btn-plates-select-mode');
+  await page.waitForSelector('#btn-plates-select-all:not(.hidden)', { timeout: 3000 });
+  await page.click('#btn-plates-select-all');
+  await page.waitForSelector('#btn-bulk-plates-consolidate', { timeout: 3000 });
+  await page.click('#btn-bulk-plates-consolidate');
   await page.waitForSelector('#toast .toast-undo-btn', { timeout: 10000 });
   const toastTxt = await page.locator('#toast').textContent();
   assert(toastTxt.includes('2 → 1') && toastTxt.includes('Undo'), `Expected Consolidated 2 → 1 + Undo toast, got: ${toastTxt}`);
