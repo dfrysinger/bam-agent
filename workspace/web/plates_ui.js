@@ -16,8 +16,8 @@ export function createPlatesUI(ctx) {
   };
 
   let expandedPlateIds = new Set();
-  let checkedPartIds = new Set();
-  let checkedPlateId = null;
+  let selectMode = false;
+  let lastActivePlateId = null;
   let dupBarOpen = false;
   let dupCount = 3;
   let dupAutoPack = true;
@@ -271,17 +271,13 @@ export function createPlatesUI(ctx) {
 
     const plates = st.plates || [];
     if (badge) badge.textContent = String(plates.length);
-    if (checkedPlateId !== st.active_plate_id) {
-      checkedPartIds.clear();
-      checkedPlateId = st.active_plate_id || null;
+    if (lastActivePlateId !== st.active_plate_id) {
+      selectMode = false;
+      lastActivePlateId = st.active_plate_id || null;
     }
     const meta = getPrintMeta();
     const activeParts = (meta?.parts || []);
     const activeObjs = groupPlateObjects(activeParts);
-    const validPartIds = new Set(activeParts.map((p) => p.id));
-    for (const cid of [...checkedPartIds]) {
-      if (!validPartIds.has(cid)) checkedPartIds.delete(cid);
-    }
 
     list.innerHTML = '';
     plates.forEach((pl, idx) => {
@@ -354,57 +350,80 @@ export function createPlatesUI(ctx) {
 
         const bar = document.createElement('div');
         bar.className = 'pl-parts-bar';
-        const allChecked = activeObjs.length > 0 && activeObjs.every((o) => o.part_ids.some((id) => checkedPartIds.has(id)));
-        bar.innerHTML = `<span>${activeObjs.length} part${activeObjs.length === 1 ? '' : 's'}</span>`;
-        const selAllBtn = document.createElement('button');
-        selAllBtn.className = 'pl-link-pill';
-        selAllBtn.textContent = allChecked ? 'Clear All' : 'Select All';
-        selAllBtn.onclick = () => {
-          if (allChecked) {
-            activeParts.forEach((p) => checkedPartIds.delete(p.id));
-            printView.selectParts([]);
-          } else {
-            activeParts.forEach((p) => checkedPartIds.add(p.id));
-            printView.selectParts(activeParts.map((p) => p.id));
+        const isObjSel = (o) => o.part_ids.some((id) => printView.selectedIds.has(id));
+        const allSelected = activeObjs.length > 0 && activeObjs.every(isObjSel);
+
+        if (selectMode) {
+          const selAllBtn = document.createElement('button');
+          selAllBtn.className = 'pl-link-pill';
+          selAllBtn.textContent = allSelected ? 'Deselect All' : 'Select All';
+          selAllBtn.onclick = () => {
+            if (allSelected) printView.selectParts([]);
+            else printView.selectParts(activeParts.map((p) => p.id));
+            renderPlatesDrawer();
+            renderSelectionUI();
+            if (ctx.renderContextChip) ctx.renderContextChip();
+          };
+          const doneBtn = document.createElement('button');
+          doneBtn.className = 'pl-link-pill primary';
+          doneBtn.textContent = 'Done';
+          doneBtn.onclick = () => {
+            selectMode = false;
+            renderPlatesDrawer();
+          };
+          bar.appendChild(selAllBtn);
+          bar.appendChild(doneBtn);
+        } else {
+          bar.innerHTML = `<span>${activeObjs.length} part${activeObjs.length === 1 ? '' : 's'}</span>`;
+          if (activeObjs.length > 0) {
+            const enterSelBtn = document.createElement('button');
+            enterSelBtn.className = 'pl-link-pill';
+            enterSelBtn.id = 'btn-pl-select-mode';
+            enterSelBtn.textContent = 'Select';
+            enterSelBtn.onclick = () => {
+              selectMode = true;
+              renderPlatesDrawer();
+            };
+            bar.appendChild(enterSelBtn);
           }
-          renderPlatesDrawer();
-          renderSelectionUI();
-          if (ctx.renderContextChip) ctx.renderContextChip();
-        };
-        bar.appendChild(selAllBtn);
+        }
         plist.appendChild(bar);
 
         for (const obj of activeObjs) {
-          const isChk = obj.part_ids.some((id) => checkedPartIds.has(id) || printView.selectedIds.has(id));
+          const isSel = isObjSel(obj);
           const row = document.createElement('div');
-          row.className = 'pl-part-row' + (isChk ? ' checked' : '') + (obj.hidden ? ' is-hidden' : '');
+          row.className = 'pl-part-row' + (isSel ? ' checked' : '') + (obj.hidden ? ' is-hidden' : '');
 
           row.innerHTML = `
-            <span class="pl-chk ${isChk ? 'on' : ''}">${isChk ? '✓' : ''}</span>
+            ${selectMode ? `<span class="pl-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
             <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
             <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
             <button class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" title="${obj.hidden ? 'Show part' : 'Hide part'}" aria-label="${obj.hidden ? 'Show part' : 'Hide part'}">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
             <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
           `;
           row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
-            const dragIds = obj.part_ids.some((id) => checkedPartIds.has(id)) && checkedPartIds.size > 0
-              ? [...checkedPartIds]
+            const dragIds = isSel && printView.selectedIds.size > 0
+              ? [...printView.selectedIds]
               : [...obj.part_ids];
             startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
           });
-          row.querySelector('.pl-chk').onclick = (e) => {
-            e.stopPropagation();
-            const currentlyOn = obj.part_ids.some((id) => checkedPartIds.has(id));
-            if (currentlyOn) obj.part_ids.forEach((id) => checkedPartIds.delete(id));
-            else obj.part_ids.forEach((id) => checkedPartIds.add(id));
-            printView.selectParts([...checkedPartIds]);
-            renderPlatesDrawer();
-            renderSelectionUI();
-            if (ctx.renderContextChip) ctx.renderContextChip();
-          };
-          row.querySelector('.pl-part-nm').onclick = () => {
-            printView.selectParts([...obj.part_ids]);
-            printView.frameSelection(true);
+          row.onclick = (e) => {
+            if (e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip')) return;
+            if (selectMode) {
+              const next = new Set(printView.selectedIds);
+              if (isSel) obj.part_ids.forEach((id) => next.delete(id));
+              else obj.part_ids.forEach((id) => next.add(id));
+              printView.selectParts([...next]);
+            } else {
+              // Single-tap toggles selection of this object cleanly (tap again deselects!)
+              const onlyThisSelected = isSel && activeObjs.filter(isObjSel).length === 1;
+              if (onlyThisSelected) {
+                printView.selectParts([]);
+              } else {
+                printView.selectParts([...obj.part_ids]);
+                printView.frameSelection(true);
+              }
+            }
             renderPlatesDrawer();
             renderSelectionUI();
             if (ctx.renderContextChip) ctx.renderContextChip();
@@ -437,13 +456,14 @@ export function createPlatesUI(ctx) {
       list.appendChild(card);
     });
 
-    // Bottom Bulk Bar when >=1 part is checked in Left Plates Drawer
+    // Unified Bottom Bulk Bar: driven by the SAME printView.selectedIds when in Select mode (or multi-selected)
     if (bulkEl) {
-      const selCount = checkedPartIds.size;
-      bulkEl.classList.toggle('hidden', selCount === 0);
-      if (selCount > 0) {
+      const selObjCount = activeObjs.filter((o) => o.part_ids.some((id) => printView.selectedIds.has(id))).length;
+      const showBulk = selObjCount > 0 && (selectMode || selObjCount > 1);
+      bulkEl.classList.toggle('hidden', !showBulk);
+      if (showBulk) {
         const lbl = bulkEl.querySelector('#plates-bulk-count');
-        if (lbl) lbl.textContent = `${selCount} part${selCount === 1 ? '' : 's'} selected`;
+        if (lbl) lbl.textContent = `${selObjCount} part${selObjCount === 1 ? '' : 's'} selected`;
       }
     }
   }
@@ -459,12 +479,13 @@ export function createPlatesUI(ctx) {
         ...packOpts,
         ...overrideOpts,
       };
-      if (overrideOpts.part_ids === undefined && checkedPartIds.size > 0) {
-        body.part_ids = [...checkedPartIds];
+      if (overrideOpts.part_ids === undefined && selectMode && printView.selectedIds.size > 0) {
+        body.part_ids = [...printView.selectedIds];
       }
       if (!body.part_ids) delete body.part_ids;
       const res = await apiPost('/api/plates/consolidate', body);
-      checkedPartIds.clear();
+      selectMode = false;
+      printView.selectParts([]);
       if (res.state) await onStateUpdated(res.state, { silent: true });
       const util = res.utilization_pct ? ` (${res.utilization_pct}%)` : '';
       showUndoToast(`✓ Consolidated ${res.plates_before} → ${res.plates_after} plate${res.plates_after === 1 ? '' : 's'}${util}`);
@@ -516,26 +537,29 @@ export function createPlatesUI(ctx) {
     const bulkDel = $('btn-bulk-del');
     const bulkPack = $('btn-bulk-pack');
     const bulkClear = $('btn-bulk-clear');
-    if (bulkClear) bulkClear.onclick = () => { checkedPartIds.clear(); printView.selectParts([]); renderPlatesDrawer(); renderSelectionUI(); };
+    if (bulkClear) bulkClear.onclick = () => { selectMode = false; printView.selectParts([]); renderPlatesDrawer(); renderSelectionUI(); if (ctx.renderContextChip) ctx.renderContextChip(); };
     if (bulkPlate) {
       bulkPlate.onclick = async () => {
-        if (!checkedPartIds.size || !checkedPlateId || checkedPlateId !== activePlateId()) return;
+        const pid = activePlateId();
+        if (!printView.selectedIds.size || !pid) return;
         try {
           const res = await apiPost('/api/plates/move-parts', {
-            plate_id: checkedPlateId, part_ids: [...checkedPartIds], target_plate_id: 'new',
+            plate_id: pid, part_ids: [...printView.selectedIds], target_plate_id: 'new',
           });
-          checkedPartIds.clear();
+          selectMode = false;
+          printView.selectParts([]);
           if (res.state) await onStateUpdated(res.state, { silent: true });
-          showUndoToast(`Moved to Plate ${res.target_plate_num}`, checkedPlateId);
+          showUndoToast(`Moved to Plate ${res.target_plate_num}`, pid);
         } catch (err) { toast(`Move failed: ${err.message}`, 2800); }
       };
     }
     if (bulkHide) {
       bulkHide.onclick = async () => {
-        if (!checkedPartIds.size || !checkedPlateId || checkedPlateId !== activePlateId()) return;
+        const pid = activePlateId();
+        if (!printView.selectedIds.size || !pid) return;
         try {
           const res = await apiPost('/api/plates/parts/visibility', {
-            plate_id: checkedPlateId, part_ids: [...checkedPartIds], hidden: true,
+            plate_id: pid, part_ids: [...printView.selectedIds], hidden: true,
           });
           if (res.state) await onStateUpdated(res.state, { silent: true });
         } catch (err) { toast(`Hide failed: ${err.message}`, 2800); }
@@ -543,14 +567,16 @@ export function createPlatesUI(ctx) {
     }
     if (bulkDel) {
       bulkDel.onclick = async () => {
-        if (!checkedPartIds.size || !checkedPlateId || checkedPlateId !== activePlateId()) return;
+        const pid = activePlateId();
+        if (!printView.selectedIds.size || !pid) return;
         try {
           const res = await apiPost('/api/plates/parts/delete', {
-            plate_id: checkedPlateId, part_ids: [...checkedPartIds],
+            plate_id: pid, part_ids: [...printView.selectedIds],
           });
-          checkedPartIds.clear();
+          selectMode = false;
+          printView.selectParts([]);
           if (res.state) await onStateUpdated(res.state, { silent: true });
-          showUndoToast(`Deleted ${res.deleted} part(s)`, checkedPlateId);
+          showUndoToast(`Deleted ${res.deleted} part(s)`, pid);
         } catch (err) { toast(`Delete failed: ${err.message}`, 2800); }
       };
     }
@@ -1053,7 +1079,7 @@ export function createPlatesUI(ctx) {
       if (next.has(partId)) next.delete(partId);
       else next.add(partId);
       printView.selectParts([...next]);
-      checkedPartIds = new Set(next);
+      if (next.size > 1) selectMode = true;
       renderPlatesDrawer();
       renderSelectionUI();
       if (ctx.renderContextChip) ctx.renderContextChip();

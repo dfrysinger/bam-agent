@@ -143,6 +143,20 @@ try {
   await page.locator('.pl-part-hide').first().click();
   await page.waitForTimeout(350);
 
+  // Verify Apple-style Select mode: no checkboxes by default; tap selects/deselects; Select reveals checkboxes & unified count!
+  assert((await page.locator('.pl-part-row .pl-chk').count()) === 0, 'Checkboxes should be hidden until Select mode is entered');
+  await page.click('#btn-pl-select-mode');
+  await page.waitForSelector('.pl-part-row .pl-chk', { timeout: 3000 });
+  assert((await page.locator('.pl-part-row .pl-chk').count()) === 3, 'Expected 3 checkboxes in Select mode');
+  await page.locator('.pl-part-row').nth(0).click();
+  await page.locator('.pl-part-row').nth(1).click();
+  const bulkCountTxt = await page.locator('#plates-bulk-count').textContent();
+  assert(bulkCountTxt.includes('2 parts selected'), `Expected 2 parts selected in bulk bar, got: ${bulkCountTxt}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '02b_mobile_plates_select_mode.png') });
+  await page.click('#btn-bulk-clear');
+  await page.waitForTimeout(150);
+  assert((await page.locator('.pl-part-row .pl-chk').count()) === 0, 'Clearing should exit Select mode cleanly');
+
   // Capture clean expanded Plates Drawer screenshot before gear popover
   await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer_expanded.png') });
 
@@ -152,7 +166,11 @@ try {
   await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer.png') });
   await page.click('#pg-close');
 
-  // Select Bracket Left via Left Drawer -> verify slim selection bar + Z-rotate handle on canvas
+  // Verify single-tap toggle in browse mode (tap once selects, tap again deselects, tap third selects for canvas checks)
+  await page.locator('.pl-part-nm').first().click();
+  assert((await page.locator('.pl-part-row.checked').count()) === 1, 'Expected 1 selected row after tap');
+  await page.locator('.pl-part-nm').first().click();
+  assert((await page.locator('.pl-part-row.checked').count()) === 0, 'Expected 0 selected rows after second tap deselect');
   await page.locator('.pl-part-nm').first().click();
   await page.click('#btn-mob-left');
   await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 4000 });

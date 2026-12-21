@@ -156,6 +156,7 @@ class WorkspaceHub:
         self.plate_sessions = {}        # source_file -> PlateWorkingSession
         self.plate_source_map = {}      # working_file -> source_file
         self.cross_file_undo = []       # list of undo descriptors for cross-.3mf merges/moves
+        self.pin_undo_snapshots = {}    # (working_path, revision) -> deep-copied pins list before mutation
         self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
         self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
         self.printer_mgr = printers.PrinterManager()
@@ -1337,14 +1338,77 @@ class WorkspaceHub:
         self.state["version"] += 1
         return self.snapshot_state()
 
+    def _transform_pins_for_moved_objects_locked(self, moved_objects, wp, old_plate_id_by_pnum, new_plate_id_by_pnum):
+        """Translate & rotate print-mode pins along with any moved/consolidated 3D parts."""
+        if not moved_objects or not self.state.get("pins"):
+            return
+        import math
+        for pin in self.state["pins"]:
+            if pin.get("mode") not in ("print", "slice"):
+                continue
+            if pin.get("x") is None or pin.get("y") is None:
+                continue
+            pid_on_pin = pin.get("plate_id")
+            px_cad = float(pin["x"]) + 128.0
+            py_cad = float(pin["y"]) + 128.0
+
+            matched = None
+            # 1. Exact part_id match (on matching plate if plate_id is set)
+            pin_part_id = pin.get("part_id")
+            if pin_part_id:
+                for mv in moved_objects:
+                    src_pid = old_plate_id_by_pnum.get(mv["old_plate_num"])
+                    if pid_on_pin and src_pid and pid_on_pin != src_pid:
+                        continue
+                    if pin_part_id in (mv.get("part_ids") or ()):
+                        matched = mv
+                        break
+            # 2. Spatial bbox match (for pins dropped in Sliced mode where part_id is None)
+            if matched is None:
+                best_dist = 8.0
+                for mv in moved_objects:
+                    src_pid = old_plate_id_by_pnum.get(mv["old_plate_num"])
+                    if pid_on_pin and src_pid and pid_on_pin != src_pid:
+                        continue
+                    bb = mv.get("old_bbox") or []
+                    if len(bb) >= 6:
+                        dx_box = max(bb[0] - px_cad, 0.0, px_cad - bb[3])
+                        dy_box = max(bb[1] - py_cad, 0.0, py_cad - bb[4])
+                        d_box = math.hypot(dx_box, dy_box)
+                        if d_box <= best_dist:
+                            best_dist = d_box
+                            matched = mv
+            if matched is None:
+                continue
+
+            rad = math.radians(float(matched.get("rot_z_deg") or 0.0))
+            c, s = math.cos(rad), math.sin(rad)
+            dx = px_cad - float(matched["old_cx"])
+            dy = py_cad - float(matched["old_cy"])
+            new_x_cad = dx * c - dy * s + float(matched["new_cx"])
+            new_y_cad = dx * s + dy * c + float(matched["new_cy"])
+            pin["x"] = round(new_x_cad - 128.0, 3)
+            pin["y"] = round(new_y_cad - 128.0, 3)
+            if pin.get("nx") is not None and pin.get("ny") is not None and abs(rad) > 1e-6:
+                rnx = float(pin["nx"]) * c - float(pin["ny"]) * s
+                rny = float(pin["nx"]) * s + float(pin["ny"]) * c
+                pin["nx"] = round(rnx, 4)
+                pin["ny"] = round(rny, 4)
+            new_pid = new_plate_id_by_pnum.get(matched["new_plate_num"])
+            if new_pid:
+                pin["plate_id"] = new_pid
+
     def plate_edit(self, op, body):
         """Dispatch a non-destructive .3mf plate edit, broadcast updated state, and return result."""
         with self.lock:
+            import copy as _copy
+            pins_before_edit = _copy.deepcopy(self.state.get("pins") or [])
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
             excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
 
             if op == "transform":
                 res = sess.transform_parts(pn, body.get("transforms") or [], bed_mm=bed_mm)
@@ -1554,9 +1618,12 @@ class WorkspaceHub:
                 xf = None
                 if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
                     xf = self.cross_file_undo.pop()
+                pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
                 res = sess.undo()
                 if not res.get("ok"):
                     return res
+                if pin_snap is not None:
+                    self.state["pins"] = pin_snap
                 if xf:
                     for ss in xf.get("src_sessions") or []:
                         ss.undo()
@@ -1581,7 +1648,15 @@ class WorkspaceHub:
             else:
                 raise ValueError("unknown plate op: %s" % op)
 
+            # Recompute plate-id map for target sess (may differ from initial sess on cross-file merge/move)
+            cur_old_map = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path} or old_plate_id_by_pnum
             st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn)
+            moved_objs = res.get("moved_objects") or []
+            if moved_objs and op not in ("undo", "redo"):
+                new_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
+                self.pin_undo_snapshots[(sess.working_path, sess.revision)] = pins_before_edit
+                self._transform_pins_for_moved_objects_locked(moved_objs, sess.working_path, cur_old_map, new_plate_id_by_pnum)
+                st = self.snapshot_state()
             res["can_undo"] = bool(sess.undo_stack)
             res["can_redo"] = bool(sess.redo_stack)
             res["state"] = st

@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -633,6 +634,7 @@ class PlateWorkingSession:
 
         ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
         updated = 0
+        moved_objects = []
         for tr in transforms:
             p = by_pid.get(tr.get("part_id")) or by_oid.get(str(tr.get("object_id") or ""))
             if not p:
@@ -665,11 +667,23 @@ class PlateWorkingSession:
                     _set_meta(ms_objs[oid], "bam_parked", "true")
                 elif 0.0 <= target_x <= bed_mm[0] and 0.0 <= target_y <= bed_mm[1]:
                     _del_meta(ms_objs[oid], "bam_parked")
+            moved_objects.append({
+                "object_id": oid,
+                "part_ids": list(p.get("part_ids") or [p["id"]]),
+                "old_bbox": list(p.get("bbox") or []),
+                "old_cx": cx,
+                "old_cy": cy,
+                "new_cx": target_x,
+                "new_cy": target_y,
+                "rot_z_deg": rot_z,
+                "old_plate_num": int(plate_num),
+                "new_plate_num": int(plate_num),
+            })
             updated += 1
 
         rev = self._commit_xml("Transform %d part(s)" % updated, model_root=model_root, ms_root=ms_root,
                                invalidate_plates=[plate_num])
-        return {"ok": True, "updated": updated, "revision": rev}
+        return {"ok": True, "updated": updated, "moved_objects": moved_objects, "revision": rev}
 
     def set_parts_visibility(self, plate_num, part_ids, hidden):
         parts = self.get_plate_parts(plate_num)
@@ -1061,6 +1075,21 @@ class PlateWorkingSession:
         with zipfile.ZipFile(self.working_path, "r") as dzip:
             d_names = set(dzip.namelist())
             d_rels_raw = dzip.read("3D/_rels/3dmodel.model.rels") if "3D/_rels/3dmodel.model.rels" in d_names else None
+            # Collect ALL object IDs used anywhere in destination (3dmodel.model AND all 3D/Objects/*.model)
+            # because Bambu Studio indexes <object id="..."> globally across all sub-model files!
+            used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
+            used_oids |= {str(it.get("objectid")) for it in build_el}
+            for fn in d_names:
+                if fn.startswith("3D/Objects/") and fn.endswith(".model"):
+                    try:
+                        sm_root = ET.fromstring(dzip.read(fn))
+                        for ch in sm_root:
+                            if assembly._local(ch.tag) == "resources":
+                                for obj in ch:
+                                    if assembly._local(obj.tag) == "object" and obj.get("id"):
+                                        used_oids.add(str(obj.get("id")))
+                    except ET.ParseError:
+                        pass
 
         existing_rels = []
         used_rel_ids = set()
@@ -1093,9 +1122,10 @@ class PlateWorkingSession:
         else:
             dst_ox, dst_oy = _plate_grid_origin(target_plate_num)
 
-        # Allocate unique sub-model paths in destination ZIP & add Relationships
+        # Allocate unique sub-model paths AND globally unique inner <object id>s inside each imported sub-model!
         extra_files = {}
         submodel_map = {}
+        sub_oid_map = {}  # (rel_p, old_inner_oid) -> new_globally_unique_oid
         sub_seq = 0
         for rel_p, raw_bytes in needed_submodels.items():
             sub_seq += 1
@@ -1104,7 +1134,36 @@ class PlateWorkingSession:
             while cand in d_names or cand in extra_files:
                 sub_seq += 1
                 cand = "3D/Objects/imp_%d_%d_%s" % (self.revision + 1, sub_seq, base)
-            extra_files[cand] = raw_bytes
+
+            # Remap every <object id="..."> inside the external sub-model XML so it never collides
+            # with existing destination sub-model object IDs in Bambu Studio's global object table!
+            remapped_bytes = raw_bytes
+            try:
+                sm_root = ET.fromstring(raw_bytes)
+                inner_map = {}
+                for ch in sm_root:
+                    if assembly._local(ch.tag) == "resources":
+                        for obj in ch:
+                            if assembly._local(obj.tag) == "object" and obj.get("id"):
+                                old_inner = str(obj.get("id"))
+                                new_inner = _next_numeric_id(used_oids)
+                                used_oids.add(new_inner)
+                                inner_map[old_inner] = new_inner
+                                sub_oid_map[(rel_p, old_inner)] = new_inner
+                                obj.set("id", new_inner)
+                                for k in [k for k in obj.attrib if k == "UUID" or k.endswith("}UUID")]:
+                                    obj.set(k, str(uuid.uuid4()))
+                if inner_map:
+                    for el in sm_root.iter():
+                        if assembly._local(el.tag) == "component":
+                            ref_id = str(el.get("objectid") or "")
+                            if ref_id in inner_map:
+                                el.set("objectid", inner_map[ref_id])
+                    remapped_bytes = ET.tostring(sm_root, encoding="utf-8", xml_declaration=True)
+            except ET.ParseError:
+                pass
+
+            extra_files[cand] = remapped_bytes
             submodel_map[rel_p] = "/" + cand
             rel_idx = len(existing_rels) + 1
             rid = "rel-imp-%d-%d" % (self.revision + 1, rel_idx)
@@ -1124,38 +1183,47 @@ class PlateWorkingSession:
             rel_lines.append("</Relationships>")
             extra_files["3D/_rels/3dmodel.model.rels"] = ("\n".join(rel_lines) + "\n").encode("utf-8")
 
-        # Remap object IDs cleanly
-        used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
-        used_oids |= {str(it.get("objectid")) for it in build_el}
+        # Remap top-level object IDs cleanly (globally unique across destination 3dmodel + all sub-models)
         oid_map = {}
         for old_oid in sorted(all_src_oids):
             new_oid = _next_numeric_id(used_oids)
             used_oids.add(new_oid)
             oid_map[old_oid] = new_oid
 
-        def _strip_uuids(elem):
+        def _refresh_uuid(elem):
             for k in [k for k in elem.attrib if k == "UUID" or k.endswith("}UUID")]:
-                del elem.attrib[k]
+                elem.set(k, str(uuid.uuid4()))
+            if not any(k == "UUID" or k.endswith("}UUID") for k in elem.attrib):
+                elem.set("{%s}UUID" % NS_PROD, str(uuid.uuid4()))
 
-        # Copy <object> definitions into destination <resources>
+        # Copy <object> definitions into destination <resources>, tracking part sub-ID remaps per object
+        obj_part_id_remap = {}  # old_top_oid -> {old_sub_id: new_sub_id}
         for old_oid, new_oid in oid_map.items():
             if old_oid not in s_res_by_oid:
                 continue
             obj_copy = copy.deepcopy(s_res_by_oid[old_oid])
             obj_copy.set("id", new_oid)
-            _strip_uuids(obj_copy)
+            _refresh_uuid(obj_copy)
+            pmap = {}
             for el in obj_copy.iter():
                 if assembly._local(el.tag) == "component":
-                    _strip_uuids(el)
+                    _refresh_uuid(el)
                     p_key = next((k for k in el.attrib if k == "path" or k.endswith("}path")), None)
                     if p_key:
                         old_rel = el.get(p_key).lstrip("/")
+                        old_comp_oid = str(el.get("objectid") or "")
                         if old_rel in submodel_map:
                             el.set(p_key, submodel_map[old_rel])
+                        if (old_rel, old_comp_oid) in sub_oid_map:
+                            new_comp_oid = sub_oid_map[(old_rel, old_comp_oid)]
+                            el.set("objectid", new_comp_oid)
+                            pmap[old_comp_oid] = new_comp_oid
                     else:
                         ref_oid = str(el.get("objectid") or "")
                         if ref_oid in oid_map:
                             el.set("objectid", oid_map[ref_oid])
+                            pmap[ref_oid] = oid_map[ref_oid]
+            obj_part_id_remap[old_oid] = pmap
             res_el.append(obj_copy)
 
         # Copy top-level <item> elements, model_settings <object>, and plate <model_instance>
@@ -1168,7 +1236,7 @@ class PlateWorkingSession:
             new_oid = oid_map[old_oid]
             it_copy = copy.deepcopy(s_build_by_oid[old_oid])
             it_copy.set("objectid", new_oid)
-            _strip_uuids(it_copy)
+            _refresh_uuid(it_copy)
             m = assembly._parse_3mf_transform(it_copy.get("transform"))
             m[3] += dx
             m[7] += dy
@@ -1180,6 +1248,13 @@ class PlateWorkingSession:
                 ms_copy.set("id", new_oid)
                 _del_meta(ms_copy, "bam_hidden")
                 _del_meta(ms_copy, "bam_parked")
+                pmap = obj_part_id_remap.get(old_oid) or {}
+                for pt_el in ms_copy.findall("part"):
+                    old_pid = str(pt_el.get("id") or "")
+                    if old_pid in pmap:
+                        pt_el.set("id", pmap[old_pid])
+                    if pt_el.get("uuid") is not None:
+                        pt_el.set("uuid", str(uuid.uuid4()))
                 ext_s = _get_meta(ms_copy, "extruder")
                 if ext_s and str(ext_s).isdigit():
                     max_ext_needed = max(max_ext_needed, int(ext_s))
@@ -1324,6 +1399,7 @@ class PlateWorkingSession:
         used_pnums = []
         seen_placed_oids = set()
         pre_thumbs = {}
+        moved_objects = []
         for idx, pl_data in enumerate(packed):
             pn = dest_pnums[idx]
             used_pnums.append(pn)
@@ -1356,6 +1432,18 @@ class PlateWorkingSession:
                 mi = ET.SubElement(tpl, "model_instance")
                 _set_meta(mi, "object_id", oid)
                 _set_meta(mi, "instance_id", "0")
+                moved_objects.append({
+                    "object_id": oid,
+                    "part_ids": list(p.get("part_ids") or [p["id"]]),
+                    "old_bbox": list(p.get("bbox") or []),
+                    "old_cx": float(p["center"][0]),
+                    "old_cy": float(p["center"][1]),
+                    "new_cx": float(item_pos["x_mm"]),
+                    "new_cy": float(item_pos["y_mm"]),
+                    "rot_z_deg": float(item_pos["rot_z_deg"] or 0.0),
+                    "old_plate_num": int(src_pn),
+                    "new_plate_num": int(pn),
+                })
                 thumb_objs.append(_transform_obj_2d_for_thumb(p, item_pos["x_mm"], item_pos["y_mm"], item_pos["rot_z_deg"]))
             png = _render_plate_thumb_png(thumb_objs, bed_mm=bed_mm)
             if png:
@@ -1381,6 +1469,7 @@ class PlateWorkingSession:
             "plates_after": len(used_pnums),
             "plate_nums": used_pnums,
             "utilization_pct": util,
+            "moved_objects": moved_objects,
             "revision": rev,
         }
 

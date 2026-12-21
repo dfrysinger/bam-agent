@@ -228,12 +228,25 @@ class TestPlateOps(unittest.TestCase):
         merged_parts = dst_sess.get_plate_parts(1)
         self.assertEqual(len(merged_parts), 3)
         self.assertEqual(layout.detect_plate_violations(merged_parts), [])
+        self.assertTrue(len(res.get("moved_objects") or []) >= 3)
         with zipfile.ZipFile(dst_sess.working_path, "r") as z:
             names = set(z.namelist())
             self.assertIn("3D/_rels/3dmodel.model.rels", names)
             imp_models = [n for n in names if n.startswith("3D/Objects/imp_")]
             self.assertEqual(len(imp_models), 1)
             self.assertIn("/" + imp_models[0], z.read("3D/_rels/3dmodel.model.rels").decode("utf-8"))
+            # Verify globally unique object IDs across 3dmodel.model AND all 3D/Objects/*.model (Bambu Studio requirement!)
+            import xml.etree.ElementTree as ET
+            seen_ids = set()
+            for fn in ["3D/3dmodel.model"] + [n for n in names if n.startswith("3D/Objects/") and n.endswith(".model")]:
+                root = ET.fromstring(z.read(fn))
+                for ch in root:
+                    if ch.tag.endswith("resources"):
+                        for obj in ch:
+                            if obj.tag.endswith("object") and obj.get("id"):
+                                oid = obj.get("id")
+                                self.assertNotIn(oid, seen_ids, "duplicate global object id %s in %s" % (oid, fn))
+                                seen_ids.add(oid)
 
         # Neither original source .3mf was touched (Invariant I1)
         self.assertEqual(_sha256(self.src), self.src_hash)
