@@ -24,6 +24,9 @@ export function createPlatesUI(ctx) {
   let desiredPlateId = null;
   let selectInFlight = false;
   const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
+  const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
+  const platePartsCache = new Map(); // plateId -> { sig, objs } (instant revisit preview while server switches active plate)
+  const SKEL_WIDTHS = [62, 48, 74, 54, 68, 44, 58, 70];
   let dupBarOpen = false;
   let dupCount = 3;
   let dupAutoPack = true;
@@ -450,9 +453,267 @@ export function createPlatesUI(ctx) {
     const meta = getPrintMeta();
     const activeParts = (meta?.parts || []);
     const activeObjs = groupPlateObjects(activeParts);
+    const activePl = plates.find((p) => p.id === effectiveActiveId);
+    if (activePl && meta && (!meta.plate_id || meta.plate_id === activePl.id)) {
+      platePartsCache.set(activePl.id, { sig: activePl.thumb_sig || '', objs: activeObjs });
+    }
 
     const activeThumbUrls = new Set();
-    list.innerHTML = '';
+    const buildPartsContent = (plist, pl, mode, { animateReveal = false, cachedObjs = null } = {}) => {
+      plist.innerHTML = '';
+      if (mode === 'empty') {
+        const bar = document.createElement('div');
+        bar.className = 'pl-parts-bar';
+        bar.innerHTML = '<span>0 parts</span>';
+        plist.appendChild(bar);
+        return;
+      }
+
+      if (mode === 'skeleton') {
+        const expected = Math.max(1, Number(pl.object_count) || 1);
+        const visibleSkels = Math.min(expected, 12);
+        const bar = document.createElement('div');
+        bar.className = 'pl-parts-bar';
+        bar.innerHTML = `<span>${expected} part${expected === 1 ? '' : 's'}</span><span class="pl-skel-pill" aria-hidden="true"></span>`;
+        plist.appendChild(bar);
+        for (let i = 0; i < visibleSkels; i += 1) {
+          const sk = document.createElement('div');
+          sk.className = 'pl-skel-row';
+          sk.style.setProperty('--skel-i', String(i));
+          const w = SKEL_WIDTHS[i % SKEL_WIDTHS.length];
+          sk.innerHTML = `
+            <span class="pl-skel-sw"></span>
+            <span class="pl-skel-bar" style="width:${w}%"></span>
+            <span class="pl-skel-ico"></span>
+            <span class="pl-skel-grip"></span>
+          `;
+          plist.appendChild(sk);
+        }
+        if (expected > visibleSkels) {
+          const more = document.createElement('div');
+          more.className = 'pl-skel-more';
+          more.textContent = `+${expected - visibleSkels} more…`;
+          plist.appendChild(more);
+        }
+        return;
+      }
+
+      if (mode === 'cached' && cachedObjs) {
+        const bar = document.createElement('div');
+        bar.className = 'pl-parts-bar';
+        bar.innerHTML = `<span>${cachedObjs.length} part${cachedObjs.length === 1 ? '' : 's'}</span><span class="pl-skel-pill" aria-hidden="true"></span>`;
+        plist.appendChild(bar);
+        for (const obj of cachedObjs) {
+          const row = document.createElement('div');
+          row.className = 'pl-preview-row' + (obj.hidden ? ' is-hidden' : '');
+          row.innerHTML = `
+            <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
+            <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
+            <span class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" aria-hidden="true">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</span>
+            <span class="pl-grip" aria-hidden="true">${SVG_GRIP}</span>
+          `;
+          plist.appendChild(row);
+        }
+        return;
+      }
+
+      const bar = document.createElement('div');
+      bar.className = 'pl-parts-bar';
+      const isObjSel = (o) => o.part_ids.some((id) => printView.selectedIds.has(id));
+      const allSelected = activeObjs.length > 0 && activeObjs.every(isObjSel);
+
+      if (selectMode) {
+        const selAllBtn = document.createElement('button');
+        selAllBtn.className = 'pl-link-pill';
+        selAllBtn.textContent = allSelected ? 'Deselect All' : 'Select All';
+        selAllBtn.onclick = () => {
+          if (allSelected) printView.selectParts([]);
+          else printView.selectParts(activeParts.map((p) => p.id));
+          renderPlatesDrawer();
+          renderSelectionUI();
+          if (ctx.renderContextChip) ctx.renderContextChip();
+        };
+        const doneBtn = document.createElement('button');
+        doneBtn.className = 'pl-link-pill primary';
+        doneBtn.textContent = 'Done';
+        doneBtn.onclick = () => {
+          selectMode = false;
+          renderPlatesDrawer();
+        };
+        bar.appendChild(selAllBtn);
+        bar.appendChild(doneBtn);
+      } else {
+        bar.innerHTML = `<span>${activeObjs.length} part${activeObjs.length === 1 ? '' : 's'}</span>`;
+        if (activeObjs.length > 0) {
+          const enterSelBtn = document.createElement('button');
+          enterSelBtn.className = 'pl-link-pill';
+          enterSelBtn.id = 'btn-pl-select-mode';
+          enterSelBtn.textContent = 'Select';
+          enterSelBtn.onclick = () => {
+            plateSelectMode = false;
+            selectedPlateIds.clear();
+            selectMode = true;
+            renderPlatesDrawer();
+          };
+          bar.appendChild(enterSelBtn);
+        }
+      }
+      plist.appendChild(bar);
+
+      activeObjs.forEach((obj, objIdx) => {
+        const isSel = isObjSel(obj);
+        const row = document.createElement('div');
+        row.className = 'pl-part-row'
+          + (isSel ? ' checked' : '')
+          + (obj.hidden ? ' is-hidden' : '')
+          + (animateReveal ? ' pl-row-reveal' : '');
+        if (animateReveal) row.style.setProperty('--row-i', String(Math.min(objIdx, 6)));
+
+        row.innerHTML = `
+          ${selectMode ? `<span class="pl-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
+          <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
+          <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
+          <button class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" title="${obj.hidden ? 'Show part' : 'Hide part'}" aria-label="${obj.hidden ? 'Show part' : 'Hide part'}">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
+          <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
+        `;
+        row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
+          const dragIds = isSel && printView.selectedIds.size > 0
+            ? [...printView.selectedIds]
+            : [...obj.part_ids];
+          startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
+        });
+        row.onclick = (e) => {
+          if (e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip')) return;
+          if (selectMode) {
+            const next = new Set(printView.selectedIds);
+            if (isSel) obj.part_ids.forEach((id) => next.delete(id));
+            else obj.part_ids.forEach((id) => next.add(id));
+            printView.selectParts([...next]);
+          } else {
+            // Single-tap toggles selection of this object cleanly (tap again deselects!)
+            const onlyThisSelected = isSel && activeObjs.filter(isObjSel).length === 1;
+            if (onlyThisSelected) {
+              printView.selectParts([]);
+            } else {
+              printView.selectParts([...obj.part_ids]);
+              printView.frameSelection(true);
+            }
+          }
+          renderPlatesDrawer();
+          renderSelectionUI();
+          if (ctx.renderContextChip) ctx.renderContextChip();
+        };
+        row.querySelector('.pl-part-hide').onclick = async (e) => {
+          e.stopPropagation();
+          const nextHidden = !obj.hidden;
+          // Optimistic UI & 3D canvas update so toggling feels instant with zero flash
+          const idSet = new Set(obj.part_ids);
+          activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = nextHidden; });
+          printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
+          renderPlatesDrawer();
+          try {
+            const res = await apiPost('/api/plates/parts/visibility', {
+              plate_id: pl.id, part_ids: [...obj.part_ids], hidden: nextHidden,
+            });
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+          } catch (err) {
+            activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = !nextHidden; });
+            printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
+            renderPlatesDrawer();
+            toast(err.message, 2500);
+          }
+        };
+        plist.appendChild(row);
+      });
+    };
+
+    const getOrCreateCard = (pl) => {
+      let entry = plateCardCache.get(pl.id);
+      if (entry) return entry;
+
+      const card = document.createElement('div');
+      card.className = 'pl-card';
+      card.dataset.plateId = pl.id;
+
+      const main = document.createElement('div');
+      main.className = 'pl-card-main';
+      main.innerHTML = `
+        <span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>
+        <div class="pl-thumb-box"></div>
+        <div class="pl-info">
+          <div class="pl-title"></div>
+          <div class="pl-meta"></div>
+        </div>
+        <button class="pl-sq-btn pl-exp-btn" title="Show parts" aria-label="Expand parts">${SVG_CHEVRON}</button>
+      `;
+      card.appendChild(main);
+
+      entry = {
+        id: pl.id,
+        pl,
+        isAct: false,
+        card,
+        main,
+        gripEl: main.querySelector('.pl-grip'),
+        chkEl: null,
+        thumbBox: main.querySelector('.pl-thumb-box'),
+        thumbUrl: null,
+        titleEl: main.querySelector('.pl-title'),
+        metaEl: main.querySelector('.pl-meta'),
+        metaHtml: '',
+        expBtn: main.querySelector('.pl-exp-btn'),
+        partsWrap: null,
+        partsList: null,
+        partsMode: null,
+        skelCount: 0,
+        closeTimer: null,
+      };
+
+      entry.gripEl.addEventListener('pointerdown', (e) => {
+        if (plateSelectMode) return;
+        startPointerDrag(e, entry.card, { type: 'plate', plateId: entry.id }, list);
+      });
+
+      const selectPlate = () => {
+        if (plateSelectMode) return;
+        if (!entry.isAct) requestPlateSwitch(entry.id, { expand: false });
+      };
+      main.onclick = () => {
+        if (!plateSelectMode) return;
+        if (selectedPlateIds.has(entry.id)) selectedPlateIds.delete(entry.id);
+        else selectedPlateIds.add(entry.id);
+        renderPlatesDrawer();
+      };
+      main.querySelector('.pl-info').onclick = selectPlate;
+      entry.thumbBox.onclick = selectPlate;
+      entry.expBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (plateSelectMode) return;
+        if (!entry.isAct) {
+          requestPlateSwitch(entry.id, { expand: true });
+          return;
+        }
+        if (expandedPlateIds.has(entry.id)) expandedPlateIds.delete(entry.id);
+        else expandedPlateIds.add(entry.id);
+        renderPlatesDrawer();
+      };
+
+      plateCardCache.set(pl.id, entry);
+      return entry;
+    };
+
+    // Prune deleted plates from caches
+    for (const pid of [...plateCardCache.keys()]) {
+      if (!plateIdSet.has(pid)) {
+        const old = plateCardCache.get(pid);
+        if (old?.closeTimer) clearTimeout(old.closeTimer);
+        if (old?.card?.parentNode) old.card.remove();
+        plateCardCache.delete(pid);
+        platePartsCache.delete(pid);
+      }
+    }
+
+    const desiredNodes = [];
     plates.forEach((pl, idx) => {
       const isAct = pl.id === effectiveActiveId;
       const isExp = !plateSelectMode && expandedPlateIds.has(pl.id);
@@ -464,224 +725,207 @@ export function createPlatesUI(ctx) {
       const partCount = (isAct && metaMatches) ? activeObjs.length : (pl.object_count ?? '?');
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
-      const card = document.createElement('div');
+      const entry = getOrCreateCard(pl);
+      entry.pl = pl;
+      entry.isAct = isAct;
+
+      const card = entry.card;
       card.className = 'pl-card'
         + (isAct && !plateSelectMode ? ' active' : '')
         + (isPlateSel ? ' checked' : '')
         + (isExp && isAct ? ' expanded' : '')
         + (isBusy ? ' is-busy' : '');
-      card.dataset.plateId = pl.id;
       card.dataset.plateLabel = displayName;
 
-      const main = document.createElement('div');
-      main.className = 'pl-card-main';
-      main.innerHTML = `
-        ${plateSelectMode
-          ? `<span class="pl-chk ${isPlateSel ? 'on' : ''}">${isPlateSel ? '✓' : ''}</span>`
-          : `<span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>`}
-        <div class="pl-thumb-box"></div>
-        <div class="pl-info">
-          <div class="pl-title">${escapeHtml(displayName + subName)}</div>
-          <div class="pl-meta">
-            ${isBusy
-              ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
-              : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
-          </div>
-        </div>
-        ${plateSelectMode ? '' : `<button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>`}
-      `;
+      entry.gripEl.classList.toggle('hidden', plateSelectMode);
+      if (plateSelectMode) {
+        if (!entry.chkEl) {
+          entry.chkEl = document.createElement('span');
+          entry.chkEl.className = 'pl-chk';
+          entry.main.insertBefore(entry.chkEl, entry.thumbBox);
+        }
+        entry.chkEl.classList.toggle('on', isPlateSel);
+        entry.chkEl.textContent = isPlateSel ? '✓' : '';
+      } else if (entry.chkEl) {
+        entry.chkEl.remove();
+        entry.chkEl = null;
+      }
 
-      const thumbBox = main.querySelector('.pl-thumb-box');
+      const fullTitle = displayName + subName;
+      if (entry.titleEl.textContent !== fullTitle) entry.titleEl.textContent = fullTitle;
+
+      const nextMetaHtml = isBusy
+        ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
+        : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`;
+      if (entry.metaHtml !== nextMetaHtml) {
+        entry.metaEl.innerHTML = nextMetaHtml;
+        entry.metaHtml = nextMetaHtml;
+      }
+
+      entry.expBtn.classList.toggle('hidden', plateSelectMode);
+      const expOpen = isExp && isAct;
+      entry.expBtn.classList.toggle('open', expOpen);
+      entry.expBtn.title = expOpen ? 'Hide parts' : 'Show parts';
+
       if (pl.has_thumb) {
         const thumbUrl = `/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${encodeURIComponent(pl.thumb_sig || '1')}`;
         activeThumbUrls.add(thumbUrl);
-        let img = thumbImgCache.get(thumbUrl);
-        if (!img) {
-          img = document.createElement('img');
-          img.alt = '';
-          img.decoding = 'sync';
-          img.src = thumbUrl;
-          thumbImgCache.set(thumbUrl, img);
-        }
-        thumbBox.appendChild(img);
-      } else {
-        thumbBox.innerHTML = `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`;
-      }
-
-      if (plateSelectMode) {
-        main.onclick = () => {
-          if (selectedPlateIds.has(pl.id)) selectedPlateIds.delete(pl.id);
-          else selectedPlateIds.add(pl.id);
-          renderPlatesDrawer();
-        };
-      } else {
-        main.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
-          startPointerDrag(e, card, { type: 'plate', plateId: pl.id }, list);
-        });
-
-        const selectPlate = () => {
-          if (!isAct) requestPlateSwitch(pl.id, { expand: false });
-        };
-        main.querySelector('.pl-info').onclick = selectPlate;
-        main.querySelector('.pl-thumb-box').onclick = selectPlate;
-        main.querySelector('.pl-exp-btn').onclick = (e) => {
-          e.stopPropagation();
-          if (!isAct) {
-            requestPlateSwitch(pl.id, { expand: true });
-            return;
+        if (entry.thumbUrl !== thumbUrl) {
+          let img = thumbImgCache.get(thumbUrl);
+          if (!img) {
+            img = document.createElement('img');
+            img.alt = '';
+            img.decoding = 'async';
+            img.src = thumbUrl;
+            thumbImgCache.set(thumbUrl, img);
           }
-          if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
-          else expandedPlateIds.add(pl.id);
-          renderPlatesDrawer();
-        };
-      }
-      card.appendChild(main);
-
-      // Expandable Parts List for active plate (hidden during Plate Select mode)
-      if (isExp && isAct) {
-        const plist = document.createElement('div');
-        plist.className = 'pl-parts-list';
-        if (!metaMatches) {
-          plist.innerHTML = `<div class="pl-parts-loading"><span class="pd-mini-spin"></span><span>Loading parts…</span></div>`;
-          card.appendChild(plist);
-          list.appendChild(card);
-          return;
-        }
-
-        const bar = document.createElement('div');
-        bar.className = 'pl-parts-bar';
-        const isObjSel = (o) => o.part_ids.some((id) => printView.selectedIds.has(id));
-        const allSelected = activeObjs.length > 0 && activeObjs.every(isObjSel);
-
-        if (selectMode) {
-          const selAllBtn = document.createElement('button');
-          selAllBtn.className = 'pl-link-pill';
-          selAllBtn.textContent = allSelected ? 'Deselect All' : 'Select All';
-          selAllBtn.onclick = () => {
-            if (allSelected) printView.selectParts([]);
-            else printView.selectParts(activeParts.map((p) => p.id));
-            renderPlatesDrawer();
-            renderSelectionUI();
-            if (ctx.renderContextChip) ctx.renderContextChip();
-          };
-          const doneBtn = document.createElement('button');
-          doneBtn.className = 'pl-link-pill primary';
-          doneBtn.textContent = 'Done';
-          doneBtn.onclick = () => {
-            selectMode = false;
-            renderPlatesDrawer();
-          };
-          bar.appendChild(selAllBtn);
-          bar.appendChild(doneBtn);
-        } else {
-          bar.innerHTML = `<span>${activeObjs.length} part${activeObjs.length === 1 ? '' : 's'}</span>`;
-          if (activeObjs.length > 0) {
-            const enterSelBtn = document.createElement('button');
-            enterSelBtn.className = 'pl-link-pill';
-            enterSelBtn.id = 'btn-pl-select-mode';
-            enterSelBtn.textContent = 'Select';
-            enterSelBtn.onclick = () => {
-              plateSelectMode = false;
-              selectedPlateIds.clear();
-              selectMode = true;
-              renderPlatesDrawer();
+          entry.thumbUrl = thumbUrl;
+          entry.thumbBox.style.setProperty('--thumb-i', String(idx % 8));
+          entry.thumbBox.innerHTML = '';
+          entry.thumbBox.appendChild(img);
+          if (img.complete && img.naturalWidth > 0) {
+            entry.thumbBox.classList.remove('is-loading');
+          } else {
+            entry.thumbBox.classList.add('is-loading');
+            const onDone = () => {
+              if (entry.thumbUrl !== thumbUrl) return;
+              entry.thumbBox.classList.remove('is-loading');
             };
-            bar.appendChild(enterSelBtn);
+            const onErr = () => {
+              if (entry.thumbUrl !== thumbUrl) return;
+              entry.thumbBox.classList.remove('is-loading');
+              entry.thumbBox.innerHTML = `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`;
+            };
+            img.addEventListener('load', onDone, { once: true });
+            img.addEventListener('error', onErr, { once: true });
           }
         }
-        plist.appendChild(bar);
-
-        for (const obj of activeObjs) {
-          const isSel = isObjSel(obj);
-          const row = document.createElement('div');
-          row.className = 'pl-part-row' + (isSel ? ' checked' : '') + (obj.hidden ? ' is-hidden' : '');
-
-          row.innerHTML = `
-            ${selectMode ? `<span class="pl-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
-            <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
-            <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
-            <button class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" title="${obj.hidden ? 'Show part' : 'Hide part'}" aria-label="${obj.hidden ? 'Show part' : 'Hide part'}">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
-            <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
-          `;
-          row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
-            const dragIds = isSel && printView.selectedIds.size > 0
-              ? [...printView.selectedIds]
-              : [...obj.part_ids];
-            startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
-          });
-          row.onclick = (e) => {
-            if (e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip')) return;
-            if (selectMode) {
-              const next = new Set(printView.selectedIds);
-              if (isSel) obj.part_ids.forEach((id) => next.delete(id));
-              else obj.part_ids.forEach((id) => next.add(id));
-              printView.selectParts([...next]);
-            } else {
-              // Single-tap toggles selection of this object cleanly (tap again deselects!)
-              const onlyThisSelected = isSel && activeObjs.filter(isObjSel).length === 1;
-              if (onlyThisSelected) {
-                printView.selectParts([]);
-              } else {
-                printView.selectParts([...obj.part_ids]);
-                printView.frameSelection(true);
-              }
-            }
-            renderPlatesDrawer();
-            renderSelectionUI();
-            if (ctx.renderContextChip) ctx.renderContextChip();
-          };
-          row.querySelector('.pl-part-hide').onclick = async (e) => {
-            e.stopPropagation();
-            const nextHidden = !obj.hidden;
-            // Optimistic UI & 3D canvas update so toggling feels instant with zero flash
-            const idSet = new Set(obj.part_ids);
-            activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = nextHidden; });
-            printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
-            renderPlatesDrawer();
-            try {
-              const res = await apiPost('/api/plates/parts/visibility', {
-                plate_id: pl.id, part_ids: [...obj.part_ids], hidden: nextHidden,
-              });
-              if (res.state) await onStateUpdated(res.state, { silent: true });
-            } catch (err) {
-              activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = !nextHidden; });
-              printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
-              renderPlatesDrawer();
-              toast(err.message, 2500);
-            }
-          };
-          plist.appendChild(row);
-        }
-        card.appendChild(plist);
+      } else if (entry.thumbUrl !== '__ph__') {
+        entry.thumbBox.classList.remove('is-loading');
+        entry.thumbBox.innerHTML = `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`;
+        entry.thumbUrl = '__ph__';
       }
 
-      list.appendChild(card);
+      // Smoothly animated expandable Parts Drawer (exact-count shimmer skeleton while loading!)
+      if (expOpen) {
+        if (entry.closeTimer) {
+          clearTimeout(entry.closeTimer);
+          entry.closeTimer = null;
+        }
+        const cached = platePartsCache.get(pl.id);
+        const hasValidCache = Boolean(cached && cached.sig === (pl.thumb_sig || ''));
+        const expectedCount = Number(pl.object_count) || 0;
+        let nextMode = 'real';
+        if (!metaMatches) {
+          if (expectedCount === 0) nextMode = 'empty';
+          else if (hasValidCache) nextMode = 'cached';
+          else nextMode = 'skeleton';
+        }
+
+        if (!entry.partsWrap) {
+          const wrap = document.createElement('div');
+          wrap.className = 'pl-parts-wrap';
+          const inner = document.createElement('div');
+          inner.className = 'pl-parts-inner';
+          const plist = document.createElement('div');
+          plist.className = 'pl-parts-list';
+          inner.appendChild(plist);
+          wrap.appendChild(inner);
+          entry.partsWrap = wrap;
+          entry.partsList = plist;
+          entry.partsMode = nextMode;
+          entry.skelCount = expectedCount;
+          buildPartsContent(plist, pl, nextMode, {
+            animateReveal: false,
+            cachedObjs: hasValidCache ? cached.objs : null,
+          });
+          card.appendChild(wrap);
+          // Force one layout pass so grid-template-rows: 0fr -> 1fr animates smoothly
+          void wrap.offsetHeight;
+          wrap.classList.add('open');
+        } else {
+          entry.partsWrap.classList.add('open');
+          const stayOnSameSkeleton = (
+            nextMode === 'skeleton'
+            && entry.partsMode === 'skeleton'
+            && entry.skelCount === expectedCount
+          );
+          if (!stayOnSameSkeleton) {
+            const animateReveal = (entry.partsMode === 'skeleton' && nextMode === 'real');
+            entry.partsMode = nextMode;
+            entry.skelCount = expectedCount;
+            buildPartsContent(entry.partsList, pl, nextMode, {
+              animateReveal,
+              cachedObjs: hasValidCache ? cached.objs : null,
+            });
+          }
+        }
+      } else if (entry.partsWrap) {
+        if (plateSelectMode) {
+          if (entry.closeTimer) { clearTimeout(entry.closeTimer); entry.closeTimer = null; }
+          entry.partsWrap.remove();
+          entry.partsWrap = null;
+          entry.partsList = null;
+          entry.partsMode = null;
+        } else if (entry.partsWrap.classList.contains('open')) {
+          const closingWrap = entry.partsWrap;
+          closingWrap.classList.remove('open');
+          const cleanup = () => {
+            if (entry.closeTimer) { clearTimeout(entry.closeTimer); entry.closeTimer = null; }
+            if (entry.partsWrap === closingWrap && !closingWrap.classList.contains('open')) {
+              closingWrap.remove();
+              entry.partsWrap = null;
+              entry.partsList = null;
+              entry.partsMode = null;
+            }
+          };
+          closingWrap.addEventListener('transitionend', cleanup, { once: true });
+          entry.closeTimer = setTimeout(cleanup, 260);
+        }
+      }
+
+      desiredNodes.push(card);
     });
     for (const url of [...thumbImgCache.keys()]) {
       if (!activeThumbUrls.has(url)) thumbImgCache.delete(url);
     }
 
-    // End-of-list plate-like "+ New Plate" card (tap to create empty plate, or drop parts here to move onto a new plate!)
+    // End-of-list plate-like "+ New Plate" card (reused in place so it never flashes)
+    let addCard = list.querySelector('#btn-new-plate');
     if (!plateSelectMode && plates.length > 0) {
-      const addCard = document.createElement('div');
-      addCard.id = 'btn-new-plate';
-      addCard.className = 'pl-new-card';
-      addCard.dataset.plateId = '__new__';
-      addCard.dataset.plateLabel = 'New Plate';
-      addCard.innerHTML = `
-        <div class="pl-card-main">
-          <div class="pl-thumb-box pl-new-thumb" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      if (!addCard) {
+        addCard = document.createElement('div');
+        addCard.id = 'btn-new-plate';
+        addCard.className = 'pl-new-card';
+        addCard.dataset.plateId = '__new__';
+        addCard.dataset.plateLabel = 'New Plate';
+        addCard.innerHTML = `
+          <div class="pl-card-main">
+            <div class="pl-thumb-box pl-new-thumb" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </div>
+            <div class="pl-info">
+              <div class="pl-title">New Plate</div>
+              <div class="pl-meta"><span>Tap to add · Drop parts here</span></div>
+            </div>
           </div>
-          <div class="pl-info">
-            <div class="pl-title">New Plate</div>
-            <div class="pl-meta"><span>Tap to add · Drop parts here</span></div>
-          </div>
-        </div>
-      `;
-      addCard.onclick = () => createEmptyPlate();
-      list.appendChild(addCard);
+        `;
+        addCard.onclick = () => createEmptyPlate();
+      }
+      desiredNodes.push(addCard);
+    } else if (addCard) {
+      addCard.remove();
     }
+
+    // Reconcile #plate-list children in place without detaching already-ordered nodes
+    const desiredSet = new Set(desiredNodes);
+    for (const child of [...list.children]) {
+      if (!desiredSet.has(child)) child.remove();
+    }
+    desiredNodes.forEach((node, i) => {
+      const cur = list.children[i];
+      if (cur !== node) list.insertBefore(node, cur || null);
+    });
 
     // Floating / Sticky Selected-Items Toolbar (mutually exclusive: Plates OR Parts, Print world only)
     if (bulkEl) {
