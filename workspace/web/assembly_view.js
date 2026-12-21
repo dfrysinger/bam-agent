@@ -1131,9 +1131,9 @@ export class AssemblyView {
     this.previewPinMesh.visible = false;
   }
 
-  _closestVertexOnScreen(ndc, recs) {
+  _closestVertexOnScreen(ndc, recs, onScreenOnly = true) {
     // Project sampled actual mesh vertices into screen NDC space so we ALWAYS snap to a real point
-    // on the 3D model visually closest to the mouse cursor (never an empty bounding-box corner!).
+    // on the 3D model visually closest to the cursor — never an offscreen selected part!
     let bestPt = null;
     let bestScore = Infinity;
     const worldV = new THREE.Vector3();
@@ -1150,6 +1150,7 @@ export class AssemblyView {
         worldV.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
         projV.copy(worldV).project(this.camera);
         if (projV.z < -1 || projV.z > 1) continue; // behind camera or clipped
+        if (onScreenOnly && (Math.abs(projV.x) > 1.08 || Math.abs(projV.y) > 1.08)) continue;
         const dx = projV.x - ndc.x;
         const dy = projV.y - ndc.y;
         const score = dx * dx + dy * dy;
@@ -1162,7 +1163,7 @@ export class AssemblyView {
     return bestPt;
   }
 
-  _closestSlicePointOnScreen(ndc) {
+  _closestSlicePointOnScreen(ndc, onScreenOnly = true) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
     const { hdr, coords, belowMode, layerIdx, segInLayer } = this.slice3d;
     const layers = hdr.layers;
@@ -1194,6 +1195,7 @@ export class AssemblyView {
         worldV.set(mx, yMid, mz);
         projV.copy(worldV).project(this.camera);
         if (projV.z < -1 || projV.z > 1) continue;
+        if (onScreenOnly && (Math.abs(projV.x) > 1.08 || Math.abs(projV.y) > 1.08)) continue;
         const dx = projV.x - ndc.x;
         const dy = projV.y - ndc.y;
         const score = dx * dx + dy * dy;
@@ -1207,34 +1209,54 @@ export class AssemblyView {
   }
 
   _smartPivotPoint(e) {
-    // Blended Selection + Cursor pivot:
-    // - In 3D Sliced mode (modelRoot hidden): hit-test or snap to visually closest VISIBLE filament bead!
-    // - In Model / Assembly mode: hit point or visually closest vertex on SELECTED part(s) (or whole model).
+    // On-screen-first pivot: NEVER lock rotation/zoom onto an offscreen selected part!
     const ndc = this._ndcFromEvent(e);
     if (this.view3dMode === 'sliced' && this.slice3d) {
       const hit = this.pickSliceMoveAtClient(e.clientX, e.clientY);
       if (hit?.worldPt) return hit.worldPt;
-      const nearBead = this._closestSlicePointOnScreen(ndc);
+      const nearBead = this._closestSlicePointOnScreen(ndc, true);
       if (nearBead) return nearBead;
+      const anyBead = this._closestSlicePointOnScreen(ndc, false);
+      if (anyBead) return anyBead;
       return this._selectionOrModelCenter();
     }
     if (!this.modelRoot.visible) return this._selectionOrModelCenter();
+    const allRecs = [...this.partMeshes.values()].filter((r) => r.mesh.visible);
+    if (!allRecs.length) return this._selectionOrModelCenter();
+
+    // 1. Direct raycast against ALL visible parts under the finger/cursor always wins
     this._raycaster.setFromCamera(ndc, this.camera);
-    let recs = [];
+    const hits = this._raycaster.intersectObjects(allRecs.map((r) => r.mesh), false);
+    if (hits.length > 0) return hits[0].point.clone();
+
+    // 2. If cursor is on empty space, prefer an ON-SCREEN vertex on the current selection first
     if (this.selectedIds.size > 0) {
+      const selRecs = [];
       for (const id of this.selectedIds) {
         const r = this.partMeshes.get(id);
-        if (r && r.mesh.visible) recs.push(r);
+        if (r && r.mesh.visible) selRecs.push(r);
+      }
+      if (selRecs.length) {
+        const nearSel = this._closestVertexOnScreen(ndc, selRecs, true);
+        if (nearSel) return nearSel;
       }
     }
-    if (!recs.length) {
-      recs = [...this.partMeshes.values()].filter((r) => r.mesh.visible);
+
+    // 3. Otherwise snap to the closest ON-SCREEN vertex of ANY visible part (so offscreen selection never hijacks orbit/zoom!)
+    const nearAny = this._closestVertexOnScreen(ndc, allRecs, true);
+    if (nearAny) return nearAny;
+
+    // 4. If no part is on screen at all, pivot on the build plate plane under screen center (clamped to plate)
+    if (this.buildPlateMode) {
+      this._raycaster.setFromCamera({ x: 0, y: 0 }, this.camera);
+      const planeHit = new THREE.Vector3();
+      const bedPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      if (this._raycaster.ray.intersectPlane(bedPlane, planeHit)) {
+        planeHit.x = THREE.MathUtils.clamp(planeHit.x, -128, 128);
+        planeHit.z = THREE.MathUtils.clamp(planeHit.z, -128, 128);
+        return planeHit;
+      }
     }
-    const meshes = recs.map((r) => r.mesh);
-    const hits = this._raycaster.intersectObjects(meshes, false);
-    if (hits.length > 0) return hits[0].point.clone();
-    const nearest = this._closestVertexOnScreen(ndc, recs);
-    if (nearest) return nearest;
     return this._selectionOrModelCenter();
   }
 
@@ -1504,6 +1526,10 @@ export class AssemblyView {
         const now = performance.now();
         for (const [tid, t] of this._touches) {
           if (now - t.ts > 2500) this._touches.delete(tid);
+        }
+        if (this._touches.size === 0 && this._nav?.mode === 'pinch') {
+          this._nav = null;
+          this._hidePivotDot();
         }
         // Primary touch down when not pinching wipes any orphaned ghost touch from iOS UI crossings
         if (e.isPrimary && this._nav?.mode !== 'pinch' && this._touches.size > 0) {

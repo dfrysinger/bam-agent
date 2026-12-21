@@ -3669,8 +3669,10 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
 async function handleLoaded(st, { silent = false } = {}) {
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
-  // Never flash the full-screen loading overlay behind an open Print Drawer during background slice/edit refreshes!
-  const hideOverlay = Boolean(silent || (printUI?.isDrawerOpen() && loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]));
+  // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
+  const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
+  const drawerOpen = Boolean(printUI?.isDrawerOpen() || mobDrawer === 'left' || mobDrawer === 'right');
+  const hideOverlay = Boolean(silent || samePlate || drawerOpen);
   suppressPush = true;
   closePopover();
   closePinPopover();

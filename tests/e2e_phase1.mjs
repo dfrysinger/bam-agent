@@ -105,22 +105,40 @@ try {
   const drawerMetrics = await page.evaluate(() => {
     const lp = document.getElementById('left-panel');
     const cs = getComputedStyle(lp);
+    const width = lp.getBoundingClientRect().width;
     const cards = [...document.querySelectorAll('.pl-card-main')].map((el) => el.getBoundingClientRect().height);
     const rows = [...document.querySelectorAll('.pl-part-row')].map((el) => el.getBoundingClientRect().height);
     const svgs = document.querySelectorAll('.pl-part-hide svg, .pl-exp-btn svg').length;
-    return { overflowY: cs.overflowY, touchAction: cs.touchAction, cards, rows, svgs };
+    return { overflowY: cs.overflowY, touchAction: cs.touchAction, width, cards, rows, svgs };
   });
+  assert(drawerMetrics.width >= 370, `Expected full inset mobile drawer width (~374px on 390px viewport), got ${drawerMetrics.width}`);
   assert(drawerMetrics.overflowY === 'auto', `Expected #left-panel overflow-y auto on mobile, got ${drawerMetrics.overflowY}`);
   assert(drawerMetrics.touchAction.includes('pan-y'), `Expected #left-panel touch-action pan-y, got ${drawerMetrics.touchAction}`);
   assert(drawerMetrics.cards.every((h) => h >= 56), `Plate cards should not be squished: ${JSON.stringify(drawerMetrics.cards)}`);
   assert(drawerMetrics.rows.length === 3 && drawerMetrics.rows.every((h) => h >= 44), `Expanded part rows should be full height: ${JSON.stringify(drawerMetrics.rows)}`);
   assert(drawerMetrics.svgs >= 5, `Expected crisp SVG line-art icons, got ${drawerMetrics.svgs}`);
 
-  // Tapping Eye icon inside Left Drawer must keep Left Drawer OPEN!
+  // Tapping Eye icon inside Left Drawer must keep Left Drawer OPEN and NEVER flash the loading overlay!
+  await page.evaluate(() => {
+    window.__eyeOverlayFlashed = false;
+    const ov = document.getElementById('loading-overlay');
+    const obs = new MutationObserver(() => {
+      if (!ov.classList.contains('hidden')) window.__eyeOverlayFlashed = true;
+    });
+    obs.observe(ov, { attributes: true, attributeFilter: ['class'] });
+    window.__eyeObs = obs;
+  });
   await page.locator('.pl-part-hide').first().click();
-  await page.waitForTimeout(350);
-  const stillOpenAfterEye = await page.locator('#left-panel').evaluate((el) => el.classList.contains('mob-open'));
-  assert(stillOpenAfterEye, 'Tapping Eye icon inside Left Drawer must NOT close the drawer');
+  await page.waitForTimeout(400);
+  const eyeCheck = await page.evaluate(() => {
+    window.__eyeObs?.disconnect();
+    return {
+      stillOpen: document.getElementById('left-panel').classList.contains('mob-open'),
+      overlayFlashed: Boolean(window.__eyeOverlayFlashed),
+    };
+  });
+  assert(eyeCheck.stillOpen, 'Tapping Eye icon inside Left Drawer must NOT close the drawer');
+  assert(!eyeCheck.overlayFlashed, 'Tapping Eye icon must NOT flash the full-screen loading overlay');
   // Toggle Eye back so part stays visible for subsequent checks
   await page.locator('.pl-part-hide').first().click();
   await page.waitForTimeout(350);

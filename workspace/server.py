@@ -155,6 +155,7 @@ class WorkspaceHub:
         self._catalog_cache = None
         self.plate_sessions = {}        # source_file -> PlateWorkingSession
         self.plate_source_map = {}      # working_file -> source_file
+        self.cross_file_undo = []       # list of undo descriptors for cross-.3mf merges/moves
         self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
         self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
         self.printer_mgr = printers.PrinterManager()
@@ -1366,6 +1367,7 @@ class WorkspaceHub:
                 pref_pn = pn
             elif op == "move_parts":
                 tgt_id = body.get("target_plate_id")
+                cross_file_tpl = None
                 if tgt_id == "new":
                     tgt_pn = "new"
                 elif body.get("target_plate_num") is not None:
@@ -1375,10 +1377,37 @@ class WorkspaceHub:
                     if not tpl:
                         raise ValueError("target plate not found: %r" % tgt_id)
                     if tpl["file"] != pl["file"]:
-                        raise ValueError("cannot move parts across different .3mf files")
-                    tgt_pn = tpl["plate_num"]
-                res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn)
-                pref_pn = res.get("target_plate_num") or pn
+                        cross_file_tpl = tpl
+                    else:
+                        tgt_pn = tpl["plate_num"]
+                if cross_file_tpl is not None:
+                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(cross_file_tpl["id"])
+                    part_ids = body.get("part_ids") or []
+                    res = tgt_sess.import_from_3mf(
+                        sess.working_path, pn, tgt_pl["plate_num"],
+                        part_ids=part_ids, auto_pack=True,
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    sess.delete_parts(pn, part_ids)
+                    self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
+                    self.cross_file_undo.append({
+                        "dst_wp": tgt_sess.working_path,
+                        "dst_rev": tgt_sess.revision,
+                        "src_sessions": [sess],
+                        "restored_plates": [],
+                    })
+                    sess = tgt_sess
+                    pref_pn = tgt_pl["plate_num"]
+                    res["moved"] = res.get("imported", len(part_ids))
+                    res["target_plate_num"] = tgt_pl["plate_num"]
+                else:
+                    res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn)
+                    pref_pn = res.get("target_plate_num") or pn
             elif op == "visibility":
                 res = sess.set_parts_visibility(pn, body.get("part_ids") or [], bool(body.get("hidden")))
                 pref_pn = pn
@@ -1396,18 +1425,54 @@ class WorkspaceHub:
                 tgt_pl = next((x for x in self.plates if x["id"] == body.get("target_plate_id")), None)
                 if not src_pl or not tgt_pl:
                     raise ValueError("source and target plates required")
-                if src_pl["file"] != tgt_pl["file"] or src_pl["file"] != pl["file"]:
-                    raise ValueError("cannot merge plates from different .3mf files")
-                res = sess.consolidate(
-                    plate_nums=[tgt_pl["plate_num"], src_pl["plate_num"]],
-                    spacing_mm=float(body.get("spacing_mm") or 4.0),
-                    add_brim=bool(body.get("add_brim", False)),
-                    auto_rotate=bool(body.get("auto_rotate", True)),
-                    split_by_material=bool(body.get("split_by_material", True)),
-                    split_by_color=bool(body.get("split_by_color", False)),
-                    bed_mm=bed_mm, exclude_mm=excl_mm,
-                )
-                pref_pn = tgt_pl["plate_num"]
+                if src_pl["file"] != tgt_pl["file"]:
+                    # Cross-.3mf drag consolidation: destination is the dropped-onto plate (tgt_pl)!
+                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
+                    src_sess, src_pl = self._ensure_plate_session_locked(src_pl["id"])
+                    src_file_plates = [x for x in self.plates if x["file"] == src_sess.working_path]
+                    res = tgt_sess.import_from_3mf(
+                        src_sess.working_path, src_pl["plate_num"], tgt_pl["plate_num"],
+                        auto_pack=True,
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    if len(src_file_plates) > 1:
+                        src_sess.delete_plate(src_pl["plate_num"])
+                        self._sync_plates_after_edit_locked(src_sess, preferred_plate_num=None)
+                        self.cross_file_undo.append({
+                            "dst_wp": tgt_sess.working_path,
+                            "dst_rev": tgt_sess.revision,
+                            "src_sessions": [src_sess],
+                            "restored_plates": [],
+                        })
+                    else:
+                        saved_rec = {k: v for k, v in src_pl.items() if not k.startswith("_")}
+                        self.plates = [x for x in self.plates if x["id"] != src_pl["id"]]
+                        self.cross_file_undo.append({
+                            "dst_wp": tgt_sess.working_path,
+                            "dst_rev": tgt_sess.revision,
+                            "src_sessions": [],
+                            "restored_plates": [saved_rec],
+                        })
+                    sess = tgt_sess
+                    pref_pn = tgt_pl["plate_num"]
+                else:
+                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
+                    res = tgt_sess.consolidate(
+                        plate_nums=[tgt_pl["plate_num"], src_pl["plate_num"]],
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    sess = tgt_sess
+                    pref_pn = tgt_pl["plate_num"]
             elif op == "consolidate":
                 engine = str(body.get("engine") or "outline_2d")
                 if engine == "bambu_cli":
@@ -1422,18 +1487,63 @@ class WorkspaceHub:
                     pref_pn = pn
                 else:
                     pids = body.get("plate_ids")
-                    pnums = [x["plate_num"] for x in self.plates if x["id"] in set(pids)] if pids else None
-                    res = sess.consolidate(
-                        plate_nums=pnums,
-                        part_ids=body.get("part_ids"),
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
-                    )
-                    pref_pn = (res.get("plate_nums") or [pn])[0]
+                    part_ids_filter = body.get("part_ids")
+                    other_file_plates = [
+                        x for x in self.plates
+                        if x["file"] != sess.working_path and (not pids or x["id"] in set(pids))
+                    ] if not part_ids_filter else []
+                    total_before = len(self.plates) if not pids else len(pids)
+                    if other_file_plates:
+                        # Cross-.3mf Consolidate: import all other open plates onto the active plate's working .3mf, then pack!
+                        sess._push_undo("Consolidate across %d plates" % total_before)
+                        saved_others = []
+                        for opl in other_file_plates:
+                            osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
+                            sess.import_from_3mf(
+                                osess.working_path, opl_ref["plate_num"], pn,
+                                auto_pack=False, push_undo=False,
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
+                        other_ids = {x["id"] for x in other_file_plates}
+                        self.plates = [x for x in self.plates if x["id"] not in other_ids]
+                        res = sess.consolidate(
+                            plate_nums=None,
+                            spacing_mm=float(body.get("spacing_mm") or 4.0),
+                            add_brim=bool(body.get("add_brim", False)),
+                            auto_rotate=bool(body.get("auto_rotate", True)),
+                            split_by_material=bool(body.get("split_by_material", True)),
+                            split_by_color=bool(body.get("split_by_color", False)),
+                            bed_mm=bed_mm, exclude_mm=excl_mm,
+                        )
+                        # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
+                        if len(sess.undo_stack) >= 2:
+                            inter_snap, _ = sess.undo_stack.pop()
+                            try:
+                                os.remove(inter_snap)
+                            except OSError:
+                                pass
+                        self.cross_file_undo.append({
+                            "dst_wp": sess.working_path,
+                            "dst_rev": sess.revision,
+                            "src_sessions": [],
+                            "restored_plates": saved_others,
+                        })
+                        res["plates_before"] = total_before
+                        pref_pn = (res.get("plate_nums") or [pn])[0]
+                    else:
+                        pnums = [x["plate_num"] for x in self.plates if x["file"] == sess.working_path and x["id"] in set(pids)] if pids else None
+                        res = sess.consolidate(
+                            plate_nums=pnums,
+                            part_ids=part_ids_filter,
+                            spacing_mm=float(body.get("spacing_mm") or 4.0),
+                            add_brim=bool(body.get("add_brim", False)),
+                            auto_rotate=bool(body.get("auto_rotate", True)),
+                            split_by_material=bool(body.get("split_by_material", True)),
+                            split_by_color=bool(body.get("split_by_color", False)),
+                            bed_mm=bed_mm, exclude_mm=excl_mm,
+                        )
+                        pref_pn = (res.get("plate_nums") or [pn])[0]
             elif op == "autofix":
                 res = sess.autofix_plate(pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm)
                 pref_pn = pn
@@ -1441,9 +1551,27 @@ class WorkspaceHub:
                 res = sess.set_bed_type(body["bed_type"])
                 pref_pn = pn
             elif op == "undo":
+                xf = None
+                if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
+                    xf = self.cross_file_undo.pop()
                 res = sess.undo()
                 if not res.get("ok"):
                     return res
+                if xf:
+                    for ss in xf.get("src_sessions") or []:
+                        ss.undo()
+                        self._sync_plates_after_edit_locked(ss, preferred_plate_num=None)
+                    for rrec in xf.get("restored_plates") or []:
+                        if not any(x["id"] == rrec["id"] for x in self.plates):
+                            restored = dict(rrec)
+                            restored.update({
+                                "_loaded_mesh": None,
+                                "_parsed_slice": None,
+                                "_lint_report": None,
+                                "_layer_cache": {},
+                                "_slice_3d_cache": None,
+                            })
+                            self.plates.append(restored)
                 pref_pn = pn
             elif op == "redo":
                 res = sess.redo()

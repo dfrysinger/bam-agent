@@ -366,9 +366,11 @@ class PlateWorkingSession:
                     pass
         return model_root, res_el, build_el, ms_root, cfg
 
-    def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None):
-        self._push_undo(label)
-        overrides = {}
+    def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None,
+                    extra_files=None, push_undo=True):
+        if push_undo:
+            self._push_undo(label)
+        overrides = dict(extra_files or {})
         if model_root is not None:
             overrides["3D/3dmodel.model"] = ET.tostring(model_root, encoding="utf-8", xml_declaration=True)
         if ms_root is not None:
@@ -774,6 +776,290 @@ class PlateWorkingSession:
             "created": len(created_oids),
             "parked_count": plan["parked_count"],
             "plates_after": len(touched_plates),
+            "revision": rev,
+        }
+
+    def import_from_3mf(self, src_path, src_plate_num, target_plate_num, part_ids=None,
+                        auto_pack=True, spacing_mm=4.0, add_brim=False, auto_rotate=True,
+                        split_by_material=True, split_by_color=False,
+                        bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM,
+                        push_undo=True):
+        """Import parts from another .3mf file's plate into `target_plate_num` of this working copy.
+
+        Safely remaps object IDs, recursively copies referenced local components and external
+        3D/Objects/*.model files (updating 3D/_rels/3dmodel.model.rels), merges model_settings
+        and missing filament color slots, and optionally packs the destination plate collision-free.
+        Never modifies `src_path`.
+        """
+        validate_3mf_zip(src_path)
+        src_parts = _read_3mf_parts_for_layout(src_path, src_plate_num)
+        if part_ids is not None:
+            want = set(part_ids)
+            sel_parts = [p for p in src_parts if p["id"] in want or str(p.get("object_id") or "") in want]
+        else:
+            sel_parts = [p for p in src_parts if not p.get("hidden") and not p.get("parked")] or list(src_parts)
+
+        top_oids = []
+        seen_top = set()
+        part_by_oid = {}
+        for p in sel_parts:
+            oid = str(p.get("object_id") or "")
+            if oid and oid not in seen_top:
+                seen_top.add(oid)
+                top_oids.append(oid)
+                part_by_oid[oid] = p
+        if not top_oids:
+            return {"ok": True, "imported": 0, "plates_before": 2, "plates_after": 1,
+                    "plate_nums": [int(target_plate_num)], "utilization_pct": 0, "revision": self.revision}
+
+        # Read source .3mf XML & sub-models
+        with zipfile.ZipFile(src_path, "r") as szip:
+            s_names = set(szip.namelist())
+            s_model = ET.fromstring(szip.read("3D/3dmodel.model"))
+            s_res = next((ch for ch in s_model if assembly._local(ch.tag) == "resources"), None)
+            s_build = next((ch for ch in s_model if assembly._local(ch.tag) == "build"), None)
+            if s_res is None or s_build is None:
+                raise ValueError("source .3mf missing resources/build")
+            s_ms_raw = szip.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in s_names else None
+            s_ms = _ensure_model_settings_xml(s_ms_raw, list(s_build))
+            s_cfg = {}
+            if "Metadata/project_settings.config" in s_names:
+                try:
+                    s_cfg = json.loads(szip.read("Metadata/project_settings.config"))
+                except ValueError:
+                    pass
+            s_res_by_oid = {str(o.get("id")): o for o in s_res if assembly._local(o.tag) == "object"}
+            s_build_by_oid = {str(it.get("objectid")): it for it in s_build}
+            s_ms_by_oid = {str(o.get("id")): o for o in s_ms.findall("object")}
+
+            # Source plate grid origin from build items being imported
+            src_items = [s_build_by_oid[o] for o in top_oids if o in s_build_by_oid]
+            src_ox, src_oy = (0.0, 0.0)
+            if src_items:
+                xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in src_items]
+                ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in src_items]
+                src_ox = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
+                src_oy = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
+
+            # Collect any external sub-model bytes referenced by imported objects
+            needed_submodels = {}
+            def _collect_deps(oid, visited):
+                if oid in visited or oid not in s_res_by_oid:
+                    return
+                visited.add(oid)
+                obj_el = s_res_by_oid[oid]
+                for el in obj_el.iter():
+                    if assembly._local(el.tag) == "component":
+                        p_attr = next((el.get(k) for k in el.attrib if k == "path" or k.endswith("}path")), None)
+                        if p_attr:
+                            rel_p = p_attr.lstrip("/")
+                            if rel_p in s_names and rel_p not in needed_submodels:
+                                needed_submodels[rel_p] = szip.read(rel_p)
+                        else:
+                            ref_oid = str(el.get("objectid") or "")
+                            if ref_oid:
+                                _collect_deps(ref_oid, visited)
+
+            all_src_oids = set()
+            for o in top_oids:
+                _collect_deps(o, all_src_oids)
+
+        # Read destination working copy state & rels
+        model_root, res_el, build_el, ms_root, cfg = self._read_xml_state()
+        if res_el is None or build_el is None:
+            raise ValueError("destination .3mf missing resources/build")
+
+        with zipfile.ZipFile(self.working_path, "r") as dzip:
+            d_names = set(dzip.namelist())
+            d_rels_raw = dzip.read("3D/_rels/3dmodel.model.rels") if "3D/_rels/3dmodel.model.rels" in d_names else None
+
+        existing_rels = []
+        used_rel_ids = set()
+        if d_rels_raw:
+            try:
+                rroot = ET.fromstring(d_rels_raw)
+                for r in rroot:
+                    if assembly._local(r.tag) == "Relationship":
+                        rid = r.get("Id") or ""
+                        used_rel_ids.add(rid)
+                        existing_rels.append((r.get("Target") or "", rid, r.get("Type") or ""))
+            except ET.ParseError:
+                pass
+
+        # Compute destination plate grid origin from existing items on target_plate_num (or default stride)
+        target_plate_num = int(target_plate_num)
+        tpl = next((pl for pl in ms_root.findall("plate") if int(_get_meta(pl, "plater_id", 1)) == target_plate_num), None)
+        if tpl is None:
+            tpl = ET.SubElement(ms_root, "plate")
+            _set_meta(tpl, "plater_id", str(target_plate_num))
+            _set_meta(tpl, "plater_name", "Plate %d" % target_plate_num)
+
+        dst_plate_oids = {str(_get_meta(mi, "object_id")) for mi in tpl.findall("model_instance") if _get_meta(mi, "object_id")}
+        dst_items = [it for it in build_el if str(it.get("objectid")) in dst_plate_oids]
+        if dst_items:
+            xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in dst_items]
+            ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in dst_items]
+            dst_ox = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
+            dst_oy = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
+        else:
+            dst_ox, dst_oy = _plate_grid_origin(target_plate_num)
+
+        # Allocate unique sub-model paths in destination ZIP & add Relationships
+        extra_files = {}
+        submodel_map = {}
+        sub_seq = 0
+        for rel_p, raw_bytes in needed_submodels.items():
+            sub_seq += 1
+            base = os.path.basename(rel_p)
+            cand = "3D/Objects/imp_%d_%d_%s" % (self.revision + 1, sub_seq, base)
+            while cand in d_names or cand in extra_files:
+                sub_seq += 1
+                cand = "3D/Objects/imp_%d_%d_%s" % (self.revision + 1, sub_seq, base)
+            extra_files[cand] = raw_bytes
+            submodel_map[rel_p] = "/" + cand
+            rel_idx = len(existing_rels) + 1
+            rid = "rel-imp-%d-%d" % (self.revision + 1, rel_idx)
+            while rid in used_rel_ids:
+                rel_idx += 1
+                rid = "rel-imp-%d-%d" % (self.revision + 1, rel_idx)
+            used_rel_ids.add(rid)
+            existing_rels.append(("/" + cand, rid, "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"))
+
+        if submodel_map:
+            rel_lines = [
+                '<?xml version="1.0" encoding="UTF-8"?>',
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+            ]
+            for tgt, rid, rtype in existing_rels:
+                rel_lines.append(' <Relationship Target="%s" Id="%s" Type="%s"/>' % (tgt, rid, rtype))
+            rel_lines.append("</Relationships>")
+            extra_files["3D/_rels/3dmodel.model.rels"] = ("\n".join(rel_lines) + "\n").encode("utf-8")
+
+        # Remap object IDs cleanly
+        used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
+        used_oids |= {str(it.get("objectid")) for it in build_el}
+        oid_map = {}
+        for old_oid in sorted(all_src_oids):
+            new_oid = _next_numeric_id(used_oids)
+            used_oids.add(new_oid)
+            oid_map[old_oid] = new_oid
+
+        def _strip_uuids(elem):
+            for k in [k for k in elem.attrib if k == "UUID" or k.endswith("}UUID")]:
+                del elem.attrib[k]
+
+        # Copy <object> definitions into destination <resources>
+        for old_oid, new_oid in oid_map.items():
+            if old_oid not in s_res_by_oid:
+                continue
+            obj_copy = copy.deepcopy(s_res_by_oid[old_oid])
+            obj_copy.set("id", new_oid)
+            _strip_uuids(obj_copy)
+            for el in obj_copy.iter():
+                if assembly._local(el.tag) == "component":
+                    _strip_uuids(el)
+                    p_key = next((k for k in el.attrib if k == "path" or k.endswith("}path")), None)
+                    if p_key:
+                        old_rel = el.get(p_key).lstrip("/")
+                        if old_rel in submodel_map:
+                            el.set(p_key, submodel_map[old_rel])
+                    else:
+                        ref_oid = str(el.get("objectid") or "")
+                        if ref_oid in oid_map:
+                            el.set("objectid", oid_map[ref_oid])
+            res_el.append(obj_copy)
+
+        # Copy top-level <item> elements, model_settings <object>, and plate <model_instance>
+        dx, dy = dst_ox - src_ox, dst_oy - src_oy
+        imported_count = 0
+        max_ext_needed = 1
+        for old_oid in top_oids:
+            if old_oid not in oid_map or old_oid not in s_build_by_oid:
+                continue
+            new_oid = oid_map[old_oid]
+            it_copy = copy.deepcopy(s_build_by_oid[old_oid])
+            it_copy.set("objectid", new_oid)
+            _strip_uuids(it_copy)
+            m = assembly._parse_3mf_transform(it_copy.get("transform"))
+            m[3] += dx
+            m[7] += dy
+            it_copy.set("transform", _format_3mf_transform(m))
+            build_el.append(it_copy)
+
+            if old_oid in s_ms_by_oid:
+                ms_copy = copy.deepcopy(s_ms_by_oid[old_oid])
+                ms_copy.set("id", new_oid)
+                _del_meta(ms_copy, "bam_hidden")
+                _del_meta(ms_copy, "bam_parked")
+                ext_s = _get_meta(ms_copy, "extruder")
+                if ext_s and str(ext_s).isdigit():
+                    max_ext_needed = max(max_ext_needed, int(ext_s))
+                ms_root.append(ms_copy)
+            else:
+                ms_new = ET.SubElement(ms_root, "object", {"id": new_oid})
+                p_info = part_by_oid.get(old_oid) or {}
+                _set_meta(ms_new, "name", p_info.get("name") or ("Imported %s" % new_oid))
+
+            mi = ET.SubElement(tpl, "model_instance")
+            _set_meta(mi, "object_id", new_oid)
+            _set_meta(mi, "instance_id", "0")
+            imported_count += 1
+
+        # Pad destination filament arrays if imported objects reference higher extruder indices
+        cfg_changed = False
+        if max_ext_needed > 1 and isinstance(cfg, dict):
+            s_cols = s_cfg.get("filament_colour") or []
+            s_types = s_cfg.get("filament_type") or []
+            d_cols = list(cfg.get("filament_colour") or [])
+            d_types = list(cfg.get("filament_type") or [])
+            if len(d_cols) < max_ext_needed:
+                while len(d_cols) < max_ext_needed:
+                    idx = len(d_cols)
+                    d_cols.append(s_cols[idx] if idx < len(s_cols) else "#808080")
+                cfg["filament_colour"] = d_cols
+                cfg_changed = True
+            if len(d_types) < max_ext_needed:
+                while len(d_types) < max_ext_needed:
+                    idx = len(d_types)
+                    d_types.append(s_types[idx] if idx < len(s_types) else "PLA")
+                cfg["filament_type"] = d_types
+                cfg_changed = True
+
+        rev = self._commit_xml(
+            "Import %d part(s) onto Plate %d" % (imported_count, target_plate_num),
+            model_root=model_root, ms_root=ms_root,
+            cfg=(cfg if cfg_changed else None),
+            invalidate_plates=[target_plate_num],
+            extra_files=extra_files,
+            push_undo=push_undo,
+        )
+
+        if auto_pack and imported_count > 0:
+            # Pack destination plate cleanly; collapse the extra intermediate undo snapshot so 1 Undo reverts both!
+            pack_res = self.consolidate(
+                plate_nums=[target_plate_num],
+                spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
+                split_by_material=split_by_material, split_by_color=split_by_color,
+                bed_mm=bed_mm, exclude_mm=exclude_mm,
+            )
+            if push_undo and len(self.undo_stack) >= 2:
+                # Drop the intermediate pre-pack snapshot while keeping the pre-import snapshot!
+                inter_snap, _ = self.undo_stack.pop()
+                try:
+                    os.remove(inter_snap)
+                except OSError:
+                    pass
+            pack_res["imported"] = imported_count
+            pack_res["plates_before"] = 2
+            return pack_res
+
+        return {
+            "ok": True,
+            "imported": imported_count,
+            "plates_before": 2,
+            "plates_after": 1,
+            "plate_nums": [target_plate_num],
+            "utilization_pct": 0,
             "revision": rev,
         }
 

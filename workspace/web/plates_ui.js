@@ -107,22 +107,15 @@ export function createPlatesUI(ctx) {
   async function executePlateDrop(payload, targetPlate, targetDisplayName) {
     if (!payload || !targetPlate) return;
     try {
-      const allPlates = getState()?.plates || [];
-      const srcId = payload.type === 'plate' ? payload.plateId : payload.sourcePlateId;
-      const srcPlObj = allPlates.find((x) => x.id === srcId);
-      if (srcPlObj && srcPlObj.file && targetPlate.file && srcPlObj.file !== targetPlate.file) {
-        toast('Drag between plates in the same .3mf file', 2800);
-        return;
-      }
       if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
         const res = await apiPost('/api/plates/merge', {
-          plate_id: payload.plateId,
+          plate_id: targetPlate.id,
           source_plate_id: payload.plateId,
           target_plate_id: targetPlate.id,
           ...packOpts,
         });
         if (res.state) await onStateUpdated(res.state, { silent: true });
-        showUndoToast(`Consolidated onto ${targetDisplayName}`);
+        showUndoToast(`Consolidated onto ${targetDisplayName}`, targetPlate.id);
       } else if (payload.type === 'part' && payload.sourcePlateId !== targetPlate.id) {
         const res = await apiPost('/api/plates/move-parts', {
           plate_id: payload.sourcePlateId,
@@ -130,7 +123,7 @@ export function createPlatesUI(ctx) {
           target_plate_id: targetPlate.id,
         });
         if (res.state) await onStateUpdated(res.state, { silent: true });
-        showUndoToast(`Moved ${payload.partIds.length} part(s) to ${targetDisplayName}`);
+        showUndoToast(`Moved ${payload.partIds.length} part(s) to ${targetDisplayName}`, targetPlate.id);
       }
     } catch (err) {
       toast(`Plate action failed: ${err.message}`, 3000);
@@ -352,12 +345,21 @@ export function createPlatesUI(ctx) {
           };
           row.querySelector('.pl-part-hide').onclick = async (e) => {
             e.stopPropagation();
+            const nextHidden = !p.hidden;
+            // Optimistic UI & 3D canvas update so toggling feels instant with zero flash
+            p.hidden = nextHidden;
+            const nextHiddenIds = activeParts.filter((x) => x.hidden).map((x) => x.id);
+            printView.setHiddenParts(nextHiddenIds);
+            renderPlatesDrawer();
             try {
               const res = await apiPost('/api/plates/parts/visibility', {
-                plate_id: pl.id, part_ids: [p.id], hidden: !p.hidden,
+                plate_id: pl.id, part_ids: [p.id], hidden: nextHidden,
               });
               if (res.state) await onStateUpdated(res.state, { silent: true });
             } catch (err) {
+              p.hidden = !nextHidden;
+              printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
+              renderPlatesDrawer();
               toast(err.message, 2500);
             }
           };

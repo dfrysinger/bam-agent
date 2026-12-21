@@ -155,6 +155,95 @@ class TestPlateOps(unittest.TestCase):
         with self.assertRaises(plate_ops.Unsafe3MFError):
             plate_ops.validate_3mf_zip(bad_zip)
 
+    def test_cross_3mf_import_inline_and_external_submodels_with_undo(self):
+        # Build a second .3mf using Bambu Studio production-extension external 3D/Objects/object_1.model
+        src_b = os.path.join(self.td.name, "external_sub.3mf")
+        sub_model_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+            ' <resources>\n'
+            '  <object id="1" type="model">\n'
+            '   <mesh>\n'
+            '    <vertices>\n'
+            '     <vertex x="0" y="0" z="0"/><vertex x="30" y="0" z="0"/><vertex x="30" y="25" z="0"/><vertex x="0" y="25" z="0"/>\n'
+            '     <vertex x="0" y="0" z="10"/><vertex x="30" y="0" z="10"/><vertex x="30" y="25" z="10"/><vertex x="0" y="25" z="10"/>\n'
+            '    </vertices>\n'
+            '    <triangles>\n'
+            '     <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/>\n'
+            '     <triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>\n'
+            '     <triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/>\n'
+            '     <triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/>\n'
+            '     <triangle v1="0" v2="4" v3="7"/><triangle v1="0" v2="7" v3="3"/>\n'
+            '     <triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>\n'
+            '    </triangles>\n'
+            '   </mesh>\n'
+            '  </object>\n'
+            ' </resources>\n'
+            ' <build/>\n'
+            '</model>\n'
+        )
+        root_model_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">\n'
+            ' <resources>\n'
+            '  <object id="5" type="model">\n'
+            '   <components><component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components>\n'
+            '  </object>\n'
+            ' </resources>\n'
+            ' <build><item objectid="5" transform="1 0 0 0 1 0 0 0 1 60 60 0"/></build>\n'
+            '</model>\n'
+        )
+        ms_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<config>\n'
+            ' <object id="5"><metadata key="name" value="Imported Bracket"/><metadata key="extruder" value="1"/>'
+            '<part id="1" subtype="normal_part"><metadata key="name" value="Imported Bracket"/></part></object>\n'
+            ' <plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Plate 1"/>'
+            '<model_instance><metadata key="object_id" value="5"/><metadata key="instance_id" value="0"/></model_instance></plate>\n'
+            '</config>\n'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/3D/Objects/object_1.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+            '</Relationships>\n'
+        )
+        with zipfile.ZipFile(src_b, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("3D/3dmodel.model", root_model_xml)
+            z.writestr("3D/Objects/object_1.model", sub_model_xml)
+            z.writestr("3D/_rels/3dmodel.model.rels", rels_xml)
+            z.writestr("Metadata/model_settings.config", ms_xml)
+            z.writestr("Metadata/project_settings.config", '{"filament_colour":["#FF5500"],"filament_type":["PLA"]}')
+        src_b_hash = _sha256(src_b)
+
+        dst_sess = plate_ops.PlateWorkingSession(self.src, work_root=os.path.join(self.td.name, "work_dst"))
+        self.assertEqual(len(dst_sess.get_plate_parts(1)), 2)
+
+        res = dst_sess.import_from_3mf(src_b, 1, 1, auto_pack=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["imported"], 1)
+
+        # Destination now has all 3 parts cleanly loaded & packed with zero violations, and external submodel registered in rels!
+        merged_parts = dst_sess.get_plate_parts(1)
+        self.assertEqual(len(merged_parts), 3)
+        self.assertEqual(layout.detect_plate_violations(merged_parts), [])
+        with zipfile.ZipFile(dst_sess.working_path, "r") as z:
+            names = set(z.namelist())
+            self.assertIn("3D/_rels/3dmodel.model.rels", names)
+            imp_models = [n for n in names if n.startswith("3D/Objects/imp_")]
+            self.assertEqual(len(imp_models), 1)
+            self.assertIn("/" + imp_models[0], z.read("3D/_rels/3dmodel.model.rels").decode("utf-8"))
+
+        # Neither original source .3mf was touched (Invariant I1)
+        self.assertEqual(_sha256(self.src), self.src_hash)
+        self.assertEqual(_sha256(src_b), src_b_hash)
+
+        # Single undo restores destination back to original 2 parts!
+        u = dst_sess.undo()
+        self.assertTrue(u["ok"])
+        self.assertEqual(len(dst_sess.get_plate_parts(1)), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
