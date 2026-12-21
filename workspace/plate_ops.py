@@ -739,6 +739,7 @@ class PlateWorkingSession:
         pl = ET.SubElement(ms_root, "plate")
         _set_meta(pl, "plater_id", str(new_num))
         _set_meta(pl, "plater_name", (name or "").strip() or ("Plate %d" % new_num))
+        _set_meta(pl, "bam_keep_empty", "true")
         rev = self._commit_xml("Create Plate %d" % new_num, ms_root=ms_root, refresh_thumbs=[new_num])
         return {"ok": True, "plate_num": new_num, "name": _get_meta(pl, "plater_name"), "revision": rev}
 

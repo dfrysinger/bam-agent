@@ -511,7 +511,7 @@ export function createPlatesUI(ctx) {
       btnNew.onclick = async () => {
         try {
           const res = await apiPost('/api/plates/create', {});
-          if (res.state) onStateUpdated(res.state);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
           toast(`Created Plate ${res.plate_num}`, 1600);
         } catch (e) {
           toast(e.message, 2500);

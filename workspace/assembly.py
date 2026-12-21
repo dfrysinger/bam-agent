@@ -251,6 +251,7 @@ def _parse_model_settings_plates(xml_bytes):
             "object_ids": obj_ids,
             "gcode_file": (md.get("gcode_file") or "").lstrip("/") or None,
             "thumb_file": (md.get("thumbnail_file") or "").lstrip("/") or None,
+            "keep_empty": md.get("bam_keep_empty") == "true",
         })
     return plates
 
@@ -350,8 +351,9 @@ def inspect_3mf_plates(path):
                     th = cand
                     break
             si = si_map.get(pnum) or {}
-            # Skip empty placeholder plates left by single-plate Bambu Studio CLI exports
-            if not gc and pl["object_ids"] is not None and len(pl["object_ids"]) == 0:
+            # Skip empty placeholder plates left by single-plate Bambu Studio CLI exports,
+            # while keeping explicitly user-created empty plates (bam_keep_empty="true")
+            if not gc and not pl.get("keep_empty") and pl["object_ids"] is not None and len(pl["object_ids"]) == 0:
                 continue
             out.append({
                 "plate_num": pnum,
@@ -420,12 +422,16 @@ def _load_3mf(path, plate_num=None):
 
         # Optional per-plate filtering + Bambu multi-plate grid normalization (307.2 mm plate step)
         plate_offset = (0.0, 0.0)
+        allow_empty_plate = False
         if plate_num is not None:
             ms_plates = _parse_model_settings_plates(
                 z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
             )
             target_pl = next((pl for pl in ms_plates if pl["plate_num"] == int(plate_num)), None)
-            if target_pl and target_pl.get("object_ids"):
+            if target_pl is not None and target_pl.get("object_ids") is not None and len(target_pl["object_ids"]) == 0:
+                build_items = []
+                allow_empty_plate = True
+            elif target_pl and target_pl.get("object_ids"):
                 allowed_oids = set(target_pl["object_ids"])
                 filtered = [it for it in build_items if it["objectid"] in allowed_oids]
                 if filtered:
@@ -551,7 +557,7 @@ def _load_3mf(path, plate_num=None):
             walk("3D/3dmodel.model", item["objectid"], item["transform"], item["objectid"],
                  ms_meta.get(item["objectid"]), (ms_meta.get(item["objectid"]) or {}).get("extruder"))
 
-    if not parts:
+    if not parts and not allow_empty_plate:
         raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)
     return _finalize_assembly(path, "3mf", parts, buffers, extra={
         "filament_colours": fil_cols,
@@ -706,12 +712,15 @@ def _load_obj(path):
 
 
 def _finalize_assembly(path, fmt, parts, buffers, extra=None):
-    minx = min(p["bbox"][0] for p in parts)
-    miny = min(p["bbox"][1] for p in parts)
-    minz = min(p["bbox"][2] for p in parts)
-    maxx = max(p["bbox"][3] for p in parts)
-    maxy = max(p["bbox"][4] for p in parts)
-    maxz = max(p["bbox"][5] for p in parts)
+    if parts:
+        minx = min(p["bbox"][0] for p in parts)
+        miny = min(p["bbox"][1] for p in parts)
+        minz = min(p["bbox"][2] for p in parts)
+        maxx = max(p["bbox"][3] for p in parts)
+        maxy = max(p["bbox"][4] for p in parts)
+        maxz = max(p["bbox"][5] for p in parts)
+    else:
+        minx, miny, minz, maxx, maxy, maxz = 0.0, 0.0, 0.0, 256.0, 256.0, 1.0
     bbox = [round(minx, 3), round(miny, 3), round(minz, 3),
             round(maxx, 3), round(maxy, 3), round(maxz, 3)]
     out = {

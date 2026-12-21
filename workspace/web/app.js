@@ -3959,6 +3959,20 @@ $('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print'
 $('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'left');
 $('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
 $('mob-scrim').onclick = () => setMobDrawer(null);
+
+// Prevent iOS Safari from scrolling/dragging the page or 3D canvas underneath open drawers
+// when a drawer's content fits on screen (scrollHeight <= clientHeight bypasses overscroll-behavior: contain!)
+for (const id of ['left-panel', 'right-panel', 'print-drawer']) {
+  const el = $(id);
+  if (!el) continue;
+  el.addEventListener('touchmove', (e) => {
+    if (e.target.closest('input[type="range"], .pl-grip')) return;
+    if (el.scrollHeight <= el.clientHeight + 1) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+}
+$('mob-scrim')?.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;
 
