@@ -355,8 +355,8 @@ class WorkspaceHub:
                 "name": pl["name"],
                 "has_gcode": pl["has_gcode"],
                 "has_mesh": pl["has_mesh"],
-                "has_thumb": bool(pl.get("thumb_file")),
-                "thumb_sig": self._file_sig(pl["file"]),
+                "has_thumb": True,
+                "thumb_sig": f"iso3d:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
@@ -542,9 +542,34 @@ class WorkspaceHub:
     def plate_thumb(self, plate_id):
         with self.lock:
             pl = next((x for x in self.plates if x["id"] == plate_id), None)
-            if not pl or not pl.get("thumb_file"):
+            if not pl:
                 return None
-            return assembly.read_3mf_entry(pl["file"], pl["thumb_file"])
+            if pl.get("object_count") == 0:
+                return plate_ops.render_empty_plate_thumb_png()
+            fpath = pl["file"]
+            pnum = pl["plate_num"]
+            tfile = pl.get("thumb_file")
+            cached = pl.get("_generated_thumb")
+            # For working copies edited by BamStudio (not unsliced raw Bambu Studio .gcode.3mf),
+            # regenerate if we haven't rendered an isometric 3D thumb yet!
+            is_working = os.path.basename(fpath) == "working.3mf"
+            if tfile:
+                raw = assembly.read_3mf_entry(fpath, tfile)
+                if raw and (not is_working or b"iso3d" in raw[:512]):
+                    return raw
+            if cached:
+                return cached
+        # Render crisp zoomed-in isometric 3D thumbnail outside self.lock
+        try:
+            png = plate_ops.render_plate_thumb_from_file(fpath, plate_num=pnum)
+        except Exception:
+            png = assembly.read_3mf_entry(fpath, tfile) if tfile else plate_ops.render_empty_plate_thumb_png()
+        if png:
+            with self.lock:
+                pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
+                if pl2 is not None and pl2["file"] == fpath and pl2["plate_num"] == pnum:
+                    pl2["_generated_thumb"] = png
+        return png
 
     def open_file(self, path, mode=None, plate=None, world=None, append_plate=False):
         ap = os.path.abspath(os.path.expanduser(path))
