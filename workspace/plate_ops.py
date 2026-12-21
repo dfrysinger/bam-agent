@@ -19,7 +19,9 @@ import zipfile
 from workspace import assembly, layout
 
 MAX_ZIP_ENTRIES = 2000
-MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GB (high-poly MakerWorld 3MF XML meshes easily reach 300-600 MB)
+MAX_ZIP_ENTRY_RATIO = 120.0
+ZIP_RATIO_CHECK_MIN_BYTES = 50 * 1024 * 1024
 MAX_UNDO_DEPTH = 20
 PLATE_STRIDE_MM = 307.2  # 256 mm bed * 1.2 Bambu Studio plate spacing
 
@@ -63,7 +65,11 @@ def validate_3mf_zip(path):
                 raise Unsafe3MFError("symlinks forbidden in archive: %s" % fn)
             total_bytes += info.file_size
             if total_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
-                raise Unsafe3MFError("archive exceeds max uncompressed size (250 MB)")
+                raise Unsafe3MFError("archive exceeds max uncompressed size (1 GB)")
+            if info.file_size >= ZIP_RATIO_CHECK_MIN_BYTES:
+                comp = max(1, int(info.compress_size or 0))
+                if (info.file_size / comp) > MAX_ZIP_ENTRY_RATIO:
+                    raise Unsafe3MFError("suspicious zip compression ratio in entry: %s" % fn)
         if "3D/3dmodel.model" not in set(z.namelist()):
             raise Unsafe3MFError("missing 3D/3dmodel.model")
     return True

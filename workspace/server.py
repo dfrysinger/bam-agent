@@ -555,7 +555,10 @@ class WorkspaceHub:
             is_working = os.path.basename(fpath) == "working.3mf"
             if tfile:
                 raw = assembly.read_3mf_entry(fpath, tfile)
-                if raw and (not is_working or b"iso3d_v2" in raw[:512]):
+                # Serve immediately if non-working, already iso3d_v2, or a native transparent RGBA 3D thumbnail
+                # (old flat-2D and v1 shadow-blob thumbnails were opaque RGB color_type=2 at PNG byte 25).
+                is_rgba_png = bool(raw and len(raw) > 26 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[25] == 6)
+                if raw and (not is_working or b"iso3d_v2" in raw[:512] or is_rgba_png):
                     return raw
             if cached:
                 return cached
