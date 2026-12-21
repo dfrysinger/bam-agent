@@ -196,7 +196,7 @@ def render_empty_plate_thumb_png(size=160):
         return None
 
     ss = size * 2
-    img = Image.new("RGB", (ss, ss), (20, 24, 32))
+    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     # Isometric projection matching the 3D object thumbnails (azimuth -38 deg, elevation 32 deg)
@@ -225,39 +225,35 @@ def render_empty_plate_thumb_png(size=160):
         u, v = proj(x, y, z)
         return (ss * 0.5 + (u - cu) * scale, ss * 0.52 - (v - cv) * scale)
 
-    # Soft drop shadow below build sheet
-    sh_pts = [to_px(x, y, -0.17) for x, y in ((-1.04, -1.04), (1.04, -1.04), (1.04, 1.04), (-1.04, 1.04))]
-    draw.polygon(sh_pts, fill=(13, 16, 22))
-
     # Visible front/side slab thickness edges (z=0 down to z=-0.09)
     # Front-left edge (y=-1) & Front-right edge (x=+1) are camera-facing for az=-38 deg
     e_front = [to_px(-1, -1, 0), to_px(1, -1, 0), to_px(1, -1, -0.09), to_px(-1, -1, -0.09)]
     e_right = [to_px(1, -1, 0), to_px(1, 1, 0), to_px(1, 1, -0.09), to_px(1, -1, -0.09)]
-    draw.polygon(e_front, fill=(42, 50, 65))
-    draw.polygon(e_right, fill=(30, 36, 48))
+    draw.polygon(e_front, fill=(42, 50, 65, 255))
+    draw.polygon(e_right, fill=(30, 36, 48, 255))
 
     # Top textured dark build-plate surface
     top_pts = [to_px(-1, -1, 0), to_px(1, -1, 0), to_px(1, 1, 0), to_px(-1, 1, 0)]
-    draw.polygon(top_pts, fill=(38, 45, 58))
+    draw.polygon(top_pts, fill=(38, 45, 58, 255))
 
     # Subtle 4x4 isometric grid lines on top face
     for i in range(1, 4):
         t = -1.0 + (2.0 * i / 4.0)
-        draw.line([to_px(t, -1, 0), to_px(t, 1, 0)], fill=(54, 64, 82), width=2)
-        draw.line([to_px(-1, t, 0), to_px(1, t, 0)], fill=(54, 64, 82), width=2)
+        draw.line([to_px(t, -1, 0), to_px(t, 1, 0)], fill=(54, 64, 82, 255), width=2)
+        draw.line([to_px(-1, t, 0), to_px(1, t, 0)], fill=(54, 64, 82, 255), width=2)
 
     # Subtle front tab handle & crisp rim highlight
     tab_pts = [to_px(-0.28, -1.0, 0), to_px(0.28, -1.0, 0), to_px(0.22, -1.12, 0), to_px(-0.22, -1.12, 0)]
-    draw.polygon(tab_pts, fill=(56, 66, 84), outline=(88, 102, 128))
-    draw.line(top_pts + [top_pts[0]], fill=(84, 98, 122), width=3)
+    draw.polygon(tab_pts, fill=(56, 66, 84, 255), outline=(88, 102, 128, 255))
+    draw.line(top_pts + [top_pts[0]], fill=(84, 98, 122, 255), width=3)
 
-    # Crisp subtle dashed center target hinting "empty plate"
+    # Crisp subtle center crosshair hinting "empty plate"
     cx0, cy0 = to_px(-0.22, 0, 0)
     cx1, cy1 = to_px(0.22, 0, 0)
     dx0, dy0 = to_px(0, -0.22, 0)
     dx1, dy1 = to_px(0, 0.22, 0)
-    draw.line([(cx0, cy0), (cx1, cy1)], fill=(78, 92, 118), width=3)
-    draw.line([(dx0, dy0), (dx1, dy1)], fill=(78, 92, 118), width=3)
+    draw.line([(cx0, cy0), (cx1, cy1)], fill=(78, 92, 118, 255), width=3)
+    draw.line([(dx0, dy0), (dx1, dy1)], fill=(78, 92, 118, 255), width=3)
 
     out = img.resize((size, size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
@@ -406,7 +402,7 @@ def _render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
     projected.sort(key=lambda t: t[0])
 
     ss = size * 2
-    img = Image.new("RGB", (ss, ss), (20, 24, 32))
+    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     span = max(max_u - min_u, max_v - min_v, 1e-3)
@@ -415,24 +411,18 @@ def _render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
     cv = (min_v + max_v) * 0.5
     half = ss * 0.5
 
-    # Soft grounded shadow ellipse right under the projected objects
-    sh_rx = ((max_u - min_u) * scale) * 0.46
-    sh_ry = max(8.0, ((max_v - min_v) * scale) * 0.24)
-    sh_cy = half + ((max_v - min_v) * scale) * 0.30
-    draw.ellipse([half - sh_rx, sh_cy - sh_ry, half + sh_rx, sh_cy + sh_ry], fill=(13, 16, 22))
-
     for _, u0, v0, u1, v1, u2, v2, fill_rgb in projected:
         pts = (
             (half + (u0 - cu) * scale, half - (v0 - cv) * scale),
             (half + (u1 - cu) * scale, half - (v1 - cv) * scale),
             (half + (u2 - cu) * scale, half - (v2 - cv) * scale),
         )
-        draw.polygon(pts, fill=fill_rgb)
+        draw.polygon(pts, fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], 255))
 
     out = img.resize((size, size), Image.Resampling.LANCZOS)
     from PIL.PngImagePlugin import PngInfo
     pnginfo = PngInfo()
-    pnginfo.add_text("bam_thumb_style", "iso3d")
+    pnginfo.add_text("bam_thumb_style", "iso3d_v2")
     buf = io.BytesIO()
     out.save(buf, format="PNG", optimize=True, pnginfo=pnginfo)
     return buf.getvalue()

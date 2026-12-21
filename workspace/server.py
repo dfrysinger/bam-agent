@@ -356,7 +356,7 @@ class WorkspaceHub:
                 "has_gcode": pl["has_gcode"],
                 "has_mesh": pl["has_mesh"],
                 "has_thumb": True,
-                "thumb_sig": f"iso3d:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
+                "thumb_sig": f"iso3d_v2:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
@@ -555,7 +555,7 @@ class WorkspaceHub:
             is_working = os.path.basename(fpath) == "working.3mf"
             if tfile:
                 raw = assembly.read_3mf_entry(fpath, tfile)
-                if raw and (not is_working or b"iso3d" in raw[:512]):
+                if raw and (not is_working or b"iso3d_v2" in raw[:512]):
                     return raw
             if cached:
                 return cached
