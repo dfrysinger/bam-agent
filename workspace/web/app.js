@@ -5,6 +5,7 @@
 import { AssemblyView } from './assembly_view.js';
 import { createPlatesUI } from './plates_ui.js';
 import { createPrintUI } from './print_ui.js';
+import { createProgressBarManager } from './progress_bar.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -30,6 +31,15 @@ let gcodeActiveRowEl = null;
 let activeGcodeLineLn = null;
 let gcodeGlossDismissed = false;
 let loadingProgressTimer = null;
+let loadingHideSeq = 0;
+const loadProgMgr = createProgressBarManager();
+const APP_LOAD_KEY = 'app_load';
+const APP_LOAD_STEPS = [
+  { id: 'connect', timeoutMs: 8000 },
+  { id: 'mesh', timeoutMs: 12000 },
+  { id: 'slice', timeoutMs: 18000 },
+  { id: 'build', timeoutMs: 8000 },
+];
 let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pendingPin = null;
 let partCategory = 'printed'; // 'printed' | 'hardware'
@@ -256,13 +266,31 @@ const FINISH_LABELS = {
   metal: 'Metal', sparkle: 'Sparkle', wood: 'Wood', translucent: 'Translucent', tpu: 'TPU',
 };
 
+function loadingStepFromHint(pctOrStage) {
+  if (typeof pctOrStage === 'string') return pctOrStage;
+  const n = Number(pctOrStage);
+  if (Number.isNaN(n) || n < 12) return 'connect';
+  if (n < 50) return 'mesh';
+  if (n < 80) return 'slice';
+  return 'build';
+}
+
 function showLoading(title, pct = null, sub = '') {
   const ov = $('loading-overlay');
   if (!ov) return;
+  loadingHideSeq += 1;
   $('empty-state')?.classList.add('hidden');
   const wasHidden = ov.classList.contains('hidden');
   ov.classList.remove('hidden');
-  if (wasHidden) ov.classList.remove('show-progress');
+  if (wasHidden) {
+    ov.classList.remove('show-progress');
+    loadProgMgr.clear(APP_LOAD_KEY);
+  }
+  const ctrl = loadProgMgr.ensure(APP_LOAD_KEY, { steps: APP_LOAD_STEPS });
+  if (pct != null) {
+    ctrl.setActiveStep(loadingStepFromHint(pct));
+  }
+  loadProgMgr.bind(APP_LOAD_KEY, $('loading-bar-fill'));
   if (!loadingProgressTimer && !ov.classList.contains('show-progress')) {
     loadingProgressTimer = setTimeout(() => {
       loadingProgressTimer = null;
@@ -274,7 +302,6 @@ function showLoading(title, pct = null, sub = '') {
     const sp = $('loading-spin-label');
     if (sp) sp.textContent = title;
   }
-  if (pct != null) $('loading-bar-fill').style.width = `${Math.max(4, Math.min(100, Math.round(pct)))}%`;
   if (sub != null) $('loading-sub').textContent = sub;
 }
 
@@ -283,8 +310,20 @@ function hideLoading() {
   loadingProgressTimer = null;
   const ov = $('loading-overlay');
   if (!ov) return;
-  ov.classList.add('hidden');
-  ov.classList.remove('show-progress');
+  const hideNow = () => {
+    ov.classList.add('hidden');
+    ov.classList.remove('show-progress');
+    loadProgMgr.clear(APP_LOAD_KEY);
+  };
+  if (ov.classList.contains('hidden') || !ov.classList.contains('show-progress')) {
+    hideNow();
+    return;
+  }
+  const myHideSeq = ++loadingHideSeq;
+  loadProgMgr.complete(APP_LOAD_KEY, () => {
+    if (myHideSeq !== loadingHideSeq) return;
+    hideNow();
+  });
 }
 
 function toast(msg, ms = 2400) {

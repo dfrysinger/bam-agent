@@ -327,10 +327,11 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   background: rgba(255, 255, 255, 0.1);
 }
 .loading-bar-fill {
-  width: 12%; height: 100%; border-radius: 999px;
+  width: 0%; height: 100%; border-radius: 999px;
   background: linear-gradient(90deg, #2780d8, #45c7ff);
-  transition: width 0.14s ease;
+  will-change: width;
 }
+.loading-bar-fill.done { background: linear-gradient(90deg, #22985d, #38d37b); }
 .loading-sub { font-size: 11px; }
 .toast {
   position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);

@@ -23,6 +23,7 @@ export function createPlatesUI(ctx) {
   let pendingPlateId = null;
   let desiredPlateId = null;
   let selectInFlight = false;
+  const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
   let dupBarOpen = false;
   let dupCount = 3;
   let dupAutoPack = true;
@@ -450,6 +451,7 @@ export function createPlatesUI(ctx) {
     const activeParts = (meta?.parts || []);
     const activeObjs = groupPlateObjects(activeParts);
 
+    const activeThumbUrls = new Set();
     list.innerHTML = '';
     plates.forEach((pl, idx) => {
       const isAct = pl.id === effectiveActiveId;
@@ -459,7 +461,6 @@ export function createPlatesUI(ctx) {
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
       const metaMatches = Boolean(meta && (!meta.plate_id || meta.plate_id === pl.id));
-      const isCatchingUp = isAct && !metaMatches;
       const partCount = (isAct && metaMatches) ? activeObjs.length : (pl.object_count ?? '?');
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
@@ -478,19 +479,34 @@ export function createPlatesUI(ctx) {
         ${plateSelectMode
           ? `<span class="pl-chk ${isPlateSel ? 'on' : ''}">${isPlateSel ? '✓' : ''}</span>`
           : `<span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>`}
-        <div class="pl-thumb-box">
-          ${pl.has_thumb ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${st.version}" alt="" />` : `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`}
-        </div>
+        <div class="pl-thumb-box"></div>
         <div class="pl-info">
           <div class="pl-title">${escapeHtml(displayName + subName)}</div>
           <div class="pl-meta">
             ${isBusy
               ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
-              : `${isCatchingUp ? `<span class="pd-mini-spin" title="Loading 3D view…"></span>` : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span>`}<span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
+              : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
           </div>
         </div>
         ${plateSelectMode ? '' : `<button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>`}
       `;
+
+      const thumbBox = main.querySelector('.pl-thumb-box');
+      if (pl.has_thumb) {
+        const thumbUrl = `/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${encodeURIComponent(pl.thumb_sig || '1')}`;
+        activeThumbUrls.add(thumbUrl);
+        let img = thumbImgCache.get(thumbUrl);
+        if (!img) {
+          img = document.createElement('img');
+          img.alt = '';
+          img.decoding = 'sync';
+          img.src = thumbUrl;
+          thumbImgCache.set(thumbUrl, img);
+        }
+        thumbBox.appendChild(img);
+      } else {
+        thumbBox.innerHTML = `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`;
+      }
 
       if (plateSelectMode) {
         main.onclick = () => {
@@ -641,6 +657,9 @@ export function createPlatesUI(ctx) {
 
       list.appendChild(card);
     });
+    for (const url of [...thumbImgCache.keys()]) {
+      if (!activeThumbUrls.has(url)) thumbImgCache.delete(url);
+    }
 
     // End-of-list plate-like "+ New Plate" card (tap to create empty plate, or drop parts here to move onto a new plate!)
     if (!plateSelectMode && plates.length > 0) {

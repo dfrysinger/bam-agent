@@ -356,6 +356,7 @@ class WorkspaceHub:
                 "has_gcode": pl["has_gcode"],
                 "has_mesh": pl["has_mesh"],
                 "has_thumb": bool(pl.get("thumb_file")),
+                "thumb_sig": self._file_sig(pl["file"]),
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
@@ -2077,7 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None):
+    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None, cache_control="no-store"):
         use_gz = self._accepts_gzip() and (pre_gzip is not None or len(data) > 16384)
         body = pre_gzip if (use_gz and pre_gzip is not None) else (gzip.compress(data, compresslevel=4) if use_gz else data)
         self.send_response(code)
@@ -2086,7 +2087,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -2217,7 +2218,8 @@ class Handler(BaseHTTPRequestHandler):
             if png is None:
                 self._send_json(404, {"ok": False, "error": "thumbnail not found"})
             else:
-                self._send_bytes(200, png, "image/png")
+                cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, png, "image/png", cache_control=cc)
             return
         if p == "/api/assembly/gltf":
             meta = HUB.assembly_meta()
