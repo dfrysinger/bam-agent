@@ -357,6 +357,20 @@
           <span id="as-q-badge" class="as-q-badge hidden">+0</span>
           <button id="btn-autoslice-cancel" class="as-x" type="button" title="Cancel slice" aria-label="Cancel slice">×</button>
         </div>
+        <div id="slice-wait-card" class="slice-wait-card hidden" role="status" aria-live="polite">
+          <div class="swc-head">
+            <strong id="swc-title">Slicing plate…</strong>
+            <span id="swc-pct" class="swc-pct mono">0%</span>
+          </div>
+          <div class="swc-track"><div id="swc-fill" class="swc-fill" data-scale-fill="1"></div></div>
+          <div class="swc-foot">
+            <span id="swc-sub" class="swc-sub">Generating toolpaths</span>
+            <div class="swc-acts">
+              <button id="btn-swc-prioritize" class="pd-link hidden" type="button">Slice Now</button>
+              <button id="btn-swc-cancel" class="pd-link danger" type="button">Cancel</button>
+            </div>
+          </div>
+        </div>
         <div id="gesture-pill" class="gesture-pill hidden"></div>
         <div id="toast" class="toast hidden"></div>
       </div>

@@ -17,8 +17,8 @@ export function createTimeoutProgress({
   steps,
   initialElapsedMs = 0,
   nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
-  finishMinMs = 340,
-  finishMaxMs = 580,
+  finishMinMs = 200,
+  finishMaxMs = 340,
 } = {}) {
   const normSteps = (steps || [])
     .filter((s) => s && Number(s.timeoutMs) > 0)

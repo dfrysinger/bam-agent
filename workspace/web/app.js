@@ -3529,7 +3529,7 @@ function updatePlateViewControls() {
   const hasMesh = !!printMeta;
   const hasSlice = !!printView.slice3d;
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
-  const pv = (state?.plate_view === '3d_model') ? '3d_model' : (hasSlice ? '3d_sliced' : '3d_model');
+  const pv = (state?.plate_view === '3d_sliced') ? '3d_sliced' : '3d_model';
   document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
     const m = btn.dataset.pview;
     btn.disabled = (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
@@ -3562,10 +3562,8 @@ async function setPlateView(pv, sync = true) {
       await loadPrintWorld(state, pk, { showUi: true });
       hideLoading();
     } else {
-      // Auto-slice when user switches to Sliced tab on an edited/unsliced plate
-      toast('Auto-slicing plate…', 2000);
+      // Switch right into Sliced view (empty build plate + prominent centered progress bar) while slicing runs!
       printUI?.autoSliceForSlicedTab();
-      return;
     }
   }
   if (nextPv === '3d_model' && gcodeOpen) {
@@ -5142,12 +5140,16 @@ printUI = createPrintUI({
   onSwitchToSliced: async () => {
     if (state?.world === 'print' && printView.slice3d) await setPlateView('3d_sliced', true);
   },
+  onSwitchToModel: async () => {
+    if (state?.world === 'print') await setPlateView('3d_model', true);
+  },
   onOpenPlateEditRefresh: async ({ silent = false } = {}) => {
     try {
       const r = await fetch('/api/state');
       if (r.ok) {
         const st = await r.json();
-        await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen()) });
+        const wasWaitingSliced = Boolean(state?.plate_view === '3d_sliced' && !printView.slice3d);
+        await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen() || wasWaitingSliced) });
         if (st.has_slice && st.world === 'print' && !printUI.isDrawerOpen()) {
           await setPlateView('3d_sliced', false);
         }

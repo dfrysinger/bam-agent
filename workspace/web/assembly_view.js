@@ -3938,7 +3938,7 @@ export class AssemblyView {
   }
 
   setView3DMode(mode) {
-    const next = (mode === 'sliced' || mode === 'overlay') && this.slice3d ? mode : 'model';
+    const next = (mode === 'sliced' || (mode === 'overlay' && this.slice3d)) ? mode : 'model';
     this.view3dMode = next;
     const isOverlay = next === 'overlay';
     for (const rec of this.partMeshes.values()) {

@@ -29,7 +29,7 @@ function esc(s) {
 export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
-    onSwitchToSliced, onOpenPlateEditRefresh, onSelectPlate,
+    onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate,
   } = ctx;
 
   let drawerOpen = false;
@@ -212,16 +212,63 @@ export function createPrintUI(ctx) {
 
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
-    if (!pill) return;
+    const waitCard = $('slice-wait-card');
+    const st = getState();
     const run = sliceQueue.running;
-    const activePid = getState()?.active_plate_id || null;
+    const activePid = st?.active_plate_id || null;
     const runPid = run?.plate_id || null;
-    const skey = runPid ? sliceTrackKey(runPid) : null;
+    const queuedForActive = (sliceQueue.queued || []).find((q) => q.plate_id === activePid) || null;
+    const skey = runPid ? sliceTrackKey(runPid) : (activePid ? sliceTrackKey(activePid) : null);
     const sCtrl = skey ? progMgr.get(skey) : null;
     const activeAnim = Boolean(sCtrl && sCtrl.isActive());
-    // Hide the floating canvas pill only when Print Drawer is already open on the exact running plate
+
+    // Show prominent centered slicing card over the empty plate when user switched to Sliced tab before slicing finished
+    const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && !st?.has_slice);
+    const activePlateRunning = Boolean(run && runPid === activePid);
+    const activePlateAnim = Boolean(activePid && progMgr.get(sliceTrackKey(activePid))?.isActive());
+    const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateAnim || queuedForActive || run));
+    if (waitCard) {
+      waitCard.classList.toggle('hidden', !showCenterCard);
+      if (showCenterCard) {
+        const titleEl = $('swc-title');
+        const subEl = $('swc-sub');
+        const fillEl = $('swc-fill');
+        const pctEl = $('swc-pct');
+        const prioBtn = $('btn-swc-prioritize');
+        const cancelBtn = $('btn-swc-cancel');
+        const actKey = activePid ? sliceTrackKey(activePid) : skey;
+        const actCtrl = actKey ? progMgr.get(actKey) : null;
+        if (queuedForActive && !activePlateRunning) {
+          if (titleEl) titleEl.textContent = 'Queued to slice…';
+          if (subEl) subEl.textContent = `Waiting for ${run?.plate_label || 'current plate'} (${Math.round(run?.pct || 0)}%)`;
+          if (pctEl) pctEl.textContent = 'Queued';
+          if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
+          if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
+          if (cancelBtn) cancelBtn.dataset.plateId = activePid || '';
+        } else {
+          const curPlate = (st?.plates || []).find((p) => p.id === activePid);
+          const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
+          if (titleEl) titleEl.textContent = lbl;
+          if (subEl) subEl.textContent = run?.stage || 'Generating 3D toolpaths';
+          if (prioBtn) prioBtn.classList.add('hidden');
+          if (cancelBtn) cancelBtn.dataset.plateId = activePid || runPid || '';
+          const bindKey = actCtrl ? actKey : skey;
+          const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
+          if (bindCtrl && bindKey) {
+            progMgr.bind(bindKey, fillEl, pctEl);
+          } else {
+            const f = Math.max(0.04, Math.min(1, (run?.pct || 5) / 100));
+            if (fillEl) fillEl.style.transform = `scaleX(${f.toFixed(4)})`;
+            if (pctEl) pctEl.textContent = `${Math.round(run?.pct || 5)}%`;
+          }
+        }
+      }
+    }
+
+    if (!pill) return;
+    // Hide the floating top pill when the centered Sliced-tab card or Print Drawer is already showing the same slice
     const drawerShowingSamePlate = Boolean(drawerOpen && runPid && printCtx?.plate?.id === runPid);
-    const show = Boolean((run || activeAnim) && !drawerShowingSamePlate);
+    const show = Boolean((run || activeAnim) && !drawerShowingSamePlate && !showCenterCard);
     pill.classList.toggle('hidden', !show);
     if (show && run) {
       const jumpBtn = $('as-jump');
@@ -1424,6 +1471,15 @@ export function createPrintUI(ctx) {
   });
   $('btn-autoslice-cancel')?.addEventListener('click', () => {
     cancelPlateSlice(sliceQueue.running?.plate_id || getState()?.active_plate_id || null);
+  });
+  $('btn-swc-prioritize')?.addEventListener('click', () => {
+    const pid = $('btn-swc-prioritize')?.dataset?.plateId || getState()?.active_plate_id;
+    if (pid) prioritizePlateSlice(pid);
+  });
+  $('btn-swc-cancel')?.addEventListener('click', async () => {
+    const pid = $('btn-swc-cancel')?.dataset?.plateId || getState()?.active_plate_id || null;
+    await cancelPlateSlice(pid);
+    if (onSwitchToModel) onSwitchToModel();
   });
 
   return {
