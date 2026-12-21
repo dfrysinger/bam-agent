@@ -276,6 +276,7 @@ class WorkspaceHub:
         self.lint_report = None
         self.layer_cache = {}
         self._slice_3d_cache = None
+        self._mesh_gz_cache = {}        # id(bytes) -> gzipped bytes (LRU capped at 12 entries)
         self._region_grid = None
         self._region_grid_slice_id = None
         self._region_grid_lock = threading.Lock()
@@ -381,20 +382,27 @@ class WorkspaceHub:
         except Exception:
             return False
         self._restoring = True
+        defer_asm_file = None
         try:
             asm_file = data.get("assembly_file")
+            saved_world = data.get("world")
             if asm_file and os.path.exists(asm_file):
-                try:
-                    self.open_file(asm_file, world="assembly")
-                except Exception:
-                    pass
+                if saved_world == "assembly":
+                    try:
+                        self.open_file(asm_file, world="assembly")
+                    except Exception:
+                        pass
+                else:
+                    # Keep Print World startup instant: hydrate Assembly World in background after active plate is live
+                    defer_asm_file = asm_file
             plates = data.get("plates") or []
             loaded_any_plate = False
             for idx, pl in enumerate(plates):
                 pf = pl.get("file")
                 if pf and os.path.exists(pf):
                     try:
-                        self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate)
+                        # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
+                        self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate, activate=False)
                         loaded_any_plate = True
                         if isinstance(pl.get("view_state"), dict):
                             with self.lock:
@@ -406,10 +414,25 @@ class WorkspaceHub:
             with self.lock:
                 act_file = data.get("active_plate_file")
                 act_num = data.get("active_plate_num")
+                target_pl = None
                 if act_file and self.plates:
-                    match = next((x for x in self.plates if x["file"] == act_file and (act_num is None or x["plate_num"] == act_num)), None)
-                    if match and match["id"] != self.state.get("active_plate_id"):
-                        self._activate_plate_locked(match["id"], preferred_view=data.get("plate_view"))
+                    target_pl = next((x for x in self.plates if x["file"] == act_file and (act_num is None or x["plate_num"] == act_num)), None)
+                if target_pl is None and self.plates:
+                    target_pl = self.plates[-1]
+                if target_pl is not None:
+                    self.state["world"] = "print"
+                    self._activate_plate_locked(target_pl["id"], preferred_view=data.get("plate_view"))
+                    if self.loaded_assembly is None and self.print_loaded_mesh:
+                        self.state["palette"] = {
+                            p["id"]: {
+                                "name": p["name"],
+                                "hex": p["color_hex"],
+                                "finish": p["finish"],
+                                "filament": p.get("filament") or "",
+                                "ams_slot": None,
+                            }
+                            for p in self.print_loaded_mesh["parts"]
+                        }
                 for k in (
                     "world", "plate_view", "layer", "seg_in_layer", "color_mode",
                     "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
@@ -430,6 +453,21 @@ class WorkspaceHub:
                 self.state["version"] += 1
         finally:
             self._restoring = False
+        if defer_asm_file:
+            def _bg_load_asm(fp):
+                try:
+                    asm = assembly.load(fp)
+                    with self.lock:
+                        if self.loaded_assembly is None:
+                            self.loaded_assembly = asm
+                            self.state["assembly_file"] = os.path.abspath(fp)
+                            self.state["has_assembly"] = True
+                            self.state["has_assembly_world"] = True
+                            self._sync_active_world_fields()
+                            self.state["version"] += 1
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_load_asm, args=(defer_asm_file,), daemon=True).start()
         if isinstance(data.get("orchestrator"), dict):
             try:
                 self.orchestrator.recover_orphaned_jobs(data["orchestrator"])
@@ -481,8 +519,33 @@ class WorkspaceHub:
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             p_sig = self._file_sig(st.get("print_file"))
             st["print_sig"] = f"{st.get('active_plate_id') or ''}:{p_sig}" if p_sig else ""
+            # Stable content-addressed slice cache key (survives server restarts so phone IndexedDB hits!)
+            act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
+            if act_pl and st.get("has_slice"):
+                gpath = act_pl.get("_cached_gcode_path") or (self.parsed_slice or {}).get("file") or act_pl.get("file")
+                gsig = self._file_sig(gpath)
+                st["slice_cache_key"] = f"{gsig}:p{act_pl.get('plate_num') or 1}" if gsig else ""
+            else:
+                st["slice_cache_key"] = ""
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
         return st
+
+    def get_pre_gzip(self, buf):
+        """Return (and LRU-cache up to 12 entries) pre-gzipped bytes for large immutable mesh buffers."""
+        if not buf or len(buf) <= 16384:
+            return None
+        bid = id(buf)
+        hit = self._mesh_gz_cache.get(bid)
+        if hit is not None and hit[0] is buf:
+            return hit[1]
+        gz = gzip.compress(buf, compresslevel=4)
+        if len(self._mesh_gz_cache) >= 12:
+            try:
+                self._mesh_gz_cache.pop(next(iter(self._mesh_gz_cache)))
+            except StopIteration:
+                pass
+        self._mesh_gz_cache[bid] = (buf, gz)
+        return gz
 
     def _public_plates(self):
         return [
@@ -904,7 +967,7 @@ class WorkspaceHub:
                     pl2["_generated_thumb"] = png
         return png
 
-    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False):
+    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True):
         ap = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(ap):
             raise FileNotFoundError("file not found: %s" % ap)
@@ -1010,6 +1073,9 @@ class WorkspaceHub:
             else:
                 target_pl = next((x for x in self.plates if x["id"] == target_id), None)
                 pref_view = "3d_sliced" if (target_pl and target_pl["has_gcode"]) else "3d_model"
+
+            if not activate:
+                return None
 
             self.state["world"] = "print"
             self._activate_plate_locked(target_id, preferred_view=pref_view)
@@ -1309,6 +1375,42 @@ class WorkspaceHub:
             except (TypeError, ValueError):
                 default_lh = 0.2
 
+            # Check persistent disk cache for pre-packed i16_001 slice_3d binary so restarts skip re-simplifying!
+            s3d_disk_path = None
+            try:
+                gfile = p.get("file") or ""
+                gsig = self._file_sig(gfile)
+                ab = (self.print_loaded_mesh or {}).get("bbox")
+                ab_sig = tuple(round(v, 1) for v in ab) if ab else None
+                if gsig:
+                    ck_raw = f"s3d_v3_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
+                    ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
+                    s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v3.bin")
+                    if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
+                        with open(s3d_disk_path, "rb") as f:
+                            blob = f.read()
+                        hlen = struct.unpack_from("<I", blob, 0)[0]
+                        hdr_c = json.loads(blob[4:4 + hlen].decode("utf-8"))
+                        sp_r = hdr_c.get("speed_range") or [10.0, 200.0]
+                        fl_r = hdr_c.get("flow_range") or [1.0, 18.0]
+                        self._slice_3d_ranges = (
+                            float(sp_r[0]), max(1e-3, float(sp_r[1]) - float(sp_r[0])),
+                            float(fl_r[0]), max(1e-3, float(fl_r[1]) - float(fl_r[0])),
+                            default_lh,
+                        )
+                        self._slice_3d_cache = blob
+                        self._region_grid = None
+                        self._region_grid_slice_id = id(p)
+                        active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+                        if active_pl is not None:
+                            active_pl["_slice_3d_cache"] = blob
+                            active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
+                        if hdr_c.get("simplified"):
+                            threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
+                        return blob
+            except Exception:
+                s3d_disk_path = None
+
             raw_seg_total = sum(
                 sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
                 for ln in p["layer_nums"]
@@ -1465,11 +1567,16 @@ class WorkspaceHub:
             sp_span = max(1e-3, sp_hi - sp_lo)
             fl_span = max(1e-3, fl_hi - fl_lo)
 
-            coords = bytearray(seg_total * 16)
+            # Pack coordinates as compact Int16 (0.01mm relative to bbox center -> covers 655mm bed at half the bytes!)
+            bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
+            coord_ox = round((float(bb[0]) + float(bb[2])) * 0.5, 2)
+            coord_oy = round((float(bb[1]) + float(bb[3])) * 0.5, 2)
+            coords = bytearray(seg_total * 8)
             attrs = bytearray(seg_total * 4)
             dims = bytearray(seg_total * 4)  # [uint16 w_code, uint16 h_x200]
             env = bytearray(seg_total * 4)   # [uint16 temp_x10, uint16 fan_x10]
             seam_buf = bytearray(len(seams_all) * 16)
+            pack_h4 = struct.Struct("<hhhh").pack_into
             pack_f4 = struct.Struct("<ffff").pack_into
             pack_u2u2 = struct.Struct("<HH").pack_into
 
@@ -1477,7 +1584,11 @@ class WorkspaceHub:
             for ld, segs in filtered_layers:
                 lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
                 for s in segs:
-                    pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+                    qx0 = max(-32767, min(32767, int(round((s[SEG_X0] - coord_ox) * 100.0))))
+                    qy0 = max(-32767, min(32767, int(round((s[SEG_Y0] - coord_oy) * 100.0))))
+                    qx1 = max(-32767, min(32767, int(round((s[SEG_X1] - coord_ox) * 100.0))))
+                    qy1 = max(-32767, min(32767, int(round((s[SEG_Y1] - coord_oy) * 100.0))))
+                    pack_h4(coords, idx * 8, qx0, qy0, qx1, qy1)
                     fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
                     fil = max(0, min(255, int(s[SEG_FIL])))
                     sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
@@ -1562,6 +1673,8 @@ class WorkspaceHub:
                 "raw_seg_total": raw_seg_total,
                 "simplified": simplified,
                 "simplify_tol_mm": simp_tol_mm,
+                "coords_fmt": "i16_001",
+                "coord_origin": [coord_ox, coord_oy],
                 "has_open_shell": _has_open_shell_config(p.get("config")),
                 "seam_total": len(seams_all),
                 "bbox": [round(v, 2) for v in p["bbox"]],
@@ -1598,8 +1711,18 @@ class WorkspaceHub:
             if active_pl is not None:
                 active_pl["_slice_3d_cache"] = blob
                 active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
+            if s3d_disk_path and raw_seg_total > 200_000:
+                def _save_s3d_bg(fp_dst, raw_blob):
+                    try:
+                        tmp_fp = fp_dst + f".{uuid.uuid4().hex[:6]}.tmp"
+                        with open(tmp_fp, "wb") as f:
+                            f.write(raw_blob)
+                        os.replace(tmp_fp, fp_dst)
+                    except OSError:
+                        pass
+                threading.Thread(target=_save_s3d_bg, args=(s3d_disk_path, blob), daemon=True).start()
             if simplified:
-                # Warm the 8x8 spatial region index in the background so zoom-in raw patches respond in ~20ms!
+                # Warm the 16x16x16 spatial region index in the background so zoom-in raw patches respond fast!
                 threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
             return blob
 
@@ -2047,9 +2170,12 @@ class WorkspaceHub:
                         else:
                             tmz = 1e9
 
+                        cam_inside_box = (tmin <= 1e-6)
+                        opaque_stop = 4.5 if cam_inside_box else 2.0
+                        infill_stop = 5 if cam_inside_box else 3
                         opaque_depth = 0.0
                         infill_depth = 0
-                        for _ in range(gn * 3 + 4):
+                        for step_i in range(gn * 3 + 4):
                             bid = (bz << 8) | (by << 4) | bx
                             np, ns, ni = _brick_counts(bid, bz)
                             eff_int = ni if (include_interior or bz == 0) else 0
@@ -2067,18 +2193,22 @@ class WorkspaceHub:
                                         pi = hit_int.get(bid)
                                         if pi is None or sc < pi:
                                             hit_int[bid] = sc
-                                    act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
-                                    density = np / float(act_l)
-                                    opaque_depth += (1.0 if density >= 3.5 else 0.35)
-                                    if opaque_depth >= 2.0:
-                                        break
+                                    # When camera sits inside a narrow cavity brick (step 0), don't let the wall
+                                    # right beside the lens block rays from reaching the surface in front of it!
+                                    if not (cam_inside_box and step_i == 0):
+                                        act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
+                                        density = np / float(act_l)
+                                        opaque_depth += (1.0 if density >= 3.5 else 0.35)
+                                        if opaque_depth >= opaque_stop:
+                                            break
                                 elif eff_int > 0:
                                     pi = hit_int.get(bid)
                                     if pi is None or sc < pi:
                                         hit_int[bid] = sc
-                                    infill_depth += 1
-                                    if infill_depth >= 3:
-                                        break
+                                    if not (cam_inside_box and step_i == 0):
+                                        infill_depth += 1
+                                        if infill_depth >= infill_stop:
+                                            break
 
                             if tmx <= tmy and tmx <= tmz:
                                 bx += step_x
@@ -3376,7 +3506,7 @@ class Handler(BaseHTTPRequestHandler):
         ae = self.headers.get("Accept-Encoding") or ""
         return "gzip" in ae.lower()
 
-    def _send_json(self, code, obj):
+    def _send_json(self, code, obj, cache_control="no-store"):
         body = json.dumps(obj, separators=(",", ":"), default=str).encode("utf-8")
         use_gz = self._accepts_gzip() and len(body) > 8192
         if use_gz:
@@ -3387,7 +3517,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -3467,7 +3597,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/slice/meta":
             meta = HUB.slice_meta()
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"})
+            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"}, cache_control=cc)
             return
         if p == "/api/slice/3d":
             buf = HUB.slice_3d_payload()
@@ -3479,7 +3610,8 @@ class Handler(BaseHTTPRequestHandler):
                     gz_buf = gzip.compress(buf, compresslevel=4)
                     HUB._slice_3d_gz_src = buf
                     HUB._slice_3d_gz_cache = gz_buf
-                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf)
+                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf, cache_control=cc)
             return
         if p == "/api/telemetry/recent":
             lim = int(qs.get("limit", ["50"])[0] or 50)
@@ -3563,7 +3695,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/assembly/meta":
             meta = HUB.assembly_meta()
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"})
+            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"}, cache_control=cc)
             return
         if p.startswith("/api/assembly/mesh/"):
             pid = urllib.parse.unquote(p[len("/api/assembly/mesh/"):])
@@ -3571,11 +3704,13 @@ class Handler(BaseHTTPRequestHandler):
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "part buffer not found"})
             else:
-                self._send_bytes(200, buf, "application/octet-stream")
+                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf), cache_control=cc)
             return
         if p == "/api/print/meta":
             meta = HUB.print_meta()
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no print plate mesh loaded"})
+            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
+            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no print plate mesh loaded"}, cache_control=cc)
             return
         if p.startswith("/api/print/mesh/"):
             pid = urllib.parse.unquote(p[len("/api/print/mesh/"):])
@@ -3583,7 +3718,8 @@ class Handler(BaseHTTPRequestHandler):
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "plate mesh buffer not found"})
             else:
-                self._send_bytes(200, buf, "application/octet-stream")
+                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf), cache_control=cc)
             return
         if p.startswith("/api/plates/") and p.endswith("/thumb"):
             pl_id = urllib.parse.unquote(p[len("/api/plates/"):-len("/thumb")])

@@ -1204,10 +1204,17 @@ export class AssemblyView {
       const step = Math.max(1, Math.floor(segLimit / (li === layerIdx ? 700 : 180)));
       const start = src.start;
       const coords = src.coords;
+      const cSc = src.coordScale || 0;
+      const cOx = src.coordOx || 0;
+      const cOy = src.coordOy || 0;
       for (let s = 0; s < segLimit; s += step) {
         const c4 = (start + s) * 4;
-        const mx = (((coords[c4] + coords[c4 + 2]) * 0.5) + adx) - cx;
-        const mz = -((((coords[c4 + 1] + coords[c4 + 3]) * 0.5) + ady) - cy);
+        const cx0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
+        const cy0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
+        const cx1 = cSc ? (cOx + coords[c4 + 2] * cSc) : coords[c4 + 2];
+        const cy1 = cSc ? (cOy + coords[c4 + 3] * cSc) : coords[c4 + 3];
+        const mx = (((cx0 + cx1) * 0.5) + adx) - cx;
+        const mz = -((((cy0 + cy1) * 0.5) + ady) - cy);
         worldV.set(mx, yMid, mz);
         projV.copy(worldV).project(this.camera);
         if (projV.z < -1 || projV.z > 1) continue;
@@ -2401,8 +2408,11 @@ export class AssemblyView {
     }
     const idx = Math.max(0, Math.min(src.count - 1, Math.round(segInLayer) - 1));
     const c4 = (src.start + idx) * 4;
-    const mx = (src.coords[c4] + src.coords[c4 + 2]) * 0.5;
-    const my = (src.coords[c4 + 1] + src.coords[c4 + 3]) * 0.5;
+    const cSc = src.coordScale || 0;
+    const cOx = src.coordOx || 0;
+    const cOy = src.coordOy || 0;
+    const mx = ((cSc ? (cOx + src.coords[c4] * cSc) : src.coords[c4]) + (cSc ? (cOx + src.coords[c4 + 2] * cSc) : src.coords[c4 + 2])) * 0.5;
+    const my = ((cSc ? (cOy + src.coords[c4 + 1] * cSc) : src.coords[c4 + 1]) + (cSc ? (cOy + src.coords[c4 + 3] * cSc) : src.coords[c4 + 3])) * 0.5;
     this.focusCadPoint(mx, my, lay.z, spanMm, null, animate);
     return true;
   }
@@ -2418,9 +2428,14 @@ export class AssemblyView {
     if (!src.isRaw && segAbs >= (this.slice3d.hdr.seg_total || 0)) return false;
 
     const coords = src.coords;
+    const cSc = src.coordScale || 0;
+    const cOx = src.coordOx || 0;
+    const cOy = src.coordOy || 0;
     const segPt = (idx, useEnd = true) => {
       const c4 = idx * 4;
-      return this._cadToWorld(useEnd ? coords[c4 + 2] : coords[c4], useEnd ? coords[c4 + 3] : coords[c4 + 1], lay.z);
+      const rx = useEnd ? coords[c4 + 2] : coords[c4];
+      const ry = useEnd ? coords[c4 + 3] : coords[c4 + 1];
+      return this._cadToWorld(cSc ? (cOx + rx * cSc) : rx, cSc ? (cOy + ry * cSc) : ry, lay.z);
     };
     const ov = opts.overridePosMm;
     const P = (Array.isArray(ov) && ov.length >= 3)
@@ -2496,6 +2511,10 @@ export class AssemblyView {
     this.selectedPartId = null;
     this.selectedIds.clear();
     this.markDirty(2);
+  }
+
+  clearModel() {
+    this._clearModel();
   }
 
   _makeMaterial(hex, finishName) {
@@ -2757,12 +2776,18 @@ export class AssemblyView {
     const hdr = JSON.parse(hdrText);
     const n = hdr.seg_total || 0;
     const seamN = hdr.seam_total || 0;
+    const isI16Coords = (hdr.coords_fmt === 'i16_001');
+    const coordScale = isI16Coords ? 0.01 : 0;
+    const coordOx = isI16Coords ? ((hdr.coord_origin && hdr.coord_origin[0]) || 0) : 0;
+    const coordOy = isI16Coords ? ((hdr.coord_origin && hdr.coord_origin[1]) || 0) : 0;
     const offCoords = 4 + hdrLen;
-    const offAttrs = offCoords + n * 16;
+    const offAttrs = offCoords + n * (isI16Coords ? 8 : 16);
     const offDims = offAttrs + n * 4;
     const offEnv = offDims + n * 4;
     const offSeams = offEnv + n * 4;
-    const coords = new Float32Array(arrayBuffer, offCoords, n * 4);
+    const coords = isI16Coords
+      ? new Int16Array(arrayBuffer, offCoords, n * 4)
+      : new Float32Array(arrayBuffer, offCoords, n * 4);
     const attrs = new Uint8Array(arrayBuffer, offAttrs, n * 4);
     const dims = new Uint16Array(arrayBuffer, offDims, n * 2);
     const env = new Uint16Array(arrayBuffer, offEnv, n * 2);
@@ -2995,8 +3020,12 @@ export class AssemblyView {
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
-        const mx = (((coords[c4] + coords[c4 + 2]) * 0.5) + adx) - cx;
-        const mz = -((((coords[c4 + 1] + coords[c4 + 3]) * 0.5) + ady) - cy);
+        const cx0 = coordScale ? (coordOx + coords[c4] * coordScale) : coords[c4];
+        const cy0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
+        const cx1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
+        const cy1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
+        const mx = (((cx0 + cx1) * 0.5) + adx) - cx;
+        const mz = -((((cy0 + cy1) * 0.5) + ady) - cy);
         const cell = cellOf(mx, mz, gz);
         const fi = attrs[c4];
         if (interiorFeatSet.has(fi)) {
@@ -3048,10 +3077,14 @@ export class AssemblyView {
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
-        const x0 = (coords[c4] + adx) - cx;
-        const z0 = -((coords[c4 + 1] + ady) - cy);
-        const x1 = (coords[c4 + 2] + adx) - cx;
-        const z1 = -((coords[c4 + 3] + ady) - cy);
+        const rx0 = coordScale ? (coordOx + coords[c4] * coordScale) : coords[c4];
+        const ry0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
+        const rx1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
+        const ry1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
+        const x0 = (rx0 + adx) - cx;
+        const z0 = -((ry0 + ady) - cy);
+        const x1 = (rx1 + adx) - cx;
+        const z1 = -((ry1 + ady) - cy);
         const d2 = i * 2;
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
@@ -3170,7 +3203,10 @@ export class AssemblyView {
           let prevX = null, prevY = null;
           while (i < end && (dims[i * 2] & flagMask) !== 0) {
             const c4 = i * 4;
-            const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+            const x0 = coordScale ? (coordOx + coords[c4] * coordScale) : coords[c4];
+            const y0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
+            const x1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
+            const y1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
             if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
             const segLen = Math.hypot(x1 - x0, y1 - y0);
             run.push({ idx: i, mid: cumLen + segLen * 0.5 });
@@ -3276,7 +3312,7 @@ export class AssemblyView {
 
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, attrs, dims, env, seams, scarfU8,
+      hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
       belowGeo: fastBeadGeo,
       makeCompactBeadMat,
       shellMat, interiorMat, patchMaskTex,
@@ -3334,6 +3370,9 @@ export class AssemblyView {
         start: 0,
         isRaw: true,
         coords: r.coords,
+        coordScale: 0,
+        coordOx: 0,
+        coordOy: 0,
         attrs: r.attrs,
         dims: r.dims,
         env: r.env,
@@ -3346,6 +3385,9 @@ export class AssemblyView {
       start: lay.start || 0,
       isRaw: false,
       coords: s.coords,
+      coordScale: s.coordScale || 0,
+      coordOx: s.coordOx || 0,
+      coordOy: s.coordOy || 0,
       attrs: s.attrs,
       dims: s.dims,
       env: s.env,
@@ -3424,7 +3466,10 @@ export class AssemblyView {
   _matchedFindingSegSet(lay, srcOverride = null) {
     const f = this.highlightedFinding;
     if (!f || !lay || !this.slice3d || f.layer !== lay.layer) return null;
-    const src = srcOverride || { count: lay.count || 0, start: lay.start || 0, coords: this.slice3d.coords };
+    const src = srcOverride || {
+      count: lay.count || 0, start: lay.start || 0, coords: this.slice3d.coords,
+      coordScale: this.slice3d.coordScale || 0, coordOx: this.slice3d.coordOx || 0, coordOy: this.slice3d.coordOy || 0,
+    };
     const matched = new Set();
     if (Array.isArray(f.seg_indices) && f.seg_indices.length > 0 && (!this.slice3d.hdr.simplified || src.isRaw)) {
       for (const ix of f.seg_indices) {
@@ -3434,11 +3479,18 @@ export class AssemblyView {
       const [bx0, by0, bx1, by1] = f.bbox;
       const pad = 0.5;
       const coords = src.coords;
+      const cSc = src.coordScale || 0;
+      const cOx = src.coordOx || 0;
+      const cOy = src.coordOy || 0;
       const start = src.start;
       for (let si = 0; si < src.count; si++) {
         const c4 = (start + si) * 4;
-        const mx = (coords[c4] + coords[c4 + 2]) * 0.5;
-        const my = (coords[c4 + 1] + coords[c4 + 3]) * 0.5;
+        const x0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
+        const y0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
+        const x1 = cSc ? (cOx + coords[c4 + 2] * cSc) : coords[c4 + 2];
+        const y1 = cSc ? (cOy + coords[c4 + 3] * cSc) : coords[c4 + 3];
+        const mx = (x0 + x1) * 0.5;
+        const my = (y0 + y1) * 0.5;
         if (mx >= bx0 - pad && mx <= bx1 + pad && my >= by0 - pad && my <= by1 + pad) {
           matched.add(si);
         }
@@ -3542,13 +3594,20 @@ export class AssemblyView {
         };
 
         const end = start + cnt;
+        const cSc = src.coordScale || 0;
+        const cOx = src.coordOx || 0;
+        const cOy = src.coordOy || 0;
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
           const c4 = i * 4;
-          const x0 = (coords[c4] + adx) - cx;
-          const z0 = -((coords[c4 + 1] + ady) - cy);
-          const x1 = (coords[c4 + 2] + adx) - cx;
-          const z1 = -((coords[c4 + 3] + ady) - cy);
+          const rx0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
+          const ry0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
+          const rx1 = cSc ? (cOx + coords[c4 + 2] * cSc) : coords[c4 + 2];
+          const ry1 = cSc ? (cOy + coords[c4 + 3] * cSc) : coords[c4 + 3];
+          const x0 = (rx0 + adx) - cx;
+          const z0 = -((ry0 + ady) - cy);
+          const x1 = (rx1 + adx) - cx;
+          const z1 = -((ry1 + ady) - cy);
           const dx = x1 - x0;
           const dz = z1 - z0;
           const len = Math.hypot(dx, dz);
@@ -3610,8 +3669,10 @@ export class AssemblyView {
           let isChainEnd = (i + 1 >= end);
           if (!isChainEnd) {
             const nc4 = (i + 1) * 4;
-            const nx0 = (coords[nc4] + adx) - cx;
-            const nz0 = -((coords[nc4 + 1] + ady) - cy);
+            const nrx0 = cSc ? (cOx + coords[nc4] * cSc) : coords[nc4];
+            const nry0 = cSc ? (cOy + coords[nc4 + 1] * cSc) : coords[nc4 + 1];
+            const nx0 = (nrx0 + adx) - cx;
+            const nz0 = -((nry0 + ady) - cy);
             if (Math.hypot(nx0 - x1, nz0 - z1) > 0.08) isChainEnd = true;
           }
           if (isChainEnd) {
@@ -4002,9 +4063,15 @@ export class AssemblyView {
         let layBestSeg = -1;
         const start = src.start;
         const coords = src.coords;
+        const cSc = src.coordScale || 0;
+        const cOx = src.coordOx || 0;
+        const cOy = src.coordOy || 0;
         for (let s = 0; s < segLimit; s++) {
           const c4 = (start + s) * 4;
-          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+          const x0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
+          const y0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
+          const x1 = cSc ? (cOx + coords[c4 + 2] * cSc) : coords[c4 + 2];
+          const y1 = cSc ? (cOy + coords[c4 + 3] * cSc) : coords[c4 + 3];
           const minX = x0 < x1 ? x0 : x1, maxX = x0 > x1 ? x0 : x1;
           if (cadX < minX - tol - 0.1 || cadX > maxX + tol + 0.1) continue;
           const minY = y0 < y1 ? y0 : y1, maxY = y0 > y1 ? y0 : y1;
@@ -4176,8 +4243,13 @@ export class AssemblyView {
       z = -((pose.pos[1] + ady) - cy);
     } else {
       const c4 = segAbs * 4;
-      x = ((segN > 0 ? src.coords[c4 + 2] : src.coords[c4]) + adx) - cx;
-      z = -(((segN > 0 ? src.coords[c4 + 3] : src.coords[c4 + 1]) + ady) - cy);
+      const cSc = src.coordScale || 0;
+      const cOx = src.coordOx || 0;
+      const cOy = src.coordOy || 0;
+      const rx = segN > 0 ? src.coords[c4 + 2] : src.coords[c4];
+      const ry = segN > 0 ? src.coords[c4 + 3] : src.coords[c4 + 1];
+      x = ((cSc ? (cOx + rx * cSc) : rx) + adx) - cx;
+      z = -(((cSc ? (cOy + ry * cSc) : ry) + ady) - cy);
       y = lay.z - cz;
     }
     this.nozzleGroup.position.set(x, y, z);

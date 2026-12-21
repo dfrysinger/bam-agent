@@ -67,9 +67,9 @@ let printHiddenParts = new Set();
 let bgWorldPromise = null;
 let bgWorldName = null;
 
-// Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
+// Persistent IndexedDB binary cache with LRU byte-budget eviction (auto-invalidated by content signature!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v7';
+const CACHE_SCHEMA_VER = 'v8';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -77,10 +77,11 @@ const blobCache = (() => {
     if (typeof indexedDB === 'undefined') return Promise.resolve(null);
     dbPromise = new Promise((resolve) => {
       try {
-        const req = indexedDB.open('bam_workspace_blobs', 1);
+        const req = indexedDB.open('bam_workspace_blobs', 2);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs');
+          if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => resolve(null);
@@ -89,6 +90,46 @@ const blobCache = (() => {
       }
     });
     return dbPromise;
+  };
+  const byteSizeOf = (val) => {
+    if (!val) return 0;
+    if (typeof val.byteLength === 'number') return val.byteLength;
+    try { return JSON.stringify(val).length * 2; } catch (_) { return 4096; }
+  };
+  const enforceLruBudget = async (db, keepKey) => {
+    const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
+    const maxTotalBytes = isMob ? (220 * 1024 * 1024) : (520 * 1024 * 1024);
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(['blobs', 'meta'], 'readwrite');
+        const bStore = tx.objectStore('blobs');
+        const mStore = tx.objectStore('meta');
+        const entries = [];
+        const curReq = mStore.openCursor();
+        curReq.onsuccess = () => {
+          const cur = curReq.result;
+          if (cur) {
+            const v = cur.value || {};
+            entries.push({ key: cur.key, bytes: v.bytes || 0, ts: v.ts || 0 });
+            cur.continue();
+          } else {
+            let total = entries.reduce((acc, e) => acc + e.bytes, 0);
+            if (total > maxTotalBytes) {
+              entries.sort((a, b) => a.ts - b.ts);
+              for (const e of entries) {
+                if (total <= maxTotalBytes) break;
+                if (e.key === keepKey) continue;
+                bStore.delete(e.key);
+                mStore.delete(e.key);
+                total -= e.bytes;
+              }
+            }
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
   };
   return {
     async get(key) {
@@ -99,7 +140,16 @@ const blobCache = (() => {
         try {
           const tx = db.transaction('blobs', 'readonly');
           const req = tx.objectStore('blobs').get(key);
-          req.onsuccess = () => resolve(req.result ?? null);
+          req.onsuccess = () => {
+            const val = req.result ?? null;
+            if (val != null) {
+              try {
+                const mtx = db.transaction('meta', 'readwrite');
+                mtx.objectStore('meta').put({ bytes: byteSizeOf(val), ts: Date.now() }, key);
+              } catch (_) {}
+            }
+            resolve(val);
+          };
           req.onerror = () => resolve(null);
         } catch (_) { resolve(null); }
       });
@@ -108,14 +158,17 @@ const blobCache = (() => {
       if (!key || val == null) return;
       const db = await open();
       if (!db) return;
-      return new Promise((resolve) => {
+      const bytes = byteSizeOf(val);
+      await new Promise((resolve) => {
         try {
-          const tx = db.transaction('blobs', 'readwrite');
+          const tx = db.transaction(['blobs', 'meta'], 'readwrite');
           tx.objectStore('blobs').put(val, key);
+          tx.objectStore('meta').put({ bytes, ts: Date.now() }, key);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
         } catch (_) { resolve(); }
       });
+      enforceLruBudget(db, key);
     },
     async prune(keepTokens = []) {
       const db = await open();
@@ -123,15 +176,27 @@ const blobCache = (() => {
       const tokens = keepTokens.filter(Boolean);
       return new Promise((resolve) => {
         try {
-          const tx = db.transaction('blobs', 'readwrite');
+          const tx = db.transaction(['blobs', 'meta'], 'readwrite');
           const store = tx.objectStore('blobs');
+          const mStore = tx.objectStore('meta');
           const req = store.getAllKeys();
           req.onsuccess = () => {
             const keys = req.result || [];
+            // Purge old schema versions immediately so upgraded caches don't waste phone storage!
+            for (const k of keys) {
+              const ks = String(k);
+              if (!ks.includes(`:${CACHE_SCHEMA_VER}:`)) {
+                store.delete(k);
+                mStore.delete(k);
+              }
+            }
             if (keys.length > 220) {
               for (const k of keys) {
                 const ks = String(k);
-                if (!tokens.some((tok) => ks.includes(tok))) store.delete(k);
+                if (!tokens.some((tok) => ks.includes(tok))) {
+                  store.delete(k);
+                  mStore.delete(k);
+                }
               }
             }
           };
@@ -143,29 +208,36 @@ const blobCache = (() => {
   };
 })();
 
-async function cachedJson(cacheKey, url) {
+function withVersionParam(url, ver) {
+  if (!ver) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(ver)}`;
+}
+
+async function cachedJson(cacheKey, url, ver = '') {
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
     if (hit) return hit;
   }
-  const r = await fetch(url);
+  const r = await fetch(withVersionParam(url, ver));
   if (!r.ok) return null;
   const data = await r.json();
   if (cacheKey) blobCache.set(cacheKey, data);
   return data;
 }
 
-async function cachedBuffer(cacheKey, url) {
+async function cachedBuffer(cacheKey, url, ver = '') {
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
     if (hit && hit.byteLength > 0) return hit;
   }
+  const fetchUrl = withVersionParam(url, ver);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const r = await fetch(url);
+      const r = await fetch(fetchUrl);
       if (r.ok) {
         const ab = await r.arrayBuffer();
-        const maxCacheBytes = window.innerWidth <= 900 ? (12 * 1024 * 1024) : (64 * 1024 * 1024);
+        const maxCacheBytes = window.innerWidth <= 900 ? (96 * 1024 * 1024) : (192 * 1024 * 1024);
         if (cacheKey && ab.byteLength > 0 && ab.byteLength <= maxCacheBytes) {
           blobCache.set(cacheKey, ab);
         }
@@ -3617,12 +3689,17 @@ async function setPlateView(pv, sync = true) {
     if (state.has_slice) {
       // Slice already completed on server — load its 3D toolpaths immediately instead of re-slicing!
       const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|1|${state.slice_version || 0}`;
-      await loadPrintWorld(state, pk, { showUi: true });
+      await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
       hideLoading();
     } else {
       // Switch right into Sliced view (empty build plate + prominent centered progress bar) while slicing runs!
       printUI?.autoSliceForSlicedTab();
     }
+  } else if (nextPv === '3d_model' && printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0) {
+    // CAD model mesh was deferred because plate opened directly in Sliced view — hydrate it on demand now!
+    const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|${state.has_slice ? 1 : 0}|${state.slice_version || 0}`;
+    await loadPrintWorld(state, pk, { showUi: true, forceMesh: true });
+    hideLoading();
   }
   if (nextPv === '3d_model' && gcodeOpen) {
     setGcodeOpen(false, false);
@@ -3748,13 +3825,13 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
   updateUndoRedoBtns();
   const sig = st.assembly_sig || '';
   const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-  const data = await cachedJson(metaKey, '/api/assembly/meta');
+  const data = await cachedJson(metaKey, '/api/assembly/meta', sig);
   if (!data) return;
   asmMeta = data;
   loadedAsmFile = st.assembly_file;
   const fetchPart = (pid) => {
     const pk = sig ? `asm_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`);
+    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, sig);
   };
   await asmView.loadAssembly(asmMeta, st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
@@ -3778,10 +3855,12 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
 }
 
 let printLoadSeq = 0;
+let loadedSliceCacheKey = null;
 
-async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
-  // Deduplicate concurrent loads for the exact same plateKey (e.g. SSE 'loaded' + 'slice_progress:done' racing)
-  if (inFlightPrintLoad && inFlightPrintLoad.key === plateKey) {
+async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, forceSlice = false } = {}) {
+  // Deduplicate concurrent loads for the exact same plateKey + mode request
+  const dedupKey = `${plateKey}|m${forceMesh ? 1 : 0}|s${forceSlice ? 1 : 0}`;
+  if (inFlightPrintLoad && inFlightPrintLoad.key === dedupKey) {
     return inFlightPrintLoad.promise;
   }
   const runPromise = (async () => {
@@ -3789,62 +3868,81 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
     const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
     const samePlateReload = Boolean(prevPlateId && prevPlateId === st.active_plate_id && printMeta);
     const sig = st.print_sig || '';
+    const sliceSig = st.slice_cache_key || `${sig}:${st.slice_version || 0}`;
+    const wantSlicedTab = Boolean(st.has_slice && (forceSlice || st.plate_view === '3d_sliced'));
+    const wantMeshNow = Boolean(forceMesh || !wantSlicedTab || st.plate_view === '3d_model');
+    const wantSliceNow = Boolean(st.has_slice && (forceSlice || st.plate_view !== '3d_model'));
     const reuseMesh = Boolean(samePlateReload && sig && sig === loadedPrintSig && printMeta && printView.partMeshes.size > 0);
+    const reuseSlice = Boolean(samePlateReload && sliceSig && sliceSig === loadedSliceCacheKey && printView.slice3d);
     const preservedCam = samePlateReload ? printView.getCameraState() : null;
     const preservedSel = samePlateReload ? [...printView.selectedIds] : [];
     loadedPlateKey = plateKey;
-    sliceMeta = null;
-    activeGcodeLineLn = null;
-    gcodeCurrentData = null;
-    printView.setNozzlePose(null);
-    // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
-    printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
+
+    if (!reuseSlice) {
+      sliceMeta = null;
+      loadedSliceCacheKey = null;
+      activeGcodeLineLn = null;
+      gcodeCurrentData = null;
+      printView.setNozzlePose(null);
+      // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
+      printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
+    }
     const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
     const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
 
-    if (!reuseMesh) {
+    // Always fetch tiny print_meta JSON first (or reuse) so Left Panel part list renders right away,
+    // while ONLY downloading the heavy 3D CAD mesh when on Model tab (or explicitly requested)!
+    let pm = samePlateReload ? printMeta : null;
+    if (!pm) {
       printMeta = null;
       loadedPrintSig = null;
       printHiddenParts.clear();
-      if (showUi && !samePlateReload) showLoading(plTitle, 14, 'Fetching plate geometry');
+      if (!wantMeshNow) {
+        printView.clearModel?.();
+      }
+      if (showUi && !samePlateReload) showLoading(plTitle, 14, wantSlicedTab ? 'Fetching plate info' : 'Fetching plate geometry');
       const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-      const pm = await cachedJson(pmKey, '/api/print/meta');
+      pm = await cachedJson(pmKey, '/api/print/meta', sig);
       if (mySeq !== printLoadSeq) return false;
       if (pm) {
         printMeta = pm;
-        loadedPrintSig = sig || null;
-        // Update Left Panel immediately once tiny meta JSON arrives — before heavy 3D mesh/slice finishes!
         platesUI?.renderPlatesDrawer();
         const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
         for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
-        const fetchPart = (pid) => {
-          const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-          return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`);
-        };
-        await printView.loadAssembly(printMeta, null, (done, total) => {
-          if (mySeq !== printLoadSeq) return;
-          if (showUi && !samePlateReload) {
-            const span = st.has_slice ? 26 : 78;
-            showLoading(plTitle, 16 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
-          }
-        }, fetchPart);
-        if (mySeq !== printLoadSeq) return false;
-        if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
-        if (preservedSel.length) {
-          const validIds = new Set((pm.parts || []).map((p) => p.id));
-          printView.selectParts(preservedSel.filter((id) => validIds.has(id)));
-        }
       }
     }
-    if (st.has_slice) {
+
+    if (wantMeshNow && !reuseMesh && pm) {
+      if (showUi) showLoading(plTitle, 20, 'Loading 3D model mesh');
+      const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
+      const fetchPart = (pid) => {
+        const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
+        return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`, sig);
+      };
+      await printView.loadAssembly(printMeta, null, (done, total) => {
+        if (mySeq !== printLoadSeq) return;
+        if (showUi) {
+          const span = wantSliceNow ? 30 : 74;
+          showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
+        }
+      }, fetchPart);
+      if (mySeq !== printLoadSeq) return false;
+      loadedPrintSig = sig || null;
+      if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
+      if (preservedSel.length) {
+        const validIds = new Set((pm.parts || []).map((p) => p.id));
+        printView.selectParts(preservedSel.filter((id) => validIds.has(id)));
+      }
+    }
+
+    if (wantSliceNow && !reuseSlice) {
       gcodeCurrentData = null;
-      if (showUi) showLoading('Loading Sliced Toolpaths…', 52, 'Reading 3D layers');
-      const sliceSig = `${sig}:${st.slice_version || 0}`;
-      const smKey = sig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
-      const s3Key = sig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
+      if (showUi) showLoading('Loading Sliced Toolpaths…', wantMeshNow ? 56 : 24, 'Reading 3D layers');
+      const smKey = sliceSig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
+      const s3Key = sliceSig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const [smData, ab] = await Promise.all([
-        cachedJson(smKey, '/api/slice/meta'),
-        cachedBuffer(s3Key, '/api/slice/3d'),
+        cachedJson(smKey, '/api/slice/meta', sliceSig),
+        cachedBuffer(s3Key, '/api/slice/3d', sliceSig),
       ]);
       if (mySeq !== printLoadSeq) return false;
       if (smData) {
@@ -3857,6 +3955,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
         rawLayerCacheKey = sliceSig || plateKey || '';
         clearTimeout(rawLayerFetchTimer);
         const hdr = printView.loadSlice3D(ab);
+        loadedSliceCacheKey = sliceSig || null;
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
         const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
         activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
@@ -3883,17 +3982,19 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
       }
     }
     if (mySeq !== printLoadSeq) return false;
-    if (!reuseMesh) {
+    if (!samePlateReload || (!reuseMesh && wantMeshNow)) {
       const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
       if (savedPrintCam) {
         printView.setCameraState(savedPrintCam);
       } else {
         printView.fitCamera('iso', false);
       }
-      const prePrintThumb = printView.captureThumbDataUrl(true);
-      if (prePrintThumb) {
-        worldThumbs.print = prePrintThumb;
-        saveCachedThumb('print', sig, prePrintThumb);
+      if (wantMeshNow) {
+        const prePrintThumb = printView.captureThumbDataUrl(true);
+        if (prePrintThumb) {
+          worldThumbs.print = prePrintThumb;
+          saveCachedThumb('print', sig, prePrintThumb);
+        }
       }
     }
     renderFindingList();
@@ -3901,7 +4002,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
     platesUI?.renderSelectionUI();
     return true;
   })();
-  inFlightPrintLoad = { key: plateKey, promise: runPromise };
+  inFlightPrintLoad = { key: dedupKey, promise: runPromise };
   try {
     return await runPromise;
   } finally {
@@ -4048,8 +4149,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       .finally(() => { bgWorldPromise = null; bgWorldName = null; });
   }
 
-  // Keep IndexedDB tidy in the background (retains current assembly & active plate)
-  blobCache.prune([st.assembly_sig, st.print_sig]).catch(() => {});
+  // Keep IndexedDB tidy in the background (retains current assembly, active plate, and active slice)
+  blobCache.prune([st.assembly_sig, st.print_sig, st.slice_cache_key]).catch(() => {});
 
   if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
     await applyRemoteFocus(st.focus, st);
