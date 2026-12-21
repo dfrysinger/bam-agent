@@ -82,8 +82,12 @@ class PrintOrchestrator:
         self._cancel_events = {}      # job_id -> threading.Event
         self._workers = {}            # printer_id -> threading.Thread
         self._slice_cache = {}        # slice_key -> slice_result_dict
-        self._slice_inflight = {}     # slice_key -> {"event": Event, "result": None, "error": None, "pct": 0}
-        self._active_slice_keys = {}  # plate_num -> latest desired slice_key
+        self._slice_inflight = {}     # slice_key -> job dict (running or queued)
+        self._active_slice_keys = {}  # scope_key (plate_id or plate_num) -> latest desired slice_key
+        self._slice_running = None    # currently executing single-lane job dict or None
+        self._slice_queue = []        # FIFO list of pending job dicts
+        self._slice_worker = None     # single background slicer thread
+        self._slice_timeout_s = 180.0
 
     # --- Persistence & Startup Orphan Recovery (I4 / §5.5) ---
 
@@ -258,76 +262,321 @@ class PrintOrchestrator:
             self._persist()
         return {"ok": True, "printer_id": pr["id"], "cycled": True}
 
-    # --- Speculative & Exact-Key Slicing (§5.3 / CHK-06(i)) ---
+    # --- Single-Lane Server-Owned Slice Queue (§5.3 / CHK-06(i)) ---
 
-    def start_slice(self, slice_req):
-        """Start or join an exact-key background slice. Returns immediately."""
-        key = slice_req["slice_key"]
-        plate_num = int(slice_req.get("plate_num") or 1)
+    def _public_slice_job_locked(self, job, position=0):
+        now = self.clock()
+        started_at = job.get("started_at")
+        elapsed_s = max(0.0, now - started_at) if (job["state"] == "running" and started_at is not None) else 0.0
+        return {
+            "plate_id": job.get("plate_id"),
+            "plate_num": job.get("plate_num"),
+            "plate_label": job.get("plate_label") or ("Plate %d" % int(job.get("plate_num") or 1)),
+            "slice_key": job.get("slice_key"),
+            "state": job.get("state"),
+            "pct": int(job.get("pct") or 0),
+            "stage": job.get("stage") or "",
+            "elapsed_s": round(elapsed_s, 2),
+            "timeout_s": int(job.get("timeout_s") or self._slice_timeout_s),
+            "priority": bool(job.get("priority")),
+            "position": int(position),
+        }
+
+    def get_slice_queue_state(self):
+        """Return authoritative single-lane slice queue snapshot for UI hydration & SSE."""
         with self.lock:
-            self._active_slice_keys[plate_num] = key
-            if key in self._slice_cache:
-                cached = self._slice_cache[key]
-                return {"ok": True, "state": "done", "cached": True, "result": cached}
-            if key in self._slice_inflight:
-                return {"ok": True, "state": "running", "joined": True, "pct": self._slice_inflight[key]["pct"]}
-            ev = threading.Event()
-            slot = {"event": ev, "result": None, "error": None, "pct": 5, "stage": "Slicing…"}
-            self._slice_inflight[key] = slot
+            running = self._public_slice_job_locked(self._slice_running, 0) if self._slice_running else None
+            queued = [self._public_slice_job_locked(j, i + 1) for i, j in enumerate(self._slice_queue)]
+            by_plate = {}
+            if running and running.get("plate_id"):
+                by_plate[running["plate_id"]] = dict(running)
+            for idx, qj in enumerate(queued):
+                pid = qj.get("plate_id")
+                if pid:
+                    entry = dict(qj)
+                    entry["ahead"] = idx + (1 if running else 0)
+                    if running:
+                        entry["running_label"] = running["plate_label"]
+                    by_plate[pid] = entry
+            return {
+                "running": running,
+                "queued": queued,
+                "queued_count": len(queued),
+                "by_plate": by_plate,
+            }
 
-        def _run():
+    def _emit_slice_queue(self):
+        self.emit_cb("slice_queue", self.get_slice_queue_state())
+
+    def _ensure_slice_worker_locked(self):
+        if self._slice_worker is not None and self._slice_worker.is_alive():
+            return
+        th = threading.Thread(target=self._slice_worker_loop, daemon=True)
+        self._slice_worker = th
+        th.start()
+
+    def _slice_worker_loop(self):
+        while True:
+            with self.lock:
+                if not self._slice_queue:
+                    self._slice_running = None
+                    self._slice_worker = None
+                    return
+                job = self._slice_queue.pop(0)
+                if job["cancel_event"].is_set():
+                    job["state"] = "cancelled"
+                    self._slice_inflight.pop(job["slice_key"], None)
+                    job["done_event"].set()
+                    continue
+                job["state"] = "running"
+                job["started_at"] = self.clock()
+                job["pct"] = max(5, int(job.get("pct") or 5))
+                job["stage"] = "Slicing…"
+                self._slice_running = job
+            self._emit_slice_queue()
+
+            key = job["slice_key"]
+            plate_id = job.get("plate_id")
+            plate_num = job.get("plate_num")
+            scope_key = job["scope_key"]
+            slice_req = job["req"]
+
             def _prog(pct, stage):
                 with self.lock:
-                    slot["pct"] = pct
-                    slot["stage"] = stage
-                    is_current = (self._active_slice_keys.get(plate_num) == key)
+                    if job["cancel_event"].is_set():
+                        return
+                    job["pct"] = int(pct)
+                    job["stage"] = stage
+                    is_current = (self._active_slice_keys.get(scope_key) == key)
                 if is_current:
-                    self.emit_cb("slice_progress", {"plate_num": plate_num, "state": "running", "pct": pct, "stage": stage})
+                    self.emit_cb("slice_progress", {
+                        "plate_id": plate_id, "plate_num": plate_num,
+                        "state": "running", "pct": int(pct), "stage": stage,
+                    })
+                    self._emit_slice_queue()
 
             try:
                 _prog(12, "Slicing…")
                 res = self.slice_runner(slice_req, _prog)
                 with self.lock:
-                    slot["result"] = res
-                    slot["pct"] = 100
-                    self._slice_cache[key] = res
-                    is_current = (self._active_slice_keys.get(plate_num) == key)
+                    was_cancelled = job["cancel_event"].is_set()
+                    if was_cancelled:
+                        job["state"] = "cancelled"
+                    else:
+                        job["result"] = res
+                        job["pct"] = 100
+                        job["state"] = "done"
+                        self._slice_cache[key] = res
+                    is_current = (not was_cancelled) and (self._active_slice_keys.get(scope_key) == key)
                 if is_current:
-                    self.emit_cb("slice_progress", {"plate_num": plate_num, "state": "done", "pct": 100, "summary": res.get("summary")})
+                    self.emit_cb("slice_progress", {
+                        "plate_id": plate_id, "plate_num": plate_num,
+                        "state": "done", "pct": 100, "summary": res.get("summary"),
+                    })
             except Exception as e:
+                is_cancel = job["cancel_event"].is_set() or (getattr(e, "exit_code", None) == 130)
                 with self.lock:
-                    slot["error"] = str(e)
-                    is_current = (self._active_slice_keys.get(plate_num) == key)
+                    if is_cancel:
+                        job["state"] = "cancelled"
+                        job["error"] = "Slice cancelled"
+                    else:
+                        job["state"] = "error"
+                        job["error"] = str(e)
+                    is_current = (not is_cancel) and (self._active_slice_keys.get(scope_key) == key)
                 if is_current:
-                    self.emit_cb("slice_progress", {"plate_num": plate_num, "state": "error", "error": str(e)})
+                    self.emit_cb("slice_progress", {
+                        "plate_id": plate_id, "plate_num": plate_num,
+                        "state": "error", "error": str(e),
+                    })
             finally:
                 with self.lock:
-                    ev.set()
-                    self._slice_inflight.pop(key, None)
+                    if self._slice_running is job:
+                        self._slice_running = None
+                    if self._slice_inflight.get(key) is job:
+                        self._slice_inflight.pop(key, None)
+                    job["done_event"].set()
+                self._emit_slice_queue()
 
-        th = threading.Thread(target=_run, daemon=True)
-        th.start()
-        return {"ok": True, "state": "running", "pct": 5}
+    def _cancel_jobs_for_scope_locked(self, scope_key, keep_key=None):
+        """Cancel any queued or running job for `scope_key` whose slice_key != keep_key."""
+        changed = False
+        kept_queue = []
+        for qj in self._slice_queue:
+            if qj["scope_key"] == scope_key and qj["slice_key"] != keep_key:
+                qj["cancel_event"].set()
+                qj["state"] = "cancelled"
+                if self._slice_inflight.get(qj["slice_key"]) is qj:
+                    self._slice_inflight.pop(qj["slice_key"], None)
+                qj["done_event"].set()
+                changed = True
+            else:
+                kept_queue.append(qj)
+        self._slice_queue = kept_queue
+        if (
+            self._slice_running is not None
+            and self._slice_running["scope_key"] == scope_key
+            and self._slice_running["slice_key"] != keep_key
+        ):
+            self._slice_running["cancel_event"].set()
+            changed = True
+        return changed
+
+    def start_slice(self, slice_req, priority=False, preempt=False):
+        """Enqueue or join an exact-key slice on the single-lane queue. Returns immediately."""
+        key = slice_req["slice_key"]
+        plate_num = int(slice_req.get("plate_num") or 1)
+        plate_id = slice_req.get("plate_id")
+        plate_label = slice_req.get("plate_label") or ("Plate %d" % plate_num)
+        scope_key = plate_id or plate_num
+        timeout_s = float(slice_req.get("timeout_s") or self._slice_timeout_s)
+
+        emit_after = False
+        with self.lock:
+            self._active_slice_keys[scope_key] = key
+
+            # 1. Exact cache hit -> supersede stale jobs for this plate and return immediately
+            if key in self._slice_cache:
+                emit_after = self._cancel_jobs_for_scope_locked(scope_key, keep_key=key)
+                cached = self._slice_cache[key]
+                res_out = {"ok": True, "state": "done", "cached": True, "result": cached}
+            else:
+                # 2. Exact match already running -> join without restarting!
+                if self._slice_running is not None and self._slice_running["slice_key"] == key and not self._slice_running["cancel_event"].is_set():
+                    if priority:
+                        self._slice_running["priority"] = True
+                    pub = self._public_slice_job_locked(self._slice_running, 0)
+                    res_out = {"ok": True, "state": "running", "joined": True, "pct": pub["pct"], "elapsed_s": pub["elapsed_s"], "job": pub}
+                else:
+                    # 3. Exact match already queued -> join (and promote if priority)
+                    existing_idx = next((i for i, j in enumerate(self._slice_queue) if j["slice_key"] == key), None)
+                    if existing_idx is not None:
+                        job = self._slice_queue[existing_idx]
+                        if priority:
+                            job["priority"] = True
+                            if existing_idx > 0:
+                                self._slice_queue.pop(existing_idx)
+                                self._slice_queue.insert(0, job)
+                                emit_after = True
+                            if preempt and self._slice_running is not None and not self._slice_running.get("priority"):
+                                self._slice_running["cancel_event"].set()
+                                emit_after = True
+                        pos = self._slice_queue.index(job) + 1
+                        pub = self._public_slice_job_locked(job, pos)
+                        res_out = {"ok": True, "state": "queued", "joined": True, "position": pos, "job": pub}
+                    else:
+                        # 4. Supersede any stale slice for this same plate and enqueue fresh job
+                        self._cancel_jobs_for_scope_locked(scope_key, keep_key=key)
+                        cancel_ev = threading.Event()
+                        req_copy = dict(slice_req)
+                        req_copy["cancel_event"] = cancel_ev
+                        job = {
+                            "slice_key": key,
+                            "scope_key": scope_key,
+                            "plate_id": plate_id,
+                            "plate_num": plate_num,
+                            "plate_label": plate_label,
+                            "req": req_copy,
+                            "priority": bool(priority),
+                            "state": "queued",
+                            "pct": 0,
+                            "stage": "Queued",
+                            "queued_at": self.clock(),
+                            "started_at": None,
+                            "timeout_s": timeout_s,
+                            "cancel_event": cancel_ev,
+                            "done_event": threading.Event(),
+                            "result": None,
+                            "error": None,
+                        }
+                        if priority:
+                            self._slice_queue.insert(0, job)
+                            if preempt and self._slice_running is not None and not self._slice_running.get("priority"):
+                                self._slice_running["cancel_event"].set()
+                        else:
+                            self._slice_queue.append(job)
+                        self._slice_inflight[key] = job
+                        self._ensure_slice_worker_locked()
+                        emit_after = True
+                        will_run_now = (self._slice_running is None and self._slice_queue and self._slice_queue[0] is job)
+                        pos = 0 if will_run_now else (self._slice_queue.index(job) + 1)
+                        res_out = {
+                            "ok": True,
+                            "state": "running" if will_run_now else "queued",
+                            "pct": 5 if will_run_now else 0,
+                            "position": pos,
+                            "job": self._public_slice_job_locked(job, pos),
+                        }
+
+        if emit_after:
+            self._emit_slice_queue()
+        res_out["queue"] = self.get_slice_queue_state()
+        return res_out
+
+    def cancel_slice(self, plate_id=None, cancel_all=False):
+        """Cancel the running/queued slice for `plate_id` (or active running job if None), terminating CLI."""
+        cancelled = []
+        with self.lock:
+            if cancel_all:
+                if self._slice_running is not None:
+                    self._slice_running["cancel_event"].set()
+                    cancelled.append(self._slice_running.get("plate_id") or self._slice_running.get("scope_key"))
+                for qj in self._slice_queue:
+                    qj["cancel_event"].set()
+                    qj["state"] = "cancelled"
+                    if self._slice_inflight.get(qj["slice_key"]) is qj:
+                        self._slice_inflight.pop(qj["slice_key"], None)
+                    qj["done_event"].set()
+                    cancelled.append(qj.get("plate_id") or qj.get("scope_key"))
+                self._slice_queue = []
+            elif plate_id is None:
+                if self._slice_running is not None:
+                    self._slice_running["cancel_event"].set()
+                    cancelled.append(self._slice_running.get("plate_id") or self._slice_running.get("scope_key"))
+            else:
+                if self._cancel_jobs_for_scope_locked(plate_id, keep_key=None):
+                    cancelled.append(plate_id)
+                if self._active_slice_keys.get(plate_id):
+                    self._active_slice_keys.pop(plate_id, None)
+        if cancelled:
+            self._emit_slice_queue()
+        return {"ok": True, "cancelled": cancelled, "queue": self.get_slice_queue_state()}
+
+    def prioritize_slice(self, plate_id):
+        """Promote `plate_id`'s queued slice to the front and cancel any speculative running slice ahead of it."""
+        promoted = False
+        with self.lock:
+            idx = next((i for i, j in enumerate(self._slice_queue) if j.get("plate_id") == plate_id or j["scope_key"] == plate_id), None)
+            if idx is not None:
+                job = self._slice_queue.pop(idx)
+                job["priority"] = True
+                self._slice_queue.insert(0, job)
+                if self._slice_running is not None and self._slice_running["scope_key"] != job["scope_key"]:
+                    if not self._slice_running.get("priority"):
+                        self._slice_running["cancel_event"].set()
+                promoted = True
+        if promoted:
+            self._emit_slice_queue()
+        return {"ok": True, "promoted": promoted, "queue": self.get_slice_queue_state()}
 
     def _join_or_run_exact_slice(self, slice_req):
-        """Join ONLY an exact slice_key match (never stale options/mapping), else slice fresh."""
+        """Join ONLY an exact slice_key match (never stale options/mapping), promoting & preempting speculative work."""
         key = slice_req["slice_key"]
         with self.lock:
             if key in self._slice_cache:
                 return self._slice_cache[key]
-            inflight = self._slice_inflight.get(key)
-        if inflight is None:
-            self.start_slice(slice_req)
-            with self.lock:
-                if key in self._slice_cache:
-                    return self._slice_cache[key]
-                inflight = self._slice_inflight.get(key)
-        if inflight is not None:
-            inflight["event"].wait(timeout=320.0)
-            if inflight["error"]:
-                raise RuntimeError(inflight["error"])
-            if inflight["result"] is not None:
-                return inflight["result"]
+        self.start_slice(slice_req, priority=True, preempt=True)
+        with self.lock:
+            if key in self._slice_cache:
+                return self._slice_cache[key]
+            job = self._slice_inflight.get(key)
+        if job is not None:
+            job["done_event"].wait(timeout=320.0)
+            if job.get("state") == "cancelled":
+                raise RuntimeError("slice cancelled")
+            if job.get("error"):
+                raise RuntimeError(job["error"])
+            if job.get("result") is not None:
+                return job["result"]
         with self.lock:
             if key in self._slice_cache:
                 return self._slice_cache[key]
@@ -429,6 +678,8 @@ class PrintOrchestrator:
         pinned_key = build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_profiles)
 
         slice_req = {
+            "plate_id": req.get("plate_id"),
+            "plate_label": req.get("plate_label"),
             "slice_key": pinned_key,
             "print_sig": print_sig,
             "plate_num": plate_num,

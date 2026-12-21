@@ -755,9 +755,14 @@ export function createPlatesUI(ctx) {
       const fullTitle = displayName + subName;
       if (entry.titleEl.textContent !== fullTitle) entry.titleEl.textContent = fullTitle;
 
+      const sqJob = st.slice_queue?.by_plate?.[pl.id] || null;
       const nextMetaHtml = isBusy
         ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
-        : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`;
+        : (sqJob?.state === 'running'
+          ? `<span class="pd-mini-spin"></span><span>Slicing…</span>`
+          : (sqJob?.state === 'queued'
+            ? `<span class="pl-dot warn"></span><span>Queued (#${sqJob.position || 1})</span>`
+            : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`));
       if (entry.metaHtml !== nextMetaHtml) {
         entry.metaEl.innerHTML = nextMetaHtml;
         entry.metaHtml = nextMetaHtml;
@@ -1640,6 +1645,9 @@ export function createPlatesUI(ctx) {
         }
       }
       showUndoToast('Moved part', pid);
+    },
+    selectPlateById(pid) {
+      requestPlateSwitch(pid, { expand: false });
     },
   };
 }

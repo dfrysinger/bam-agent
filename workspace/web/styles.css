@@ -1819,13 +1819,15 @@ html.pwa-standalone body {
 .pl-thumb-box.is-loading {
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.05) 25%,
-    rgba(255, 255, 255, 0.14) 50%,
-    rgba(255, 255, 255, 0.05) 75%
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.055) 30%,
+    rgba(255, 255, 255, 0.145) 50%,
+    rgba(255, 255, 255, 0.055) 70%,
+    rgba(255, 255, 255, 0.055) 100%
   );
-  background-size: 260% 100%;
-  animation: uiShimmer 1.35s ease-in-out infinite;
-  animation-delay: calc(var(--thumb-i, 0) * 60ms);
+  background-size: 200% 100%;
+  animation: uiShimmer 1.5s linear infinite;
+  animation-delay: calc(var(--thumb-i, 0) * -120ms);
 }
 .pl-thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; transition: opacity 0.2s ease; }
 .pl-thumb-box.is-loading img { opacity: 0; }
@@ -1849,8 +1851,8 @@ html.pwa-standalone body {
 .pl-head-acts .mini { margin-left: 0; padding: 4px 10px; border-radius: 6px; font-size: var(--dlg-sub); font-weight: 600; }
 /* ==================== Universal Motion, Accordion, Sheet, Chevron & Shimmer System ==================== */
 @keyframes uiShimmer {
-  0% { background-position: 180% 0; }
-  100% { background-position: -80% 0; }
+  0% { background-position: 200% 0; }
+  100% { background-position: 0% 0; }
 }
 @keyframes uiReveal {
   from { opacity: 0.35; transform: translateY(2px); }
@@ -1873,13 +1875,15 @@ html.pwa-standalone body {
 .ui-shimmer {
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.055) 25%,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.055) 30%,
     rgba(255, 255, 255, 0.145) 50%,
-    rgba(255, 255, 255, 0.055) 75%
+    rgba(255, 255, 255, 0.055) 70%,
+    rgba(255, 255, 255, 0.055) 100%
   );
-  background-size: 260% 100%;
-  animation: uiShimmer 1.35s ease-in-out infinite;
-  animation-delay: calc(var(--shimmer-i, 0) * 60ms);
+  background-size: 200% 100%;
+  animation: uiShimmer 1.5s linear infinite;
+  animation-delay: calc(var(--shimmer-i, 0) * -120ms);
 }
 .ui-reveal {
   animation: uiReveal 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -1928,13 +1932,15 @@ html.pwa-standalone body {
 .pl-skel-sw, .pl-skel-bar, .pl-skel-ico, .pl-skel-grip, .pl-skel-pill {
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.06) 25%,
-    rgba(255, 255, 255, 0.15) 50%,
-    rgba(255, 255, 255, 0.06) 75%
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.055) 30%,
+    rgba(255, 255, 255, 0.145) 50%,
+    rgba(255, 255, 255, 0.055) 70%,
+    rgba(255, 255, 255, 0.055) 100%
   );
-  background-size: 260% 100%;
-  animation: uiShimmer 1.35s ease-in-out infinite;
-  animation-delay: calc(var(--skel-i, 0) * 65ms);
+  background-size: 200% 100%;
+  animation: uiShimmer 1.5s linear infinite;
+  animation-delay: calc(var(--skel-i, 0) * -110ms);
 }
 .pl-skel-pill { width: 52px; height: 22px; border-radius: 6px; flex: none; opacity: 0.7; }
 .pl-skel-sw { width: 15px; height: 15px; border-radius: 4px; flex: none; }
@@ -2101,14 +2107,28 @@ html.pwa-standalone body {
 
 .autoslice-pill {
   position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 33;
-  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px;
-  background: rgba(20, 24, 32, 0.94); backdrop-filter: blur(12px);
+  display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px 6px 12px;
+  max-width: calc(100vw - 24px);
+  background: rgba(20, 24, 32, 0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(61, 165, 255, 0.48); border-radius: 999px;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55); font-size: 12px;
 }
-.as-track { width: 96px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); overflow: hidden; }
-.as-fill { height: 100%; width: 20%; background: var(--accent); border-radius: 999px; transition: width 0.2s ease; }
-.as-x { width: 22px; height: 22px; padding: 0; border: none; background: transparent; color: var(--muted); font-size: 15px; }
+.as-lbl-btn {
+  border: none; background: transparent; color: var(--text); padding: 0; font-size: 12px; font-weight: 600;
+  max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.as-lbl-btn:hover { color: #fff; text-decoration: underline; }
+.as-track { width: 78px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); overflow: hidden; flex: none; }
+.as-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; will-change: width; }
+.as-q-badge {
+  padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700; flex: none;
+  background: rgba(244, 194, 68, 0.18); color: #fde08d; border: 1px solid rgba(244, 194, 68, 0.35);
+}
+.as-x { width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%; background: rgba(255, 255, 255, 0.08); color: var(--muted); font-size: 15px; flex: none; display: inline-grid; place-items: center; }
+.as-x:hover { background: rgba(255, 84, 84, 0.24); color: #ff9c9c; }
+.pd-slice-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.pd-link.danger { color: #ff9c9c; }
+.pd-link.danger:hover { background: rgba(255, 84, 84, 0.16); }
 
 /* Unified Print Drawer */
 .pd-scrim {
@@ -2442,6 +2462,7 @@ html.pwa-standalone body {
 
 @media (max-width: 900px) {
   .tb-print-btn { height: 36px; padding: 0 11px; font-size: 13px; border-radius: 9px; }
+  .autoslice-pill { bottom: calc(var(--mob-edge-b) + 46px); }
   .pl-tb-cta, .pl-tb-ico, .pl-tb-sec { height: 40px; font-size: 13.5px; border-radius: 9px; }
   .pl-tb-ico { width: 40px; }
   .pl-card-main { padding: 11px 10px; gap: 10px; }

@@ -29,7 +29,7 @@ function esc(s) {
 export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
-    onSwitchToSliced, onOpenPlateEditRefresh,
+    onSwitchToSliced, onOpenPlateEditRefresh, onSelectPlate,
   } = ctx;
 
   let drawerOpen = false;
@@ -43,13 +43,79 @@ export function createPrintUI(ctx) {
   let warningsOpen = false;
   let openAmsDropdownIdx = null;
   let openOptPop = null; // null | 'video' | 'calib' | 'preheat' | 'plate'
-  let sliceProgress = { state: 'idle', pct: 0, stage: '' };
+  let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
+  let lastRunningSliceKey = null;
+  let lastRunningPlateId = null;
   let activeJob = null;
   let pollTimer = null;
   const progMgr = createProgressBarManager();
 
-  function sliceTimeoutMs() {
-    return Math.max(15000, Number(printCtx?.timeouts?.slice_s || 120) * 1000);
+  function sliceTimeoutMs(job = null) {
+    return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 180) * 1000);
+  }
+
+  function getPlateSliceJob(plateId = null) {
+    const pid = plateId || getState()?.active_plate_id || null;
+    if (!pid) return null;
+    return sliceQueue?.by_plate?.[pid] || null;
+  }
+
+  function applySliceQueue(sq) {
+    if (!sq || typeof sq !== 'object') return;
+    const prevRunPid = lastRunningPlateId;
+    const prevRunKey = lastRunningSliceKey;
+    sliceQueue = {
+      running: sq.running || null,
+      queued: Array.isArray(sq.queued) ? sq.queued : [],
+      queued_count: Number(sq.queued_count || (sq.queued || []).length || 0),
+      by_plate: sq.by_plate || {},
+    };
+    const run = sliceQueue.running;
+    if (run && run.plate_id) {
+      const skey = sliceTrackKey(run.plate_id);
+      const isNewJob = (prevRunKey && prevRunKey !== run.slice_key && prevRunPid === run.plate_id);
+      if (isNewJob) progMgr.clear(skey);
+      // Seed monotonic bar from server elapsed_s — NEVER restarts from 0% when reopening or rejoining!
+      progMgr.ensure(skey, {
+        steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(run) }],
+        initialElapsedMs: Math.max(0, Number(run.elapsed_s || 0) * 1000),
+      });
+      lastRunningPlateId = run.plate_id;
+      lastRunningSliceKey = run.slice_key || null;
+    } else {
+      if (prevRunPid) {
+        const oldKey = sliceTrackKey(prevRunPid);
+        const ctrl = progMgr.get(oldKey);
+        if (ctrl && ctrl.getStatus() === 'running') progMgr.clear(oldKey);
+      }
+      lastRunningPlateId = null;
+      lastRunningSliceKey = null;
+    }
+    updateAutoSlicePill();
+    if (drawerOpen) renderDrawer();
+  }
+
+  async function cancelPlateSlice(plateId = null) {
+    try {
+      const targetPid = plateId || sliceQueue.running?.plate_id || getState()?.active_plate_id || null;
+      if (targetPid) progMgr.clear(sliceTrackKey(targetPid));
+      const res = await apiPost('/api/slice/cancel', { plate_id: targetPid });
+      if (res.queue) applySliceQueue(res.queue);
+      toast('Slice cancelled', 1600);
+    } catch (e) {
+      toast(`Cancel failed: ${e.message}`, 2400);
+    }
+  }
+
+  async function prioritizePlateSlice(plateId) {
+    if (!plateId) return;
+    try {
+      const res = await apiPost('/api/slice/prioritize', { plate_id: plateId });
+      if (res.queue) applySliceQueue(res.queue);
+      toast('Prioritized slice', 1600);
+    } catch (e) {
+      toast(`Prioritize failed: ${e.message}`, 2400);
+    }
   }
 
   function bootTrackKey(prId) {
@@ -141,24 +207,43 @@ export function createPrintUI(ctx) {
     } else {
       btn.innerHTML = `<span>Print</span>`;
     }
+    updateAutoSlicePill();
   }
 
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
     if (!pill) return;
-    const skey = sliceTrackKey();
-    const sCtrl = progMgr.get(skey);
+    const run = sliceQueue.running;
+    const activePid = getState()?.active_plate_id || null;
+    const runPid = run?.plate_id || null;
+    const skey = runPid ? sliceTrackKey(runPid) : null;
+    const sCtrl = skey ? progMgr.get(skey) : null;
     const activeAnim = Boolean(sCtrl && sCtrl.isActive());
-    const show = !drawerOpen && (sliceProgress.state === 'running' || activeAnim);
+    // Hide the floating canvas pill only when Print Drawer is already open on the exact running plate
+    const drawerShowingSamePlate = Boolean(drawerOpen && runPid && printCtx?.plate?.id === runPid);
+    const show = Boolean((run || activeAnim) && !drawerShowingSamePlate);
     pill.classList.toggle('hidden', !show);
-    if (show) {
+    if (show && run) {
+      const jumpBtn = $('as-jump');
       const fill = pill.querySelector('.as-fill');
       const pct = pill.querySelector('.as-pct');
-      if (sCtrl) {
+      const qBadge = $('as-q-badge');
+      if (jumpBtn) {
+        jumpBtn.textContent = (runPid && runPid !== activePid)
+          ? `Slicing ${run.plate_label || 'plate'}…`
+          : 'Slicing…';
+        jumpBtn.dataset.plateId = runPid || '';
+      }
+      if (qBadge) {
+        const qn = sliceQueue.queued_count || 0;
+        qBadge.classList.toggle('hidden', qn <= 0);
+        if (qn > 0) qBadge.textContent = `+${qn}`;
+      }
+      if (sCtrl && skey) {
         progMgr.bind(skey, fill, pct);
       } else {
-        if (fill) fill.style.width = `${Math.max(4, Math.min(100, sliceProgress.pct))}%`;
-        if (pct) pct.textContent = `${Math.round(sliceProgress.pct)}%`;
+        if (fill) fill.style.width = `${Math.max(4, Math.min(100, run.pct || 5))}%`;
+        if (pct) pct.textContent = `${Math.round(run.pct || 5)}%`;
       }
     }
   }
@@ -185,7 +270,8 @@ export function createPrintUI(ctx) {
       if (pr && !printCtx.status?.connected && printCtx.status?.plug_state === 'OFF') {
         apiPost(`/api/printers/${encodeURIComponent(pr.id)}/wake`, {}).then(() => refreshContext()).catch(() => {});
       }
-      if (speculative && !printCtx?.slice_summary && !(printCtx?.violations?.length)) {
+      const alreadyInFlight = Boolean(printCtx?.slice_job && ['running', 'queued'].includes(printCtx.slice_job.state));
+      if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
       }
     } catch (e) {
@@ -254,18 +340,19 @@ export function createPrintUI(ctx) {
       progMgr.fail(bKey);
     }
 
+    if (data.slice_queue) {
+      applySliceQueue(data.slice_queue);
+    }
     if (data.slice_summary) {
-      const skey = sliceTrackKey(data.plate?.id);
+      const pid = data.plate?.id;
+      const skey = sliceTrackKey(pid);
       const sCtrl = progMgr.get(skey);
-      if (sCtrl && sCtrl.getStatus() === 'running') {
+      if (sCtrl && sCtrl.getStatus() === 'running' && !data.slice_job) {
         progMgr.complete(skey, () => {
-          sliceProgress = { state: 'done', pct: 100, stage: '' };
           progMgr.clear(skey);
           updateAutoSlicePill();
           if (drawerOpen) renderDrawer();
         });
-      } else if (!sCtrl || sCtrl.getStatus() === 'done') {
-        sliceProgress = { state: 'done', pct: 100, stage: '' };
       }
     }
     updateTopbarPrintBtn();
@@ -290,36 +377,40 @@ export function createPrintUI(ctx) {
     });
   }
 
-  async function triggerSpeculativeSlice() {
+  async function triggerSpeculativeSlice({ force = false, priority = false } = {}) {
     const st = getState();
-    if (!st?.active_plate_id) return;
-    const skey = sliceTrackKey(st.active_plate_id);
-    progMgr.clear(skey);
-    progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs() }] });
-    sliceProgress = { state: 'running', pct: 0, stage: 'Slicing…' };
-    if (drawerOpen) renderDrawer();
-    updateAutoSlicePill();
+    const pid = st?.active_plate_id;
+    if (!pid) return;
+    const plRec = (st?.plates || []).find((p) => p.id === pid);
+    if (!force && (st?.has_slice || plRec?.has_gcode)) return;
+    const skey = sliceTrackKey(pid);
     try {
       const res = await apiPost('/api/slice/run', {
-        plate_id: st.active_plate_id,
+        plate_id: pid,
         printer_id: printCtx?.printer?.id,
-        speculative: true,
+        speculative: !priority,
+        priority,
         timelapse: opts.video.timelapse,
         mapping: buildMappingPayload(),
       });
+      if (res.queue) applySliceQueue(res.queue);
       if (res.state === 'done') {
-        progMgr.complete(skey, async () => {
-          sliceProgress = { state: 'done', pct: 100, stage: '' };
+        const hadTrack = Boolean(progMgr.get(skey));
+        const finish = async () => {
           progMgr.clear(skey);
           updateAutoSlicePill();
           if (drawerOpen) await refreshContext();
           if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh({ silent: drawerOpen });
-        });
+        };
+        if (hadTrack) progMgr.complete(skey, finish);
+        else await finish();
+      } else if (res.state === 'queued' && !drawerOpen) {
+        toast(`Queued behind ${sliceQueue.running?.plate_label || 'current slice'}`, 2000);
       }
     } catch (e) {
       progMgr.fail(skey);
       progMgr.clear(skey);
-      sliceProgress = { state: 'error', pct: 0, stage: e.message };
+      toast(`Slice failed: ${e.message}`, 3000);
       if (drawerOpen) renderDrawer();
       updateAutoSlicePill();
     }
@@ -408,9 +499,11 @@ export function createPrintUI(ctx) {
     const sum = printCtx.slice_summary;
     const pre = printCtx.pre_slice || {};
     const skey = sliceTrackKey(pl.id);
+    const plJob = getPlateSliceJob(pl.id) || printCtx.slice_job || null;
     const sCtrl = progMgr.get(skey);
     const isSliceCompleting = Boolean(sCtrl && sCtrl.getStatus() === 'completing');
-    const isSlicing = sliceProgress.state === 'running' || isSliceCompleting;
+    const isSlicing = plJob?.state === 'running' || isSliceCompleting;
+    const isSliceQueued = !isSlicing && plJob?.state === 'queued';
 
     const blockingErrors = (sum?.blocking_errors?.length ? sum.blocking_errors : (printCtx.violations || []));
     const lintWarnings = [...(sum?.warnings || [])];
@@ -515,16 +608,18 @@ export function createPrintUI(ctx) {
         </div>
         <div class="pd-morph-track">
           ${isSlicing
-            ? `<div class="pd-morph-slice" id="pd-slice-fill" style="width:${Math.round((sCtrl ? sCtrl.getProgress() : (sliceProgress.pct / 100)) * 100)}%"></div>`
+            ? `<div class="pd-morph-slice" id="pd-slice-fill" style="width:${Math.round((sCtrl ? sCtrl.getProgress() : ((plJob?.pct || 5) / 100)) * 100)}%"></div>`
             : (sum
               ? `<div style="width:${modPct}%;background:var(--accent)"></div><div style="width:${fluPct}%;background:var(--warn)"></div><div style="width:${towPct}%;background:#a78bfa"></div>`
               : `<div class="pd-morph-slice" style="width:0%"></div>`)}
         </div>
         ${isSlicing
-          ? `<div class="pd-morph-sub"><span>${isSliceCompleting ? 'Sliced' : 'Slicing…'}</span><span id="pd-slice-pct" style="color:var(--accent)">${Math.round((sCtrl ? sCtrl.getProgress() : (sliceProgress.pct / 100)) * 100)}%</span></div>`
-          : (sum
-            ? `<div class="pd-morph-sub" id="pd-summary-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g${layersTxt}</span><span class="pd-det-lbl">${breakdownOpen ? '' : 'Details'}</span></div>`
-            : `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>`)}
+          ? `<div class="pd-morph-sub"><span>${isSliceCompleting ? 'Sliced' : 'Slicing…'}</span><span class="pd-slice-acts"><span id="pd-slice-pct" style="color:var(--accent)">${Math.round((sCtrl ? sCtrl.getProgress() : ((plJob?.pct || 5) / 100)) * 100)}%</span>${!isSliceCompleting ? `<button type="button" class="pd-link danger" id="pd-slice-cancel">Cancel</button>` : ''}</span></div>`
+          : (isSliceQueued
+            ? `<div class="pd-morph-sub"><span>Queued (${plJob.ahead || 1} ahead)</span><span class="pd-slice-acts"><button type="button" class="pd-link" id="pd-slice-prio">Slice now</button><button type="button" class="pd-link danger" id="pd-slice-cancel">Cancel</button></span></div>`
+            : (sum
+              ? `<div class="pd-morph-sub" id="pd-summary-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g${layersTxt}</span><span class="pd-det-lbl">${breakdownOpen ? '' : 'Details'}</span></div>`
+              : `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>`))}
         ${sum ? `<div class="ui-acc ${breakdownOpen ? 'open' : ''}" id="pd-bd-acc"><div class="ui-acc-inner">${renderInlineBreakdownHtml(sum, modPct, fluPct, towPct)}</div></div>` : ''}
       </div>
 
@@ -873,7 +968,9 @@ export function createPrintUI(ctx) {
         renderDrawer();
       }
     };
-    el.querySelector('#pd-slice-now')?.addEventListener('click', (e) => { e.stopPropagation(); triggerSpeculativeSlice(); });
+    el.querySelector('#pd-slice-now')?.addEventListener('click', (e) => { e.stopPropagation(); triggerSpeculativeSlice({ force: true }); });
+    el.querySelector('#pd-slice-cancel')?.addEventListener('click', (e) => { e.stopPropagation(); cancelPlateSlice(printCtx?.plate?.id); });
+    el.querySelector('#pd-slice-prio')?.addEventListener('click', (e) => { e.stopPropagation(); prioritizePlateSlice(printCtx?.plate?.id); });
     el.querySelectorAll('#pd-feat-seg button').forEach((b) => {
       b.onclick = (e) => { e.stopPropagation(); featureMode = b.dataset.fm; renderDrawer(); };
     });
@@ -953,7 +1050,7 @@ export function createPrintUI(ctx) {
           const res = await apiPost('/api/plates/bed-type', { bed_type: b.dataset.pickBed });
           if (res.state) await onStateUpdated(res.state);
           await refreshContext();
-          triggerSpeculativeSlice();
+          triggerSpeculativeSlice({ force: true });
         } catch (e) { toast(`Bed type change failed: ${e.message}`, 3000); }
       };
     });
@@ -990,7 +1087,7 @@ export function createPrintUI(ctx) {
           printCtx = data;
           renderDrawer();
           const m = (data.mappings || []).find((x) => x.model_idx === midx);
-          if (m && m.material_mismatch_warn) triggerSpeculativeSlice();
+          if (m && m.material_mismatch_warn) triggerSpeculativeSlice({ force: true });
         } catch (e) { toast(`Tray pick failed: ${e.message}`, 2800); }
       };
     });
@@ -1010,7 +1107,7 @@ export function createPrintUI(ctx) {
         if (k === 'hifps' && !opts.video.hifps) opts.video.fail_only = false;
         if (k === 'fail_only' && opts.video.fail_only) opts.video.hifps = true;
         renderDrawer();
-        if (k === 'timelapse') triggerSpeculativeSlice();
+        if (k === 'timelapse') triggerSpeculativeSlice({ force: true });
       };
     });
     el.querySelectorAll('[data-copt]').forEach((row) => {
@@ -1222,7 +1319,7 @@ export function createPrintUI(ctx) {
         });
         subView = 'main';
         await refreshContext();
-        triggerSpeculativeSlice();
+        triggerSpeculativeSlice({ force: true });
         toast(`Saved profile to ${editSlot}`, 1800);
       } catch (e) { toast(e.message, 2800); }
     };
@@ -1320,9 +1417,12 @@ export function createPrintUI(ctx) {
     else openDrawer({ speculative: true });
   });
   $('print-drawer-scrim')?.addEventListener('click', closeDrawer);
+  $('as-jump')?.addEventListener('click', () => {
+    const pid = $('as-jump')?.dataset?.plateId;
+    if (pid && onSelectPlate) onSelectPlate(pid);
+  });
   $('btn-autoslice-cancel')?.addEventListener('click', () => {
-    sliceProgress = { state: 'idle', pct: 0, stage: '' };
-    updateAutoSlicePill();
+    cancelPlateSlice(sliceQueue.running?.plate_id || getState()?.active_plate_id || null);
   });
 
   return {
@@ -1334,36 +1434,36 @@ export function createPrintUI(ctx) {
     async autoSliceForSlicedTab() {
       await triggerSpeculativeSlice();
     },
+    onSliceQueueEvent(sq) {
+      applySliceQueue(sq);
+    },
     onSliceProgressEvent(ev) {
-      const skey = sliceTrackKey(ev.plate_id);
-      if (ev.state === 'running') {
-        progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs() }] });
-        sliceProgress = { state: 'running', pct: ev.pct || 0, stage: ev.stage || 'Slicing…' };
-        updateAutoSlicePill();
-        if (drawerOpen) renderDrawer();
-      } else if (ev.state === 'done') {
+      const pid = ev.plate_id || null;
+      if (!pid) return;
+      const skey = sliceTrackKey(pid);
+      const isActivePlate = (pid === getState()?.active_plate_id);
+      if (ev.state === 'done') {
         const hadTrack = Boolean(progMgr.get(skey));
-        if (hadTrack) {
-          progMgr.complete(skey, () => {
-            sliceProgress = { state: 'done', pct: 100, stage: '' };
-            progMgr.clear(skey);
-            updateAutoSlicePill();
+        const finishDone = () => {
+          progMgr.clear(skey);
+          updateAutoSlicePill();
+          if (pid === getState()?.active_plate_id) {
             if (drawerOpen) refreshContext().catch(() => {});
             if (onOpenPlateEditRefresh) onOpenPlateEditRefresh({ silent: drawerOpen });
-          });
-        } else {
-          sliceProgress = { state: 'done', pct: 100, stage: '' };
-          updateAutoSlicePill();
-          if (drawerOpen) refreshContext().catch(() => {});
-          if (onOpenPlateEditRefresh) onOpenPlateEditRefresh({ silent: drawerOpen });
-        }
+          } else if (drawerOpen) {
+            renderDrawer();
+          }
+        };
+        if (hadTrack) progMgr.complete(skey, finishDone);
+        else finishDone();
       } else if (ev.state === 'error') {
         progMgr.fail(skey);
         progMgr.clear(skey);
-        sliceProgress = { state: 'error', pct: 0, stage: ev.error || 'Slice failed' };
         updateAutoSlicePill();
-        toast(`Slice error: ${ev.error || 'failed'}`, 3500);
-        if (drawerOpen) renderDrawer();
+        if (isActivePlate) {
+          toast(`Slice error: ${ev.error || 'failed'}`, 3500);
+          if (drawerOpen) renderDrawer();
+        }
       }
     },
     onPrintJobEvent(job) {

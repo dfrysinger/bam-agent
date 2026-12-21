@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 import zipfile
@@ -589,6 +590,105 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertFalse(any(c[0] == "bed_temp" for c in self.stub_a.calls))
         self.assertFalse(any(c[0] == "queue_create" for c in self.stub_a.calls))
         self.assertFalse(os.path.exists(self.video_file))
+
+    def test_l_single_lane_slice_queue_join_cancel_prioritize_and_supersede(self):
+        """Verify single-lane FIFO slice queue, exact-key join with elapsed_s, cancel, prioritize, and supersede."""
+        started = {}
+        gates = {}
+        active_now = [0]
+        max_concurrent = [0]
+        cancelled_keys = []
+        finished_keys = []
+        guard = threading.Lock()
+
+        def controlled_runner(req, prog_cb):
+            k = req["slice_key"]
+            cev = req.get("cancel_event")
+            with guard:
+                active_now[0] += 1
+                max_concurrent[0] = max(max_concurrent[0], active_now[0])
+                started.setdefault(k, threading.Event()).set()
+                gate = gates.setdefault(k, threading.Event())
+            try:
+                while not gate.is_set():
+                    if cev is not None and cev.is_set():
+                        with guard:
+                            cancelled_keys.append(k)
+                        raise RuntimeError("cancelled")
+                    time.sleep(0.01)
+                if cev is not None and cev.is_set():
+                    with guard:
+                        cancelled_keys.append(k)
+                    raise RuntimeError("cancelled")
+                with guard:
+                    finished_keys.append(k)
+                return {"file": self.gcode_file, "summary": {"time_s": 60, "total_g": 10.0, "blocking_errors": []}}
+            finally:
+                with guard:
+                    active_now[0] -= 1
+
+        self.orch.slice_runner = controlled_runner
+        k_a = print_pipeline.build_slice_key("sig_a", 1, "Textured PEI Plate", False, [], [])
+        k_b = print_pipeline.build_slice_key("sig_b", 1, "Textured PEI Plate", False, [], [])
+        k_c = print_pipeline.build_slice_key("sig_c", 1, "Textured PEI Plate", False, [], [])
+        k_a2 = print_pipeline.build_slice_key("sig_a_v2", 1, "Smooth PEI Plate / High Temp Plate", False, [], [])
+
+        for k in (k_a, k_b, k_c, k_a2):
+            started[k] = threading.Event()
+            gates[k] = threading.Event()
+
+        # 1. Start A -> runs immediately; start B & C -> queued strictly behind A
+        r_a = self.orch.start_slice({"plate_id": "pl_a", "plate_num": 1, "plate_label": "Plate A", "slice_key": k_a})
+        self.assertTrue(started[k_a].wait(timeout=2.0))
+        r_b = self.orch.start_slice({"plate_id": "pl_b", "plate_num": 1, "plate_label": "Plate B", "slice_key": k_b})
+        r_c = self.orch.start_slice({"plate_id": "pl_c", "plate_num": 1, "plate_label": "Plate C", "slice_key": k_c})
+        self.assertEqual(r_b["state"], "queued")
+        self.assertEqual(r_b["position"], 1)
+        self.assertEqual(r_c["state"], "queued")
+        self.assertEqual(r_c["position"], 2)
+
+        # 2. Re-requesting A with identical key joins without restarting and reports elapsed_s
+        self.clock.t += 12.5
+        r_a_join = self.orch.start_slice({"plate_id": "pl_a", "plate_num": 1, "plate_label": "Plate A", "slice_key": k_a})
+        self.assertTrue(r_a_join.get("joined"))
+        self.assertEqual(r_a_join["state"], "running")
+        self.assertAlmostEqual(r_a_join["elapsed_s"], 12.5, places=1)
+        self.assertEqual(max_concurrent[0], 1)
+
+        # 3. Prioritize C -> promotes C to front AND cancels speculative running A -> C starts next!
+        pr_res = self.orch.prioritize_slice("pl_c")
+        self.assertTrue(pr_res["promoted"])
+        self.assertTrue(started[k_c].wait(timeout=2.0))
+        self.assertIn(k_a, cancelled_keys)
+        self.assertEqual(max_concurrent[0], 1)
+
+        # 4. Finish C -> B runs next -> cancel B cleanly -> queue empties
+        gates[k_c].set()
+        self.assertTrue(started[k_b].wait(timeout=2.0))
+        self.assertIn(k_c, finished_keys)
+        c_res = self.orch.cancel_slice("pl_b")
+        self.assertIn("pl_b", c_res["cancelled"])
+        # Wait for worker to observe cancel
+        for _ in range(50):
+            if self.orch.get_slice_queue_state()["running"] is None:
+                break
+            time.sleep(0.02)
+        self.assertIsNone(self.orch.get_slice_queue_state()["running"])
+        self.assertIn(k_b, cancelled_keys)
+
+        # 5. Same-plate supersede: start A again, then supersede pl_a with k_a2 -> cancels stale k_a and finishes k_a2
+        started[k_a].clear()
+        self.orch.start_slice({"plate_id": "pl_a", "plate_num": 1, "plate_label": "Plate A", "slice_key": k_a})
+        self.assertTrue(started[k_a].wait(timeout=2.0))
+        gates[k_a2].set()
+        self.orch.start_slice({"plate_id": "pl_a", "plate_num": 1, "plate_label": "Plate A", "slice_key": k_a2})
+        self.assertTrue(started[k_a2].wait(timeout=2.0))
+        for _ in range(50):
+            if k_a2 in finished_keys:
+                break
+            time.sleep(0.02)
+        self.assertIn(k_a2, finished_keys)
+        self.assertEqual(max_concurrent[0], 1)
 
 
 if __name__ == "__main__":

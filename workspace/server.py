@@ -344,7 +344,8 @@ class WorkspaceHub:
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             p_sig = self._file_sig(st.get("print_file"))
             st["print_sig"] = f"{st.get('active_plate_id') or ''}:{p_sig}" if p_sig else ""
-            return st
+        st["slice_queue"] = self.orchestrator.get_slice_queue_state()
+        return st
 
     def _public_plates(self):
         return [
@@ -494,6 +495,8 @@ class WorkspaceHub:
         if not rem_set:
             with self.lock:
                 return {"ok": True, "deleted": 0, "state": self.snapshot_state()}
+        for pid in rem_set:
+            self.orchestrator.cancel_slice(plate_id=pid)
         with self.lock:
             to_remove = [pl for pl in self.plates if pl["id"] in rem_set]
             if not to_remove:
@@ -1743,8 +1746,15 @@ class WorkspaceHub:
                 st = self.snapshot_state()
             res["can_undo"] = bool(sess.undo_stack)
             res["can_redo"] = bool(sess.redo_stack)
-            res["state"] = st
+            edited_pids = [x["id"] for x in self.plates if x["file"] == sess.working_path]
+            if pl.get("id") and pl["id"] not in edited_pids:
+                edited_pids.append(pl["id"])
 
+        # Cancel any obsolete background slice jobs for edited plates (terminating stale CLI processes)
+        for pid in edited_pids:
+            self.orchestrator.cancel_slice(plate_id=pid)
+        st = self.snapshot_state()
+        res["state"] = st
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
         return res
@@ -1834,6 +1844,7 @@ class WorkspaceHub:
             skip_objects=slice_req.get("skip_objects") or None,
             load_filaments=slice_req.get("resolved_filament_profiles") or None,
             progress_cb=progress_cb,
+            cancel_event=slice_req.get("cancel_event"),
         )
 
         # Parse resulting G-code & compute rich Slice Breakdown + Lint + 3D violation bounds
@@ -1861,10 +1872,14 @@ class WorkspaceHub:
 
         # Publish to active plate/workspace ONLY if geometry sig AND active slice_key still match (§5.3 / §6)!
         result_pkg = {"file": out_path, "cli": cli_res, "summary": summary, "_parsed": parsed, "_lint": lint_rep}
-        self._publish_slice_result_if_current(live_src, plate_num, req_sig, req_key, result_pkg)
+        published = self._publish_slice_result_if_current(
+            live_src, plate_num, req_sig, req_key, result_pkg, plate_id=slice_req.get("plate_id")
+        )
+        if published:
+            self.broadcast("loaded", self.snapshot_state())
         return result_pkg
 
-    def _publish_slice_result_if_current(self, live_src, plate_num, req_sig, req_key, result_pkg):
+    def _publish_slice_result_if_current(self, live_src, plate_num, req_sig, req_key, result_pkg, plate_id=None):
         """Attach parsed slice + summary to active plate ONLY if geometry sig and slice_key still match."""
         parsed = result_pkg.get("_parsed")
         lint_rep = result_pkg.get("_lint")
@@ -1873,7 +1888,14 @@ class WorkspaceHub:
             return False
         with self.lock:
             cur_sig = self._file_sig(live_src)
-            cur_active_key = self.orchestrator._active_slice_keys.get(plate_num)
+            pl = (
+                next((x for x in self.plates if x["id"] == plate_id), None)
+                if plate_id else None
+            ) or next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+            scope_key = (pl["id"] if pl is not None else plate_id) or plate_num
+            cur_active_key = self.orchestrator._active_slice_keys.get(scope_key)
+            if cur_active_key is None and scope_key != plate_num:
+                cur_active_key = self.orchestrator._active_slice_keys.get(plate_num)
             still_current = (
                 (not req_sig or cur_sig == req_sig)
                 and (not req_key or cur_active_key is None or cur_active_key == req_key)
@@ -1881,7 +1903,6 @@ class WorkspaceHub:
             if not still_current:
                 return False
             self.slice_summaries[(live_src, plate_num)] = summary
-            pl = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
             if pl is not None:
                 pl["_parsed_slice"] = parsed
                 pl["_lint_report"] = lint_rep
@@ -1891,6 +1912,7 @@ class WorkspaceHub:
                 pl["slice_version"] = int(pl.get("slice_version") or 0) + 1
                 pl["prediction_s"] = summary["time_s"]
                 pl["weight_g"] = summary["total_g"]
+                self.state["plates"] = self._public_plates()
                 if self.state.get("active_plate_id") == pl["id"]:
                     self.parsed_slice = parsed
                     self.lint_report = lint_rep
@@ -1901,6 +1923,41 @@ class WorkspaceHub:
                     self.state["version"] += 1
             return True
 
+    def _derive_canonical_mapping(self, pl, parts, printer_id):
+        """Derive the exact same AMS auto-matched mapping as Print Drawer so Sliced tab & Print share one slice_key."""
+        pr = self.printer_mgr.get(printer_id)
+        status = self.printer_mgr.get_status(pr, include_plug=False)
+        picks = self._manual_ams_picks.get(pl["id"] if pl else "") or {}
+        seen_ext = {}
+        for p in parts:
+            if p.get("hidden") or p.get("parked"):
+                continue
+            ext = int(p.get("extruder") or 1)
+            if ext not in seen_ext:
+                seen_ext[ext] = {
+                    "model_idx": ext - 1,
+                    "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
+                    "material": p.get("material") or "PLA",
+                    "hex": p.get("color_hex") or "#888888",
+                    "total_g": 0.0,
+                }
+        model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
+        matched = filaments.auto_match_filaments(model_fils, status.get("trays") or [], manual_picks=picks)
+        ams_off = bool(status.get("connected") and not status.get("ams_online"))
+        out = []
+        for m in matched:
+            tray = m.get("tray") or {}
+            out.append({
+                "model_idx": m["model_idx"],
+                "slot": "EXT" if ams_off else (m.get("slot") or "EXT"),
+                "expected_material": tray.get("material") or m.get("model_material") or "PLA",
+                "expected_hex": tray.get("color_hex") or m.get("model_hex") or "#888888",
+                "profile_id": tray.get("profile_id"),
+                "profile_name": tray.get("profile_name"),
+                "requires_reslice": bool(m.get("material_mismatch_warn")),
+            })
+        return out
+
     def start_background_slice(self, body):
         with self.lock:
             pl = self._active_plate_record_locked(body.get("plate_id"))
@@ -1908,6 +1965,9 @@ class WorkspaceHub:
                 raise ValueError("no active plate to slice")
             f = pl["file"]
             pn = pl["plate_num"]
+            pl_id = pl["id"]
+            raw_nm = str(pl.get("name") or "").strip()
+            pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
@@ -1916,25 +1976,36 @@ class WorkspaceHub:
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
             timelapse = bool(body.get("timelapse", False))
-            mapping = body.get("mapping") or []
-            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
-            skey = print_pipeline.build_slice_key(print_sig, pn, bed_type, timelapse, skip_objs, prof_paths)
-            req = {
-                "slice_key": skey,
-                "print_sig": print_sig,
-                "plate_num": pn,
-                "bed_type": bed_type,
-                "timelapse": timelapse,
-                "skip_objects": skip_objs,
-                "resolved_filament_profiles": prof_paths,
-                "source_3mf": snap_src,
-                "live_source_3mf": f,
-            }
-        res = self.orchestrator.start_slice(req)
+            mesh = pl.get("_loaded_mesh") or (self.print_loaded_mesh if self.state.get("active_plate_id") == pl_id else None)
+            parts = (mesh or {}).get("parts") or []
+            client_mapping = body.get("mapping") or []
+        mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id)
+        prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+        skey = print_pipeline.build_slice_key(print_sig, pn, bed_type, timelapse, skip_objs, prof_paths)
+        req = {
+            "plate_id": pl_id,
+            "plate_label": pl_label,
+            "slice_key": skey,
+            "print_sig": print_sig,
+            "plate_num": pn,
+            "bed_type": bed_type,
+            "timelapse": timelapse,
+            "skip_objects": skip_objs,
+            "resolved_filament_profiles": prof_paths,
+            "source_3mf": snap_src,
+            "live_source_3mf": f,
+            "timeout_s": 180.0,
+        }
+        res = self.orchestrator.start_slice(
+            req,
+            priority=bool(body.get("priority", False)),
+            preempt=bool(body.get("preempt", False)),
+        )
         if res.get("state") == "done" and res.get("cached"):
             cached_pkg = self.orchestrator._slice_cache.get(skey)
             if cached_pkg:
-                self._publish_slice_result_if_current(f, pn, print_sig, skey, cached_pkg)
+                if self._publish_slice_result_if_current(f, pn, print_sig, skey, cached_pkg, plate_id=pl_id):
+                    self.broadcast("loaded", self.snapshot_state())
         return res
 
     def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None):
@@ -1995,12 +2066,15 @@ class WorkspaceHub:
         mats = [m["model_material"] for m in mappings]
         preheat_def = print_pipeline.default_preheat_for_materials(mats)
 
+        sq = self.orchestrator.get_slice_queue_state()
+        pl_id = pl["id"] if pl else None
         return {
             "ok": True,
             "plate": {
-                "id": pl["id"] if pl else None,
+                "id": pl_id,
                 "plate_num": pn,
                 "name": pl["name"] if pl else "Plate 1",
+                "has_gcode": bool(pl.get("has_gcode")) if pl else False,
                 "part_count": len([p for p in parts if not p.get("hidden") and not p.get("parked")]),
             },
             "printer": next((x for x in self.printer_mgr.list_public() if x["id"] == pr["id"]), None),
@@ -2010,13 +2084,15 @@ class WorkspaceHub:
             "boot": self.orchestrator.get_boot_progress(pr["id"], status),
             "timeouts": {
                 "boot_s": self.orchestrator.boot_timeout_s,
-                "slice_s": 120.0,
+                "slice_s": 180.0,
                 "verify_ams_s": 20.0,
                 "send_s": 60.0,
             },
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
             "slice_summary": cached_sum,
+            "slice_job": sq["by_plate"].get(pl_id) if pl_id else None,
+            "slice_queue": sq,
             "pre_slice": pre_est,
             "violations": viols,
             "mappings": mappings,
@@ -2056,6 +2132,8 @@ class WorkspaceHub:
             prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             req = {
+                "plate_id": pl["id"],
+                "plate_label": f"Plate {pn}",
                 "printer_id": printer_id,
                 "plate_num": pn,
                 "print_sig": print_sig,
@@ -2366,6 +2444,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/slice/run":
                 self._send_json(200, HUB.start_background_slice(self._read_json()))
+                return
+            if p == "/api/slice/cancel":
+                body = self._read_json()
+                self._send_json(200, HUB.orchestrator.cancel_slice(
+                    plate_id=body.get("plate_id"),
+                    cancel_all=bool(body.get("all", False)),
+                ))
+                return
+            if p == "/api/slice/prioritize":
+                body = self._read_json()
+                self._send_json(200, HUB.orchestrator.prioritize_slice(body.get("plate_id")))
                 return
             if p == "/api/print/start":
                 self._send_json(200, HUB.start_print_job(self._read_json()))

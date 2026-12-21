@@ -3438,6 +3438,7 @@ function updatePlateViewControls() {
     btn.disabled = (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
     btn.classList.toggle('active', pv === m);
   });
+  if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
   printUI?.updateTopbarPrintBtn();
   const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
   $('plate-view-switcher').classList.toggle('hidden', !showSlicerRails);
@@ -3582,6 +3583,7 @@ async function switchWorld(world, sync = true) {
   }
   renderSelectedPartControls();
   updateWorldPip();
+  if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
   printUI?.updateTopbarPrintBtn();
   platesUI?.renderSelectionUI();
   if (sync) pushState({ world, plate_view: state.plate_view });
@@ -4031,6 +4033,12 @@ function connectSSE() {
   es.addEventListener('state', (e) => { setSyncState('online'); applyRemoteState(JSON.parse(e.data)); });
   es.addEventListener('capture_request', (e) => handleCaptureRequest(JSON.parse(e.data)));
   es.addEventListener('slice_progress', (e) => printUI?.onSliceProgressEvent(JSON.parse(e.data)));
+  es.addEventListener('slice_queue', (e) => {
+    const sq = JSON.parse(e.data);
+    if (state) state.slice_queue = sq;
+    printUI?.onSliceQueueEvent(sq);
+    platesUI?.renderPlatesDrawer();
+  });
   es.addEventListener('print_job', (e) => printUI?.onPrintJobEvent(JSON.parse(e.data)));
 }
 
@@ -4994,6 +5002,7 @@ printUI = createPrintUI({
   onSplitByColor: async () => {
     await platesUI?.runConsolidate({ split_by_color: true, split_by_material: true });
   },
+  onSelectPlate: (pid) => platesUI?.selectPlateById(pid),
   onSwitchToSliced: async () => {
     if (state?.world === 'print' && printView.slice3d) await setPlateView('3d_sliced', true);
   },

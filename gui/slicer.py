@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
 
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
@@ -23,6 +24,11 @@ class SlicerError(Exception):
     def __init__(self, msg, exit_code=6):
         super().__init__(msg)
         self.exit_code = exit_code
+
+
+class SliceCancelledError(SlicerError):
+    def __init__(self, msg="Slice cancelled"):
+        super().__init__(msg, exit_code=130)
 
 
 def plate_names(path):
@@ -115,7 +121,7 @@ def info(path, timeout=60):
 
 
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
-               load_filaments=None, load_settings=None, progress_cb=None, timeout=300):
+               load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
 
     Returns dict with output `file`, `plate`, `plate_name`, `layers`, `estimated_seconds`, `estimated_time`,
@@ -171,12 +177,56 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             cmd += ["--load-filaments", ";".join(f_paths)]
     cmd.append(path)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise SliceCancelledError("Slice cancelled before start")
     if progress_cb:
         progress_cb(10, "Preparing slicer")
+    out_log = os.path.join(out_dir, "cli_stdout.log")
+    err_log = os.path.join(out_dir, "cli_stderr.log")
+    p_stdout, p_stderr, p_rc = "", "", -1
+    with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
+        proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err)
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                p_rc = rc
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                raise SliceCancelledError("Slice cancelled")
+            if time.monotonic() > deadline:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                raise SlicerError("BambuStudio CLI slice timed out after %ds" % timeout, exit_code=6)
+            time.sleep(0.12)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise SlicerError("BambuStudio CLI slice timed out after %ds" % timeout, exit_code=6)
+        with open(out_log, "r", encoding="utf-8", errors="replace") as f:
+            p_stdout = f.read()
+    except OSError:
+        pass
+    try:
+        with open(err_log, "r", encoding="utf-8", errors="replace") as f:
+            p_stderr = f.read()
+    except OSError:
+        pass
+    if cancel_event is not None and cancel_event.is_set():
+        raise SliceCancelledError("Slice cancelled")
     if progress_cb:
         progress_cb(85, "Parsing slice output")
 
@@ -189,8 +239,8 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
     except (OSError, ValueError) as e:
         res_err = str(e)
 
-    if p.returncode != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
-        err = res.get("error_string") or (p.stderr or p.stdout or res_err or "exit %d" % p.returncode).strip()[-300:]
+    if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
+        err = res.get("error_string") or (p_stderr or p_stdout or res_err or "exit %d" % p_rc).strip()[-300:]
         raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
 
     sp = next((x for x in res.get("sliced_plates") or [] if x.get("id") == target_plate), None)
