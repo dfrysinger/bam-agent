@@ -242,7 +242,8 @@ export function createPrintUI(ctx) {
       if (sCtrl && skey) {
         progMgr.bind(skey, fill, pct);
       } else {
-        if (fill) fill.style.width = `${Math.max(4, Math.min(100, run.pct || 5))}%`;
+        const f = Math.max(0.04, Math.min(1, (run.pct || 5) / 100));
+        if (fill) fill.style.transform = `scaleX(${f.toFixed(4)})`;
         if (pct) pct.textContent = `${Math.round(run.pct || 5)}%`;
       }
     }

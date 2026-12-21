@@ -153,17 +153,35 @@ export function createProgressBarManager() {
   const tracks = new Map(); // key -> { ctrl, bindings: [{ fillEl, pctEl }], onDone, doneFired }
   let rafId = null;
 
-  function applyDom(track, p) {
-    const pct = Math.max(0, Math.min(100, p * 100));
+  function applyDom(track, p, force = false) {
+    const clamped = Math.max(0, Math.min(1, p));
+    const pct = clamped * 100;
+    const rounded = Math.round(pct);
     const st = track.ctrl.getStatus();
+    // During slow timeout-paced 'running', avoid 60fps DOM thrashing over WebGL on mobile Safari;
+    // during rapid 'completing' ease-out (340-580ms), paint every frame for buttery completion.
+    if (!force && st === 'running' && track.lastAppliedPct != null) {
+      if (Math.abs(pct - track.lastAppliedPct) < 0.35 && rounded === track.lastRoundedPct) {
+        return;
+      }
+    }
+    track.lastAppliedPct = pct;
+    track.lastRoundedPct = rounded;
+    const isDoneCls = (st === 'completing' || st === 'done');
+    const isErrCls = (st === 'error');
     for (const b of track.bindings) {
       if (b.fillEl && b.fillEl.isConnected) {
-        b.fillEl.style.width = `${pct.toFixed(2)}%`;
-        b.fillEl.classList.toggle('done', st === 'completing' || st === 'done');
-        b.fillEl.classList.toggle('err', st === 'error');
+        if (b.fillEl.dataset.scaleFill === '1') {
+          b.fillEl.style.transform = `scaleX(${clamped.toFixed(4)})`;
+        } else {
+          b.fillEl.style.width = `${pct.toFixed(2)}%`;
+        }
+        b.fillEl.classList.toggle('done', isDoneCls);
+        b.fillEl.classList.toggle('err', isErrCls);
       }
       if (b.pctEl && b.pctEl.isConnected) {
-        b.pctEl.textContent = `${Math.round(pct)}%`;
+        const txt = `${rounded}%`;
+        if (b.pctEl.textContent !== txt) b.pctEl.textContent = txt;
       }
     }
   }
@@ -171,14 +189,18 @@ export function createProgressBarManager() {
   function stepFrame() {
     rafId = null;
     let anyActive = false;
+    let anyFast = false;
     const now = performance.now();
     for (const [key, track] of tracks.entries()) {
       const p = track.ctrl.tick(now);
-      applyDom(track, p);
+      const st = track.ctrl.getStatus();
+      applyDom(track, p, st === 'completing');
       if (track.ctrl.isActive()) {
         anyActive = true;
-      } else if (track.ctrl.getStatus() === 'done' && !track.doneFired) {
+        if (st === 'completing') anyFast = true;
+      } else if (st === 'done' && !track.doneFired) {
         track.doneFired = true;
+        applyDom(track, 1, true);
         const cb = track.onDone;
         if (typeof cb === 'function') {
           setTimeout(() => cb(key), 90);
@@ -186,7 +208,16 @@ export function createProgressBarManager() {
       }
     }
     if (anyActive) {
-      rafId = requestAnimationFrame(stepFrame);
+      if (anyFast && typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(stepFrame);
+      } else {
+        // Gentle ~6fps timer during slow background waits so mobile WebGL touch rotation stays 60fps!
+        rafId = setTimeout(() => {
+          rafId = null;
+          if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(stepFrame);
+          else stepFrame();
+        }, 160);
+      }
     }
   }
 
@@ -204,6 +235,8 @@ export function createProgressBarManager() {
         bindings: [],
         onDone: null,
         doneFired: false,
+        lastAppliedPct: null,
+        lastRoundedPct: null,
       };
       tracks.set(key, track);
     }
@@ -222,7 +255,7 @@ export function createProgressBarManager() {
     if (fillEl || pctEl) {
       track.bindings.push({ fillEl, pctEl });
     }
-    applyDom(track, track.ctrl.tick());
+    applyDom(track, track.ctrl.tick(), true);
     if (track.ctrl.isActive()) ensureLoop();
   }
 
@@ -234,7 +267,12 @@ export function createProgressBarManager() {
     }
     if (onDone) track.onDone = onDone;
     track.ctrl.completeAll();
-    applyDom(track, track.ctrl.tick());
+    applyDom(track, track.ctrl.tick(), true);
+    if (rafId != null) {
+      clearTimeout(rafId);
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     ensureLoop();
     return true;
   }
@@ -243,7 +281,7 @@ export function createProgressBarManager() {
     const track = tracks.get(key);
     if (!track) return;
     track.ctrl.fail();
-    applyDom(track, track.ctrl.getProgress());
+    applyDom(track, track.ctrl.getProgress(), true);
   }
 
   function clear(key) {

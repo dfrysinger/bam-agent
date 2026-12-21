@@ -2106,20 +2106,28 @@ html.pwa-standalone body {
 .viol-btn.primary { background: #2368b5; border-color: var(--accent); color: #fff; }
 
 .autoslice-pill {
-  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 33;
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + var(--topbar-gap) + var(--topbar-h) + 10px);
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 33;
   display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px 6px 12px;
   max-width: calc(100vw - 24px);
-  background: rgba(20, 24, 32, 0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  /* Opaque high-contrast surface (no backdrop-filter) + containment so WebGL canvas stays 60fps on iOS */
+  background: rgba(18, 22, 30, 0.95);
   border: 1px solid rgba(61, 165, 255, 0.48); border-radius: 999px;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55); font-size: 12px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48); font-size: 12px;
+  contain: layout style paint;
 }
+body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .as-lbl-btn {
   border: none; background: transparent; color: var(--text); padding: 0; font-size: 12px; font-weight: 600;
-  max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
 }
 .as-lbl-btn:hover { color: #fff; text-decoration: underline; }
-.as-track { width: 78px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); overflow: hidden; flex: none; }
-.as-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; will-change: width; }
+.as-track { width: 68px; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); overflow: hidden; flex: none; }
+.as-fill { height: 100%; width: 100%; transform: scaleX(0); transform-origin: left center; background: var(--accent); border-radius: 999px; will-change: transform; }
 .as-q-badge {
   padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 700; flex: none;
   background: rgba(244, 194, 68, 0.18); color: #fde08d; border: 1px solid rgba(244, 194, 68, 0.35);
@@ -2462,7 +2470,15 @@ html.pwa-standalone body {
 
 @media (max-width: 900px) {
   .tb-print-btn { height: 36px; padding: 0 11px; font-size: 13px; border-radius: 9px; }
-  .autoslice-pill { bottom: calc(var(--mob-edge-b) + 46px); }
+  .autoslice-pill {
+    top: calc(var(--hud-top) + 10px);
+    bottom: auto;
+    max-width: calc(100vw - 144px - var(--safe-l) - var(--safe-r));
+    padding: 5px 8px 5px 11px;
+    gap: 6px;
+  }
+  .as-lbl-btn { max-width: 96px; font-size: 11.5px; }
+  .as-track { width: 52px; }
   .pl-tb-cta, .pl-tb-ico, .pl-tb-sec { height: 40px; font-size: 13.5px; border-radius: 9px; }
   .pl-tb-ico { width: 40px; }
   .pl-card-main { padding: 11px 10px; gap: 10px; }
@@ -2520,7 +2536,7 @@ html.pwa-standalone body {
     width: auto;
     border-radius: 16px;
   }
-  .dup-dock, .violation-bar, .print-bulk-chip, .autoslice-pill {
+  .dup-dock, .violation-bar, .print-bulk-chip {
     bottom: calc(var(--mob-edge-b) + 4px);
   }
   .part-ctx-menu { bottom: calc(var(--mob-edge-b) + 56px); }
