@@ -2060,7 +2060,7 @@ class WorkspaceHub:
                                     prev = hit_shell.get(bid)
                                     if prev is None or sc < prev:
                                         hit_shell[bid] = sc
-                                    if eff_int > 0 and (bz == top_cut_bz or bz == bot_cut_bz or bz == 0):
+                                    if eff_int > 0:
                                         pi = hit_int.get(bid)
                                         if pi is None or sc < pi:
                                             hit_int[bid] = sc
@@ -2215,16 +2215,10 @@ class WorkspaceHub:
                         dst.extend(ss)
                 used_segs += btot
 
-            # Pass B: Upgrade exposed interior bricks with remaining budget (cut-rim + closest first)
+            # Pass B: Upgrade visible interior bricks with remaining budget (center-out from camera ray!)
             # (Client shader uses 3-point conservative endpoint culling p0+mid+p1 so boundary seams are gap-free!)
             if used_segs < cap and hit_int:
-                def _int_sort_key(kv):
-                    b_id, sc_v = kv
-                    b_z = b_id >> 8
-                    is_rim = 0 if (b_z == top_cut_bz or b_z == bot_cut_bz) else 1
-                    return (is_rim, sc_v)
-
-                for bid, sc in sorted(hit_int.items(), key=_int_sort_key):
+                for bid, sc in sorted(hit_int.items(), key=lambda kv: kv[1]):
                     if used_segs >= cap:
                         break
                     bz = bid >> 8
@@ -2236,7 +2230,7 @@ class WorkspaceHub:
                     if icnt <= 0:
                         continue
                     if used_segs + icnt > cap:
-                        continue
+                        break
                     accepted_int.add(bid)
                     mask[bid] = 255
                     raw_matched += icnt
