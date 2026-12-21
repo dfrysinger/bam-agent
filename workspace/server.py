@@ -1640,9 +1640,7 @@ class WorkspaceHub:
 
             for li, ln in enumerate(layer_nums):
                 ld = layers[ln]
-                lh = ld.get("height") or 0.2
-                lz_mid = float(ld["z"]) - (lh * 0.5)
-                bz = int((lz_mid - gz0) * inv_z)
+                bz = (li * gn) // len(layer_nums)
                 if bz < 0:
                     bz = 0
                 elif bz >= gn:
@@ -1955,8 +1953,8 @@ class WorkspaceHub:
                 if az1 <= az0:
                     az1 = az0 + 0.5
 
-                n_ray = 20
-                ndc_span = 1.18
+                n_ray = 26
+                ndc_span = 1.22
                 ndc_step = (2.0 * ndc_span) / (n_ray - 1)
                 for iy in range(n_ray):
                     ny = -ndc_span + iy * ndc_step
@@ -2069,7 +2067,7 @@ class WorkspaceHub:
                                     act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
                                     density = np / float(act_l)
                                     opaque_depth += (1.0 if density >= 3.5 else 0.35)
-                                    if opaque_depth >= 1.5:
+                                    if opaque_depth >= 2.0:
                                         break
                                 elif eff_int > 0:
                                     pi = hit_int.get(bid)
@@ -2113,6 +2111,34 @@ class WorkspaceHub:
                             if ni > 0 and (include_interior or bz == 0):
                                 hit_int[bid] = sc
 
+            # Close any single-brick interior holes on the same Z-slab so grazing curved walls never drop a brick
+            if hit_shell:
+                fill_adds = {}
+                for bid, sc in list(hit_shell.items()):
+                    bx = bid & 15
+                    by = (bid >> 4) & 15
+                    bz = bid >> 8
+                    for dbx, dby in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nbx, nby = bx + dbx, by + dby
+                        if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
+                            continue
+                        nbid = (bz << 8) | (nby << 4) | nbx
+                        if nbid in hit_shell or nbid in fill_adds:
+                            continue
+                        np_n, ns_n, _ = _brick_counts(nbid, bz)
+                        if np_n <= 0 and ns_n <= 0:
+                            continue
+                        # Count how many of nbid's 4 XY neighbors are already in hit_shell
+                        adj = 0
+                        for d2x, d2y in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            ax, ay = nbx + d2x, nby + d2y
+                            if 0 <= ax < gn and 0 <= ay < gn:
+                                if ((bz << 8) | (ay << 4) | ax) in hit_shell:
+                                    adj += 1
+                        if adj >= 2:
+                            fill_adds[nbid] = _brick_score(nbx, nby, bz)
+                hit_shell.update(fill_adds)
+
             def _tol_for(score, tight=False, is_int=False):
                 if is_int:
                     if score < 72.0:
@@ -2134,7 +2160,7 @@ class WorkspaceHub:
                 est_shell_raw += (np + ns)
             tight_shell = est_shell_raw > int(cap * 1.15)
 
-            # Pass A: Fill budget with visible outer walls + surfaces + supports (center-out, ZERO bailout!)
+            # Pass A: Fill budget contiguously with visible outer walls + surfaces + supports (center-out, ZERO holes!)
             shell_order = sorted(hit_shell.items(), key=lambda kv: kv[1])
             mask = bytearray(gn * gn * gn)
             accepted_shell = set()
@@ -2169,8 +2195,8 @@ class WorkspaceHub:
                 if btot <= 0:
                     continue
                 if accepted_shell and (used_segs + btot > cap):
-                    # Budget full: keep already-accepted closer bricks, leave farther bricks on base stack!
-                    continue
+                    # Stop contiguously so we never skip a dense closer brick and punch a Swiss-cheese hole!
+                    break
                 accepted_shell.add(bid)
                 mask[bid] = 128
                 if tol > max_tol_used:
@@ -2189,68 +2215,8 @@ class WorkspaceHub:
                         dst.extend(ss)
                 used_segs += btot
 
-            # Pass B: Seamless +3.2mm XY overlap fringe ONLY along faces bordering unpatched bricks
-            if ov > 0.0 and accepted_shell and used_segs < cap:
-                fringe_cap = min(cap - used_segs, 20000)
-                fringe_used = 0
-                seen_fringe_ids = set()
-                for bid in accepted_shell:
-                    if fringe_used >= fringe_cap:
-                        break
-                    bx = bid & 15
-                    by = (bid >> 4) & 15
-                    bz = bid >> 8
-                    fx0 = gx0 + bx * bw
-                    fx1 = fx0 + bw
-                    fy0 = gy0 + by * bh
-                    fy1 = fy0 + bh
-                    for dbx, dby in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                        nbx = bx + dbx
-                        nby = by + dby
-                        if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
-                            continue
-                        nbid = (bz << 8) | (nby << 4) | nbx
-                        if nbid in accepted_shell:
-                            continue
-                        # Narrow strip in neighbor within ov mm of the shared face
-                        sx0 = (fx0 - ov) if dbx < 0 else (fx1 if dbx > 0 else fx0 - ov)
-                        sx1 = (fx0) if dbx < 0 else (fx1 + ov if dbx > 0 else fx1 + ov)
-                        sy0 = (fy0 - ov) if dby < 0 else (fy1 if dby > 0 else fy0 - ov)
-                        sy1 = (fy0) if dby < 0 else (fy1 + ov if dby > 0 else fy1 + ov)
-                        for bdict in (part_bricks[nbid], supp_bricks[nbid]):
-                            if bdict is None:
-                                continue
-                            for li_k, segs_k in bdict.items():
-                                if li_k < li0 or li_k > li1:
-                                    continue
-                                dst = layer_buckets.get(li_k)
-                                for s in segs_k:
-                                    mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                                    if mx < sx0 or mx > sx1:
-                                        continue
-                                    my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                                    if my < sy0 or my > sy1:
-                                        continue
-                                    sid = id(s)
-                                    if sid in seen_fringe_ids:
-                                        continue
-                                    seen_fringe_ids.add(sid)
-                                    if dst is None:
-                                        dst = []
-                                        layer_buckets[li_k] = dst
-                                    dst.append(s)
-                                    fringe_used += 1
-                                    used_segs += 1
-                                    if fringe_used >= fringe_cap:
-                                        break
-                                if fringe_used >= fringe_cap:
-                                    break
-                            if fringe_used >= fringe_cap:
-                                break
-                        if fringe_used >= fringe_cap:
-                            break
-
-            # Pass C: Upgrade exposed interior bricks with remaining budget (cut-rim + closest first)
+            # Pass B: Upgrade exposed interior bricks with remaining budget (cut-rim + closest first)
+            # (Client shader uses 3-point conservative endpoint culling p0+mid+p1 so boundary seams are gap-free!)
             if used_segs < cap and hit_int:
                 def _int_sort_key(kv):
                     b_id, sc_v = kv
@@ -2350,6 +2316,7 @@ class WorkspaceHub:
                 "include_interior": bool(include_interior),
                 "has_mask": True,
                 "mask_grid": [gn, gn, gn],
+                "total_layers": n_layers,
                 "grid_bounds": [round(gx0, 3), round(gy0, 3), round(gz0, 3), round(gx1, 3), round(gy1, 3), round(gz1, 3)],
                 "bricks_hit": len(hit_shell) + len(hit_int),
                 "bricks_shell": len(accepted_shell),

@@ -2825,6 +2825,7 @@ export class AssemblyView {
       uPatchCadOffset: { value: new THREE.Vector3(cx - adx, cy - ady, cz) },
       uPatchGridMin: { value: new THREE.Vector3(0, 0, 0) },
       uPatchGridInv: { value: new THREE.Vector3(1, 1, 1) },
+      uTotalLayers: { value: Math.max(1, hdr.layers?.length || 1) },
       uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
       uPatchLayers: { value: new THREE.Vector2(0, 0) },
     };
@@ -2843,6 +2844,7 @@ export class AssemblyView {
         shader.uniforms.uPatchCadOffset = sliceCutUniforms.uPatchCadOffset;
         shader.uniforms.uPatchGridMin = sliceCutUniforms.uPatchGridMin;
         shader.uniforms.uPatchGridInv = sliceCutUniforms.uPatchGridInv;
+        shader.uniforms.uTotalLayers = sliceCutUniforms.uTotalLayers;
         shader.uniforms.uPatchBox = sliceCutUniforms.uPatchBox;
         shader.uniforms.uPatchLayers = sliceCutUniforms.uPatchLayers;
         shader.vertexShader = shader.vertexShader
@@ -2864,8 +2866,17 @@ export class AssemblyView {
             uniform vec3 uPatchCadOffset;
             uniform vec3 uPatchGridMin;
             uniform vec3 uPatchGridInv;
+            uniform float uTotalLayers;
             uniform vec4 uPatchBox;
-            uniform vec2 uPatchLayers;`
+            uniform vec2 uPatchLayers;
+            float _bamMaskAt(vec2 wxz, float bz) {
+              vec2 cp = vec2(wxz.x + uPatchCadOffset.x, uPatchCadOffset.y - wxz.y);
+              vec2 gxy = clamp(floor((cp - uPatchGridMin.xy) * uPatchGridInv.xy), vec2(0.0), vec2(15.0));
+              float bid = bz * 256.0 + gxy.y * 16.0 + gxy.x;
+              float tx = mod(bid, 64.0);
+              float ty = floor(bid / 64.0);
+              return texture2D(uPatchMaskTex, vec2((tx + 0.5) / 64.0, (ty + 0.5) / 64.0)).r;
+            }`
           )
           .replace(
             '#include <color_vertex>',
@@ -2901,16 +2912,12 @@ export class AssemblyView {
             float _yMid = aSeg1.x * 0.01;
             if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
               if (uPatchUseMask > 0.5) {
-                vec3 _cadP = vec3(_midXZ.x + uPatchCadOffset.x, uPatchCadOffset.y - _midXZ.y, _yMid + uPatchCadOffset.z);
-                vec3 _gf = clamp(floor((_cadP - uPatchGridMin) * uPatchGridInv), vec3(0.0), vec3(15.0));
-                float _bid = _gf.z * 256.0 + _gf.y * 16.0 + _gf.x;
-                float _tx = mod(_bid, 64.0);
-                float _ty = floor(_bid / 64.0);
-                float _mv = texture2D(uPatchMaskTex, vec2((_tx + 0.5) / 64.0, (_ty + 0.5) / 64.0)).r;
-                if (uInteriorBand < 0.5) {
-                  if (_mv > 0.25) _bamCulled = true;
-                } else {
-                  if (_mv > 0.75) _bamCulled = true;
+                // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
+                // (p0, mid, AND p1 must all be patched to hide a coarse chord -> mathematically zero boundary holes!)
+                float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
+                float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
+                if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
+                  _bamCulled = true;
                 }
               } else if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
                 _bamCulled = true;
@@ -2937,7 +2944,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v3' : (isInterior ? 'compact-bead-int-v3' : 'compact-bead-shell-v3'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v4' : (isInterior ? 'compact-bead-int-v4' : 'compact-bead-shell-v4'));
       return mat;
     };
 
