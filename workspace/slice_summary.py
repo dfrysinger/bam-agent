@@ -308,12 +308,15 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
         sev = str(f.get("severity") or "warn").lower()
         item = {
             "id": "lint_%d_%s" % (idx, f.get("category") or "item"),
+            "finding_id": f.get("id"),
             "severity": "error" if sev == "error" else "warn",
             "blocking": sev == "error",
             "kind": str(f.get("category") or "LINT"),
+            "category": str(f.get("category") or "LINT"),
             "autofix_kind": None,
             "part_name": str(f.get("object") or ""),
             "layer": f.get("layer"),
+            "z": f.get("z"),
             "title": ("%s · %s" % (f["object"], f["category"].replace("_", " ").title()))
                      if f.get("object") else str(f.get("category") or "Lint").replace("_", " ").title(),
             "detail": str(f.get("summary") or ""),

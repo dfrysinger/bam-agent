@@ -330,6 +330,7 @@ class PrinterManager:
             "model": printer.get("model") or "P1S",
             "connected": connected,
             "state": state,
+            "progress": _opt_float((live or {}).get("progress")) if connected else None,
             "busy": busy,
             "drying": drying,
             "plug_state": plug_state,

@@ -102,8 +102,13 @@
             <button id="btn-add-plate" class="mini right-auto" title="Open a .gcode.3mf or .3mf file">+ Open</button>
           </div>
           <div class="plates-toolbar">
-            <button id="btn-plates-consolidate" class="pl-tb-cta" title="Pack parts onto as few plates as possible">⊞ Consolidate</button>
-            <button id="btn-plates-gear" class="pl-tb-ico" title="Consolidate settings" aria-label="Consolidate settings">⚙</button>
+            <button id="btn-plates-consolidate" class="pl-tb-cta" title="Pack parts onto as few plates as possible">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              <span>Consolidate</span>
+            </button>
+            <button id="btn-plates-gear" class="pl-tb-ico" title="Consolidate settings" aria-label="Consolidate settings">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
             <button id="btn-new-plate" class="pl-tb-sec" title="Add empty plate">+ Plate</button>
             <div id="plates-gear-pop" class="plates-gear-pop hidden"></div>
           </div>
@@ -115,9 +120,13 @@
             </div>
             <div class="pbb-acts">
               <button id="btn-bulk-to-plate" class="pbb-btn">→ New Plate</button>
-              <button id="btn-bulk-pack" class="pbb-btn primary">⊞ Pack</button>
-              <button id="btn-bulk-hide" class="pbb-btn" title="Hide selected">👁</button>
-              <button id="btn-bulk-del" class="pbb-btn danger" title="Delete selected">⌫</button>
+              <button id="btn-bulk-pack" class="pbb-btn primary">Pack</button>
+              <button id="btn-bulk-hide" class="pbb-btn pbb-ico-btn" title="Hide selected" aria-label="Hide selected">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </button>
+              <button id="btn-bulk-del" class="pbb-btn pbb-ico-btn danger" title="Delete selected" aria-label="Delete selected">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+              </button>
             </div>
           </div>
         </div>

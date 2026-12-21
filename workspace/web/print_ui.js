@@ -18,7 +18,7 @@ function esc(s) {
 
 export function createPrintUI(ctx) {
   const {
-    $, getState, toast, onStateUpdated, onShowViolation3D, onSplitByColor,
+    $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onOpenPlateEditRefresh,
   } = ctx;
 
@@ -242,7 +242,7 @@ export function createPrintUI(ctx) {
         sliceProgress = { state: 'done', pct: 100, stage: '' };
         updateAutoSlicePill();
         if (drawerOpen) await refreshContext();
-        if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh();
+        if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh({ silent: drawerOpen });
       }
     } catch (e) {
       sliceProgress = { state: 'error', pct: 0, stage: e.message };
@@ -325,12 +325,15 @@ export function createPrintUI(ctx) {
 
     const isBooting = !st.connected && st.plug_state === 'ON' && printCtx.owned_wake;
     const isOffline = !st.connected && !isBooting;
+    const isBusy = Boolean(st.connected && (st.busy || st.drying));
     const amsOffline = Boolean(st.connected && !st.ams_online);
     const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
       label: 'Textured PEI', asset: 'plate-textured-pei.png', default_temp_c: 55,
     };
     const bedTemp = sum?.bed_temp_c || bedInfo.default_temp_c || 55;
     const multiPrinter = (printCtx.printers || []).length > 1;
+    const busyPct = st.progress != null ? `${Math.round(Number(st.progress))}%` : '';
+    const busyStateLabel = st.drying ? 'Drying' : (st.state === 'PAUSE' || st.state === 'PAUSED' ? 'Paused' : 'Printing');
 
     // Build CTA state
     let ctaDisabled = false;
@@ -342,6 +345,10 @@ export function createPrintUI(ctx) {
       ctaDisabled = true;
       ctaTitle = `Fix ${blockingErrors.length} Error${blockingErrors.length === 1 ? '' : 's'} to Print`;
       ctaSub = 'Warnings alone never block printing';
+    } else if (isBusy) {
+      ctaDisabled = true;
+      ctaTitle = `${pr.name} is ${busyStateLabel}`;
+      ctaSub = busyPct ? `In progress (${busyPct}) · Wait for job to finish` : 'Wait for current job to finish';
     } else if (isOffline && st.plug_state !== 'OFF') {
       ctaDisabled = true;
       ctaTitle = 'Retry Connection to Print';
@@ -422,20 +429,20 @@ export function createPrintUI(ctx) {
 
       <!-- 2-Up Hardware Cards (Bespoke Generated Art: Printer + Build Plate) -->
       <div class="pd-hw-grid">
-        <div class="pd-hw-card ${isBooting ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
+        <div class="pd-hw-card ${isBooting || isBusy ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
           <div class="pd-hw-top">
             <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
               <strong>${esc(pr.name)}</strong>
-              <span class="${isBooting ? 'warn' : (isOffline ? 'err' : 'ok')}">
-                ${isBooting ? 'Booting…' : (isOffline ? (st.plug_state === 'OFF' ? 'Plug OFF' : 'Not responding') : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`)}
+              <span class="${isBooting || isBusy ? 'warn' : (isOffline ? 'err' : 'ok')}">
+                ${isBooting ? 'Booting…' : (isOffline ? (st.plug_state === 'OFF' ? 'Plug OFF' : 'Not responding') : (isBusy ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` · ${busyPct}` : ''}` : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`))}
               </span>
             </div>
             ${multiPrinter ? `<span class="pd-chev">▾</span>` : ''}
           </div>
           ${isBooting
             ? `<div class="pd-boot-track"><div class="pd-boot-fill"></div></div>`
-            : `<div class="pd-hw-sub ${amsOffline ? 'warn' : (isOffline ? 'err' : '')}">${amsOffline ? '⚠ AMS offline' : (isOffline ? (st.plug_state === 'OFF' ? 'Wakes on Print' : 'Plug ON · timeout') : 'AMS online')}</div>`}
+            : `<div class="pd-hw-sub ${amsOffline || isBusy ? 'warn' : (isOffline ? 'err' : '')}">${isBusy ? `Busy · ${Math.round(st.temperatures?.bed || 24)}°C bed${amsOffline ? ' · AMS offline' : ''}` : (amsOffline ? '⚠ AMS offline' : (isOffline ? (st.plug_state === 'OFF' ? 'Wakes on Print' : 'Plug ON · timeout') : 'AMS online'))}</div>`}
         </div>
         <div class="pd-hw-card clickable" id="pd-plate-card">
           <div class="pd-hw-top">
@@ -725,7 +732,8 @@ export function createPrintUI(ctx) {
       b.onclick = () => {
         const err = blockingErrors[Number(b.dataset.showErr)];
         closeDrawer();
-        if (onShowViolation3D) onShowViolation3D(err);
+        if (err?.clip_bbox && onShowViolation3D) onShowViolation3D(err);
+        else if (err && onShowLintFinding) onShowLintFinding(err);
       };
     });
     el.querySelectorAll('[data-fix-err]').forEach((b) => {
@@ -745,6 +753,13 @@ export function createPrintUI(ctx) {
     el.querySelector('#pd-warn-toggle')?.addEventListener('click', () => { warningsOpen = !warningsOpen; renderDrawer(); });
     el.querySelectorAll('[data-swap-warn]').forEach((b) => {
       b.onclick = () => { openAmsDropdownIdx = Number(b.dataset.swapWarn); renderDrawer(); };
+    });
+    el.querySelectorAll('[data-show-warn]').forEach((b) => {
+      b.onclick = () => {
+        const w = lintWarnings[Number(b.dataset.showWarn)];
+        closeDrawer();
+        if (w && onShowLintFinding) onShowLintFinding(w);
+      };
     });
 
     // Hardware cards & inline recovery

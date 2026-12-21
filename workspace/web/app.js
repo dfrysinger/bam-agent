@@ -1671,6 +1671,44 @@ function clearFindingHighlight(sync = true) {
   if (sync) pushState({ selection: { finding_id: null } });
 }
 
+async function focusLintFinding(f, { sync = true } = {}) {
+  if (!f) return;
+  // Resolve full finding record from sliceMeta when invoked from Print Drawer summary
+  const allFindings = sliceMeta?.lint?.findings || [];
+  let resolved = f;
+  if (allFindings.length) {
+    const match = allFindings.find((x) => (
+      (f.finding_id != null && x.id === f.finding_id)
+      || (x.id === f.id)
+      || (x.layer === f.layer && x.category === (f.category || f.kind) && (!f.detail || x.summary === f.detail))
+    ));
+    if (match) resolved = match;
+  }
+  const findingId = resolved.id || f.id;
+  if (state?.selection && findingId) state.selection.finding_id = findingId;
+  if (printView.slice3d) {
+    if (state.plate_view === '3d_model') await setPlateView('3d_sliced', sync);
+    const layers = sliceMeta?.layers || [];
+    const targetLayer = resolved.layer ?? f.layer;
+    const idx = targetLayer != null ? layers.indexOf(targetLayer) : -1;
+    if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
+    const cat = resolved.category || f.category || f.kind || '';
+    const cm3d = cat === 'SPEED_JUMP' ? 'speed' : (cat === 'SEAM_GAP' ? 'seam' : 'feature');
+    setSliceColorMode(cm3d, false);
+    printView.setHighlightedFinding(resolved);
+    paintProgMinimap();
+    updateSliceLegend();
+    const bbox = resolved.bbox || f.bbox;
+    const zVal = resolved.z ?? f.z ?? (printView.slice3d?.hdr?.layers?.[activeLayerIdx]?.z ?? 0);
+    if (bbox) printView.focusCadBbox(bbox, zVal, true);
+    if (sync && targetLayer != null) {
+      pushState({ layer: targetLayer, color_mode: cm3d, selection: { finding_id: findingId } });
+    }
+  }
+  renderFindingList();
+  renderContextChip();
+}
+
 function renderFindingList() {
   const list = $('finding-list');
   const findings = sliceMeta?.lint?.findings || [];
@@ -1695,21 +1733,7 @@ function renderFindingList() {
         clearFindingHighlight(true);
         return;
       }
-      if (state?.selection) state.selection.finding_id = f.id;
-      const idx = sliceMeta.layers.indexOf(f.layer);
-      if (printView.slice3d) {
-        if (state.plate_view === '3d_model') await setPlateView('3d_sliced', true);
-        if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
-        const cm3d = f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature');
-        setSliceColorMode(cm3d, false);
-        printView.setHighlightedFinding(f);
-        paintProgMinimap();
-        updateSliceLegend();
-        if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
-        pushState({ layer: f.layer, color_mode: cm3d, selection: { finding_id: f.id } });
-      }
-      renderFindingList();
-      renderContextChip();
+      await focusLintFinding(f, { sync: true });
     };
     list.appendChild(el);
   }
@@ -3465,7 +3489,8 @@ async function switchWorld(world, sync = true) {
   closePopover();
   closePinPopover();
   closeColorMenu();
-  setMobDrawer(null);
+  const worldChanged = state.world !== world;
+  if (worldChanged) setMobDrawer(null);
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
@@ -3641,9 +3666,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
   platesUI?.renderSelectionUI();
 }
 
-async function handleLoaded(st) {
+async function handleLoaded(st, { silent = false } = {}) {
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
+  // Never flash the full-screen loading overlay behind an open Print Drawer during background slice/edit refreshes!
+  const hideOverlay = Boolean(silent || (printUI?.isDrawerOpen() && loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]));
   suppressPush = true;
   closePopover();
   closePinPopover();
@@ -3684,24 +3711,24 @@ async function handleLoaded(st) {
 
   try {
     if (loadPrintFirst) {
-      showLoading('Loading Print Plate…', 8, 'Restoring workspace');
-      await loadPrintWorld(st, plateKey, { showUi: true });
+      if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+      await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
     } else if (loadAsmFirst) {
-      showLoading('Loading Assembly…', 8, 'Restoring workspace');
-      await loadAssemblyWorld(st, { showUi: true });
+      if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+      await loadAssemblyWorld(st, { showUi: !hideOverlay });
     } else if (needPrint) {
-      showLoading('Loading Print Plate…', 8, 'Restoring workspace');
-      await loadPrintWorld(st, plateKey, { showUi: true });
+      if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+      await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
     } else if (needAsm) {
-      showLoading('Loading Assembly…', 8, 'Restoring workspace');
-      await loadAssemblyWorld(st, { showUi: true });
+      if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+      await loadAssemblyWorld(st, { showUi: !hideOverlay });
     }
 
     renderPlateList();
     await switchWorld(targetWorld, false);
     renderPins();
   } finally {
-    hideLoading();
+    if (!hideOverlay) hideLoading();
     suppressPush = false;
   }
 
@@ -4821,7 +4848,7 @@ platesUI = createPlatesUI({
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st);
+    return handleLoaded(st, { silent: Boolean(opts?.silent) });
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onDropPinFromMenu: (pid) => {
@@ -4852,11 +4879,14 @@ printUI = createPrintUI({
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st);
+    return handleLoaded(st, { silent: Boolean(opts?.silent) });
   },
   onShowViolation3D: async (err) => {
     if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);
     platesUI?.showViolationOn3D(err);
+  },
+  onShowLintFinding: async (finding) => {
+    await focusLintFinding(finding, { sync: true });
   },
   onSplitByColor: async () => {
     await platesUI?.runConsolidate({ split_by_color: true, split_by_material: true });
@@ -4864,12 +4894,12 @@ printUI = createPrintUI({
   onSwitchToSliced: async () => {
     if (state?.world === 'print' && printView.slice3d) await setPlateView('3d_sliced', true);
   },
-  onOpenPlateEditRefresh: async () => {
+  onOpenPlateEditRefresh: async ({ silent = false } = {}) => {
     try {
       const r = await fetch('/api/state');
       if (r.ok) {
         const st = await r.json();
-        await handleLoaded(st);
+        await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen()) });
         if (st.has_slice && st.world === 'print' && !printUI.isDrawerOpen()) {
           await setPlateView('3d_sliced', false);
         }

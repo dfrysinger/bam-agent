@@ -96,7 +96,117 @@ export function createPlatesUI(ctx) {
     t._timer = setTimeout(() => t.classList.add('hidden'), 5200);
   }
 
+  const SVG_EYE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const SVG_EYE_OFF = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+  const SVG_CHEVRON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
+  const SVG_GRIP = `<svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="4" r="1.4"/><circle cx="9.5" cy="4" r="1.4"/><circle cx="4.5" cy="9" r="1.4"/><circle cx="9.5" cy="9" r="1.4"/><circle cx="4.5" cy="14" r="1.4"/><circle cx="9.5" cy="14" r="1.4"/></svg>`;
+  const SVG_PLATE_PH = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>`;
+
   // ==================== DIRECT-ACTION LEFT PLATES DRAWER ====================
+
+  async function executePlateDrop(payload, targetPlate, targetDisplayName) {
+    if (!payload || !targetPlate) return;
+    try {
+      const allPlates = getState()?.plates || [];
+      const srcId = payload.type === 'plate' ? payload.plateId : payload.sourcePlateId;
+      const srcPlObj = allPlates.find((x) => x.id === srcId);
+      if (srcPlObj && srcPlObj.file && targetPlate.file && srcPlObj.file !== targetPlate.file) {
+        toast('Drag between plates in the same .3mf file', 2800);
+        return;
+      }
+      if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
+        const res = await apiPost('/api/plates/merge', {
+          plate_id: payload.plateId,
+          source_plate_id: payload.plateId,
+          target_plate_id: targetPlate.id,
+          ...packOpts,
+        });
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        showUndoToast(`Consolidated onto ${targetDisplayName}`);
+      } else if (payload.type === 'part' && payload.sourcePlateId !== targetPlate.id) {
+        const res = await apiPost('/api/plates/move-parts', {
+          plate_id: payload.sourcePlateId,
+          part_ids: payload.partIds,
+          target_plate_id: targetPlate.id,
+        });
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        showUndoToast(`Moved ${payload.partIds.length} part(s) to ${targetDisplayName}`);
+      }
+    } catch (err) {
+      toast(`Plate action failed: ${err.message}`, 3000);
+    }
+  }
+
+  function startPointerDrag(e, sourceEl, payload, listEl) {
+    if (e.button && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = sourceEl.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const offsetY = e.clientY - rect.top;
+
+    // Clone source card/row at 1:1 full size so dragging never shrinks the preview!
+    const ghost = sourceEl.cloneNode(true);
+    ghost.classList.add('pl-drag-ghost');
+    ghost.classList.remove('dragging', 'drop-target');
+    ghost.style.width = `${rect.width}px`;
+    ghost.style.minHeight = `${rect.height}px`;
+    ghost.style.left = `${rect.left}px`;
+    ghost.style.top = `${rect.top}px`;
+    document.body.appendChild(ghost);
+    sourceEl.classList.add('dragging');
+    dragPayload = payload;
+
+    let activeDropCard = null;
+    const srcPlateId = payload.type === 'plate' ? payload.plateId : payload.sourcePlateId;
+
+    const findDropCard = (cx, cy) => {
+      const cards = listEl.querySelectorAll('.pl-card');
+      for (const c of cards) {
+        if (c.dataset.plateId === srcPlateId) continue;
+        const r = c.getBoundingClientRect();
+        if (cx >= r.left - 16 && cx <= r.right + 16 && cy >= r.top && cy <= r.bottom) {
+          return c;
+        }
+      }
+      return null;
+    };
+
+    const onMove = (ev) => {
+      ev.preventDefault();
+      ghost.style.left = `${ev.clientX - offsetX}px`;
+      ghost.style.top = `${ev.clientY - offsetY}px`;
+      const hit = findDropCard(ev.clientX, ev.clientY);
+      if (hit !== activeDropCard) {
+        if (activeDropCard) activeDropCard.classList.remove('drop-target');
+        activeDropCard = hit;
+        if (activeDropCard) activeDropCard.classList.add('drop-target');
+      }
+    };
+
+    const cleanup = (ev, cancelled) => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      ghost.remove();
+      sourceEl.classList.remove('dragging');
+      if (activeDropCard) activeDropCard.classList.remove('drop-target');
+      const targetId = !cancelled && activeDropCard ? activeDropCard.dataset.plateId : null;
+      const targetName = !cancelled && activeDropCard ? (activeDropCard.dataset.plateLabel || 'Plate') : '';
+      const plPayload = dragPayload;
+      dragPayload = null;
+      if (targetId && plPayload) {
+        const targetPlate = (getState()?.plates || []).find((x) => x.id === targetId);
+        if (targetPlate) executePlateDrop(plPayload, targetPlate, targetName);
+      }
+    };
+    const onUp = (ev) => cleanup(ev, false);
+    const onCancel = (ev) => cleanup(ev, true);
+
+    window.addEventListener('pointermove', onMove, { capture: true, passive: false });
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+  }
 
   function renderPlatesDrawer() {
     const st = getState();
@@ -127,73 +237,16 @@ export function createPlatesUI(ctx) {
       const partCount = isAct ? activeParts.length : (pl.object_count ?? '?');
 
       const card = document.createElement('div');
-      card.className = 'pl-card' + (isAct ? ' active' : '');
+      card.className = 'pl-card' + (isAct ? ' active' : '') + (isExp && isAct ? ' expanded' : '');
       card.dataset.plateId = pl.id;
-      card.draggable = true;
-
-      card.addEventListener('dragstart', (e) => {
-        dragPayload = { type: 'plate', plateId: pl.id };
-        card.classList.add('dragging');
-        if (e.dataTransfer) {
-          e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', `plate:${pl.id}`);
-        }
-      });
-      card.addEventListener('dragend', () => {
-        card.classList.remove('dragging');
-        list.querySelectorAll('.drop-target').forEach((el) => el.classList.remove('drop-target'));
-        dragPayload = null;
-      });
-      card.addEventListener('dragover', (e) => {
-        if (!dragPayload) return;
-        if (dragPayload.type === 'plate' && dragPayload.plateId === pl.id) return;
-        if (dragPayload.type === 'part' && dragPayload.sourcePlateId === pl.id) return;
-        e.preventDefault();
-        card.classList.add('drop-target');
-      });
-      card.addEventListener('dragleave', () => card.classList.remove('drop-target'));
-      card.addEventListener('drop', async (e) => {
-        e.preventDefault();
-        card.classList.remove('drop-target');
-        const payload = dragPayload;
-        dragPayload = null;
-        if (!payload) return;
-        try {
-          const allPlates = getState()?.plates || [];
-          const srcPlObj = allPlates.find((x) => x.id === (payload.type === 'plate' ? payload.plateId : payload.sourcePlateId));
-          if (srcPlObj && srcPlObj.file && pl.file && srcPlObj.file !== pl.file) {
-            toast('Drag between plates in the same .3mf file', 2800);
-            return;
-          }
-          if (payload.type === 'plate' && payload.plateId !== pl.id) {
-            const res = await apiPost('/api/plates/merge', {
-              plate_id: payload.plateId,
-              source_plate_id: payload.plateId,
-              target_plate_id: pl.id,
-              ...packOpts,
-            });
-            if (res.state) await onStateUpdated(res.state);
-            showUndoToast(`Consolidated onto ${displayName}`);
-          } else if (payload.type === 'part' && payload.sourcePlateId !== pl.id) {
-            const res = await apiPost('/api/plates/move-parts', {
-              plate_id: payload.sourcePlateId,
-              part_ids: payload.partIds,
-              target_plate_id: pl.id,
-            });
-            if (res.state) await onStateUpdated(res.state);
-            showUndoToast(`Moved ${payload.partIds.length} part(s) to ${displayName}`);
-          }
-        } catch (err) {
-          toast(`Plate action failed: ${err.message}`, 3000);
-        }
-      });
+      card.dataset.plateLabel = displayName;
 
       const main = document.createElement('div');
       main.className = 'pl-card-main';
       main.innerHTML = `
-        <span class="pl-grip" title="Drag onto another plate to consolidate">⋮⋮</span>
+        <span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>
         <div class="pl-thumb-box">
-          ${pl.has_thumb ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${st.version}" alt="" />` : '<span class="pl-thumb-ph">◫</span>'}
+          ${pl.has_thumb ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${st.version}" alt="" />` : `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`}
         </div>
         <div class="pl-info">
           <div class="pl-title">${escapeHtml(displayName + subName)}</div>
@@ -202,11 +255,14 @@ export function createPlatesUI(ctx) {
             <span>${partCount} part${partCount === 1 ? '' : 's'}${pl.weight_g ? ` · ${pl.weight_g}g` : ''}</span>
           </div>
         </div>
-        <button class="pl-sq-btn pl-del-btn" title="Delete ${displayName}" aria-label="Delete plate">⌫</button>
-        <button class="pl-sq-btn pl-exp-btn" title="Show parts" aria-label="Expand parts">${isExp ? '▴' : '▾'}</button>
+        <button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>
       `;
 
-      main.querySelector('.pl-info').onclick = async () => {
+      main.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
+        startPointerDrag(e, card, { type: 'plate', plateId: pl.id }, list);
+      });
+
+      const selectPlate = async () => {
         if (!isAct) {
           try {
             const r = await apiPost('/api/plates/select', { plate_id: pl.id });
@@ -216,7 +272,8 @@ export function createPlatesUI(ctx) {
           }
         }
       };
-      main.querySelector('.pl-thumb-box').onclick = main.querySelector('.pl-info').onclick;
+      main.querySelector('.pl-info').onclick = selectPlate;
+      main.querySelector('.pl-thumb-box').onclick = selectPlate;
       main.querySelector('.pl-exp-btn').onclick = async (e) => {
         e.stopPropagation();
         if (!isAct) {
@@ -231,16 +288,6 @@ export function createPlatesUI(ctx) {
         if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
         else expandedPlateIds.add(pl.id);
         renderPlatesDrawer();
-      };
-      main.querySelector('.pl-del-btn').onclick = async (e) => {
-        e.stopPropagation();
-        try {
-          const d = await apiDelete(`/api/plates/${encodeURIComponent(pl.id)}`);
-          if (d.state) await onStateUpdated(d.state);
-          toast(`Removed ${displayName}`, 1800);
-        } catch (err) {
-          toast(`Delete failed: ${err.message}`, 2600);
-        }
       };
       card.appendChild(main);
 
@@ -275,25 +322,18 @@ export function createPlatesUI(ctx) {
           const isChk = checkedPartIds.has(p.id) || printView.selectedIds.has(p.id);
           const row = document.createElement('div');
           row.className = 'pl-part-row' + (isChk ? ' checked' : '') + (p.hidden ? ' is-hidden' : '');
-          row.draggable = true;
-          row.addEventListener('dragstart', (e) => {
-            e.stopPropagation();
-            const dragIds = checkedPartIds.has(p.id) && checkedPartIds.size > 0 ? [...checkedPartIds] : [p.id];
-            dragPayload = { type: 'part', sourcePlateId: pl.id, partIds: dragIds };
-            if (e.dataTransfer) {
-              e.dataTransfer.effectAllowed = 'move';
-              e.dataTransfer.setData('text/plain', `part:${p.id}`);
-            }
-          });
 
           row.innerHTML = `
             <span class="pl-chk ${isChk ? 'on' : ''}">${isChk ? '✓' : ''}</span>
             <span class="pl-sw" style="background:${p.color_hex || '#60708a'}"></span>
             <span class="pl-part-nm">${escapeHtml(p.name)}${p.hidden ? ' (hidden)' : ''}${p.parked ? ' (parked)' : ''}</span>
-            <button class="pl-sq-sm pl-part-hide" title="${p.hidden ? 'Show part' : 'Hide part'}">👁</button>
-            <button class="pl-sq-sm danger pl-part-del" title="Delete part">⌫</button>
-            <span class="pl-grip">⋮⋮</span>
+            <button class="pl-sq-sm pl-part-hide ${p.hidden ? 'is-off' : ''}" title="${p.hidden ? 'Show part' : 'Hide part'}" aria-label="${p.hidden ? 'Show part' : 'Hide part'}">${p.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
+            <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
           `;
+          row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
+            const dragIds = checkedPartIds.has(p.id) && checkedPartIds.size > 0 ? [...checkedPartIds] : [p.id];
+            startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
+          });
           row.querySelector('.pl-chk').onclick = (e) => {
             e.stopPropagation();
             if (checkedPartIds.has(p.id)) checkedPartIds.delete(p.id);
@@ -316,18 +356,7 @@ export function createPlatesUI(ctx) {
               const res = await apiPost('/api/plates/parts/visibility', {
                 plate_id: pl.id, part_ids: [p.id], hidden: !p.hidden,
               });
-              if (res.state) onStateUpdated(res.state);
-            } catch (err) {
-              toast(err.message, 2500);
-            }
-          };
-          row.querySelector('.pl-part-del').onclick = async (e) => {
-            e.stopPropagation();
-            try {
-              const res = await apiPost('/api/plates/parts/delete', { plate_id: pl.id, part_ids: [p.id] });
-              checkedPartIds.delete(p.id);
-              if (res.state) onStateUpdated(res.state);
-              showUndoToast(`Deleted ${p.name}`);
+              if (res.state) await onStateUpdated(res.state, { silent: true });
             } catch (err) {
               toast(err.message, 2500);
             }
@@ -419,7 +448,7 @@ export function createPlatesUI(ctx) {
             plate_id: checkedPlateId, part_ids: [...checkedPartIds], target_plate_id: 'new',
           });
           checkedPartIds.clear();
-          if (res.state) await onStateUpdated(res.state);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
           showUndoToast(`Moved to Plate ${res.target_plate_num}`, checkedPlateId);
         } catch (err) { toast(`Move failed: ${err.message}`, 2800); }
       };
@@ -431,7 +460,7 @@ export function createPlatesUI(ctx) {
           const res = await apiPost('/api/plates/parts/visibility', {
             plate_id: checkedPlateId, part_ids: [...checkedPartIds], hidden: true,
           });
-          if (res.state) await onStateUpdated(res.state);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
         } catch (err) { toast(`Hide failed: ${err.message}`, 2800); }
       };
     }
@@ -443,7 +472,7 @@ export function createPlatesUI(ctx) {
             plate_id: checkedPlateId, part_ids: [...checkedPartIds],
           });
           checkedPartIds.clear();
-          if (res.state) await onStateUpdated(res.state);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
           showUndoToast(`Deleted ${res.deleted} part(s)`, checkedPlateId);
         } catch (err) { toast(`Delete failed: ${err.message}`, 2800); }
       };

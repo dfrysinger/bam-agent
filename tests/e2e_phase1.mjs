@@ -96,11 +96,37 @@ try {
   assert(plateTitles.some((t) => t.includes('Plate 1')), `Expected Plate 1 in ${JSON.stringify(plateTitles)}`);
   assert(plateTitles.some((t) => t.includes('Plate 2')), `Expected Plate 2 in ${JSON.stringify(plateTitles)}`);
 
-  // Expand Plate 1 parts list
+  // Expand Plate 1 parts list -> verify full unclipped card & part rows, SVG icons, no per-row delete, and Eye keeps drawer open!
   await page.locator('.pl-card').first().locator('.pl-exp-btn').click();
   await page.waitForSelector('.pl-part-row', { timeout: 4000 });
   const partCountBefore = await page.locator('.pl-part-row').count();
   assert(partCountBefore === 3, `Expected 3 parts on Plate 1, got ${partCountBefore}`);
+  assert((await page.locator('.pl-del-btn, .pl-part-del').count()) === 0, 'Per-row delete buttons should be removed');
+  const drawerMetrics = await page.evaluate(() => {
+    const lp = document.getElementById('left-panel');
+    const cs = getComputedStyle(lp);
+    const cards = [...document.querySelectorAll('.pl-card-main')].map((el) => el.getBoundingClientRect().height);
+    const rows = [...document.querySelectorAll('.pl-part-row')].map((el) => el.getBoundingClientRect().height);
+    const svgs = document.querySelectorAll('.pl-part-hide svg, .pl-exp-btn svg').length;
+    return { overflowY: cs.overflowY, touchAction: cs.touchAction, cards, rows, svgs };
+  });
+  assert(drawerMetrics.overflowY === 'auto', `Expected #left-panel overflow-y auto on mobile, got ${drawerMetrics.overflowY}`);
+  assert(drawerMetrics.touchAction.includes('pan-y'), `Expected #left-panel touch-action pan-y, got ${drawerMetrics.touchAction}`);
+  assert(drawerMetrics.cards.every((h) => h >= 56), `Plate cards should not be squished: ${JSON.stringify(drawerMetrics.cards)}`);
+  assert(drawerMetrics.rows.length === 3 && drawerMetrics.rows.every((h) => h >= 44), `Expanded part rows should be full height: ${JSON.stringify(drawerMetrics.rows)}`);
+  assert(drawerMetrics.svgs >= 5, `Expected crisp SVG line-art icons, got ${drawerMetrics.svgs}`);
+
+  // Tapping Eye icon inside Left Drawer must keep Left Drawer OPEN!
+  await page.locator('.pl-part-hide').first().click();
+  await page.waitForTimeout(350);
+  const stillOpenAfterEye = await page.locator('#left-panel').evaluate((el) => el.classList.contains('mob-open'));
+  assert(stillOpenAfterEye, 'Tapping Eye icon inside Left Drawer must NOT close the drawer');
+  // Toggle Eye back so part stays visible for subsequent checks
+  await page.locator('.pl-part-hide').first().click();
+  await page.waitForTimeout(350);
+
+  // Capture clean expanded Plates Drawer screenshot before gear popover
+  await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer_expanded.png') });
 
   // Open Consolidate Settings gear popover
   await page.click('#btn-plates-gear');
@@ -220,8 +246,16 @@ try {
   assert(prOffTxt.includes('offline'), `Expected inline printer offline strip, got ${prOffTxt}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '12_mobile_printer_offline_recovery.png') });
 
-  // Restore online -> verify 1-tap Consolidate + Undo via Left Drawer
-  await setHw({ connected: true, ams_online: true, plug_state: 'ON' });
+  // Test Printer RUNNING / Busy state disables Print CTA cleanly
+  await setHw({ connected: true, ams_online: true, plug_state: 'ON', state: 'RUNNING', progress: 47 });
+  await page.click('#pd-retry-hw');
+  await page.waitForFunction(() => document.getElementById('pd-start-print')?.disabled === true && document.getElementById('pd-start-print')?.textContent.includes('Printing'), { timeout: 5000 });
+  const busyCta = await page.locator('#pd-start-print strong').textContent();
+  assert(busyCta.includes('is Printing'), `Expected Printing busy CTA, got ${busyCta}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '12b_mobile_printer_busy.png') });
+
+  // Restore online IDLE -> verify 1-tap Consolidate + Undo via Left Drawer
+  await setHw({ connected: true, ams_online: true, plug_state: 'ON', state: 'IDLE', progress: 0 });
   await page.click('#pd-close');
   await page.click('#btn-mob-left');
   await page.waitForSelector('#left-panel.mob-open', { timeout: 4000 });

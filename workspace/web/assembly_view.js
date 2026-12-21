@@ -1992,8 +1992,18 @@ export class AssemblyView {
     }
     this._updateUnderPlateLighting();
     this._updatePinScales();
+    this._updateSeamScale();
     this._syncViewCube();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  _updateSeamScale() {
+    const u = this.slice3d?.seamScaleUniform;
+    if (!u || !this.camera || !this.controls) return;
+    // Current 0.32mm radius is the MAX at plate-scale zoom (>=240mm) or farther out;
+    // shrinks smoothly as the user zooms in close so dots stay crisp relative to individual beads.
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    u.value = THREE.MathUtils.clamp(camDist / 240.0, 0.22, 1.0);
   }
 
   _updateUnderPlateLighting() {
@@ -2827,10 +2837,23 @@ export class AssemblyView {
     // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
     let seamMesh = null;
     let topSeamMesh = null;
+    const seamScaleUniform = { value: 1.0 };
+    const applySeamScaleShader = (mat, cacheKey) => {
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uSeamScale = seamScaleUniform;
+        shader.vertexShader = 'uniform float uSeamScale;\n' + shader.vertexShader;
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\n  transformed *= uSeamScale;'
+        );
+      };
+      mat.customProgramCacheKey = () => cacheKey;
+    };
     const seamSegs = seamN > 0 ? new Int32Array(seamN) : null;
     if (seamN > 0) {
       const sGeo = new THREE.SphereGeometry(0.32, 12, 12);
       const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.34, metalness: 0.05 });
+      applySeamScaleShader(sMat, 'seam_zoom_scale_v1');
       seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
       seamMesh.frustumCulled = false;
       const smArr = seamMesh.instanceMatrix.array;
@@ -2865,6 +2888,7 @@ export class AssemblyView {
       this.slice3dGroup.add(seamMesh);
 
       const tsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
+      applySeamScaleShader(tsMat, 'seam_zoom_scale_v1');
       topSeamMesh = new THREE.InstancedMesh(sGeo, tsMat, maxLaySeams);
       topSeamMesh.frustumCulled = false;
       topSeamMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySeams * 3), 3);
@@ -2882,7 +2906,7 @@ export class AssemblyView {
       hdr, coords, attrs, dims, env, scarfT,
       layerMeshes, belowGeo: fastBeadGeo, belowMat: beadMat,
       topMesh, topJointMesh, topSegJointCount, maxTopJoints,
-      seamMesh, topSeamMesh, seamSegs, bboxBox,
+      seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
       colorMode: 'feature',
       showSeams: true,
       belowMode: 'ghost', // 'solid' | 'ghost' | 'single'
@@ -2891,6 +2915,7 @@ export class AssemblyView {
       _copiedTopIdx: -1,
       _colorFn: null,
     };
+    this._updateSeamScale();
     this.setSlice3DColorMode('feature');
     this.setBelowLayerMode('ghost');
     this.setSlice3DLayerIndex(topIdx);
