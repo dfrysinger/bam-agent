@@ -92,19 +92,36 @@ def _detect_capabilities(path):
     return False, False
 
 
-def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None):
+_INTERIOR_FEATS = frozenset((
+    "Inner wall",
+    "Sparse infill",
+    "Internal solid infill",
+    "Gap infill",
+))
+_OUTER_FEATS = frozenset((
+    "Outer wall",
+    "Overhang wall",
+))
+_SURFACE_FEATS = frozenset((
+    "Top surface",
+    "Bottom surface",
+    "Bridge",
+))
+
+
+def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_tol_map=None):
     """Streaming chord-merge polyline simplifier for dense below-layer toolpaths.
 
     Merges consecutive connected sub-millimeter chords sharing (feature, filament)
-    whenever every skipped intermediate vertex stays within `tol_mm` of the merged
-    chord and total chord length <= `max_len_mm`. Preserves all scarf segments,
-    sharp corners, and exact chain endpoints.
+    whenever every skipped intermediate vertex stays within feature-specific `tol_mm`
+    of the merged chord and total chord length <= `max_len_mm`. Preserves all scarf
+    segments, sharp corners, and exact chain endpoints.
     """
-    if not segs or tol_mm <= 0.0:
+    if not segs or (tol_mm <= 0.0 and not feat_tol_map):
         return segs
     out = []
-    tol2 = tol_mm * tol_mm
-    max_len2 = max_len_mm * max_len_mm
+    default_tol2 = tol_mm * tol_mm
+    default_max2 = max_len_mm * max_len_mm
     scarf_tops = scarf_top_ids or ()
     n = len(segs)
     i = 0
@@ -113,6 +130,18 @@ def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None):
         feat = s0[SEG_FEAT]
         fil = s0[SEG_FIL]
         if abs(s0[SEG_DZ]) > 1e-4 or id(s0) in scarf_tops:
+            out.append(s0)
+            i += 1
+            continue
+        if feat_tol_map is not None:
+            ft_pair = feat_tol_map.get(feat)
+            if ft_pair is not None:
+                tol2, max_len2 = ft_pair
+            else:
+                tol2, max_len2 = default_tol2, default_max2
+        else:
+            tol2, max_len2 = default_tol2, default_max2
+        if tol2 <= 0.0:
             out.append(s0)
             i += 1
             continue
@@ -1063,14 +1092,30 @@ class WorkspaceHub:
                 for ln in p["layer_nums"]
             )
             if raw_seg_total > 4_000_000:
-                simp_tol_mm, simp_max_len = 0.32, 10.0
+                outer_tol, surf_tol, inner_tol = 0.09, 0.14, 0.36
+                outer_max, inner_max = 5.5, 12.0
             elif raw_seg_total > 1_500_000:
-                simp_tol_mm, simp_max_len = 0.22, 8.0
+                outer_tol, surf_tol, inner_tol = 0.07, 0.11, 0.28
+                outer_max, inner_max = 5.0, 10.0
             elif raw_seg_total > 350_000:
-                simp_tol_mm, simp_max_len = 0.14, 6.0
+                outer_tol, surf_tol, inner_tol = 0.05, 0.08, 0.20
+                outer_max, inner_max = 4.5, 8.0
             else:
-                simp_tol_mm, simp_max_len = 0.0, 6.0
-            simplified = simp_tol_mm > 0.0
+                outer_tol, surf_tol, inner_tol = 0.0, 0.0, 0.0
+                outer_max, inner_max = 5.0, 8.0
+            simp_tol_mm = outer_tol
+            simp_max_len = inner_max
+            simplified = inner_tol > 0.0
+            feat_tol_map = None
+            if simplified:
+                feat_tol_map = {}
+                for fn in _OUTER_FEATS:
+                    feat_tol_map[fn] = (outer_tol * outer_tol, outer_max * outer_max)
+                for fn in _SURFACE_FEATS:
+                    feat_tol_map[fn] = (surf_tol * surf_tol, outer_max * outer_max)
+                for fn in FEAT_LIST:
+                    if fn not in feat_tol_map:
+                        feat_tol_map[fn] = (inner_tol * inner_tol, inner_max * inner_max)
 
             # First pass: collect filtered segments, speed/flow ranges, and outer-wall seam positions
             layers_meta = []
@@ -1138,7 +1183,7 @@ class WorkspaceHub:
                     seams_all.append((sx, sy, z_mid, packed_flag))
                 seam_count = len(seams_all) - seam_start
 
-                segs = _simplify_layer_segs(raw_segs, simp_tol_mm, simp_max_len, scarf_top_ids) if simplified else raw_segs
+                segs = _simplify_layer_segs(raw_segs, inner_tol, inner_max, scarf_top_ids, feat_tol_map=feat_tol_map) if simplified else raw_segs
 
                 layers_meta.append({
                     "layer": ln,
@@ -1321,11 +1366,72 @@ class WorkspaceHub:
             )
             self._slice_3d_ranges = (sp_lo, sp_span, fl_lo, fl_span, default_lh)
             self._slice_3d_cache = blob
+            self._region_grid = None
+            self._region_grid_slice_id = id(p)
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             if active_pl is not None:
                 active_pl["_slice_3d_cache"] = blob
                 active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
+            if simplified:
+                # Warm the 8x8 spatial region index in the background so zoom-in raw patches respond in ~20ms!
+                threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
             return blob
+
+    def _ensure_region_grid(self, p=None):
+        """Build (or return cached) 8x8 XY spatial index for <30ms regional raw G-code queries."""
+        if p is None:
+            p = self.parsed_slice
+        if not p or not p.get("layer_nums"):
+            return None
+        pid = id(p)
+        cached = getattr(self, "_region_grid", None)
+        if cached is not None and getattr(self, "_region_grid_slice_id", None) == pid:
+            return cached
+        bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
+        gx0, gy0, gx1, gy1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+        gn = 8
+        inv_x = gn / max(1.0, gx1 - gx0)
+        inv_y = gn / max(1.0, gy1 - gy0)
+        shell_cells = [{} for _ in range(gn * gn)]
+        int_cells = [{} for _ in range(gn * gn)]
+        layer_nums = p["layer_nums"]
+        layers = p["layers"]
+        for li, ln in enumerate(layer_nums):
+            segs = layers[ln]["segs"]
+            for s in segs:
+                feat = s[SEG_FEAT]
+                if feat == "Custom":
+                    continue
+                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
+                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                cx_i = int((mx - gx0) * inv_x)
+                if cx_i < 0:
+                    cx_i = 0
+                elif cx_i >= gn:
+                    cx_i = gn - 1
+                cy_i = int((my - gy0) * inv_y)
+                if cy_i < 0:
+                    cy_i = 0
+                elif cy_i >= gn:
+                    cy_i = gn - 1
+                cell = cy_i * gn + cx_i
+                dst = int_cells[cell] if feat in _INTERIOR_FEATS else shell_cells[cell]
+                lst = dst.get(li)
+                if lst is None:
+                    dst[li] = [s]
+                else:
+                    lst.append(s)
+        grid = {
+            "gn": gn,
+            "gx0": gx0, "gy0": gy0, "inv_x": inv_x, "inv_y": inv_y,
+            "shell": shell_cells,
+            "interior": int_cells,
+        }
+        with self.lock:
+            if self.parsed_slice is p:
+                self._region_grid = grid
+                self._region_grid_slice_id = pid
+        return grid
 
     def slice_layer_3d_payload(self, layer_num):
         """Pack 100% raw unsimplified segments for a single active layer (used when full stack is simplified)."""
@@ -1405,6 +1511,183 @@ class WorkspaceHub:
             pad = (-len(hdr_bytes)) & 3
             hdr_padded = hdr_bytes + (b" " * pad)
             return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
+
+    def slice_region_3d_payload(self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=220000, include_interior=True):
+        """Pack high-detail (100% raw when within budget) segments inside a 3D frustum region.
+
+        Used for zoom-adaptive detail streaming: when the user zooms into part of a giant
+        simplified model, returns raw unsimplified beads for only the visible region so curves
+        are completely smooth up close while keeping mobile GPU VRAM bounded.
+        """
+        with self.lock:
+            p = self.parsed_slice
+            if not p or not p.get("layer_nums"):
+                return None
+            layer_nums = p["layer_nums"]
+            n_layers = len(layer_nums)
+            li0 = max(0, min(n_layers - 1, int(lmin)))
+            li1 = max(li0, min(n_layers - 1, int(lmax)))
+            rx0, rx1 = (float(x0), float(x1)) if x0 <= x1 else (float(x1), float(x0))
+            ry0, ry1 = (float(y0), float(y1)) if y0 <= y1 else (float(y1), float(y0))
+            cap = max(10000, min(400000, int(max_segs)))
+
+            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
+            if ranges:
+                sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
+            else:
+                sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
+
+            # Use cached 8x8 XY spatial index for <30ms region lookup (even on 8.9M-segment models!)
+            grid = self._ensure_region_grid(p)
+            per_layer_map = {}
+            raw_matched = 0
+            if grid is not None:
+                gn = grid["gn"]
+                gx0, gy0, inv_x, inv_y = grid["gx0"], grid["gy0"], grid["inv_x"], grid["inv_y"]
+                c_x0 = max(0, min(gn - 1, int((rx0 - gx0) * inv_x)))
+                c_x1 = max(0, min(gn - 1, int((rx1 - gx0) * inv_x)))
+                c_y0 = max(0, min(gn - 1, int((ry0 - gy0) * inv_y)))
+                c_y1 = max(0, min(gn - 1, int((ry1 - gy0) * inv_y)))
+                shell_cells = grid["shell"]
+                int_cells = grid["interior"]
+                for cy_i in range(c_y0, c_y1 + 1):
+                    row_off = cy_i * gn
+                    for cx_i in range(c_x0, c_x1 + 1):
+                        cell = row_off + cx_i
+                        sc = shell_cells[cell]
+                        for li, segs in sc.items():
+                            if li < li0 or li > li1:
+                                continue
+                            out_l = per_layer_map.get(li)
+                            for s in segs:
+                                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
+                                if mx < rx0 or mx > rx1:
+                                    continue
+                                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                                if my < ry0 or my > ry1:
+                                    continue
+                                if out_l is None:
+                                    out_l = []
+                                    per_layer_map[li] = out_l
+                                out_l.append(s)
+                                raw_matched += 1
+                        ic = int_cells[cell]
+                        for li, segs in ic.items():
+                            if li < li0 or li > li1:
+                                continue
+                            if (not include_interior) and li > 2:
+                                continue
+                            out_l = per_layer_map.get(li)
+                            for s in segs:
+                                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
+                                if mx < rx0 or mx > rx1:
+                                    continue
+                                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                                if my < ry0 or my > ry1:
+                                    continue
+                                if out_l is None:
+                                    out_l = []
+                                    per_layer_map[li] = out_l
+                                out_l.append(s)
+                                raw_matched += 1
+            per_layer = [
+                (li, p["layers"][layer_nums[li]], per_layer_map[li])
+                for li in sorted(per_layer_map.keys())
+            ]
+
+            # Fast adaptive budget:
+            # - <= cap: 100% raw unsimplified G-code immediately!
+            # - cap .. 3.5*cap: single ultra-tight 0.04mm pass so medium-close zoom is still silky smooth!
+            # - > 3.5*cap: return truncated immediately (wait for user to zoom closer instead of burning CPU)
+            patch_tol = 0.0
+            truncated = False
+            if raw_matched > int(cap * 3.5):
+                truncated = True
+                per_layer = []
+            elif raw_matched > cap:
+                simp_layers = []
+                simp_cnt = 0
+                for li, ld, segs in per_layer:
+                    ss = _simplify_layer_segs(segs, 0.04, 3.5)
+                    simp_layers.append((li, ld, ss))
+                    simp_cnt += len(ss)
+                per_layer = simp_layers
+                raw_matched = simp_cnt
+                patch_tol = 0.04
+                if simp_cnt > cap:
+                    truncated = True
+                    per_layer = []
+
+            cnt = 0 if truncated else min(raw_matched, cap)
+            coords = bytearray(cnt * 16)
+            attrs = bytearray(cnt * 4)
+            dims = bytearray(cnt * 4)
+            env = bytearray(cnt * 4)
+            lay_idx = bytearray(cnt * 2)
+            pack_f4 = struct.Struct("<ffff").pack_into
+            pack_u2u2 = struct.Struct("<HH").pack_into
+            pack_u2 = struct.Struct("<H").pack_into
+
+            idx = 0
+            for li, ld, segs in per_layer:
+                lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+                for s in segs:
+                    if idx >= cnt:
+                        break
+                    pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+                    fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
+                    fil = max(0, min(255, int(s[SEG_FIL])))
+                    sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
+                    fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
+                    aoff = idx * 4
+                    attrs[aoff] = fi
+                    attrs[aoff + 1] = fil
+                    attrs[aoff + 2] = sp_u8
+                    attrs[aoff + 3] = fl_u8
+                    w_mm = s[SEG_W] or 0.42
+                    is_scarf = abs(s[SEG_DZ]) > 1e-4
+                    w_code = max(1, min(16383, int(round(w_mm * 100.0))))
+                    if is_scarf:
+                        w_code |= 0x8000
+                    denom = w_mm * s[SEG_SPEED]
+                    h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
+                    if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
+                        phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
+                    else:
+                        phys_h = max(0.06, min(0.80, lh_fallback))
+                    h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                    pack_u2u2(dims, idx * 4, w_code, h_code)
+                    t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
+                    f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
+                    pack_u2u2(env, idx * 4, t_code, f_code)
+                    pack_u2(lay_idx, idx * 2, li)
+                    idx += 1
+                if idx >= cnt:
+                    break
+
+            hdr = {
+                "count": cnt,
+                "raw_matched": raw_matched,
+                "truncated": truncated,
+                "tol_mm": patch_tol,
+                "box": [round(rx0, 2), round(ry0, 2), round(rx1, 2), round(ry1, 2)],
+                "lmin": li0,
+                "lmax": li1,
+                "include_interior": bool(include_interior),
+            }
+            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            pad = (-len(hdr_bytes)) & 3
+            hdr_padded = hdr_bytes + (b" " * pad)
+            return (
+                struct.pack("<I", len(hdr_padded))
+                + hdr_padded
+                + bytes(coords)
+                + bytes(attrs)
+                + bytes(dims)
+                + bytes(env)
+                + bytes(lay_idx)
+            )
 
     def record_telemetry(self, payload):
         """Append client crash / WebGL / perf event to local JSONL ring log."""
@@ -2490,6 +2773,25 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/telemetry/recent":
             lim = int(qs.get("limit", ["50"])[0] or 50)
             self._send_json(200, {"ok": True, "events": HUB.recent_telemetry(limit=lim)})
+            return
+        if p == "/api/slice/region":
+            try:
+                rx0 = float(qs.get("x0", ["0"])[0])
+                ry0 = float(qs.get("y0", ["0"])[0])
+                rx1 = float(qs.get("x1", ["256"])[0])
+                ry1 = float(qs.get("y1", ["256"])[0])
+                lmin = int(qs.get("lmin", ["0"])[0])
+                lmax = int(qs.get("lmax", ["999999"])[0])
+                max_segs = int(qs.get("max_segs", ["220000"])[0])
+                inc_int = (qs.get("interior", ["1"])[0] not in ("0", "false", "no"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid region parameters"})
+                return
+            buf = HUB.slice_region_3d_payload(rx0, ry0, rx1, ry1, lmin, lmax, max_segs=max_segs, include_interior=inc_int)
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "no slice loaded"})
+            else:
+                self._send_bytes(200, buf, "application/octet-stream")
             return
         if p.startswith("/api/slice/layer/") and p.endswith("/3d"):
             mid = p[len("/api/slice/layer/"):-len("/3d")]

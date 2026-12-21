@@ -25,6 +25,9 @@ let rawLayerCache = new Map(); // `${sliceKey}|${layerNum}` -> ArrayBuffer (LRU 
 let rawLayerCacheKey = '';
 let rawLayerFetchTimer = null;
 let rawLayerFetchSeq = 0;
+let regionPatchTimer = null;
+let regionPatchSeq = 0;
+let regionPatchAbort = null;
 let gcodeOpen = false;
 let gcodeMode = 'plain'; // 'plain' (Collapsible English chapters) | 'raw' (exact G-code lines)
 let gcodeMovesOnly = false;
@@ -63,7 +66,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v5';
+const CACHE_SCHEMA_VER = 'v6';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -611,7 +614,10 @@ let platesUI = null;
 let printUI = null;
 
 const printView = new AssemblyView($('print-host'), {
-  onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200),
+  onCameraChange: (cam) => {
+    pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200);
+    scheduleRegionPatchFetch();
+  },
   onSelectPart: (pid, additive = false) => {
     platesUI?.closeContextMenu();
     const groupIds = pid ? (platesUI?.expandObjectIds ? platesUI.expandObjectIds(pid) : [pid]) : [];
@@ -3292,9 +3298,48 @@ function setMinLayerIndex(minIdx) {
   activeMinLayerIdx = clamped;
   if (printView.slice3d) {
     printView.setSlice3DMinLayerIndex(clamped);
+    scheduleRegionPatchFetch(200);
   }
   updateLayerReadouts();
   renderVLayerTrack();
+}
+
+function scheduleRegionPatchFetch(delayMs = 180) {
+  clearTimeout(regionPatchTimer);
+  if (regionPatchAbort) {
+    try { regionPatchAbort.abort(); } catch (_) {}
+    regionPatchAbort = null;
+  }
+  if (!printView.slice3d?.hdr?.simplified || state?.world !== 'print' || state?.plate_view === '3d_model') {
+    printView.clearRegionPatch?.();
+    return;
+  }
+  const mySeq = ++regionPatchSeq;
+  regionPatchTimer = setTimeout(async () => {
+    if (mySeq !== regionPatchSeq || !printView.slice3d?.hdr?.simplified) return;
+    const q = printView.getVisibleSliceRegionQuery?.();
+    if (!q) {
+      printView.clearRegionPatch?.();
+      return;
+    }
+    if (printView.isRegionPatchCovering?.(q)) return;
+    const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
+    const maxSegs = isMob ? 190000 : 280000;
+    const url = `/api/slice/region?x0=${q.x0}&y0=${q.y0}&x1=${q.x1}&y1=${q.y1}&lmin=${q.lmin}&lmax=${q.lmax}&interior=${q.includeInterior ? 1 : 0}&max_segs=${maxSegs}`;
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    regionPatchAbort = ac;
+    try {
+      const r = await fetch(url, ac ? { signal: ac.signal } : undefined);
+      if (!r.ok || mySeq !== regionPatchSeq) return;
+      const ab = await r.arrayBuffer();
+      if (mySeq !== regionPatchSeq || !printView.slice3d) return;
+      printView.applyRegionPatch3D(ab);
+    } catch (_) {
+      // Ignore abort / transient errors
+    } finally {
+      if (regionPatchAbort === ac) regionPatchAbort = null;
+    }
+  }, delayMs);
 }
 
 function scheduleRawActiveLayerFetch(lay, immediate = false) {
@@ -3357,6 +3402,7 @@ async function setActiveLayerIndex(idx, opts = {}) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
     if (printView.slice3d.hdr?.simplified) {
       scheduleRawActiveLayerFetch(lay, Boolean(opts.immediateRaw || gcodeOpen));
+      scheduleRegionPatchFetch(220);
     }
   }
   if (gcodeOpen) loadGcodeForActiveLayer();
@@ -3520,6 +3566,7 @@ function setBelowLayerMode(modeId, announce = false, sync = false) {
   }
   updateLayerReadouts();
   renderVLayerTrack();
+  scheduleRegionPatchFetch(140);
   if (sync) pushState({ below_mode: m.id });
   if (announce) toast(`Layer view: ${m.label}`, 1300);
 }
