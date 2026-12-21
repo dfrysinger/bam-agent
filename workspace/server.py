@@ -1978,6 +1978,13 @@ class WorkspaceHub:
             "printers": self.printer_mgr.list_public(),
             "status": status,
             "owned_wake": pr["id"] in self.orchestrator.owned_wake_printers,
+            "boot": self.orchestrator.get_boot_progress(pr["id"], status),
+            "timeouts": {
+                "boot_s": self.orchestrator.boot_timeout_s,
+                "slice_s": 120.0,
+                "verify_ams_s": 20.0,
+                "send_s": 60.0,
+            },
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
             "slice_summary": cached_sum,

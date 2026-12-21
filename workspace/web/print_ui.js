@@ -1,4 +1,5 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
+import { createProgressBarManager } from '/progress_bar.js';
 
 const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
 const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
@@ -36,6 +37,23 @@ export function createPrintUI(ctx) {
   let sliceProgress = { state: 'idle', pct: 0, stage: '' };
   let activeJob = null;
   let pollTimer = null;
+  const progMgr = createProgressBarManager();
+
+  function sliceTimeoutMs() {
+    return Math.max(15000, Number(printCtx?.timeouts?.slice_s || 120) * 1000);
+  }
+
+  function bootTrackKey(prId) {
+    return `boot:${prId || 'default'}`;
+  }
+
+  function sliceTrackKey(plateId) {
+    return `slice:${plateId || getState()?.active_plate_id || 'active'}`;
+  }
+
+  function pipeTrackKey(job) {
+    return `pipe:${job?.id || job?.printer_id || 'job'}`;
+  }
 
   const opts = {
     video: { hifps: true, fail_only: true, timelapse: false },
@@ -119,13 +137,20 @@ export function createPrintUI(ctx) {
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
     if (!pill) return;
-    const show = !drawerOpen && sliceProgress.state === 'running';
+    const skey = sliceTrackKey();
+    const sCtrl = progMgr.get(skey);
+    const activeAnim = Boolean(sCtrl && sCtrl.isActive());
+    const show = !drawerOpen && (sliceProgress.state === 'running' || activeAnim);
     pill.classList.toggle('hidden', !show);
     if (show) {
       const fill = pill.querySelector('.as-fill');
       const pct = pill.querySelector('.as-pct');
-      if (fill) fill.style.width = `${Math.max(8, Math.min(100, sliceProgress.pct))}%`;
-      if (pct) pct.textContent = `${Math.round(sliceProgress.pct)}%`;
+      if (sCtrl) {
+        progMgr.bind(skey, fill, pct);
+      } else {
+        if (fill) fill.style.width = `${Math.max(4, Math.min(100, sliceProgress.pct))}%`;
+        if (pct) pct.textContent = `${Math.round(sliceProgress.pct)}%`;
+      }
     }
   }
 
@@ -199,8 +224,42 @@ export function createPrintUI(ctx) {
       opts.preheat.temp_c = data.preheat_default.temp_c || 100;
       opts.preheat.duration_min = data.preheat_default.duration_min || 30;
     }
+    // Sync monotonic timeout-paced Boot progress bar with live server boot state
+    const prId = data.printer?.id;
+    const bKey = bootTrackKey(prId);
+    const bInfo = data.boot || {};
+    const stNow = data.status || {};
+    const bootActive = Boolean(!stNow.connected && stNow.plug_state === 'ON' && data.owned_wake && !bInfo.timed_out);
+    if (bootActive) {
+      progMgr.ensure(bKey, {
+        steps: [{ id: 'boot', timeoutMs: Math.max(5000, Number(bInfo.timeout_s || data.timeouts?.boot_s || 180) * 1000) }],
+        initialElapsedMs: Math.max(0, Number(bInfo.elapsed_s || 0) * 1000),
+      });
+    } else if (stNow.connected) {
+      const existing = progMgr.get(bKey);
+      if (existing && existing.getStatus() === 'running') {
+        progMgr.complete(bKey, () => {
+          progMgr.clear(bKey);
+          if (drawerOpen) renderDrawer();
+        });
+      }
+    } else if (bInfo.timed_out) {
+      progMgr.fail(bKey);
+    }
+
     if (data.slice_summary) {
-      sliceProgress = { state: 'done', pct: 100, stage: '' };
+      const skey = sliceTrackKey(data.plate?.id);
+      const sCtrl = progMgr.get(skey);
+      if (sCtrl && sCtrl.getStatus() === 'running') {
+        progMgr.complete(skey, () => {
+          sliceProgress = { state: 'done', pct: 100, stage: '' };
+          progMgr.clear(skey);
+          updateAutoSlicePill();
+          if (drawerOpen) renderDrawer();
+        });
+      } else if (!sCtrl || sCtrl.getStatus() === 'done') {
+        sliceProgress = { state: 'done', pct: 100, stage: '' };
+      }
     }
     updateTopbarPrintBtn();
     if (drawerOpen) renderDrawer();
@@ -227,7 +286,10 @@ export function createPrintUI(ctx) {
   async function triggerSpeculativeSlice() {
     const st = getState();
     if (!st?.active_plate_id) return;
-    sliceProgress = { state: 'running', pct: 12, stage: 'Slicing…' };
+    const skey = sliceTrackKey(st.active_plate_id);
+    progMgr.clear(skey);
+    progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs() }] });
+    sliceProgress = { state: 'running', pct: 0, stage: 'Slicing…' };
     if (drawerOpen) renderDrawer();
     updateAutoSlicePill();
     try {
@@ -239,12 +301,17 @@ export function createPrintUI(ctx) {
         mapping: buildMappingPayload(),
       });
       if (res.state === 'done') {
-        sliceProgress = { state: 'done', pct: 100, stage: '' };
-        updateAutoSlicePill();
-        if (drawerOpen) await refreshContext();
-        if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh({ silent: drawerOpen });
+        progMgr.complete(skey, async () => {
+          sliceProgress = { state: 'done', pct: 100, stage: '' };
+          progMgr.clear(skey);
+          updateAutoSlicePill();
+          if (drawerOpen) await refreshContext();
+          if (onOpenPlateEditRefresh) await onOpenPlateEditRefresh({ silent: drawerOpen });
+        });
       }
     } catch (e) {
+      progMgr.fail(skey);
+      progMgr.clear(skey);
       sliceProgress = { state: 'error', pct: 0, stage: e.message };
       if (drawerOpen) renderDrawer();
       updateAutoSlicePill();
@@ -287,7 +354,10 @@ export function createPrintUI(ctx) {
     const st = printCtx.status || {};
     const sum = printCtx.slice_summary;
     const pre = printCtx.pre_slice || {};
-    const isSlicing = sliceProgress.state === 'running';
+    const skey = sliceTrackKey(pl.id);
+    const sCtrl = progMgr.get(skey);
+    const isSliceCompleting = Boolean(sCtrl && sCtrl.getStatus() === 'completing');
+    const isSlicing = sliceProgress.state === 'running' || isSliceCompleting;
 
     const blockingErrors = (sum?.blocking_errors?.length ? sum.blocking_errors : (printCtx.violations || []));
     const lintWarnings = [...(sum?.warnings || [])];
@@ -323,7 +393,12 @@ export function createPrintUI(ctx) {
     const fluPct = sum ? Math.round((sum.flushed_g / totalG) * 100) : 0;
     const towPct = sum ? Math.max(0, 100 - modPct - fluPct) : 0;
 
-    const isBooting = !st.connected && st.plug_state === 'ON' && printCtx.owned_wake;
+    const bKey = bootTrackKey(pr.id);
+    const bInfo = printCtx.boot || {};
+    const bCtrl = progMgr.get(bKey);
+    const isBootCompleting = Boolean(st.connected && bCtrl && bCtrl.getStatus() === 'completing');
+    const isBooting = Boolean(!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out);
+    const showBootBar = isBooting || isBootCompleting;
     const isOffline = !st.connected && !isBooting;
     const isBusy = Boolean(st.connected && (st.busy || st.drying));
     const amsOffline = Boolean(st.connected && !st.ams_online);
@@ -373,13 +448,13 @@ export function createPrintUI(ctx) {
         </div>
         <div class="pd-morph-track">
           ${isSlicing
-            ? `<div class="pd-morph-slice" style="width:${Math.max(10, sliceProgress.pct)}%"></div>`
+            ? `<div class="pd-morph-slice" id="pd-slice-fill" style="width:${Math.round((sCtrl ? sCtrl.getProgress() : (sliceProgress.pct / 100)) * 100)}%"></div>`
             : (sum
               ? `<div style="width:${modPct}%;background:var(--accent)"></div><div style="width:${fluPct}%;background:var(--warn)"></div><div style="width:${towPct}%;background:#a78bfa"></div>`
               : `<div class="pd-morph-slice" style="width:0%"></div>`)}
         </div>
         ${isSlicing
-          ? `<div class="pd-morph-sub"><span>Slicing…</span><span style="color:var(--accent)">${Math.round(sliceProgress.pct)}%</span></div>`
+          ? `<div class="pd-morph-sub"><span>${isSliceCompleting ? 'Sliced' : 'Slicing…'}</span><span id="pd-slice-pct" style="color:var(--accent)">${Math.round((sCtrl ? sCtrl.getProgress() : (sliceProgress.pct / 100)) * 100)}%</span></div>`
           : (sum && !breakdownOpen
             ? `<div class="pd-morph-sub"><span>Model ${sum.model_g}g · Flush ${(sum.flushed_g + sum.tower_g).toFixed(1)}g</span><span>Details ›</span></div>`
             : (!sum ? `<div class="pd-morph-sub"><span>Not sliced yet</span><span class="pd-link" id="pd-slice-now">Slice now</span></div>` : ''))}
@@ -440,8 +515,8 @@ export function createPrintUI(ctx) {
             </div>
             ${multiPrinter ? `<span class="pd-chev">▾</span>` : ''}
           </div>
-          ${isBooting
-            ? `<div class="pd-boot-track"><div class="pd-boot-fill"></div></div>`
+          ${showBootBar
+            ? `<div class="pd-boot-track"><div class="pd-boot-fill" id="pd-boot-fill"></div></div>`
             : `<div class="pd-hw-sub ${amsOffline || isBusy ? 'warn' : (isOffline ? 'err' : '')}">${isBusy ? `Busy · ${Math.round(st.temperatures?.bed || 24)}°C bed${amsOffline ? ' · AMS offline' : ''}` : (amsOffline ? '⚠ AMS offline' : (isOffline ? (st.plug_state === 'OFF' ? 'Wakes on Print' : 'Plug ON · timeout') : 'AMS online'))}</div>`}
         </div>
         <div class="pd-hw-card clickable" id="pd-plate-card">
@@ -521,6 +596,12 @@ export function createPrintUI(ctx) {
     `;
 
     bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
+    if (showBootBar) {
+      progMgr.bind(bKey, el.querySelector('#pd-boot-fill'));
+    }
+    if (isSlicing) {
+      progMgr.bind(skey, el.querySelector('#pd-slice-fill'), el.querySelector('#pd-slice-pct'));
+    }
   }
 
   function renderInlineBreakdownHtml(sum, modPct, fluPct, towPct) {
@@ -1091,6 +1172,19 @@ export function createPrintUI(ctx) {
     const j = activeJob;
     const stepIdx = { booting: 0, slicing: 1, verifying_ams: 1, preheating: 2, sending: 3 }[j.state] ?? 0;
     const ico = (i) => (i < stepIdx ? '<span class="pd-step-ico done">✓</span>' : (i === stepIdx ? '<span class="pd-step-ico run"><span class="pd-mini-spin"></span></span>' : `<span class="pd-step-ico wait">${i + 1}</span>`));
+    const pKey = pipeTrackKey(j);
+    const to = printCtx?.timeouts || {};
+    const pipeSteps = [
+      { id: 'booting', timeoutMs: Number(to.boot_s || 180) * 1000 },
+      { id: 'slicing', timeoutMs: Number(to.slice_s || 120) * 1000 },
+      { id: 'verifying_ams', timeoutMs: Number(to.verify_ams_s || 20) * 1000 },
+    ];
+    if (j.preheat_enabled) {
+      pipeSteps.push({ id: 'preheating', timeoutMs: Math.max(60, Number(j.preheat_duration_min || 30) * 60 + 300) * 1000 });
+    }
+    pipeSteps.push({ id: 'sending', timeoutMs: Number(to.send_s || 60) * 1000 });
+    const pCtrl = progMgr.ensure(pKey, { steps: pipeSteps });
+    pCtrl.setActiveStep(j.state);
 
     el.innerHTML = `
       <div class="pd-head">
@@ -1098,6 +1192,7 @@ export function createPrintUI(ctx) {
         <button class="pd-x" id="pd-close">×</button>
       </div>
       <div class="pd-pipe-card">
+        <div class="pd-pipe-prog-track"><div class="pd-pipe-prog-fill" id="pd-pipe-fill"></div></div>
         <div class="pd-pipe-step">${ico(0)}<div><strong>${esc(j.printer_name || 'Printer')} Online &amp; AMS</strong><small>${stepIdx > 0 ? 'Verified' : esc(j.detail || 'Waking…')}</small></div></div>
         <div class="pd-pipe-step">${ico(1)}<div><strong>Slice &amp; Preflight</strong><small>${stepIdx > 1 ? 'Passed' : esc(j.verb)}</small></div></div>
         ${j.preheat_enabled ? `<div class="pd-pipe-step">${ico(2)}<div><strong>${stepIdx === 2 ? esc(j.verb) : `Bed Preheat (${j.preheat_temp_c}°C · ${j.preheat_duration_min}m)`}</strong><small>${stepIdx === 2 ? esc(j.detail) : 'Chamber soak before start'}</small></div></div>` : ''}
@@ -1110,6 +1205,7 @@ export function createPrintUI(ctx) {
         <button class="pd-btn-sec danger" id="pd-cancel-print">Cancel Print</button>
       </div>
     `;
+    progMgr.bind(pKey, el.querySelector('#pd-pipe-fill'));
     el.querySelector('#pd-close').onclick = closeDrawer;
     el.querySelector('#pd-cancel-print').onclick = async () => {
       try {
@@ -1141,16 +1237,31 @@ export function createPrintUI(ctx) {
       await triggerSpeculativeSlice();
     },
     onSliceProgressEvent(ev) {
+      const skey = sliceTrackKey(ev.plate_id);
       if (ev.state === 'running') {
-        sliceProgress = { state: 'running', pct: ev.pct || 25, stage: ev.stage || 'Slicing…' };
+        progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs() }] });
+        sliceProgress = { state: 'running', pct: ev.pct || 0, stage: ev.stage || 'Slicing…' };
         updateAutoSlicePill();
         if (drawerOpen) renderDrawer();
       } else if (ev.state === 'done') {
-        sliceProgress = { state: 'done', pct: 100, stage: '' };
-        updateAutoSlicePill();
-        if (drawerOpen) refreshContext().catch(() => {});
-        if (onOpenPlateEditRefresh) onOpenPlateEditRefresh();
+        const hadTrack = Boolean(progMgr.get(skey));
+        if (hadTrack) {
+          progMgr.complete(skey, () => {
+            sliceProgress = { state: 'done', pct: 100, stage: '' };
+            progMgr.clear(skey);
+            updateAutoSlicePill();
+            if (drawerOpen) refreshContext().catch(() => {});
+            if (onOpenPlateEditRefresh) onOpenPlateEditRefresh({ silent: drawerOpen });
+          });
+        } else {
+          sliceProgress = { state: 'done', pct: 100, stage: '' };
+          updateAutoSlicePill();
+          if (drawerOpen) refreshContext().catch(() => {});
+          if (onOpenPlateEditRefresh) onOpenPlateEditRefresh({ silent: drawerOpen });
+        }
       } else if (ev.state === 'error') {
+        progMgr.fail(skey);
+        progMgr.clear(skey);
         sliceProgress = { state: 'error', pct: 0, stage: ev.error || 'Slice failed' };
         updateAutoSlicePill();
         toast(`Slice error: ${ev.error || 'failed'}`, 3500);
@@ -1159,18 +1270,21 @@ export function createPrintUI(ctx) {
     },
     onPrintJobEvent(job) {
       activeJob = job;
+      const pKey = pipeTrackKey(job);
       updateTopbarPrintBtn();
       if (job.state === 'printing') {
+        progMgr.complete(pKey, () => {
+          progMgr.clear(pKey);
+          if (drawerOpen) refreshContext().catch(() => {});
+        });
         toast(`Started print on ${job.printer_name || 'printer'}`, 3000);
-      } else if (job.state === 'failed') {
-        toast(`Print failed: ${job.error || job.error_code}`, 4500);
-      }
-      if (drawerOpen) {
-        if (['failed', 'canceled', 'printing'].includes(job.state)) {
-          refreshContext().catch(() => {});
-        } else {
-          renderDrawer();
-        }
+      } else if (job.state === 'failed' || job.state === 'canceled') {
+        progMgr.fail(pKey);
+        progMgr.clear(pKey);
+        if (job.state === 'failed') toast(`Print failed: ${job.error || job.error_code}`, 4500);
+        if (drawerOpen) refreshContext().catch(() => {});
+      } else if (drawerOpen) {
+        renderDrawer();
       }
     },
   };

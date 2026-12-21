@@ -77,6 +77,7 @@ class PrintOrchestrator:
 
         self.selected_printer_id = self.pm.printers[0]["id"]
         self.owned_wake_printers = set()
+        self.wake_started_at = {}     # printer_id -> monotonic timestamp when wake/plug-on began
         self.jobs = {}                # printer_id -> current job dict
         self._cancel_events = {}      # job_id -> threading.Event
         self._workers = {}            # printer_id -> threading.Thread
@@ -138,14 +139,43 @@ class PrintOrchestrator:
         pr = self.pm.get(printer_id or self.selected_printer_id)
         st = self.pm.get_status(pr, include_plug=True)
         if st["connected"]:
+            with self.lock:
+                self.wake_started_at.pop(pr["id"], None)
             return {"ok": True, "already_online": True, "owned_wake": pr["id"] in self.owned_wake_printers, "status": st}
         if st.get("plug_state") == "OFF" and pr.get("smart_plug_id") is not None:
             self.pm.set_plug(pr, True)
             with self.lock:
                 self.owned_wake_printers.add(pr["id"])
+                self.wake_started_at[pr["id"]] = self.clock()
                 self._persist()
             return {"ok": True, "woke": True, "owned_wake": True, "status": st}
+        if pr["id"] in self.owned_wake_printers and st.get("plug_state") == "ON":
+            with self.lock:
+                self.wake_started_at.setdefault(pr["id"], self.clock())
         return {"ok": True, "woke": False, "owned_wake": pr["id"] in self.owned_wake_printers, "status": st}
+
+    def get_boot_progress(self, printer_id, status):
+        """Return explicit timeout-bounded boot progress for UI progress bars and timeout errors."""
+        st = status or {}
+        if st.get("connected"):
+            with self.lock:
+                self.wake_started_at.pop(printer_id, None)
+            return {"active": False, "elapsed_s": 0.0, "timeout_s": self.boot_timeout_s, "timed_out": False}
+        with self.lock:
+            is_owned = printer_id in self.owned_wake_printers
+            if is_owned and st.get("plug_state") == "ON":
+                started = self.wake_started_at.setdefault(printer_id, self.clock())
+                elapsed = max(0.0, self.clock() - started)
+                timed_out = elapsed >= self.boot_timeout_s
+                return {
+                    "active": not timed_out,
+                    "elapsed_s": round(elapsed, 2),
+                    "timeout_s": self.boot_timeout_s,
+                    "timed_out": timed_out,
+                }
+            if st.get("plug_state") == "OFF":
+                self.wake_started_at.pop(printer_id, None)
+        return {"active": False, "elapsed_s": 0.0, "timeout_s": self.boot_timeout_s, "timed_out": False}
 
     def select_printer(self, new_printer_id, wake_new=True):
         """Switch selected printer; power off prior printer ONLY if all 4 I3/§5.4 guards hold."""
@@ -224,6 +254,7 @@ class PrintOrchestrator:
         self.pm.set_plug(pr, True)
         with self.lock:
             self.owned_wake_printers.add(pr["id"])
+            self.wake_started_at[pr["id"]] = self.clock()
             self._persist()
         return {"ok": True, "printer_id": pr["id"], "cycled": True}
 

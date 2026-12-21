@@ -20,6 +20,9 @@ export function createPlatesUI(ctx) {
   let plateSelectMode = false;
   let selectedPlateIds = new Set();
   let lastActivePlateId = null;
+  let pendingPlateId = null;
+  let desiredPlateId = null;
+  let selectInFlight = false;
   let dupBarOpen = false;
   let dupCount = 3;
   let dupAutoPack = true;
@@ -74,7 +77,55 @@ export function createPlatesUI(ctx) {
   }
 
   function activePlateId() {
-    return getState()?.active_plate_id || null;
+    return pendingPlateId || getState()?.active_plate_id || null;
+  }
+
+  function requestPlateSwitch(targetId, { expand = false } = {}) {
+    if (!targetId || plateOpBusy) return;
+    pendingPlateId = targetId;
+    selectMode = false;
+    if (expand) expandedPlateIds.add(targetId);
+    // Immediate 0ms visual feedback in Left Panel without waiting for 3D canvas catch-up!
+    renderPlatesDrawer();
+    desiredPlateId = targetId;
+    flushPlateSelect();
+  }
+
+  async function flushPlateSelect() {
+    if (selectInFlight) return;
+    selectInFlight = true;
+    try {
+      while (desiredPlateId) {
+        const targetId = desiredPlateId;
+        desiredPlateId = null;
+        const curSt = getState();
+        const curMeta = getPrintMeta();
+        if (curSt?.active_plate_id === targetId && curMeta?.plate_id === targetId) {
+          if (pendingPlateId === targetId) pendingPlateId = null;
+          renderPlatesDrawer();
+          continue;
+        }
+        try {
+          const r = await apiPost('/api/plates/select', { plate_id: targetId });
+          if (desiredPlateId && desiredPlateId !== targetId) {
+            // User already tapped a newer plate — skip heavy 3D canvas load for this superseded one!
+            continue;
+          }
+          if (pendingPlateId === targetId) pendingPlateId = null;
+          if (r.state) {
+            // Hand off to 3D canvas asynchronously so rapid plate taps stay 100% instant!
+            onStateUpdated(r.state, { silent: true, nonBlocking: true });
+          }
+        } catch (err) {
+          if (pendingPlateId === targetId) pendingPlateId = null;
+          toast(`Switch plate failed: ${err.message}`, 2600);
+          renderPlatesDrawer();
+        }
+      }
+    } finally {
+      selectInFlight = false;
+      if (desiredPlateId) flushPlateSelect();
+    }
   }
 
   function showUndoToast(msg, targetPlateId = null) {
@@ -196,14 +247,39 @@ export function createPlatesUI(ctx) {
 
   // ==================== DIRECT-ACTION LEFT PLATES DRAWER ====================
 
+  async function createEmptyPlate() {
+    await withPlateBusy('Creating plate…', async () => {
+      try {
+        const res = await apiPost('/api/plates/create', {});
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        toast(`Created Plate ${res.plate_num}`, 1600);
+      } catch (e) {
+        toast(e.message, 2500);
+      }
+    });
+  }
+
   async function executePlateDrop(payload, targetPlate, targetDisplayName) {
     if (!payload || !targetPlate || plateOpBusy) return;
-    const label = payload.type === 'plate'
-      ? `Consolidating onto ${targetDisplayName}…`
-      : `Moving to ${targetDisplayName}…`;
+    const isNewTarget = targetPlate.id === '__new__';
+    const label = isNewTarget
+      ? 'Moving to new plate…'
+      : (payload.type === 'plate'
+        ? `Consolidating onto ${targetDisplayName}…`
+        : `Moving to ${targetDisplayName}…`);
     await withPlateBusy(label, async () => {
       try {
-        if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
+        if (isNewTarget && payload.type === 'part') {
+          const res = await apiPost('/api/plates/move-parts', {
+            plate_id: payload.sourcePlateId,
+            part_ids: payload.partIds,
+            target_plate_id: 'new',
+          });
+          selectMode = false;
+          printView.selectParts([]);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          showUndoToast(`Moved to Plate ${res.target_plate_num}`, payload.sourcePlateId);
+        } else if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
           const res = await apiPost('/api/plates/merge', {
             plate_id: targetPlate.id,
             source_plate_id: payload.plateId,
@@ -224,7 +300,7 @@ export function createPlatesUI(ctx) {
       } catch (err) {
         toast(`Plate action failed: ${err.message}`, 3000);
       }
-    }, targetPlate.id);
+    }, isNewTarget ? null : targetPlate.id);
   }
 
   function startPointerDrag(e, sourceEl, payload, listEl) {
@@ -252,7 +328,8 @@ export function createPlatesUI(ctx) {
     const srcPlateId = payload.type === 'plate' ? payload.plateId : payload.sourcePlateId;
 
     const findDropCard = (cx, cy) => {
-      const cards = listEl.querySelectorAll('.pl-card');
+      const sel = payload.type === 'part' ? '.pl-card, .pl-new-card' : '.pl-card';
+      const cards = listEl.querySelectorAll(sel);
       for (const c of cards) {
         if (c.dataset.plateId === srcPlateId) continue;
         const r = c.getBoundingClientRect();
@@ -287,8 +364,12 @@ export function createPlatesUI(ctx) {
       const plPayload = dragPayload;
       dragPayload = null;
       if (targetId && plPayload) {
-        const targetPlate = (getState()?.plates || []).find((x) => x.id === targetId);
-        if (targetPlate) executePlateDrop(plPayload, targetPlate, targetName);
+        if (targetId === '__new__' && plPayload.type === 'part') {
+          executePlateDrop(plPayload, { id: '__new__' }, 'New Plate');
+        } else {
+          const targetPlate = (getState()?.plates || []).find((x) => x.id === targetId);
+          if (targetPlate) executePlateDrop(plPayload, targetPlate, targetName);
+        }
       }
     };
     const onUp = (ev) => cleanup(ev, false);
@@ -337,16 +418,21 @@ export function createPlatesUI(ctx) {
     }
 
     if (badge) badge.textContent = String(plates.length);
-    if (lastActivePlateId !== st.active_plate_id) {
+    if (pendingPlateId && !plateIdSet.has(pendingPlateId)) pendingPlateId = null;
+    if (pendingPlateId && st.active_plate_id === pendingPlateId && !desiredPlateId) {
+      pendingPlateId = null;
+    }
+    const effectiveActiveId = pendingPlateId || st.active_plate_id || null;
+    if (lastActivePlateId !== effectiveActiveId) {
       selectMode = false;
-      lastActivePlateId = st.active_plate_id || null;
+      lastActivePlateId = effectiveActiveId;
     }
 
     // Header buttons for Plate Select mode
     const btnPlSelMode = $('btn-plates-select-mode');
     const btnPlSelAll = $('btn-plates-select-all');
     const btnAddPlate = $('btn-add-plate');
-    const plToolbar = document.querySelector('.plates-toolbar');
+    const btnGear = $('btn-plates-gear');
     const allPlatesSelected = plates.length > 0 && plates.every((p) => selectedPlateIds.has(p.id));
     if (btnPlSelMode) {
       btnPlSelMode.classList.toggle('hidden', plates.length === 0);
@@ -358,7 +444,7 @@ export function createPlatesUI(ctx) {
       btnPlSelAll.textContent = allPlatesSelected ? 'Deselect All' : 'Select All';
     }
     if (btnAddPlate) btnAddPlate.classList.toggle('hidden', plateSelectMode);
-    if (plToolbar) plToolbar.classList.toggle('hidden', plateSelectMode);
+    if (btnGear) btnGear.classList.toggle('hidden', plateSelectMode || plates.length === 0);
 
     const meta = getPrintMeta();
     const activeParts = (meta?.parts || []);
@@ -366,13 +452,14 @@ export function createPlatesUI(ctx) {
 
     list.innerHTML = '';
     plates.forEach((pl, idx) => {
-      const isAct = pl.id === st.active_plate_id;
+      const isAct = pl.id === effectiveActiveId;
       const isExp = !plateSelectMode && expandedPlateIds.has(pl.id);
       const isPlateSel = plateSelectMode && selectedPlateIds.has(pl.id);
       const isBusy = busyPlateId === pl.id;
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
       const metaMatches = Boolean(meta && (!meta.plate_id || meta.plate_id === pl.id));
+      const isCatchingUp = isAct && !metaMatches;
       const partCount = (isAct && metaMatches) ? activeObjs.length : (pl.object_count ?? '?');
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
@@ -397,7 +484,9 @@ export function createPlatesUI(ctx) {
         <div class="pl-info">
           <div class="pl-title">${escapeHtml(displayName + subName)}</div>
           <div class="pl-meta">
-            ${isBusy ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>` : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
+            ${isBusy
+              ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
+              : `${isCatchingUp ? `<span class="pd-mini-spin" title="Loading 3D view…"></span>` : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span>`}<span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
           </div>
         </div>
         ${plateSelectMode ? '' : `<button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>`}
@@ -414,33 +503,19 @@ export function createPlatesUI(ctx) {
           startPointerDrag(e, card, { type: 'plate', plateId: pl.id }, list);
         });
 
-        const selectPlate = async () => {
-          if (!isAct) {
-            try {
-              const r = await apiPost('/api/plates/select', { plate_id: pl.id });
-              if (r.state) await onStateUpdated(r.state);
-            } catch (err) {
-              toast(`Switch plate failed: ${err.message}`, 2600);
-            }
-          }
+        const selectPlate = () => {
+          if (!isAct) requestPlateSwitch(pl.id, { expand: false });
         };
         main.querySelector('.pl-info').onclick = selectPlate;
         main.querySelector('.pl-thumb-box').onclick = selectPlate;
-        main.querySelector('.pl-exp-btn').onclick = async (e) => {
+        main.querySelector('.pl-exp-btn').onclick = (e) => {
           e.stopPropagation();
           if (!isAct) {
-            try {
-              const r = await apiPost('/api/plates/select', { plate_id: pl.id });
-              if (r.state) await onStateUpdated(r.state);
-            } catch (err) {
-              toast(`Switch plate failed: ${err.message}`, 2600);
-              return;
-            }
-            expandedPlateIds.add(pl.id);
-          } else {
-            if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
-            else expandedPlateIds.add(pl.id);
+            requestPlateSwitch(pl.id, { expand: true });
+            return;
           }
+          if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
+          else expandedPlateIds.add(pl.id);
           renderPlatesDrawer();
         };
       }
@@ -450,6 +525,12 @@ export function createPlatesUI(ctx) {
       if (isExp && isAct) {
         const plist = document.createElement('div');
         plist.className = 'pl-parts-list';
+        if (!metaMatches) {
+          plist.innerHTML = `<div class="pl-parts-loading"><span class="pd-mini-spin"></span><span>Loading parts…</span></div>`;
+          card.appendChild(plist);
+          list.appendChild(card);
+          return;
+        }
 
         const bar = document.createElement('div');
         bar.className = 'pl-parts-bar';
@@ -561,6 +642,28 @@ export function createPlatesUI(ctx) {
       list.appendChild(card);
     });
 
+    // End-of-list plate-like "+ New Plate" card (tap to create empty plate, or drop parts here to move onto a new plate!)
+    if (!plateSelectMode && plates.length > 0) {
+      const addCard = document.createElement('div');
+      addCard.id = 'btn-new-plate';
+      addCard.className = 'pl-new-card';
+      addCard.dataset.plateId = '__new__';
+      addCard.dataset.plateLabel = 'New Plate';
+      addCard.innerHTML = `
+        <div class="pl-card-main">
+          <div class="pl-thumb-box pl-new-thumb" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </div>
+          <div class="pl-info">
+            <div class="pl-title">New Plate</div>
+            <div class="pl-meta"><span>Tap to add · Drop parts here</span></div>
+          </div>
+        </div>
+      `;
+      addCard.onclick = () => createEmptyPlate();
+      list.appendChild(addCard);
+    }
+
     // Floating / Sticky Selected-Items Toolbar (mutually exclusive: Plates OR Parts, Print world only)
     if (bulkEl) {
       const inPrint = st.world === 'print';
@@ -618,21 +721,6 @@ export function createPlatesUI(ctx) {
   function initPlatesToolbar() {
     const btnGear = $('btn-plates-gear');
     const gearPop = $('plates-gear-pop');
-    const btnNew = $('btn-new-plate');
-
-    if (btnNew) {
-      btnNew.onclick = async () => {
-        await withPlateBusy('Creating plate…', async () => {
-          try {
-            const res = await apiPost('/api/plates/create', {});
-            if (res.state) await onStateUpdated(res.state, { silent: true });
-            toast(`Created Plate ${res.plate_num}`, 1600);
-          } catch (e) {
-            toast(e.message, 2500);
-          }
-        });
-      };
-    }
     if (btnGear && gearPop) {
       btnGear.onclick = (e) => {
         e.stopPropagation();

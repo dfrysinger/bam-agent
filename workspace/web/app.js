@@ -3583,7 +3583,10 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
   renderSelectedPartControls();
 }
 
+let printLoadSeq = 0;
+
 async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
+  const mySeq = ++printLoadSeq;
   const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
   const samePlateReload = Boolean(prevPlateId && prevPlateId === st.active_plate_id && printMeta);
   const preservedCam = samePlateReload ? printView.getCameraState() : null;
@@ -3603,8 +3606,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
 
   const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
   const pm = await cachedJson(pmKey, '/api/print/meta');
+  if (mySeq !== printLoadSeq) return false;
   if (pm) {
     printMeta = pm;
+    // Update Left Panel immediately once tiny meta JSON arrives — before heavy 3D mesh/slice finishes!
+    platesUI?.renderPlatesDrawer();
     const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
     for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
     const fetchPart = (pid) => {
@@ -3612,11 +3618,13 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
       return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`);
     };
     await printView.loadAssembly(printMeta, null, (done, total) => {
+      if (mySeq !== printLoadSeq) return;
       if (showUi && !samePlateReload) {
         const span = st.has_slice ? 26 : 78;
         showLoading(plTitle, 16 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
       }
     }, fetchPart);
+    if (mySeq !== printLoadSeq) return false;
     if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
     if (preservedSel.length) {
       const validIds = new Set((pm.parts || []).map((p) => p.id));
@@ -3633,6 +3641,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
       cachedJson(smKey, '/api/slice/meta'),
       cachedBuffer(s3Key, '/api/slice/3d'),
     ]);
+    if (mySeq !== printLoadSeq) return false;
     if (smData) {
       sliceMeta = smData;
     }
@@ -3659,6 +3668,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
       else if (gcodeOpen) loadGcodeForActiveLayer();
     }
   }
+  if (mySeq !== printLoadSeq) return false;
   const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
   if (savedPrintCam) {
     printView.setCameraState(savedPrintCam);
@@ -3673,9 +3683,10 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
   renderFindingList();
   platesUI?.renderPlatesDrawer();
   platesUI?.renderSelectionUI();
+  return true;
 }
 
-async function handleLoaded(st, { silent = false } = {}) {
+async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
@@ -3687,6 +3698,8 @@ async function handleLoaded(st, { silent = false } = {}) {
   closePinPopover();
   closeColorMenu();
   state = st;
+  // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
+  renderPlateList();
 
   const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
   const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
@@ -3719,6 +3732,26 @@ async function handleLoaded(st, { silent = false } = {}) {
   // then warm the inactive world quietly in the background!
   const loadPrintFirst = targetWorld === 'print' && needPrint;
   const loadAsmFirst = targetWorld === 'assembly' && needAsm;
+
+  // Decoupled background catch-up: when switching plates from the Left Panel (nonBlocking or drawer open),
+  // let the 3D canvas catch up independently while Left Panel stays 100% responsive!
+  if ((nonBlocking || mobDrawer === 'left') && loadPrintFirst) {
+    suppressPush = false;
+    loadPrintWorld(st, plateKey, { showUi: false })
+      .then(async (stillLatest) => {
+        if (!stillLatest) return;
+        suppressPush = true;
+        try {
+          renderPlateList();
+          await switchWorld(targetWorld, false);
+          renderPins();
+        } finally {
+          suppressPush = false;
+        }
+      })
+      .catch(() => {});
+    return;
+  }
 
   try {
     if (loadPrintFirst) {
@@ -4879,7 +4912,7 @@ platesUI = createPlatesUI({
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st, { silent: Boolean(opts?.silent) });
+    return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onDropPinFromMenu: (pid) => {
@@ -4910,7 +4943,7 @@ printUI = createPrintUI({
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st, { silent: Boolean(opts?.silent) });
+    return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
   },
   onShowViolation3D: async (err) => {
     if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);
