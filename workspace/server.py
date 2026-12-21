@@ -1335,6 +1335,9 @@ class WorkspaceHub:
                     feat_tol_map[fn] = (outer_tol * outer_tol, outer_max * outer_max)
                 for fn in _SURFACE_FEATS:
                     feat_tol_map[fn] = (surf_tol * surf_tol, outer_max * outer_max)
+                # Keep Inner wall in _INTERIOR_FEATS (culled when uncut) but tighten its chord tolerance so
+                # peeking inside concave wall cavities never shows 12mm chords cutting across curved walls!
+                feat_tol_map["Inner wall"] = (surf_tol * surf_tol, outer_max * outer_max)
                 for fn in FEAT_LIST:
                     if fn not in feat_tol_map:
                         feat_tol_map[fn] = (inner_tol * inner_tol, inner_max * inner_max)
@@ -2111,10 +2114,12 @@ class WorkspaceHub:
                             if ni > 0 and (include_interior or bz == 0):
                                 hit_int[bid] = sc
 
-            # Close any single-brick interior holes on the same Z-slab so grazing curved walls never drop a brick
-            if hit_shell:
-                fill_adds = {}
-                for bid, sc in list(hit_shell.items()):
+            # Close any single-brick interior holes on the same Z-slab so grazing curved walls/cavities never drop a brick
+            def _fill_slab_holes(hit_map, check_int=False):
+                if not hit_map:
+                    return
+                adds = {}
+                for bid in list(hit_map.keys()):
                     bx = bid & 15
                     by = (bid >> 4) & 15
                     bz = bid >> 8
@@ -2123,21 +2128,27 @@ class WorkspaceHub:
                         if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
                             continue
                         nbid = (bz << 8) | (nby << 4) | nbx
-                        if nbid in hit_shell or nbid in fill_adds:
+                        if nbid in hit_map or nbid in adds:
                             continue
-                        np_n, ns_n, _ = _brick_counts(nbid, bz)
-                        if np_n <= 0 and ns_n <= 0:
-                            continue
-                        # Count how many of nbid's 4 XY neighbors are already in hit_shell
+                        np_n, ns_n, ni_n = _brick_counts(nbid, bz)
+                        if check_int:
+                            if ni_n <= 0 or ((not include_interior) and bz > 0):
+                                continue
+                        else:
+                            if np_n <= 0 and ns_n <= 0:
+                                continue
                         adj = 0
                         for d2x, d2y in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                             ax, ay = nbx + d2x, nby + d2y
                             if 0 <= ax < gn and 0 <= ay < gn:
-                                if ((bz << 8) | (ay << 4) | ax) in hit_shell:
+                                if ((bz << 8) | (ay << 4) | ax) in hit_map:
                                     adj += 1
                         if adj >= 2:
-                            fill_adds[nbid] = _brick_score(nbx, nby, bz)
-                hit_shell.update(fill_adds)
+                            adds[nbid] = _brick_score(nbx, nby, bz)
+                hit_map.update(adds)
+
+            _fill_slab_holes(hit_shell, check_int=False)
+            _fill_slab_holes(hit_int, check_int=True)
 
             def _tol_for(score, tight=False, is_int=False):
                 if is_int:
@@ -2160,8 +2171,19 @@ class WorkspaceHub:
                 est_shell_raw += (np + ns)
             tight_shell = est_shell_raw > int(cap * 1.15)
 
-            # Pass A: Fill budget contiguously with visible outer walls + surfaces + supports (center-out, ZERO holes!)
-            shell_order = sorted(hit_shell.items(), key=lambda kv: kv[1])
+            # Distance-tiered contiguous budget fill (center-out, ZERO holes, ZERO bailout):
+            # Tier 1: Near shell + supports (focus cone < 95mm)
+            # Tier 2: Near visible interior (focus cone < 95mm — so peeking inside a cut isn't starved by distant supports!)
+            # Tier 3: Mid/far shell + supports (>= 95mm)
+            # Tier 4: Mid/far visible interior (>= 95mm)
+            near_cutoff = 95.0
+            shell_sorted = sorted(hit_shell.items(), key=lambda kv: kv[1])
+            int_sorted = sorted(hit_int.items(), key=lambda kv: kv[1])
+            shell_near = [(b, s) for b, s in shell_sorted if s < near_cutoff]
+            shell_far = [(b, s) for b, s in shell_sorted if s >= near_cutoff]
+            int_near = [(b, s) for b, s in int_sorted if s < near_cutoff]
+            int_far = [(b, s) for b, s in int_sorted if s >= near_cutoff]
+
             mask = bytearray(gn * gn * gn)
             accepted_shell = set()
             accepted_int = set()
@@ -2187,41 +2209,45 @@ class WorkspaceHub:
                         tot += len(ss)
                 return out_map, tot
 
-            for bid, sc in shell_order:
-                tol = _tol_for(sc, tight=tight_shell, is_int=False)
-                pm, pc = _extract_brick_segs(part_bricks[bid], li0, li1, tol)
-                sm, scnt = _extract_brick_segs(supp_bricks[bid], li0, li1, tol)
-                btot = pc + scnt
-                if btot <= 0:
-                    continue
-                if accepted_shell and (used_segs + btot > cap):
-                    # Stop contiguously so we never skip a dense closer brick and punch a Swiss-cheese hole!
-                    break
-                accepted_shell.add(bid)
-                mask[bid] = 128
-                if tol > max_tol_used:
-                    max_tol_used = tol
-                for li_k, ss in pm.items():
-                    dst = layer_buckets.get(li_k)
-                    if dst is None:
-                        layer_buckets[li_k] = list(ss)
-                    else:
-                        dst.extend(ss)
-                for li_k, ss in sm.items():
-                    dst = layer_buckets.get(li_k)
-                    if dst is None:
-                        layer_buckets[li_k] = list(ss)
-                    else:
-                        dst.extend(ss)
-                used_segs += btot
+            def _fill_shell_tier(items):
+                nonlocal used_segs, max_tol_used
+                for bid, sc in items:
+                    tol = _tol_for(sc, tight=tight_shell, is_int=False)
+                    pm, pc = _extract_brick_segs(part_bricks[bid], li0, li1, tol)
+                    sm, scnt = _extract_brick_segs(supp_bricks[bid], li0, li1, tol)
+                    btot = pc + scnt
+                    if btot <= 0:
+                        continue
+                    if accepted_shell and (used_segs + btot > cap):
+                        break
+                    accepted_shell.add(bid)
+                    if mask[bid] < 128:
+                        mask[bid] = 128
+                    if tol > max_tol_used:
+                        max_tol_used = tol
+                    for li_k, ss in pm.items():
+                        dst = layer_buckets.get(li_k)
+                        if dst is None:
+                            layer_buckets[li_k] = list(ss)
+                        else:
+                            dst.extend(ss)
+                    for li_k, ss in sm.items():
+                        dst = layer_buckets.get(li_k)
+                        if dst is None:
+                            layer_buckets[li_k] = list(ss)
+                        else:
+                            dst.extend(ss)
+                    used_segs += btot
 
-            # Pass B: Upgrade visible interior bricks with remaining budget (center-out from camera ray!)
-            # (Client shader uses 3-point conservative endpoint culling p0+mid+p1 so boundary seams are gap-free!)
-            if used_segs < cap and hit_int:
-                for bid, sc in sorted(hit_int.items(), key=lambda kv: kv[1]):
+            def _fill_int_tier(items):
+                nonlocal used_segs, raw_matched
+                for bid, sc in items:
                     if used_segs >= cap:
                         break
                     bz = bid >> 8
+                    np_b, ns_b, _ = _brick_counts(bid, bz)
+                    if (np_b > 0 or ns_b > 0) and (bid not in accepted_shell):
+                        continue
                     li_hi_eff = li1 if include_interior else min(li1, 2)
                     if li_hi_eff < li0:
                         continue
@@ -2241,6 +2267,11 @@ class WorkspaceHub:
                         else:
                             dst.extend(ss)
                     used_segs += icnt
+
+            _fill_shell_tier(shell_near)
+            _fill_int_tier(int_near)
+            _fill_shell_tier(shell_far)
+            _fill_int_tier(int_far)
 
             per_layer = []
             for li_k in sorted(layer_buckets.keys()):
