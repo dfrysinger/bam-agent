@@ -110,11 +110,12 @@ body.hud-hidden #topbar {
 @keyframes syncSpin {
   to { transform: rotate(360deg); }
 }
-/* Floating connection status indicator over the canvas (outside #topbar so the bar stays uncluttered) */
+/* Floating connection status indicator hovering at a fixed offset off the right of #topbar */
 .sync-ind {
-  position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + var(--topbar-gap) + (var(--topbar-h) - 22px) / 2);
-  right: calc(14px + var(--safe-r));
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 50%;
+  margin-top: -11px;
   z-index: 71;
   width: 22px;
   height: 22px;
@@ -123,7 +124,7 @@ body.hud-hidden #topbar {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.30);
   display: inline-grid;
   place-items: center;
   pointer-events: none;
@@ -1301,17 +1302,10 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     padding: 3px 5px;
     border-radius: 14px;
     max-width: calc(100vw - 14px - var(--safe-l) - var(--safe-r));
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30);
   }
   body.hud-hidden #topbar {
     transform: translate(-50%, calc(100% + 28px));
-  }
-  .sync-ind {
-    top: auto;
-    bottom: calc(var(--mob-bar-b) + (var(--topbar-h) - 22px) / 2);
-    right: calc(10px + var(--safe-r));
-  }
-  #topbar:has(#plate-view-switcher:not(.hidden)) ~ .sync-ind {
-    right: calc(8px + var(--safe-r));
   }
   .tb-inline-group { gap: 2px; }
   .tb-icon-btn {
@@ -1585,11 +1579,11 @@ html.pwa-standalone body {
   #topbar:has(#plate-view-switcher:not(.hidden)) .tb-print-btn { padding: 0 9px; }
 }
 @media (max-width: 415px) {
-  #topbar:has(#plate-view-switcher:not(.hidden)) ~ .sync-ind {
-    top: calc(var(--hud-top) + 10px);
-    left: calc(10px + var(--safe-l));
-    right: auto;
-    bottom: auto;
+  #topbar:has(#plate-view-switcher:not(.hidden)):has(#sync-dot:not(.online)) {
+    left: calc(50% - 13px);
+  }
+  #topbar:has(#plate-view-switcher:not(.hidden)) .sync-ind {
+    left: calc(100% + 6px);
   }
 }
 
@@ -1602,13 +1596,8 @@ html.pwa-standalone body {
     --mob-bar-b: max(6px, calc(var(--safe-b) - 14px));
     --mob-edge-b: calc(var(--mob-bar-b) + var(--topbar-h) + 6px);
   }
-  #topbar { top: auto; bottom: var(--mob-bar-b); }
+  #topbar { top: auto; bottom: var(--mob-bar-b); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30); }
   body.hud-hidden #topbar { transform: translate(-50%, calc(100% + 28px)); }
-  .sync-ind {
-    top: auto;
-    bottom: calc(var(--mob-bar-b) + (var(--topbar-h) - 22px) / 2);
-    right: calc(10px + var(--safe-r));
-  }
   .tb-icon-btn { width: 34px; height: 34px; }
   .icon-pill-btn { width: 34px; height: 32px; }
   .tab { min-height: 30px; padding: 0 10px; font-size: 12.5px; }
