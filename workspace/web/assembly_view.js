@@ -2700,6 +2700,7 @@ export class AssemblyView {
     for (const ch of (s.interiorChunks || [])) ch.mesh?.geometry?.dispose();
     s.shellMat?.dispose();
     s.interiorMat?.dispose();
+    s.patchMaskTex?.dispose();
     if (s.hiResPatch) {
       s.hiResPatch.mesh?.geometry?.dispose();
       s.hiResPatch.mesh?.material?.dispose();
@@ -2804,12 +2805,26 @@ export class AssemblyView {
       }
     });
 
-    // Shared dual-handle range + uncut-interior + zoom-patch exclusion uniforms
+    // Reusable 64x64 RGBA DataTexture packing 16x16x16=4096 3D brick mask bytes (0=base, 128=shell, 255=shell+int)
+    const patchMaskData = new Uint8Array(64 * 64 * 4);
+    const patchMaskTex = new THREE.DataTexture(patchMaskData, 64, 64, THREE.RGBAFormat, THREE.UnsignedByteType);
+    patchMaskTex.minFilter = THREE.NearestFilter;
+    patchMaskTex.magFilter = THREE.NearestFilter;
+    patchMaskTex.generateMipmaps = false;
+    patchMaskTex.flipY = false;
+    patchMaskTex.needsUpdate = true;
+
+    // Shared dual-handle range + uncut-interior + zoom-patch 3D brick mask exclusion uniforms
     const sliceCutUniforms = {
       uMinLayer: { value: 0.0 },
       uMaxLayer: { value: Math.max(0, (hdr.layers?.length || 1) - 1) },
-      uIsCut: { value: 0.0 },
+      uIsCut: { value: hdr.has_open_shell ? 1.0 : 0.0 },
       uPatchActive: { value: 0.0 },
+      uPatchUseMask: { value: 0.0 },
+      uPatchMaskTex: { value: patchMaskTex },
+      uPatchCadOffset: { value: new THREE.Vector3(cx - adx, cy - ady, cz) },
+      uPatchGridMin: { value: new THREE.Vector3(0, 0, 0) },
+      uPatchGridInv: { value: new THREE.Vector3(1, 1, 1) },
       uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
       uPatchLayers: { value: new THREE.Vector2(0, 0) },
     };
@@ -2823,6 +2838,11 @@ export class AssemblyView {
         shader.uniforms.uInteriorBand = { value: isInterior ? 1.0 : 0.0 };
         shader.uniforms.uUsePatchMask = { value: isPatch ? 0.0 : 1.0 };
         shader.uniforms.uPatchActive = sliceCutUniforms.uPatchActive;
+        shader.uniforms.uPatchUseMask = sliceCutUniforms.uPatchUseMask;
+        shader.uniforms.uPatchMaskTex = sliceCutUniforms.uPatchMaskTex;
+        shader.uniforms.uPatchCadOffset = sliceCutUniforms.uPatchCadOffset;
+        shader.uniforms.uPatchGridMin = sliceCutUniforms.uPatchGridMin;
+        shader.uniforms.uPatchGridInv = sliceCutUniforms.uPatchGridInv;
         shader.uniforms.uPatchBox = sliceCutUniforms.uPatchBox;
         shader.uniforms.uPatchLayers = sliceCutUniforms.uPatchLayers;
         shader.vertexShader = shader.vertexShader
@@ -2839,6 +2859,11 @@ export class AssemblyView {
             uniform float uInteriorBand;
             uniform float uUsePatchMask;
             uniform float uPatchActive;
+            uniform float uPatchUseMask;
+            uniform sampler2D uPatchMaskTex;
+            uniform vec3 uPatchCadOffset;
+            uniform vec3 uPatchGridMin;
+            uniform vec3 uPatchGridInv;
             uniform vec4 uPatchBox;
             uniform vec2 uPatchLayers;`
           )
@@ -2867,14 +2892,27 @@ export class AssemblyView {
             bool _bamCulled = (_li < uMinLayer) || (_li >= uMaxLayer);
             if (!_bamCulled && uInteriorBand > 0.5 && uIsCut < 0.5) {
               // Uncut full model: cull buried interior > 2 layers (keep bottom 0..2 for underside inspection).
-              // Whenever sliced open (uIsCut > 0.5), ALL interior layers render so looking down into walls shows complete infill!
+              // Whenever sliced open or 0-shell (uIsCut > 0.5), ALL interior layers render cleanly!
               _bamCulled = (_li > 2.0);
             }
             vec2 _p0 = aSeg0.xy * 0.01;
             vec2 _p1 = aSeg0.zw * 0.01;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
+            float _yMid = aSeg1.x * 0.01;
             if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
+              if (uPatchUseMask > 0.5) {
+                vec3 _cadP = vec3(_midXZ.x + uPatchCadOffset.x, uPatchCadOffset.y - _midXZ.y, _yMid + uPatchCadOffset.z);
+                vec3 _gf = clamp(floor((_cadP - uPatchGridMin) * uPatchGridInv), vec3(0.0), vec3(15.0));
+                float _bid = _gf.z * 256.0 + _gf.y * 16.0 + _gf.x;
+                float _tx = mod(_bid, 64.0);
+                float _ty = floor(_bid / 64.0);
+                float _mv = texture2D(uPatchMaskTex, vec2((_tx + 0.5) / 64.0, (_ty + 0.5) / 64.0)).r;
+                if (uInteriorBand < 0.5) {
+                  if (_mv > 0.25) _bamCulled = true;
+                } else {
+                  if (_mv > 0.75) _bamCulled = true;
+                }
+              } else if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
                 _bamCulled = true;
               }
             }
@@ -2882,7 +2920,6 @@ export class AssemblyView {
             float _segLen = max(0.001, length(_d));
             vec2 _u = _d / _segLen;
             vec2 _perp = vec2(-_u.y, _u.x);
-            float _yMid = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
             float _lx = position.x * _segLen + aCapX * _segW;
@@ -2900,47 +2937,60 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v2' : (isInterior ? 'compact-bead-int-v2' : 'compact-bead-shell-v2'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v3' : (isInterior ? 'compact-bead-int-v3' : 'compact-bead-shell-v3'));
       return mat;
     };
 
-    // 4x4 XY spatial frustum chunking for heavy plates (>=80k segs): skips 85-95% of off-screen geometry when zoomed in!
-    const gridN = n >= 80000 ? 4 : 1;
-    const nCells = gridN * gridN;
+    // 3D spatial frustum chunking (4x4x4 bricks for tall heavy models): skips off-screen XY AND upper/lower Z slabs!
+    const nLayers = hdr.layers.length;
+    const gridXY = n >= 80000 ? 4 : 1;
+    const gridZ = (gridXY > 1 && nLayers >= 160 && n >= 200000) ? 4 : ((gridXY > 1 && nLayers >= 80) ? 2 : 1);
+    const nCellsXY = gridXY * gridXY;
+    const nCells = nCellsXY * gridZ;
+    const slabMinLi = new Int32Array(gridZ).fill(nLayers);
+    const slabMaxLi = new Int32Array(gridZ).fill(-1);
+    const liToSlab = new Uint8Array(Math.max(1, nLayers));
+    for (let li = 0; li < nLayers; li++) {
+      const gz = Math.min(gridZ - 1, Math.floor((li * gridZ) / Math.max(1, nLayers)));
+      liToSlab[li] = gz;
+      if (li < slabMinLi[gz]) slabMinLi[gz] = li;
+      if (li > slabMaxLi[gz]) slabMaxLi[gz] = li;
+    }
     const bb = hdr.bbox || [0, 0, 256, 256];
     const gridMinX = (bb[0] + adx) - cx;
     const gridMaxX = (bb[2] + adx) - cx;
     const gridMinZ = -((bb[3] + ady) - cy);
     const gridMaxZ = -((bb[1] + ady) - cy);
-    const invSpanX = gridN / Math.max(1.0, gridMaxX - gridMinX);
-    const invSpanZ = gridN / Math.max(1.0, gridMaxZ - gridMinZ);
-    const cellOf = (mx, mz) => {
-      if (gridN === 1) return 0;
-      const gx = Math.max(0, Math.min(gridN - 1, Math.floor((mx - gridMinX) * invSpanX)));
-      const gz = Math.max(0, Math.min(gridN - 1, Math.floor((mz - gridMinZ) * invSpanZ)));
-      return gz * gridN + gx;
+    const invSpanX = gridXY / Math.max(1.0, gridMaxX - gridMinX);
+    const invSpanZ = gridXY / Math.max(1.0, gridMaxZ - gridMinZ);
+    const cellOf = (mx, mz, gz) => {
+      if (gridXY === 1) return 0;
+      const gx = Math.max(0, Math.min(gridXY - 1, Math.floor((mx - gridMinX) * invSpanX)));
+      const gy = Math.max(0, Math.min(gridXY - 1, Math.floor((mz - gridMinZ) * invSpanZ)));
+      return (gz * nCellsXY) + (gy * gridXY) + gx;
     };
 
-    // Pass 1: count segments per spatial cell (shell vs interior) + max active-layer segment count
+    // Pass 1: count segments per 3D brick (shell vs interior) + max active-layer segment count
     let maxLaySegs = 1;
     let maxLaySeams = 1;
     let shellCount = 0;
     let interiorCount = 0;
     const shellCellCounts = new Uint32Array(nCells);
     const intCellCounts = new Uint32Array(nCells);
-    for (let li = 0; li < hdr.layers.length; li++) {
+    for (let li = 0; li < nLayers; li++) {
       const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
       const rawCnt = Math.max(cnt, lay.raw_count || 0);
       if (rawCnt > maxLaySegs) maxLaySegs = rawCnt;
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
+      const gz = liToSlab[li];
       const start = lay.start;
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
         const mx = (((coords[c4] + coords[c4 + 2]) * 0.5) + adx) - cx;
         const mz = -((((coords[c4 + 1] + coords[c4 + 3]) * 0.5) + ady) - cy);
-        const cell = cellOf(mx, mz);
+        const cell = cellOf(mx, mz, gz);
         const fi = attrs[c4];
         if (interiorFeatSet.has(fi)) {
           intCellCounts[cell] += 1;
@@ -2952,20 +3002,24 @@ export class AssemblyView {
       }
     }
 
-    const nLayers = hdr.layers.length;
     const allocCells = (counts) => {
       const out = new Array(nCells);
       for (let c = 0; c < nCells; c++) {
         const cnt = counts[c];
         if (cnt <= 0) { out[c] = null; continue; }
+        const gz = Math.floor(c / nCellsXY);
+        const minLi = slabMinLi[gz];
+        const maxLi = Math.max(minLi, slabMaxLi[gz]);
         out[c] = {
           count: cnt,
           cur: 0,
+          minLi,
+          maxLi,
           seg0: new Int16Array(cnt * 4),
           seg1: new Int16Array(cnt * 4),
           col: new Uint8Array(cnt * 4),
           srcIdx: new Uint32Array(cnt),
-          layerEnd: new Uint32Array(nLayers),
+          layerEnd: new Uint32Array(maxLi - minLi + 1),
           minX: Infinity, maxX: -Infinity,
           minY: Infinity, maxY: -Infinity,
           minZ: Infinity, maxZ: -Infinity,
@@ -2982,6 +3036,7 @@ export class AssemblyView {
       const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
       const layH = lay.height || 0.2;
+      const gz = liToSlab[li];
       const start = lay.start;
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
@@ -3008,7 +3063,7 @@ export class AssemblyView {
 
         const fi = attrs[c4];
         const isInt = interiorFeatSet.has(fi);
-        const cell = cellOf(mx, mz);
+        const cell = cellOf(mx, mz, gz);
         const bucket = isInt ? intCells[cell] : shellCells[cell];
         const k = bucket.cur;
         const o4 = k * 4;
@@ -3028,9 +3083,11 @@ export class AssemblyView {
         if (z1 < bucket.minZ) bucket.minZ = z1; if (z1 > bucket.maxZ) bucket.maxZ = z1;
         bucket.cur = k + 1;
       }
-      for (let c = 0; c < nCells; c++) {
-        if (shellCells[c]) shellCells[c].layerEnd[li] = shellCells[c].cur;
-        if (intCells[c]) intCells[c].layerEnd[li] = intCells[c].cur;
+      const slabBase = gz * nCellsXY;
+      const slabEnd = slabBase + nCellsXY;
+      for (let c = slabBase; c < slabEnd; c++) {
+        if (shellCells[c]) shellCells[c].layerEnd[li - shellCells[c].minLi] = shellCells[c].cur;
+        if (intCells[c]) intCells[c].layerEnd[li - intCells[c].minLi] = intCells[c].cur;
       }
     }
 
@@ -3058,11 +3115,11 @@ export class AssemblyView {
         g.boundingSphere = new THREE.Sphere();
         g.boundingBox.getBoundingSphere(g.boundingSphere);
         const mesh = new THREE.Mesh(g, mat);
-        mesh.frustumCulled = (gridN > 1);
+        mesh.frustumCulled = (gridXY > 1 || gridZ > 1);
         mesh.castShadow = false;
         mesh.receiveShadow = false;
         this.slice3dGroup.add(mesh);
-        chunks.push({ mesh, srcIdx: b.srcIdx, count: b.count, layerEnd: b.layerEnd });
+        chunks.push({ mesh, srcIdx: b.srcIdx, count: b.count, layerEnd: b.layerEnd, minLi: b.minLi, maxLi: b.maxLi });
       }
       return chunks;
     };
@@ -3215,10 +3272,10 @@ export class AssemblyView {
       hdr, coords, attrs, dims, env, seams, scarfU8,
       belowGeo: fastBeadGeo,
       makeCompactBeadMat,
-      shellMat, interiorMat,
+      shellMat, interiorMat, patchMaskTex,
       shellChunks, shellCount,
       interiorChunks, interiorCount,
-      hiResPatch: null, // Optional zoom-adaptive high-res frustum patch { mesh, hdr, attrs, dims, env, count, cadBox }
+      hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
       topMesh, topJointMesh, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
@@ -3614,114 +3671,62 @@ export class AssemblyView {
     const effDist = Math.max(4, Math.min(distTgt, this.camera.position.distanceTo(nearPt) + 16));
     const visH = 2 * effDist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
     const visW = visH * (this.camera.aspect || 1);
-    // Use narrow viewport dimension (important on portrait phones!) — trigger foveated detail <= ~105mm wide
-    if (Math.min(visH, visW) > 105) return null;
+    const visSpan = Math.min(visH, visW);
+    // Trigger per-ray surface-hugging close-up detail when zoomed in <= ~115mm across narrow screen edge
+    if (visSpan > 115) return null;
 
     this.camera.updateMatrixWorld();
-    const ray = new THREE.Ray();
-    const dir = new THREE.Vector3();
-    const pt = new THREE.Vector3();
-    const invProj = this.camera.projectionMatrixInverse;
-    const matWorld = this.camera.matrixWorld;
-
-    let hitX0 = Infinity, hitX1 = -Infinity, hitY0 = Infinity, hitY1 = -Infinity, hitZ0 = Infinity, hitZ1 = -Infinity;
-    let hits = 0;
-    const recordWorldPt = (wp) => {
-      const cadX = (wp.x + cx) - adx;
-      const cadY = (cy - wp.z) - ady;
-      const cadZ = wp.y + cz;
-      if (cadX < hitX0) hitX0 = cadX; if (cadX > hitX1) hitX1 = cadX;
-      if (cadY < hitY0) hitY0 = cadY; if (cadY > hitY1) hitY1 = cadY;
-      if (cadZ < hitZ0) hitZ0 = cadZ; if (cadZ > hitZ1) hitZ1 = cadZ;
-      hits += 1;
-    };
-
-    // Intersect a 5x5 grid of frustum rays (with generous 22% off-screen margin) against the active slice AABB!
-    const samples = [-1.22, -0.60, 0, 0.60, 1.22];
-    const farEnd = new THREE.Vector3();
-    for (const nx of samples) {
-      for (const ny of samples) {
-        dir.set(nx, ny, 0.5).applyMatrix4(invProj).applyMatrix4(matWorld).sub(this.camera.position).normalize();
-        ray.set(this.camera.position, dir);
-        const entry = ray.intersectBox(wBox, pt);
-        if (!entry) continue;
-        recordWorldPt(entry);
-        // Also find exit point by casting backward from far along ray
-        farEnd.copy(this.camera.position).addScaledVector(dir, 2000);
-        ray.set(farEnd, dir.clone().negate());
-        const exit = ray.intersectBox(wBox, new THREE.Vector3());
-        if (exit) {
-          // Extend depth generously (up to 180mm) so oblique views down curved walls stay smooth edge-to-edge
-          // while server foveated distance-ring LOD keeps segment count compact!
-          const maxDepth = Math.max(45, Math.min(180, Math.min(visH, visW) * 2.2));
-          const segDist = Math.min(maxDepth, entry.distanceTo(exit));
-          const midPt = entry.clone().addScaledVector(dir, segDist * 0.5);
-          const deepPt = entry.clone().addScaledVector(dir, segDist);
-          recordWorldPt(midPt);
-          recordWorldPt(deepPt);
-        }
-      }
-    }
-    if (!hits) return null;
-
-    const padXY = Math.max(6.0, Math.min(18.0, Math.min(visH, visW) * 0.20));
-    const rx0 = Math.max(bb[0], hitX0 - padXY);
-    const rx1 = Math.min(bb[2], hitX1 + padXY);
-    const ry0 = Math.max(bb[1], hitY0 - padXY);
-    const ry1 = Math.min(bb[3], hitY1 + padXY);
-    const rz0 = hitZ0 - 3.0;
-    const rz1 = hitZ1 + 3.0;
-
-    let lmin = maxBelowIdx, lmax = minIdx;
-    for (let li = minIdx; li <= maxBelowIdx; li++) {
-      const lz = layers[li].z;
-      if (lz >= rz0 && lz <= rz1) {
-        if (li < lmin) lmin = li;
-        if (li > lmax) lmax = li;
-      }
-    }
-    if (lmin > lmax) { lmin = minIdx; lmax = maxBelowIdx; }
-    const isCut = (s.layerIdx < layers.length - 1) || (minIdx > 0);
-    // Camera position & look direction in CAD coordinates for server-side camera-ray foveated LOD!
+    const isCut = Boolean(s.hdr.has_open_shell) || (s.layerIdx < layers.length - 1) || (minIdx > 0);
+    // Exact camera frustum basis in CAD coordinates for server-side 3D per-ray surface-hugging DDA!
     const wDir = new THREE.Vector3();
     this.camera.getWorldDirection(wDir);
+    const wRight = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    const wUp = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
     const camPos = [
-      +(((this.camera.position.x + cx) - adx).toFixed(1)),
-      +(((cy - this.camera.position.z) - ady).toFixed(1)),
-      +((this.camera.position.y + cz).toFixed(1)),
+      +(((this.camera.position.x + cx) - adx).toFixed(2)),
+      +(((cy - this.camera.position.z) - ady).toFixed(2)),
+      +((this.camera.position.y + cz).toFixed(2)),
     ];
-    const camDir = [
-      +(wDir.x.toFixed(3)),
-      +(-wDir.z).toFixed(3),
-      +(wDir.y.toFixed(3)),
-    ];
+    const camDir = [+(wDir.x.toFixed(4)), +((-wDir.z).toFixed(4)), +(wDir.y.toFixed(4))];
+    const camRight = [+(wRight.x.toFixed(4)), +((-wRight.z).toFixed(4)), +(wRight.y.toFixed(4))];
+    const camUp = [+(wUp.x.toFixed(4)), +((-wUp.z).toFixed(4)), +(wUp.y.toFixed(4))];
     return {
-      x0: +rx0.toFixed(1),
-      y0: +ry0.toFixed(1),
-      x1: +rx1.toFixed(1),
-      y1: +ry1.toFixed(1),
-      lmin,
-      lmax,
+      x0: +(bb[0].toFixed(1)),
+      y0: +(bb[1].toFixed(1)),
+      x1: +(bb[2].toFixed(1)),
+      y1: +(bb[3].toFixed(1)),
+      lmin: minIdx,
+      lmax: maxBelowIdx,
       includeInterior: isCut,
       camPos,
       camDir,
+      camRight,
+      camUp,
+      fov: +(this.camera.fov.toFixed(2)),
+      aspect: +((this.camera.aspect || 1).toFixed(4)),
+      visSpan: +(visSpan.toFixed(1)),
     };
   }
 
-  /** Returns true if an active high-res patch already covers the requested query & camera angle cleanly. */
+  /** Returns true if an active high-res patch already covers the requested camera pose & layer range. */
   isRegionPatchCovering(q) {
     const p = this.slice3d?.hiResPatch;
     if (!p || !q || !p.hdr || p.hdr.truncated) return false;
     if (Boolean(p.hdr.include_interior) !== Boolean(q.includeInterior)) return false;
-    // If patch used foveated mid/far rings (tol_mm > 0) and camera moved significantly (>20mm), refresh focus cone!
-    if ((p.hdr.tol_mm || 0) > 0 && p.camPos && q.camPos) {
+    if (p.hdr.lmin !== q.lmin || p.hdr.lmax !== q.lmax) return false;
+    if (p.camPos && q.camPos) {
       const moved = Math.hypot(q.camPos[0] - p.camPos[0], q.camPos[1] - p.camPos[1], q.camPos[2] - p.camPos[2]);
-      if (moved > 22) return false;
+      if (moved > 10.0) return false;
     }
-    const [bx0, by0, bx1, by1] = p.hdr.box || [0, 0, 0, 0];
-    return q.x0 >= bx0 - 1.5 && q.x1 <= bx1 + 1.5
-      && q.y0 >= by0 - 1.5 && q.y1 <= by1 + 1.5
-      && q.lmin >= p.hdr.lmin && q.lmax <= p.hdr.lmax;
+    if (p.camDir && q.camDir) {
+      const dot = p.camDir[0] * q.camDir[0] + p.camDir[1] * q.camDir[1] + p.camDir[2] * q.camDir[2];
+      if (dot < 0.99) return false;
+    }
+    if (p.visSpan && q.visSpan) {
+      const ratio = q.visSpan / Math.max(1e-3, p.visSpan);
+      if (ratio < 0.88 || ratio > 1.14) return false;
+    }
+    return true;
   }
 
   clearRegionPatch() {
@@ -3733,14 +3738,15 @@ export class AssemblyView {
       s.hiResPatch.mesh.material?.dispose();
       s.hiResPatch = null;
     }
-    if (s.sliceCutUniforms && s.sliceCutUniforms.uPatchActive.value !== 0.0) {
+    if (s.sliceCutUniforms && (s.sliceCutUniforms.uPatchActive.value !== 0.0 || s.sliceCutUniforms.uPatchUseMask.value !== 0.0)) {
       s.sliceCutUniforms.uPatchActive.value = 0.0;
+      s.sliceCutUniforms.uPatchUseMask.value = 0.0;
       this.markDirty(2);
     }
   }
 
-  /** Apply a zoom-adaptive high-res regional segment patch and exclude matching coarse beads cleanly. */
-  applyRegionPatch3D(arrayBuffer, camPos = null) {
+  /** Apply a zoom-adaptive per-ray surface-hugging patch and update the 3D brick blend mask. */
+  applyRegionPatch3D(arrayBuffer, qMeta = null) {
     const s = this.slice3d;
     if (!s || !arrayBuffer) return false;
     const dv = new DataView(arrayBuffer);
@@ -3840,15 +3846,47 @@ export class AssemblyView {
     mesh.receiveShadow = false;
     mesh.visible = (s.belowMode !== 'single' && s.layerIdx > (s.minLayerIdx || 0));
     this.slice3dGroup.add(mesh);
-    s.hiResPatch = { mesh, hdr: phdr, attrs, dims, env, count: cnt, camPos };
+    const meta = (qMeta && typeof qMeta === 'object' && !Array.isArray(qMeta)) ? qMeta : { camPos: qMeta };
+    s.hiResPatch = {
+      mesh, hdr: phdr, attrs, dims, env, count: cnt,
+      camPos: meta.camPos || null,
+      camDir: meta.camDir || null,
+      visSpan: meta.visSpan || null,
+    };
 
-    const [bx0, by0, bx1, by1] = phdr.box;
-    const wxA = (bx0 + adx) - cx, wxB = (bx1 + adx) - cx;
-    const wzA = -((by0 + ady) - cy), wzB = -((by1 + ady) - cy);
-    s.sliceCutUniforms.uPatchBox.value.set(
-      Math.min(wxA, wxB), Math.min(wzA, wzB),
-      Math.max(wxA, wxB), Math.max(wzA, wzB)
-    );
+    const layPad = ((cnt * 2) & 3) ? 2 : 0;
+    const offMask = offLay + cnt * 2 + layPad;
+    if (phdr.has_mask && s.patchMaskTex && Array.isArray(phdr.grid_bounds) && phdr.grid_bounds.length === 6 && arrayBuffer.byteLength >= offMask + 4096) {
+      const maskBytes = new Uint8Array(arrayBuffer, offMask, 4096);
+      const texData = s.patchMaskTex.image.data;
+      for (let i = 0; i < 4096; i++) {
+        const o = i * 4;
+        texData[o] = maskBytes[i];
+        texData[o + 1] = 0;
+        texData[o + 2] = 0;
+        texData[o + 3] = 255;
+      }
+      s.patchMaskTex.needsUpdate = true;
+      const gb = phdr.grid_bounds;
+      const gn = (phdr.mask_grid && phdr.mask_grid[0]) || 16;
+      s.sliceCutUniforms.uPatchCadOffset.value.set(cx - adx, cy - ady, cz);
+      s.sliceCutUniforms.uPatchGridMin.value.set(gb[0], gb[1], gb[2]);
+      s.sliceCutUniforms.uPatchGridInv.value.set(
+        gn / Math.max(1e-3, gb[3] - gb[0]),
+        gn / Math.max(1e-3, gb[4] - gb[1]),
+        gn / Math.max(1e-3, gb[5] - gb[2])
+      );
+      s.sliceCutUniforms.uPatchUseMask.value = 1.0;
+    } else {
+      const [bx0, by0, bx1, by1] = phdr.box;
+      const wxA = (bx0 + adx) - cx, wxB = (bx1 + adx) - cx;
+      const wzA = -((by0 + ady) - cy), wzB = -((by1 + ady) - cy);
+      s.sliceCutUniforms.uPatchBox.value.set(
+        Math.min(wxA, wxB), Math.min(wzA, wzB),
+        Math.max(wxA, wxB), Math.max(wzA, wzB)
+      );
+      s.sliceCutUniforms.uPatchUseMask.value = 0.0;
+    }
     s.sliceCutUniforms.uPatchLayers.value.set(phdr.lmin, phdr.lmax);
     s.sliceCutUniforms.uPatchActive.value = 1.0;
     this.markDirty(2);
@@ -3862,20 +3900,28 @@ export class AssemblyView {
     const minIdx = s.minLayerIdx || 0;
     const lastIdx = Math.max(0, (s.hdr.layers?.length || 1) - 1);
     const showBelow = s.belowMode !== 'single' && curIdx > minIdx;
-    const isCut = (curIdx < lastIdx) || (minIdx > 0);
+    const isCut = Boolean(s.hdr.has_open_shell) || (curIdx < lastIdx) || (minIdx > 0);
     if (s.sliceCutUniforms) {
       s.sliceCutUniforms.uMinLayer.value = minIdx;
       s.sliceCutUniforms.uMaxLayer.value = curIdx;
       s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
     }
-    for (const ch of (s.shellChunks || [])) {
-      ch.mesh.visible = showBelow;
-      ch.mesh.geometry.instanceCount = (showBelow && curIdx > 0) ? ch.layerEnd[curIdx - 1] : 0;
-    }
-    for (const ch of (s.interiorChunks || [])) {
-      ch.mesh.visible = showBelow;
-      ch.mesh.geometry.instanceCount = (showBelow && curIdx > 0) ? ch.layerEnd[curIdx - 1] : 0;
-    }
+    const maxBelow = curIdx - 1;
+    const applyChunks = (chunks) => {
+      for (const ch of (chunks || [])) {
+        if (!showBelow || maxBelow < ch.minLi || minIdx > ch.maxLi) {
+          ch.mesh.visible = false;
+          ch.mesh.geometry.instanceCount = 0;
+        } else {
+          ch.mesh.visible = true;
+          ch.mesh.geometry.instanceCount = (maxBelow >= ch.maxLi)
+            ? ch.count
+            : (ch.layerEnd[maxBelow - ch.minLi] || 0);
+        }
+      }
+    };
+    applyChunks(s.shellChunks);
+    applyChunks(s.interiorChunks);
     if (s.hiResPatch?.mesh) {
       s.hiResPatch.mesh.visible = showBelow;
     }

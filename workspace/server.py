@@ -105,11 +105,37 @@ _OUTER_FEATS = frozenset((
     "Support",
     "Support interface",
 ))
+_SUPPORT_FEATS = frozenset((
+    "Support",
+    "Support interface",
+    "Support transition",
+    "Skirt",
+    "Brim",
+    "Prime tower",
+))
 _SURFACE_FEATS = frozenset((
     "Top surface",
     "Bottom surface",
     "Bridge",
 ))
+
+
+def _has_open_shell_config(cfg):
+    """Return True if slicer config sets 0 walls, 0 top shells, or 0 bottom shells (intentionally exposed infill)."""
+    if not isinstance(cfg, dict):
+        return False
+    for key in ("wall_loops", "top_shell_layers", "bottom_shell_layers"):
+        v = cfg.get(key)
+        if v is None:
+            continue
+        vals = v if isinstance(v, (list, tuple)) else [v]
+        for item in vals:
+            try:
+                if int(float(str(item).strip())) == 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
 
 
 def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_tol_map=None):
@@ -250,6 +276,9 @@ class WorkspaceHub:
         self.lint_report = None
         self.layer_cache = {}
         self._slice_3d_cache = None
+        self._region_grid = None
+        self._region_grid_slice_id = None
+        self._region_grid_lock = threading.Lock()
         self.loaded_assembly = None         # Assembled World mesh payload
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
@@ -1530,6 +1559,7 @@ class WorkspaceHub:
                 "raw_seg_total": raw_seg_total,
                 "simplified": simplified,
                 "simplify_tol_mm": simp_tol_mm,
+                "has_open_shell": _has_open_shell_config(p.get("config")),
                 "seam_total": len(seams_all),
                 "bbox": [round(v, 2) for v in p["bbox"]],
                 "align_offset": [align_dx, align_dy],
@@ -1571,7 +1601,7 @@ class WorkspaceHub:
             return blob
 
     def _ensure_region_grid(self, p=None):
-        """Build (or return cached) 8x8 XY spatial index for <30ms regional raw G-code queries."""
+        """Build (or return cached) 16x16x16 3D brick spatial index for per-ray surface-hugging patches."""
         if p is None:
             p = self.parsed_slice
         if not p or not p.get("layer_nums"):
@@ -1580,51 +1610,120 @@ class WorkspaceHub:
         cached = getattr(self, "_region_grid", None)
         if cached is not None and getattr(self, "_region_grid_slice_id", None) == pid:
             return cached
-        bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
-        gx0, gy0, gx1, gy1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
-        gn = 8
-        inv_x = gn / max(1.0, gx1 - gx0)
-        inv_y = gn / max(1.0, gy1 - gy0)
-        shell_cells = [{} for _ in range(gn * gn)]
-        int_cells = [{} for _ in range(gn * gn)]
-        layer_nums = p["layer_nums"]
-        layers = p["layers"]
-        for li, ln in enumerate(layer_nums):
-            segs = layers[ln]["segs"]
-            for s in segs:
-                feat = s[SEG_FEAT]
-                if feat == "Custom":
-                    continue
-                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                cx_i = int((mx - gx0) * inv_x)
-                if cx_i < 0:
-                    cx_i = 0
-                elif cx_i >= gn:
-                    cx_i = gn - 1
-                cy_i = int((my - gy0) * inv_y)
-                if cy_i < 0:
-                    cy_i = 0
-                elif cy_i >= gn:
-                    cy_i = gn - 1
-                cell = cy_i * gn + cx_i
-                dst = int_cells[cell] if feat in _INTERIOR_FEATS else shell_cells[cell]
-                lst = dst.get(li)
-                if lst is None:
-                    dst[li] = [s]
-                else:
-                    lst.append(s)
-        grid = {
-            "gn": gn,
-            "gx0": gx0, "gy0": gy0, "inv_x": inv_x, "inv_y": inv_y,
-            "shell": shell_cells,
-            "interior": int_cells,
-        }
-        with self.lock:
+        with self._region_grid_lock:
+            cached = getattr(self, "_region_grid", None)
+            if cached is not None and getattr(self, "_region_grid_slice_id", None) == pid:
+                return cached
+            bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
+            layer_nums = p["layer_nums"]
+            layers = p["layers"]
+            gx0, gy0 = float(bb[0]) - 0.5, float(bb[1]) - 0.5
+            gx1, gy1 = float(bb[2]) + 0.5, float(bb[3]) + 0.5
+            z_first = float(layers[layer_nums[0]]["z"])
+            z_last = float(layers[layer_nums[-1]]["z"])
+            gz0 = min(0.0, z_first - 0.5)
+            gz1 = max(gz0 + 1.0, z_last + 0.5)
+            gn = 16
+            inv_x = gn / max(1.0, gx1 - gx0)
+            inv_y = gn / max(1.0, gy1 - gy0)
+            inv_z = gn / max(1.0, gz1 - gz0)
+            n_bricks = gn * gn * gn
+            part_bricks = [None] * n_bricks
+            supp_bricks = [None] * n_bricks
+            int_bricks = [None] * n_bricks
+            part_tot = [0] * n_bricks
+            supp_tot = [0] * n_bricks
+            int_tot = [0] * n_bricks
+            slab_li0 = [10**9] * gn
+            slab_li1 = [-1] * gn
+            li_to_bz = [0] * len(layer_nums)
+
+            for li, ln in enumerate(layer_nums):
+                ld = layers[ln]
+                lh = ld.get("height") or 0.2
+                lz_mid = float(ld["z"]) - (lh * 0.5)
+                bz = int((lz_mid - gz0) * inv_z)
+                if bz < 0:
+                    bz = 0
+                elif bz >= gn:
+                    bz = gn - 1
+                li_to_bz[li] = bz
+                if li < slab_li0[bz]:
+                    slab_li0[bz] = li
+                if li > slab_li1[bz]:
+                    slab_li1[bz] = li
+                z_off = bz << 8
+                segs = ld["segs"]
+                for s in segs:
+                    feat = s[SEG_FEAT]
+                    if feat == "Custom":
+                        continue
+                    mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
+                    my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                    bx = int((mx - gx0) * inv_x)
+                    if bx < 0:
+                        bx = 0
+                    elif bx >= gn:
+                        bx = gn - 1
+                    by = int((my - gy0) * inv_y)
+                    if by < 0:
+                        by = 0
+                    elif by >= gn:
+                        by = gn - 1
+                    bid = z_off | (by << 4) | bx
+                    if feat in _INTERIOR_FEATS:
+                        bdict = int_bricks[bid]
+                        if bdict is None:
+                            int_bricks[bid] = {li: [s]}
+                        else:
+                            lst = bdict.get(li)
+                            if lst is None:
+                                bdict[li] = [s]
+                            else:
+                                lst.append(s)
+                        int_tot[bid] += 1
+                    elif feat in _SUPPORT_FEATS:
+                        bdict = supp_bricks[bid]
+                        if bdict is None:
+                            supp_bricks[bid] = {li: [s]}
+                        else:
+                            lst = bdict.get(li)
+                            if lst is None:
+                                bdict[li] = [s]
+                            else:
+                                lst.append(s)
+                        supp_tot[bid] += 1
+                    else:
+                        bdict = part_bricks[bid]
+                        if bdict is None:
+                            part_bricks[bid] = {li: [s]}
+                        else:
+                            lst = bdict.get(li)
+                            if lst is None:
+                                bdict[li] = [s]
+                            else:
+                                lst.append(s)
+                        part_tot[bid] += 1
+
+            grid = {
+                "gn": gn,
+                "gx0": gx0, "gy0": gy0, "gz0": gz0,
+                "gx1": gx1, "gy1": gy1, "gz1": gz1,
+                "inv_x": inv_x, "inv_y": inv_y, "inv_z": inv_z,
+                "part": part_bricks,
+                "supp": supp_bricks,
+                "interior": int_bricks,
+                "part_tot": part_tot,
+                "supp_tot": supp_tot,
+                "int_tot": int_tot,
+                "slab_li0": slab_li0,
+                "slab_li1": slab_li1,
+                "li_to_bz": li_to_bz,
+            }
             if self.parsed_slice is p:
                 self._region_grid = grid
                 self._region_grid_slice_id = pid
-        return grid
+            return grid
 
     def slice_layer_3d_payload(self, layer_num):
         """Pack 100% raw unsimplified segments for a single active layer (used when full stack is simplified)."""
@@ -1707,184 +1806,491 @@ class WorkspaceHub:
 
     def slice_region_3d_payload(
         self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=240000,
-        include_interior=True, cam_pos=None, cam_dir=None, overlap_mm=4.2,
+        include_interior=True, cam_pos=None, cam_dir=None, overlap_mm=3.2,
+        cam_right=None, cam_up=None, fov_deg=None, aspect=None,
     ):
-        """Pack foveated high-detail segments inside a 3D frustum region with seamless border overlap.
+        """Pack per-ray surface-hugging high-detail segments into a 16x16x16 masked patch.
 
-        - Queries an expanded box [rx0-overlap..rx1+overlap] x [ry0-overlap..ry1+overlap] while
-          returning the inner [rx0..rx1] x [ry0..ry1] as the coarse-mesh exclusion box so long
-          coarse chords straddling the patch edge never leave missing gaps or pinholes.
-        - Grades simplification smoothly by 3D distance from camera + distance from camera ray:
-          near focus cone = 0.00mm (100% raw), mid = 0.025mm, periphery = 0.055mm.
+        - Marches a 20x20 screen-space ray grid through the 16x16x16 brick occupancy grid so each
+          ray stops at its OWN front solid skin (handling pointy spikes, steep slopes, and hollow
+          shells without grabbing hidden back walls or buried interior).
+        - Tree supports & sparse edges are marked visible WITHOUT stopping the ray so the solid
+          wall behind them is smoothed too.
+        - Rays entering open cuts / 0-shell cavities peer up to 3 bricks into exposed infill.
+        - Zero-bailout center-out priority budget: outer walls + supports first, then exposed
+          interior with remaining budget. Returns a 4096-byte 3D brick mask (0=base, 128=shell
+          patched, 255=shell+interior patched) so unpatched regions stay cleanly on the base stack.
         """
         with self.lock:
             p = self.parsed_slice
             if not p or not p.get("layer_nums"):
                 return None
+            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
+
+        if True:
             layer_nums = p["layer_nums"]
             n_layers = len(layer_nums)
             li0 = max(0, min(n_layers - 1, int(lmin)))
             li1 = max(li0, min(n_layers - 1, int(lmax)))
             rx0, rx1 = (float(x0), float(x1)) if x0 <= x1 else (float(x1), float(x0))
             ry0, ry1 = (float(y0), float(y1)) if y0 <= y1 else (float(y1), float(y0))
-            ov = max(0.0, min(10.0, float(overlap_mm)))
-            qx0, qx1 = rx0 - ov, rx1 + ov
-            qy0, qy1 = ry0 - ov, ry1 + ov
+            ov = max(0.0, min(8.0, float(overlap_mm)))
             cap = max(10000, min(400000, int(max_segs)))
 
-            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
-            ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
             if ranges:
                 sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
             else:
                 sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
 
-            # Use cached 8x8 XY spatial index for <35ms region lookup (even on 8.9M-segment models!)
             grid = self._ensure_region_grid(p)
+            if grid is None:
+                return None
+
+            gn = grid["gn"]
+            gx0, gy0, gz0 = grid["gx0"], grid["gy0"], grid["gz0"]
+            gx1, gy1, gz1 = grid["gx1"], grid["gy1"], grid["gz1"]
+            inv_x, inv_y, inv_z = grid["inv_x"], grid["inv_y"], grid["inv_z"]
+            bw = (gx1 - gx0) / gn
+            bh = (gy1 - gy0) / gn
+            bd = (gz1 - gz0) / gn
+            part_bricks = grid["part"]
+            supp_bricks = grid["supp"]
+            int_bricks = grid["interior"]
+            part_tot = grid["part_tot"]
+            supp_tot = grid["supp_tot"]
+            int_tot = grid["int_tot"]
+            slab_li0 = grid["slab_li0"]
+            slab_li1 = grid["slab_li1"]
+            li_to_bz = grid["li_to_bz"]
+            bot_cut_bz = li_to_bz[li0]
+            top_cut_bz = li_to_bz[li1]
+            layers_dict = p["layers"]
+
             has_cam = (cam_pos is not None and len(cam_pos) == 3)
             if has_cam:
                 cpx, cpy, cpz = float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])
-                if cam_dir is not None and len(cam_dir) == 3:
-                    cdx, cdy, cdz = float(cam_dir[0]), float(cam_dir[1]), float(cam_dir[2])
-                    cdl = math.sqrt(cdx * cdx + cdy * cdy + cdz * cdz)
-                    if cdl > 1e-6:
-                        cdx, cdy, cdz = cdx / cdl, cdy / cdl, cdz / cdl
-                    else:
-                        cdx = cdy = cdz = 0.0
-                else:
-                    cdx = cdy = cdz = 0.0
-
-            # Bucket matched segments into 3 perceptual distance rings per layer:
-            # ring 0 = focus cone (100% raw 0.0mm), ring 1 = mid (0.025mm), ring 2 = periphery (0.055mm)
-            ring_maps = ({}, {}, {})
-            raw_matched = 0
-            if grid is not None:
-                gn = grid["gn"]
-                gx0, gy0, inv_x, inv_y = grid["gx0"], grid["gy0"], grid["inv_x"], grid["inv_y"]
-                cell_w = 1.0 / inv_x
-                cell_h = 1.0 / inv_y
-                c_x0 = max(0, min(gn - 1, int((qx0 - gx0) * inv_x)))
-                c_x1 = max(0, min(gn - 1, int((qx1 - gx0) * inv_x)))
-                c_y0 = max(0, min(gn - 1, int((qy0 - gy0) * inv_y)))
-                c_y1 = max(0, min(gn - 1, int((qy1 - gy0) * inv_y)))
-                shell_cells = grid["shell"]
-                int_cells = grid["interior"]
-                layers_dict = p["layers"]
-
-                def _ring_for(cell_mx, cell_my, lz):
-                    if not has_cam:
-                        return 0
-                    vx = cell_mx - cpx
-                    vy = cell_my - cpy
-                    vz = lz - cpz
-                    d_cam = math.sqrt(vx * vx + vy * vy + vz * vz)
-                    d_ray = 0.0
-                    if cdx or cdy or cdz:
-                        proj = vx * cdx + vy * cdy + vz * cdz
-                        if proj > 0.0:
-                            rx_d = vx - proj * cdx
-                            ry_d = vy - proj * cdy
-                            rz_d = vz - proj * cdz
-                            d_ray = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d)
-                    d_eff = d_cam * 0.70 + d_ray * 0.85
-                    if d_eff < 68.0:
-                        return 0
-                    if d_eff < 125.0:
-                        return 1
-                    return 2
-
-                for cy_i in range(c_y0, c_y1 + 1):
-                    row_off = cy_i * gn
-                    cell_my = gy0 + (cy_i + 0.5) * cell_h
-                    for cx_i in range(c_x0, c_x1 + 1):
-                        cell = row_off + cx_i
-                        cell_mx = gx0 + (cx_i + 0.5) * cell_w
-                        sc = shell_cells[cell]
-                        for li, segs in sc.items():
-                            if li < li0 or li > li1:
-                                continue
-                            rmap = ring_maps[_ring_for(cell_mx, cell_my, layers_dict[layer_nums[li]]["z"])]
-                            out_l = rmap.get(li)
-                            for s in segs:
-                                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                                if mx < qx0 or mx > qx1:
-                                    continue
-                                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                                if my < qy0 or my > qy1:
-                                    continue
-                                if out_l is None:
-                                    out_l = []
-                                    rmap[li] = out_l
-                                out_l.append(s)
-                                raw_matched += 1
-                        ic = int_cells[cell]
-                        for li, segs in ic.items():
-                            if li < li0 or li > li1:
-                                continue
-                            if (not include_interior) and li > 2:
-                                continue
-                            rmap = ring_maps[_ring_for(cell_mx, cell_my, layers_dict[layer_nums[li]]["z"])]
-                            out_l = rmap.get(li)
-                            for s in segs:
-                                mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                                if mx < qx0 or mx > qx1:
-                                    continue
-                                my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                                if my < qy0 or my > qy1:
-                                    continue
-                                if out_l is None:
-                                    out_l = []
-                                    rmap[li] = out_l
-                                out_l.append(s)
-                                raw_matched += 1
-
-            # Foveated simplification:
-            # - If total raw fits in cap: 100% raw everywhere!
-            # - Else simplify ring 1 (0.025mm) and ring 2 (0.055mm) while keeping ring 0 (focus cone) 100% RAW!
-            # - If still over cap (and <= 3.8*cap): gently tighten ring 0/1/2 (0.018 / 0.042 / 0.075mm).
-            # - If way over cap: bail cleanly as truncated so client waits for closer zoom.
-            per_layer = []
-            patch_tol = 0.0
-            truncated = False
-            if raw_matched > int(cap * 4.2):
-                truncated = True
             else:
-                def _build_foveated(t0, t1, t2):
-                    out_layers = []
-                    total_c = 0
-                    all_lis = sorted(set(ring_maps[0].keys()) | set(ring_maps[1].keys()) | set(ring_maps[2].keys()))
-                    for li in all_lis:
-                        ld = p["layers"][layer_nums[li]]
-                        combined = []
-                        for r_idx, r_tol in ((0, t0), (1, t1), (2, t2)):
-                            rsegs = ring_maps[r_idx].get(li)
-                            if not rsegs:
-                                continue
-                            if r_tol > 0.0:
-                                combined.extend(_simplify_layer_segs(rsegs, r_tol, 4.0))
-                            else:
-                                combined.extend(rsegs)
-                        if combined:
-                            out_layers.append((li, ld, combined))
-                            total_c += len(combined)
-                    return out_layers, total_c
-
-                if raw_matched <= cap:
-                    per_layer, raw_matched = _build_foveated(0.0, 0.0, 0.0)
-                    patch_tol = 0.0
+                cpx = cpy = cpz = 0.0
+            has_dir = (has_cam and cam_dir is not None and len(cam_dir) == 3)
+            if has_dir:
+                cdx, cdy, cdz = float(cam_dir[0]), float(cam_dir[1]), float(cam_dir[2])
+                cdl = math.sqrt(cdx * cdx + cdy * cdy + cdz * cdz)
+                if cdl > 1e-6:
+                    cdx, cdy, cdz = cdx / cdl, cdy / cdl, cdz / cdl
                 else:
-                    per_layer, cnt_f1 = _build_foveated(0.0, 0.025, 0.055)
-                    patch_tol = 0.025
-                    raw_matched = cnt_f1
-                    if cnt_f1 > cap:
-                        per_layer, cnt_f2 = _build_foveated(0.018, 0.045, 0.08)
-                        patch_tol = 0.045
-                        raw_matched = cnt_f2
-                        if cnt_f2 > cap:
-                            truncated = True
-                            per_layer = []
+                    has_dir = False
+                    cdx = cdy = cdz = 0.0
+            else:
+                cdx = cdy = cdz = 0.0
 
-            cnt = 0 if truncated else min(raw_matched, cap)
+            has_frustum = (
+                has_dir
+                and cam_right is not None and len(cam_right) == 3
+                and cam_up is not None and len(cam_up) == 3
+                and fov_deg is not None and aspect is not None
+            )
+
+            # Fast per-brick active segment count helper (O(1) for interior Z-slabs, memoized for cut slabs)
+            bcount_cache = {}
+
+            def _brick_counts(bid, bz):
+                if slab_li1[bz] < li0 or slab_li0[bz] > li1:
+                    return (0, 0, 0)
+                if li0 <= slab_li0[bz] and slab_li1[bz] <= li1:
+                    return (part_tot[bid], supp_tot[bid], int_tot[bid])
+                cached_c = bcount_cache.get(bid)
+                if cached_c is not None:
+                    return cached_c
+                np = ns = ni = 0
+                pd = part_bricks[bid]
+                if pd is not None:
+                    for li_k, segs_k in pd.items():
+                        if li0 <= li_k <= li1:
+                            np += len(segs_k)
+                sd = supp_bricks[bid]
+                if sd is not None:
+                    for li_k, segs_k in sd.items():
+                        if li0 <= li_k <= li1:
+                            ns += len(segs_k)
+                id_ = int_bricks[bid]
+                if id_ is not None:
+                    for li_k, segs_k in id_.items():
+                        if li0 <= li_k <= li1:
+                            ni += len(segs_k)
+                res = (np, ns, ni)
+                bcount_cache[bid] = res
+                return res
+
+            def _brick_score(bx, by, bz):
+                if not has_cam:
+                    return 0.0
+                bmx = gx0 + (bx + 0.5) * bw
+                bmy = gy0 + (by + 0.5) * bh
+                bmz = gz0 + (bz + 0.5) * bd
+                vx = bmx - cpx
+                vy = bmy - cpy
+                vz = bmz - cpz
+                d_cam = math.sqrt(vx * vx + vy * vy + vz * vz)
+                d_ray = 0.0
+                if has_dir:
+                    proj = vx * cdx + vy * cdy + vz * cdz
+                    if proj > 0.0:
+                        rx_d = vx - proj * cdx
+                        ry_d = vy - proj * cdy
+                        rz_d = vz - proj * cdz
+                        d_ray = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d)
+                return d_cam * 0.70 + d_ray * 0.85
+
+            hit_shell = {}  # bid -> min score
+            hit_int = {}    # bid -> min score
+
+            if has_frustum:
+                crx, cry, crz = float(cam_right[0]), float(cam_right[1]), float(cam_right[2])
+                cux, cuy, cuz = float(cam_up[0]), float(cam_up[1]), float(cam_up[2])
+                tan_half = math.tan(math.radians(max(5.0, min(110.0, float(fov_deg))) * 0.5))
+                asp = max(0.25, min(4.0, float(aspect)))
+                az0 = max(gz0, float(layers_dict[layer_nums[li0]]["z"]) - 1.0)
+                az1 = min(gz1, float(layers_dict[layer_nums[li1]]["z"]) + 0.5)
+                if az1 <= az0:
+                    az1 = az0 + 0.5
+
+                n_ray = 20
+                ndc_span = 1.18
+                ndc_step = (2.0 * ndc_span) / (n_ray - 1)
+                for iy in range(n_ray):
+                    ny = -ndc_span + iy * ndc_step
+                    sy = ny * tan_half
+                    for ix in range(n_ray):
+                        nx = -ndc_span + ix * ndc_step
+                        sx = nx * tan_half * asp
+                        rdx = cdx + crx * sx + cux * sy
+                        rdy = cdy + cry * sx + cuy * sy
+                        rdz = cdz + crz * sx + cuz * sy
+                        rl = math.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+                        if rl < 1e-8:
+                            continue
+                        rdx /= rl
+                        rdy /= rl
+                        rdz /= rl
+
+                        # Intersect ray with active 3D AABB
+                        tmin = 0.0
+                        tmax = 1e9
+                        if abs(rdx) > 1e-8:
+                            t1 = (gx0 - cpx) / rdx
+                            t2 = (gx1 - cpx) / rdx
+                            if t1 > t2:
+                                t1, t2 = t2, t1
+                            if t1 > tmin:
+                                tmin = t1
+                            if t2 < tmax:
+                                tmax = t2
+                        elif cpx < gx0 or cpx > gx1:
+                            continue
+                        if abs(rdy) > 1e-8:
+                            t1 = (gy0 - cpy) / rdy
+                            t2 = (gy1 - cpy) / rdy
+                            if t1 > t2:
+                                t1, t2 = t2, t1
+                            if t1 > tmin:
+                                tmin = t1
+                            if t2 < tmax:
+                                tmax = t2
+                        elif cpy < gy0 or cpy > gy1:
+                            continue
+                        if abs(rdz) > 1e-8:
+                            t1 = (az0 - cpz) / rdz
+                            t2 = (az1 - cpz) / rdz
+                            if t1 > t2:
+                                t1, t2 = t2, t1
+                            if t1 > tmin:
+                                tmin = t1
+                            if t2 < tmax:
+                                tmax = t2
+                        elif cpz < az0 or cpz > az1:
+                            continue
+                        if tmin > tmax:
+                            continue
+
+                        t_cur = tmin + 1e-4
+                        px = cpx + rdx * t_cur
+                        py = cpy + rdy * t_cur
+                        pz = cpz + rdz * t_cur
+                        bx = max(0, min(gn - 1, int((px - gx0) * inv_x)))
+                        by = max(0, min(gn - 1, int((py - gy0) * inv_y)))
+                        bz = max(0, min(gn - 1, int((pz - gz0) * inv_z)))
+
+                        step_x = 1 if rdx > 0.0 else (-1 if rdx < 0.0 else 0)
+                        step_y = 1 if rdy > 0.0 else (-1 if rdy < 0.0 else 0)
+                        step_z = 1 if rdz > 0.0 else (-1 if rdz < 0.0 else 0)
+                        tdx = (bw / abs(rdx)) if step_x != 0 else 1e9
+                        tdy = (bh / abs(rdy)) if step_y != 0 else 1e9
+                        tdz = (bd / abs(rdz)) if step_z != 0 else 1e9
+                        if step_x > 0:
+                            tmx = t_cur + ((gx0 + (bx + 1) * bw) - px) / rdx
+                        elif step_x < 0:
+                            tmx = t_cur + ((gx0 + bx * bw) - px) / rdx
+                        else:
+                            tmx = 1e9
+                        if step_y > 0:
+                            tmy = t_cur + ((gy0 + (by + 1) * bh) - py) / rdy
+                        elif step_y < 0:
+                            tmy = t_cur + ((gy0 + by * bh) - py) / rdy
+                        else:
+                            tmy = 1e9
+                        if step_z > 0:
+                            tmz = t_cur + ((gz0 + (bz + 1) * bd) - pz) / rdz
+                        elif step_z < 0:
+                            tmz = t_cur + ((gz0 + bz * bd) - pz) / rdz
+                        else:
+                            tmz = 1e9
+
+                        opaque_depth = 0.0
+                        infill_depth = 0
+                        for _ in range(gn * 3 + 4):
+                            bid = (bz << 8) | (by << 4) | bx
+                            np, ns, ni = _brick_counts(bid, bz)
+                            eff_int = ni if (include_interior or bz == 0) else 0
+                            if np > 0 or ns > 0 or eff_int > 0:
+                                sc = _brick_score(bx, by, bz)
+                                if ns > 0:
+                                    prev = hit_shell.get(bid)
+                                    if prev is None or sc < prev:
+                                        hit_shell[bid] = sc
+                                if np > 0:
+                                    prev = hit_shell.get(bid)
+                                    if prev is None or sc < prev:
+                                        hit_shell[bid] = sc
+                                    if eff_int > 0 and (bz == top_cut_bz or bz == bot_cut_bz or bz == 0):
+                                        pi = hit_int.get(bid)
+                                        if pi is None or sc < pi:
+                                            hit_int[bid] = sc
+                                    act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
+                                    density = np / float(act_l)
+                                    opaque_depth += (1.0 if density >= 3.5 else 0.35)
+                                    if opaque_depth >= 1.5:
+                                        break
+                                elif eff_int > 0:
+                                    pi = hit_int.get(bid)
+                                    if pi is None or sc < pi:
+                                        hit_int[bid] = sc
+                                    infill_depth += 1
+                                    if infill_depth >= 3:
+                                        break
+
+                            if tmx <= tmy and tmx <= tmz:
+                                bx += step_x
+                                if bx < 0 or bx >= gn or tmx > tmax:
+                                    break
+                                tmx += tdx
+                            elif tmy <= tmz:
+                                by += step_y
+                                if by < 0 or by >= gn or tmy > tmax:
+                                    break
+                                tmy += tdy
+                            else:
+                                bz += step_z
+                                if bz < 0 or bz >= gn or tmz > tmax:
+                                    break
+                                tmz += tdz
+            else:
+                # Legacy rectangular XY box fallback (used when no camera frustum vectors are provided)
+                bx0 = max(0, min(gn - 1, int((rx0 - gx0) * inv_x)))
+                bx1 = max(0, min(gn - 1, int((rx1 - gx0) * inv_x)))
+                by0 = max(0, min(gn - 1, int((ry0 - gy0) * inv_y)))
+                by1 = max(0, min(gn - 1, int((ry1 - gy0) * inv_y)))
+                bz0 = bot_cut_bz
+                bz1 = top_cut_bz
+                for bz in range(bz0, bz1 + 1):
+                    for by in range(by0, by1 + 1):
+                        for bx in range(bx0, bx1 + 1):
+                            bid = (bz << 8) | (by << 4) | bx
+                            np, ns, ni = _brick_counts(bid, bz)
+                            sc = _brick_score(bx, by, bz)
+                            if np > 0 or ns > 0:
+                                hit_shell[bid] = sc
+                            if ni > 0 and (include_interior or bz == 0):
+                                hit_int[bid] = sc
+
+            def _tol_for(score, tight=False, is_int=False):
+                if is_int:
+                    if score < 72.0:
+                        return 0.015 if tight else 0.0
+                    if score < 135.0:
+                        return 0.045 if tight else 0.035
+                    return 0.085 if tight else 0.075
+                if score < 72.0:
+                    return 0.015 if tight else 0.0
+                if score < 135.0:
+                    return 0.038 if tight else 0.025
+                return 0.068 if tight else 0.055
+
+            # Estimate raw visible shell segments to decide whether gentle foveated tightening is needed
+            est_shell_raw = 0
+            for bid in hit_shell:
+                bz = bid >> 8
+                np, ns, _ = _brick_counts(bid, bz)
+                est_shell_raw += (np + ns)
+            tight_shell = est_shell_raw > int(cap * 1.15)
+
+            # Pass A: Fill budget with visible outer walls + surfaces + supports (center-out, ZERO bailout!)
+            shell_order = sorted(hit_shell.items(), key=lambda kv: kv[1])
+            mask = bytearray(gn * gn * gn)
+            accepted_shell = set()
+            accepted_int = set()
+            layer_buckets = {}  # li -> [segs]
+            used_segs = 0
+            max_tol_used = 0.0
+            raw_matched = est_shell_raw
+
+            def _extract_brick_segs(bdict, li_lo, li_hi, tol):
+                out_map = {}
+                tot = 0
+                if bdict is None:
+                    return out_map, 0
+                for li_k, segs_k in bdict.items():
+                    if li_k < li_lo or li_k > li_hi:
+                        continue
+                    if tol > 0.0:
+                        ss = _simplify_layer_segs(segs_k, tol, 4.0)
+                    else:
+                        ss = segs_k
+                    if ss:
+                        out_map[li_k] = ss
+                        tot += len(ss)
+                return out_map, tot
+
+            for bid, sc in shell_order:
+                tol = _tol_for(sc, tight=tight_shell, is_int=False)
+                pm, pc = _extract_brick_segs(part_bricks[bid], li0, li1, tol)
+                sm, scnt = _extract_brick_segs(supp_bricks[bid], li0, li1, tol)
+                btot = pc + scnt
+                if btot <= 0:
+                    continue
+                if accepted_shell and (used_segs + btot > cap):
+                    # Budget full: keep already-accepted closer bricks, leave farther bricks on base stack!
+                    continue
+                accepted_shell.add(bid)
+                mask[bid] = 128
+                if tol > max_tol_used:
+                    max_tol_used = tol
+                for li_k, ss in pm.items():
+                    dst = layer_buckets.get(li_k)
+                    if dst is None:
+                        layer_buckets[li_k] = list(ss)
+                    else:
+                        dst.extend(ss)
+                for li_k, ss in sm.items():
+                    dst = layer_buckets.get(li_k)
+                    if dst is None:
+                        layer_buckets[li_k] = list(ss)
+                    else:
+                        dst.extend(ss)
+                used_segs += btot
+
+            # Pass B: Seamless +3.2mm XY overlap fringe ONLY along faces bordering unpatched bricks
+            if ov > 0.0 and accepted_shell and used_segs < cap:
+                fringe_cap = min(cap - used_segs, 20000)
+                fringe_used = 0
+                seen_fringe_ids = set()
+                for bid in accepted_shell:
+                    if fringe_used >= fringe_cap:
+                        break
+                    bx = bid & 15
+                    by = (bid >> 4) & 15
+                    bz = bid >> 8
+                    fx0 = gx0 + bx * bw
+                    fx1 = fx0 + bw
+                    fy0 = gy0 + by * bh
+                    fy1 = fy0 + bh
+                    for dbx, dby in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nbx = bx + dbx
+                        nby = by + dby
+                        if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
+                            continue
+                        nbid = (bz << 8) | (nby << 4) | nbx
+                        if nbid in accepted_shell:
+                            continue
+                        # Narrow strip in neighbor within ov mm of the shared face
+                        sx0 = (fx0 - ov) if dbx < 0 else (fx1 if dbx > 0 else fx0 - ov)
+                        sx1 = (fx0) if dbx < 0 else (fx1 + ov if dbx > 0 else fx1 + ov)
+                        sy0 = (fy0 - ov) if dby < 0 else (fy1 if dby > 0 else fy0 - ov)
+                        sy1 = (fy0) if dby < 0 else (fy1 + ov if dby > 0 else fy1 + ov)
+                        for bdict in (part_bricks[nbid], supp_bricks[nbid]):
+                            if bdict is None:
+                                continue
+                            for li_k, segs_k in bdict.items():
+                                if li_k < li0 or li_k > li1:
+                                    continue
+                                dst = layer_buckets.get(li_k)
+                                for s in segs_k:
+                                    mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
+                                    if mx < sx0 or mx > sx1:
+                                        continue
+                                    my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                                    if my < sy0 or my > sy1:
+                                        continue
+                                    sid = id(s)
+                                    if sid in seen_fringe_ids:
+                                        continue
+                                    seen_fringe_ids.add(sid)
+                                    if dst is None:
+                                        dst = []
+                                        layer_buckets[li_k] = dst
+                                    dst.append(s)
+                                    fringe_used += 1
+                                    used_segs += 1
+                                    if fringe_used >= fringe_cap:
+                                        break
+                                if fringe_used >= fringe_cap:
+                                    break
+                            if fringe_used >= fringe_cap:
+                                break
+                        if fringe_used >= fringe_cap:
+                            break
+
+            # Pass C: Upgrade exposed interior bricks with remaining budget (cut-rim + closest first)
+            if used_segs < cap and hit_int:
+                def _int_sort_key(kv):
+                    b_id, sc_v = kv
+                    b_z = b_id >> 8
+                    is_rim = 0 if (b_z == top_cut_bz or b_z == bot_cut_bz) else 1
+                    return (is_rim, sc_v)
+
+                for bid, sc in sorted(hit_int.items(), key=_int_sort_key):
+                    if used_segs >= cap:
+                        break
+                    bz = bid >> 8
+                    li_hi_eff = li1 if include_interior else min(li1, 2)
+                    if li_hi_eff < li0:
+                        continue
+                    tol = _tol_for(sc, tight=tight_shell, is_int=True)
+                    im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_eff, tol)
+                    if icnt <= 0:
+                        continue
+                    if used_segs + icnt > cap:
+                        continue
+                    accepted_int.add(bid)
+                    mask[bid] = 255
+                    raw_matched += icnt
+                    for li_k, ss in im.items():
+                        dst = layer_buckets.get(li_k)
+                        if dst is None:
+                            layer_buckets[li_k] = list(ss)
+                        else:
+                            dst.extend(ss)
+                    used_segs += icnt
+
+            per_layer = []
+            for li_k in sorted(layer_buckets.keys()):
+                segs_k = layer_buckets[li_k]
+                if segs_k:
+                    per_layer.append((li_k, layers_dict[layer_nums[li_k]], segs_k))
+
+            cnt = min(used_segs, cap)
+            truncated = False
+            patch_tol = max_tol_used
             coords = bytearray(cnt * 16)
             attrs = bytearray(cnt * 4)
             dims = bytearray(cnt * 4)
@@ -1931,15 +2337,24 @@ class WorkspaceHub:
                 if idx >= cnt:
                     break
 
+            # Pad lay_idx to 4-byte boundary before appending 4096-byte 3D brick mask
+            lay_pad = b"\x00\x00" if ((cnt * 2) & 3) else b""
             hdr = {
                 "count": cnt,
                 "raw_matched": raw_matched,
                 "truncated": truncated,
-                "tol_mm": patch_tol,
+                "tol_mm": round(patch_tol, 4),
                 "box": [round(rx0, 2), round(ry0, 2), round(rx1, 2), round(ry1, 2)],
                 "lmin": li0,
                 "lmax": li1,
                 "include_interior": bool(include_interior),
+                "has_mask": True,
+                "mask_grid": [gn, gn, gn],
+                "grid_bounds": [round(gx0, 3), round(gy0, 3), round(gz0, 3), round(gx1, 3), round(gy1, 3), round(gz1, 3)],
+                "bricks_hit": len(hit_shell) + len(hit_int),
+                "bricks_shell": len(accepted_shell),
+                "bricks_int": len(accepted_int),
+                "ray_mode": bool(has_frustum),
             }
             hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
             pad = (-len(hdr_bytes)) & 3
@@ -1952,6 +2367,8 @@ class WorkspaceHub:
                 + bytes(dims)
                 + bytes(env)
                 + bytes(lay_idx)
+                + lay_pad
+                + bytes(mask)
             )
 
     def record_telemetry(self, payload):
@@ -3088,10 +3505,22 @@ class Handler(BaseHTTPRequestHandler):
                 inc_int = (qs.get("interior", ["1"])[0] not in ("0", "false", "no"))
                 cam_pos = None
                 cam_dir = None
+                cam_right = None
+                cam_up = None
+                fov_deg = None
+                aspect = None
                 if "cx" in qs and "cy" in qs and "cz" in qs:
                     cam_pos = (float(qs["cx"][0]), float(qs["cy"][0]), float(qs["cz"][0]))
                 if "dx" in qs and "dy" in qs and "dz" in qs:
                     cam_dir = (float(qs["dx"][0]), float(qs["dy"][0]), float(qs["dz"][0]))
+                if "rx" in qs and "ry" in qs and "rz" in qs:
+                    cam_right = (float(qs["rx"][0]), float(qs["ry"][0]), float(qs["rz"][0]))
+                if "ux" in qs and "uy" in qs and "uz" in qs:
+                    cam_up = (float(qs["ux"][0]), float(qs["uy"][0]), float(qs["uz"][0]))
+                if "fov" in qs:
+                    fov_deg = float(qs["fov"][0])
+                if "asp" in qs:
+                    aspect = float(qs["asp"][0])
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid region parameters"})
                 return
@@ -3099,6 +3528,8 @@ class Handler(BaseHTTPRequestHandler):
                 rx0, ry0, rx1, ry1, lmin, lmax,
                 max_segs=max_segs, include_interior=inc_int,
                 cam_pos=cam_pos, cam_dir=cam_dir,
+                cam_right=cam_right, cam_up=cam_up,
+                fov_deg=fov_deg, aspect=aspect,
             )
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
