@@ -6,6 +6,7 @@ import { AssemblyView } from './assembly_view.js';
 import { createPlatesUI } from './plates_ui.js';
 import { createPrintUI } from './print_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
+import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,8 +18,13 @@ let loadedAsmFile = null;
 let loadedPlateKey = null;
 let worldThumbs = { assembly: null, print: null };
 let activeLayerIdx = 0;
+let activeMinLayerIdx = 0;
 let activeLayerSegMax = 0;
 let activeLayerProg = 0;
+let rawLayerCache = new Map(); // `${sliceKey}|${layerNum}` -> ArrayBuffer (LRU capped at 8)
+let rawLayerCacheKey = '';
+let rawLayerFetchTimer = null;
+let rawLayerFetchSeq = 0;
 let gcodeOpen = false;
 let gcodeMode = 'plain'; // 'plain' (Collapsible English chapters) | 'raw' (exact G-code lines)
 let gcodeMovesOnly = false;
@@ -57,7 +63,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v4';
+const CACHE_SCHEMA_VER = 'v5';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -1855,8 +1861,14 @@ function getLayerList() {
 function updateLayerReadouts() {
   const layers = getLayerList();
   if (!layers.length) return;
-  const lay = layers[Math.max(0, Math.min(layers.length - 1, activeLayerIdx))];
-  $('v-layer-num').textContent = `L${lay.layer}`;
+  const topIdx = Math.max(0, Math.min(layers.length - 1, activeLayerIdx));
+  const minIdx = Math.max(0, Math.min(topIdx, activeMinLayerIdx));
+  const lay = layers[topIdx];
+  const minLay = layers[minIdx];
+  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
+  $('v-layer-num').textContent = (!isSingle && minIdx > 0 && minLay)
+    ? `L${minLay.layer}–${lay.layer}`
+    : `L${lay.layer}`;
   $('v-layer-z').textContent = `${Number(lay.z || 0).toFixed(1)}mm`;
   $('gcode-layer-badge').textContent = `L${lay.layer}`;
 }
@@ -3148,9 +3160,10 @@ function setLayerProgression(segVal, opts = {}) {
   }
 }
 
-// Precision Vertical Layer Scrubber (adaptive gears capped by pixels-per-layer ratio!)
+// Precision Vertical Layer Scrubber (dual-handle min/max range + adaptive gears!)
 const vLayerScrub = {
   dragging: false,
+  which: 'top', // 'top' (active layer) | 'min' (bottom cut)
   hovering: false,
   flash: false,
   flashTimer: null,
@@ -3209,36 +3222,61 @@ function renderVLayerPinTicks() {
 function renderVLayerTrack() {
   const layers = getLayerList();
   const maxIdx = Math.max(0, layers.length - 1);
-  const pct = maxIdx <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerIdx / maxIdx) * 100));
+  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
+  const clampedTop = Math.max(0, Math.min(maxIdx, activeLayerIdx));
+  const clampedMin = isSingle ? 0 : Math.max(0, Math.min(clampedTop, activeMinLayerIdx));
+  const topPct = maxIdx <= 0 ? 100 : (clampedTop / maxIdx) * 100;
+  const minPct = maxIdx <= 0 ? 0 : (clampedMin / maxIdx) * 100;
   const fill = $('v-layer-fill');
   const thumb = $('v-layer-thumb');
-  if (fill) fill.style.height = `${pct.toFixed(3)}%`;
-  if (thumb) thumb.style.bottom = `${pct.toFixed(3)}%`;
+  const thumbMin = $('v-layer-thumb-min');
+  if (fill) {
+    fill.style.bottom = `${minPct.toFixed(3)}%`;
+    fill.style.height = `${Math.max(0, topPct - minPct).toFixed(3)}%`;
+  }
+  if (thumb) {
+    thumb.style.bottom = `${topPct.toFixed(3)}%`;
+    thumb.classList.toggle('is-active-handle', vLayerScrub.which !== 'min');
+  }
+  if (thumbMin) {
+    thumbMin.style.bottom = `${minPct.toFixed(3)}%`;
+    thumbMin.classList.toggle('hidden', isSingle || maxIdx <= 0);
+    thumbMin.classList.toggle('is-active-handle', vLayerScrub.which === 'min');
+  }
 
   const isFine = vLayerScrub.dragging && vLayerScrub.isFine;
-  $('slice-v-rail')?.classList.toggle('is-zoomed', isFine);
+  const railEl = $('slice-v-rail');
+  railEl?.classList.toggle('is-zoomed', isFine);
+  railEl?.classList.toggle('single-layer', isSingle);
 
   const tether = $('v-layer-tether');
   const badge = $('v-layer-badge');
   if (!tether || !badge) return;
-  const lay = layers[activeLayerIdx];
+  const lay = layers[clampedTop];
+  const minLay = layers[clampedMin];
   const last = layers[maxIdx];
-  const lbl = lay ? `L${lay.layer} / ${last?.layer ?? layers.length}` : 'L1';
+  const editingMin = vLayerScrub.dragging && vLayerScrub.which === 'min' && !isSingle;
+  const focusPct = editingMin ? minPct : topPct;
+  const lbl = editingMin
+    ? `Cut L${minLay?.layer ?? 1}–${lay?.layer ?? 1}`
+    : ((!isSingle && clampedMin > 0 && minLay && lay)
+      ? `L${minLay.layer}–${lay.layer} / ${last?.layer ?? layers.length}`
+      : (lay ? `L${lay.layer} / ${last?.layer ?? layers.length}` : 'L1'));
 
   const isMob = isMobileViewport();
   if (isFine) {
     const clampedPull = Math.min(170, vLayerScrub.pullPx);
-    tether.style.bottom = `${pct.toFixed(3)}%`;
+    tether.style.bottom = `${focusPct.toFixed(3)}%`;
     tether.style.width = `${Math.round(clampedPull)}px`;
     tether.classList.remove('hidden');
     badge.textContent = `${vLayerScrub.gearLabel} · ${lbl}`;
-    badge.style.bottom = `${Math.max(8, Math.min(92, pct)).toFixed(2)}%`;
+    badge.style.bottom = `${Math.max(8, Math.min(92, focusPct)).toFixed(2)}%`;
     badge.style.right = `${Math.round(clampedPull + (isMob ? 58 : 24))}px`;
     badge.classList.remove('hidden');
   } else if (vLayerScrub.dragging || vLayerScrub.flash || (!isMob && vLayerScrub.hovering)) {
     tether.classList.add('hidden');
     badge.textContent = lbl;
-    badge.style.bottom = `${Math.max(6, Math.min(94, pct)).toFixed(2)}%`;
+    badge.style.bottom = `${Math.max(6, Math.min(94, focusPct)).toFixed(2)}%`;
     badge.style.right = isMob ? '66px' : '';
     badge.classList.remove('hidden');
   } else {
@@ -3247,10 +3285,64 @@ function renderVLayerTrack() {
   }
 }
 
+function setMinLayerIndex(minIdx) {
+  const layers = getLayerList();
+  if (!layers.length) return;
+  const clamped = Math.max(0, Math.min(activeLayerIdx, Math.round(minIdx || 0)));
+  activeMinLayerIdx = clamped;
+  if (printView.slice3d) {
+    printView.setSlice3DMinLayerIndex(clamped);
+  }
+  updateLayerReadouts();
+  renderVLayerTrack();
+}
+
+function scheduleRawActiveLayerFetch(lay, immediate = false) {
+  clearTimeout(rawLayerFetchTimer);
+  if (!lay || !printView.slice3d?.hdr?.simplified) return;
+  const cacheKey = `${rawLayerCacheKey}|${lay.layer}`;
+  const applyBuf = (ab) => {
+    const curLay = getLayerList()[activeLayerIdx];
+    if (!curLay || curLay.layer !== lay.layer || !printView.slice3d) return;
+    const res = printView.applyRawActiveLayer3D(lay.layer, ab);
+    if (res) {
+      activeLayerSegMax = res.count;
+      activeLayerProg = res.segInLayer;
+      paintProgMinimap();
+      renderProgTrack();
+      renderContextChip();
+    }
+  };
+  if (rawLayerCache.has(cacheKey)) {
+    applyBuf(rawLayerCache.get(cacheKey));
+    return;
+  }
+  const mySeq = ++rawLayerFetchSeq;
+  const run = async () => {
+    try {
+      const r = await fetch(`/api/slice/layer/${encodeURIComponent(lay.layer)}/3d`);
+      if (!r.ok || mySeq !== rawLayerFetchSeq) return;
+      const ab = await r.arrayBuffer();
+      if (mySeq !== rawLayerFetchSeq) return;
+      if (rawLayerCache.size >= 8) {
+        const oldest = rawLayerCache.keys().next().value;
+        if (oldest != null) rawLayerCache.delete(oldest);
+      }
+      rawLayerCache.set(cacheKey, ab);
+      applyBuf(ab);
+    } catch (_) {}
+  };
+  if (immediate) run();
+  else rawLayerFetchTimer = setTimeout(run, 120);
+}
+
 async function setActiveLayerIndex(idx, opts = {}) {
   const layers = getLayerList();
   if (!layers.length) return;
   activeLayerIdx = Math.max(0, Math.min(layers.length - 1, idx));
+  if (activeMinLayerIdx > activeLayerIdx) {
+    activeMinLayerIdx = activeLayerIdx;
+  }
   const lay = layers[activeLayerIdx];
   updateLayerReadouts();
   renderVLayerTrack();
@@ -3263,6 +3355,9 @@ async function setActiveLayerIndex(idx, opts = {}) {
 
   if (printView.slice3d) {
     printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+    if (printView.slice3d.hdr?.simplified) {
+      scheduleRawActiveLayerFetch(lay, Boolean(opts.immediateRaw || gcodeOpen));
+    }
   }
   if (gcodeOpen) loadGcodeForActiveLayer();
   renderContextChip();
@@ -3318,11 +3413,10 @@ function updateWorldPip() {
 }
 
 const BELOW_MODES = [
-  { id: 'solid',  icon: '■', label: 'Solid (all layers below solid)' },
-  { id: 'ghost',  icon: '◫', label: 'Ghost (layers below translucent)' },
+  { id: 'solid',  icon: '■', label: 'All layers' },
   { id: 'single', icon: '━', label: 'Single layer only' },
 ];
-let belowModeIdx = 1; // Default: Ghost
+let belowModeIdx = 0; // Default: All layers (dual-handle range)
 
 const COLOR_VIEW_LABELS = {
   feature: 'Feature',
@@ -3413,18 +3507,21 @@ function updateSliceLegend() {
 }
 
 function setBelowLayerMode(modeId, announce = false, sync = false) {
-  const idx = BELOW_MODES.findIndex((m) => m.id === modeId);
+  const normId = modeId === 'single' ? 'single' : 'solid';
+  const idx = BELOW_MODES.findIndex((m) => m.id === normId);
   belowModeIdx = idx >= 0 ? idx : 0;
   const m = BELOW_MODES[belowModeIdx];
   printView.setBelowLayerMode(m.id);
   const btn = $('btn-below-mode');
   if (btn) {
     btn.textContent = m.icon;
-    btn.title = `Layers below active layer: ${m.label} (click or press L to cycle)`;
-    btn.classList.toggle('active', m.id !== 'solid');
+    btn.title = `Layer view: ${m.label} (click or press L to toggle)`;
+    btn.classList.toggle('active', m.id === 'single');
   }
+  updateLayerReadouts();
+  renderVLayerTrack();
   if (sync) pushState({ below_mode: m.id });
-  if (announce) toast(`Layers below: ${m.label}`, 1300);
+  if (announce) toast(`Layer view: ${m.label}`, 1300);
 }
 
 function updatePlateViewControls() {
@@ -3688,18 +3785,27 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
     }
     if (ab) {
       if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
+      setTelemetryBreadcrumb({ plate_id: st.active_plate_id || '', phase: 'building_slice_3d' });
+      rawLayerCache.clear();
+      rawLayerCacheKey = sliceSig || plateKey || '';
+      clearTimeout(rawLayerFetchTimer);
       const hdr = printView.loadSlice3D(ab);
       const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
       const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
       activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
+      activeMinLayerIdx = 0;
       const curLay = hdr.layers?.[activeLayerIdx];
       activeLayerSegMax = curLay?.count || 0;
       activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
         ? st.seg_in_layer : activeLayerSegMax;
       setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
       setSliceColorMode(st.color_mode || 'feature', false);
-      setBelowLayerMode(st.below_mode || 'ghost', false, false);
+      setBelowLayerMode(st.below_mode === 'single' ? 'single' : 'solid', false, false);
+      printView.setSlice3DMinLayerIndex(0);
       printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+      if (hdr.simplified && curLay) {
+        scheduleRawActiveLayerFetch(curLay, true);
+      }
       resetProgZoom();
       resetVLayerZoom();
       updateLayerReadouts();
@@ -3937,8 +4043,11 @@ async function applyRemoteState(st) {
     if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
       setSeamsVisible(st.show_seams);
     }
-    if (st.below_mode && BELOW_MODES[belowModeIdx]?.id !== st.below_mode) {
-      setBelowLayerMode(st.below_mode, false);
+    if (st.below_mode) {
+      const normBelow = st.below_mode === 'single' ? 'single' : 'solid';
+      if (BELOW_MODES[belowModeIdx]?.id !== normBelow) {
+        setBelowLayerMode(normBelow, false);
+      }
     }
     if (typeof st.gcode_open === 'boolean' && gcodeOpen !== st.gcode_open) {
       setGcodeOpen(st.gcode_open);
@@ -4113,14 +4222,34 @@ vLayerTrackEl.addEventListener('pointerdown', (e) => {
   const rect = ($('v-layer-inner') || vLayerTrackEl).getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / Math.max(1, rect.height)));
   const clickIdx = frac * maxIdx;
-  const thumbY = rect.bottom - (activeLayerIdx / maxIdx) * rect.height;
+  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
+  const topY = rect.bottom - (activeLayerIdx / maxIdx) * rect.height;
+  const minY = rect.bottom - (activeMinLayerIdx / maxIdx) * rect.height;
+  const grabTol = e.pointerType === 'touch' ? 28 : 16;
+
+  // Choose top vs bottom handle cleanly (in single-layer mode always drag top)
+  let which = 'top';
+  if (!isSingle) {
+    const dTop = Math.abs(e.clientY - topY);
+    const dMin = Math.abs(e.clientY - minY);
+    if (dMin < dTop || (Math.abs(dMin - dTop) < 1 && e.clientY > topY)) {
+      which = 'min';
+    }
+  }
+
   vLayerScrub.dragging = true;
-  vLayerScrub.fineVal = Math.abs(e.clientY - thumbY) <= (e.pointerType === 'touch' ? 28 : 16) ? activeLayerIdx : clickIdx;
+  vLayerScrub.which = which;
+  if (which === 'min') {
+    vLayerScrub.fineVal = Math.abs(e.clientY - minY) <= grabTol ? activeMinLayerIdx : Math.min(activeLayerIdx, clickIdx);
+  } else {
+    vLayerScrub.fineVal = Math.abs(e.clientY - topY) <= grabTol ? activeLayerIdx : clickIdx;
+  }
   vLayerScrub.lastY = e.clientY;
   vLayerScrub.anchorX = rect.left + rect.width * 0.5;
   vLayerScrub.pullPx = 0;
   vLayerScrub.gearLabel = 'Hi-Speed';
-  setActiveLayerIndex(Math.round(vLayerScrub.fineVal));
+  if (which === 'min') setMinLayerIndex(Math.round(vLayerScrub.fineVal));
+  else setActiveLayerIndex(Math.round(vLayerScrub.fineVal));
 });
 
 vLayerTrackEl.addEventListener('pointermove', (e) => {
@@ -4137,10 +4266,17 @@ vLayerTrackEl.addEventListener('pointermove', (e) => {
   vLayerScrub.isFine = gear.isFine;
   vLayerScrub.gearLabel = gear.label;
   const dLay = dy * gear.stepsPerPx;
-  vLayerScrub.fineVal = Math.max(0, Math.min(maxIdx, vLayerScrub.fineVal + dLay));
-  const rounded = Math.round(vLayerScrub.fineVal);
-  if (rounded !== activeLayerIdx) setActiveLayerIndex(rounded);
-  else renderVLayerTrack();
+  if (vLayerScrub.which === 'min') {
+    vLayerScrub.fineVal = Math.max(0, Math.min(activeLayerIdx, vLayerScrub.fineVal + dLay));
+    const rounded = Math.round(vLayerScrub.fineVal);
+    if (rounded !== activeMinLayerIdx) setMinLayerIndex(rounded);
+    else renderVLayerTrack();
+  } else {
+    vLayerScrub.fineVal = Math.max(0, Math.min(maxIdx, vLayerScrub.fineVal + dLay));
+    const rounded = Math.round(vLayerScrub.fineVal);
+    if (rounded !== activeLayerIdx) setActiveLayerIndex(rounded);
+    else renderVLayerTrack();
+  }
 });
 
 const endVLayerDrag = (e) => {
@@ -5021,6 +5157,7 @@ printUI = createPrintUI({
 });
 
 // Boot
+initTelemetry();
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }

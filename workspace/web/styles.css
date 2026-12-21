@@ -700,6 +700,7 @@ body.hud-hidden .canvas-hud {
 }
 .v-rail-readout {
   display: flex; flex-direction: column; align-items: center; line-height: 1.15;
+  align-self: flex-end; white-space: nowrap;
   padding: 3px 6px; border-radius: 8px;
   background: rgba(18, 22, 30, 0.64); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.15);
@@ -757,14 +758,30 @@ body.hud-hidden .canvas-hud {
 }
 .v-layer-thumb {
   position: absolute; left: 50%; width: 15px; height: 15px; border-radius: 50%;
-  transform: translate(-50%, 50%); pointer-events: none; z-index: 2;
+  transform: translate(-50%, 50%); pointer-events: none; z-index: 3;
   background: #fff; border: 2px solid var(--accent);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.72);
   transition: width 0.12s ease, height 0.12s ease, border-color 0.12s ease;
 }
-.slice-v-rail.is-zoomed .v-layer-thumb {
+.v-layer-thumb-min {
+  z-index: 2;
+  background: #141b26;
+  border: 2px solid #7cc4ff;
+  border-radius: 5px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.72), inset 0 0 0 2px rgba(124, 196, 255, 0.25);
+}
+.v-layer-thumb.is-active-handle {
+  z-index: 4;
+}
+.slice-v-rail.is-zoomed .v-layer-thumb.is-active-handle {
   width: 18px; height: 18px; border-color: #ffe066;
   box-shadow: 0 0 0 3px rgba(61, 165, 255, 0.42), 0 2px 10px rgba(0, 0, 0, 0.75);
+}
+.slice-v-rail.single-layer .v-layer-fill {
+  opacity: 0.22;
+}
+.slice-v-rail.single-layer .v-layer-thumb-min {
+  display: none;
 }
 .v-layer-tether {
   position: absolute; right: 50%; height: 2px; transform: translateY(50%);
@@ -1445,7 +1462,8 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .v-layer-rail-bg, .v-layer-fill { width: 8px; }
   .v-layer-pin-tick { width: 22px; height: 3px; }
   .v-layer-thumb { width: 22px; height: 22px; border-width: 2.5px; }
-  .slice-v-rail.is-zoomed .v-layer-thumb { width: 25px; height: 25px; }
+  .v-layer-thumb-min { border-radius: 7px; }
+  .slice-v-rail.is-zoomed .v-layer-thumb.is-active-handle { width: 25px; height: 25px; }
   .v-layer-badge { right: 52px; font-size: 12.5px; padding: 5px 11px; }
 
   /* ViewCube hugs bottom-left corner tightly above timeline */

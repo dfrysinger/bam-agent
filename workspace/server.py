@@ -92,6 +92,82 @@ def _detect_capabilities(path):
     return False, False
 
 
+def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None):
+    """Streaming chord-merge polyline simplifier for dense below-layer toolpaths.
+
+    Merges consecutive connected sub-millimeter chords sharing (feature, filament)
+    whenever every skipped intermediate vertex stays within `tol_mm` of the merged
+    chord and total chord length <= `max_len_mm`. Preserves all scarf segments,
+    sharp corners, and exact chain endpoints.
+    """
+    if not segs or tol_mm <= 0.0:
+        return segs
+    out = []
+    tol2 = tol_mm * tol_mm
+    max_len2 = max_len_mm * max_len_mm
+    scarf_tops = scarf_top_ids or ()
+    n = len(segs)
+    i = 0
+    while i < n:
+        s0 = segs[i]
+        feat = s0[SEG_FEAT]
+        fil = s0[SEG_FIL]
+        if abs(s0[SEG_DZ]) > 1e-4 or id(s0) in scarf_tops:
+            out.append(s0)
+            i += 1
+            continue
+        ax, ay = s0[SEG_X0], s0[SEG_Y0]
+        bx, by = s0[SEG_X1], s0[SEG_Y1]
+        mids = []
+        j = i + 1
+        while j < n:
+            sj = segs[j]
+            if sj[SEG_FEAT] != feat or sj[SEG_FIL] != fil or abs(sj[SEG_DZ]) > 1e-4 or id(sj) in scarf_tops:
+                break
+            if (sj[SEG_X0] - bx) ** 2 + (sj[SEG_Y0] - by) ** 2 > 1e-4:
+                break
+            cx, cy = sj[SEG_X1], sj[SEG_Y1]
+            dx, dy = cx - ax, cy - ay
+            len2 = dx * dx + dy * dy
+            if len2 > max_len2 or len2 < 1e-8:
+                break
+            inv_len2 = 1.0 / len2
+            ok = True
+            t = ((bx - ax) * dx + (by - ay) * dy) * inv_len2
+            if t < -0.02 or t > 1.02:
+                ok = False
+            else:
+                px = ax + t * dx
+                py = ay + t * dy
+                if (bx - px) ** 2 + (by - py) ** 2 > tol2:
+                    ok = False
+            if ok and mids:
+                for mx, my in mids:
+                    tm = ((mx - ax) * dx + (my - ay) * dy) * inv_len2
+                    if tm < -0.02 or tm > 1.02:
+                        ok = False
+                        break
+                    qdx = mx - (ax + tm * dx)
+                    qdy = my - (ay + tm * dy)
+                    if qdx * qdx + qdy * qdy > tol2:
+                        ok = False
+                        break
+            if not ok:
+                break
+            mids.append((bx, by))
+            bx, by = cx, cy
+            j += 1
+        if j == i + 1:
+            out.append(s0)
+        else:
+            merged = list(s0)
+            merged[SEG_X1] = bx
+            merged[SEG_Y1] = by
+            out.append(tuple(merged))
+        i = j
+    return out
+
+
 class WorkspaceHub:
     """Thread-safe shared state, loaded slice/assembly cache, SSE broadcaster, and capture coordinator."""
 
@@ -122,7 +198,7 @@ class WorkspaceHub:
             "show_ghost": True,
             "show_seams": True,
             "show_travels": False,
-            "below_mode": "ghost",
+            "below_mode": "solid",
             "top_2d": False,
             "gcode_open": False,
             "viewport_2d": {"bbox": None},
@@ -455,7 +531,7 @@ class WorkspaceHub:
             self.state["camera_3d"] = json.loads(json.dumps(self.state["camera_print"]))
         self.state["top_2d"] = bool(vs.get("top_2d")) if vs else False
         if vs and vs.get("below_mode") in ("solid", "ghost", "single"):
-            self.state["below_mode"] = vs["below_mode"]
+            self.state["below_mode"] = "single" if vs["below_mode"] == "single" else "solid"
         if vs and vs.get("color_mode"):
             self.state["color_mode"] = vs["color_mode"]
 
@@ -982,6 +1058,20 @@ class WorkspaceHub:
             except (TypeError, ValueError):
                 default_lh = 0.2
 
+            raw_seg_total = sum(
+                sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
+                for ln in p["layer_nums"]
+            )
+            if raw_seg_total > 4_000_000:
+                simp_tol_mm, simp_max_len = 0.32, 10.0
+            elif raw_seg_total > 1_500_000:
+                simp_tol_mm, simp_max_len = 0.22, 8.0
+            elif raw_seg_total > 350_000:
+                simp_tol_mm, simp_max_len = 0.14, 6.0
+            else:
+                simp_tol_mm, simp_max_len = 0.0, 6.0
+            simplified = simp_tol_mm > 0.0
+
             # First pass: collect filtered segments, speed/flow ranges, and outer-wall seam positions
             layers_meta = []
             filtered_layers = []
@@ -998,8 +1088,8 @@ class WorkspaceHub:
             for ln in p["layer_nums"]:
                 ld = p["layers"][ln]
                 lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-                segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
-                seg_idx_map = {id(s): (i + 1) for i, s in enumerate(segs)}
+                raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
+                seg_idx_map = {id(s): (i + 1) for i, s in enumerate(raw_segs)}
                 seam_start = len(seams_all)
                 lay_seams = []  # (seam_seg, x, y, z, flags)
                 # Extract outer wall seams with their exact 1-based seg_in_layer:
@@ -1048,12 +1138,15 @@ class WorkspaceHub:
                     seams_all.append((sx, sy, z_mid, packed_flag))
                 seam_count = len(seams_all) - seam_start
 
+                segs = _simplify_layer_segs(raw_segs, simp_tol_mm, simp_max_len, scarf_top_ids) if simplified else raw_segs
+
                 layers_meta.append({
                     "layer": ln,
                     "z": round(ld["z"], 3),
                     "height": round(ld["height"] or default_lh, 3),
                     "start": seg_total,
                     "count": len(segs),
+                    "raw_count": len(raw_segs),
                     "seam_start": seam_start,
                     "seam_count": seam_count,
                 })
@@ -1196,6 +1289,9 @@ class WorkspaceHub:
             hdr = {
                 "layers": layers_meta,
                 "seg_total": seg_total,
+                "raw_seg_total": raw_seg_total,
+                "simplified": simplified,
+                "simplify_tol_mm": simp_tol_mm,
                 "seam_total": len(seams_all),
                 "bbox": [round(v, 2) for v in p["bbox"]],
                 "align_offset": [align_dx, align_dy],
@@ -1223,11 +1319,128 @@ class WorkspaceHub:
                 + bytes(env)
                 + bytes(seam_buf)
             )
+            self._slice_3d_ranges = (sp_lo, sp_span, fl_lo, fl_span, default_lh)
             self._slice_3d_cache = blob
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             if active_pl is not None:
                 active_pl["_slice_3d_cache"] = blob
+                active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
             return blob
+
+    def slice_layer_3d_payload(self, layer_num):
+        """Pack 100% raw unsimplified segments for a single active layer (used when full stack is simplified)."""
+        with self.lock:
+            p = self.parsed_slice
+            if not p or layer_num not in p["layers"]:
+                return None
+            ld = p["layers"][layer_num]
+            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
+            if ranges:
+                sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
+            else:
+                sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
+            lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+            raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
+            scarf_top_ids = set()
+            for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
+                scarf_segs = [s for s in ch if abs(s[SEG_DZ]) > 1e-4]
+                if not scarf_segs:
+                    continue
+                sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
+                for ts in reversed(ch):
+                    if abs(ts[SEG_DZ]) > 1e-4:
+                        break
+                    tw = ts[SEG_W] or 0.42
+                    td = tw * ts[SEG_SPEED]
+                    th = (ts[SEG_FLOW] / td / 0.90) if (td > 1e-4 and ts[SEG_FLOW] > 1e-4) else lh_fallback
+                    mx = (ts[SEG_X0] + ts[SEG_X1]) * 0.5
+                    my = (ts[SEG_Y0] + ts[SEG_Y1]) * 0.5
+                    near_floor = any((mx - fx) ** 2 + (my - fy) ** 2 <= 0.65 for fx, fy in sc_mids)
+                    if th < lh_fallback * 0.92 or near_floor:
+                        scarf_top_ids.add(id(ts))
+                    else:
+                        break
+
+            cnt = len(raw_segs)
+            coords = bytearray(cnt * 16)
+            attrs = bytearray(cnt * 4)
+            dims = bytearray(cnt * 4)
+            env = bytearray(cnt * 4)
+            pack_f4 = struct.Struct("<ffff").pack_into
+            pack_u2u2 = struct.Struct("<HH").pack_into
+            for idx, s in enumerate(raw_segs):
+                pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+                fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
+                fil = max(0, min(255, int(s[SEG_FIL])))
+                sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
+                fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
+                aoff = idx * 4
+                attrs[aoff] = fi
+                attrs[aoff + 1] = fil
+                attrs[aoff + 2] = sp_u8
+                attrs[aoff + 3] = fl_u8
+                w_mm = s[SEG_W] or 0.42
+                is_scarf = abs(s[SEG_DZ]) > 1e-4
+                is_scarf_top = (not is_scarf) and (id(s) in scarf_top_ids)
+                w_code = max(1, min(16383, int(round(w_mm * 100.0))))
+                if is_scarf:
+                    w_code |= 0x8000
+                elif is_scarf_top:
+                    w_code |= 0x4000
+                denom = w_mm * s[SEG_SPEED]
+                h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
+                if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
+                    phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
+                else:
+                    phys_h = max(0.06, min(0.80, lh_fallback))
+                h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                pack_u2u2(dims, idx * 4, w_code, h_code)
+                t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
+                f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
+                pack_u2u2(env, idx * 4, t_code, f_code)
+
+            hdr = {"layer": int(layer_num), "z": round(ld["z"], 3), "height": round(lh_fallback, 3), "count": cnt}
+            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            pad = (-len(hdr_bytes)) & 3
+            hdr_padded = hdr_bytes + (b" " * pad)
+            return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
+
+    def record_telemetry(self, payload):
+        """Append client crash / WebGL / perf event to local JSONL ring log."""
+        if not isinstance(payload, dict):
+            return {"ok": False}
+        log_dir = os.path.join(os.path.expanduser("~"), ".cache", "bam-agent")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "client-telemetry.jsonl")
+        rec = dict(payload)
+        rec["server_ts"] = round(time.time(), 3)
+        line = json.dumps(rec, separators=(",", ":"), default=str) + "\n"
+        try:
+            if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:
+                os.replace(log_path, log_path + ".prev")
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+        return {"ok": True}
+
+    def recent_telemetry(self, limit=50):
+        log_path = os.path.join(os.path.expanduser("~"), ".cache", "bam-agent", "client-telemetry.jsonl")
+        if not os.path.isfile(log_path):
+            return []
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-max(1, min(200, int(limit))):]
+            out = []
+            for ln in lines:
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    pass
+            return out
+        except OSError:
+            return []
 
     def _format_mesh_meta(self, a, extra=None):
         if not a:
@@ -2274,6 +2487,23 @@ class Handler(BaseHTTPRequestHandler):
                     HUB._slice_3d_gz_cache = gz_buf
                 self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf)
             return
+        if p == "/api/telemetry/recent":
+            lim = int(qs.get("limit", ["50"])[0] or 50)
+            self._send_json(200, {"ok": True, "events": HUB.recent_telemetry(limit=lim)})
+            return
+        if p.startswith("/api/slice/layer/") and p.endswith("/3d"):
+            mid = p[len("/api/slice/layer/"):-len("/3d")]
+            try:
+                ln = int(mid)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid layer number"})
+                return
+            buf = HUB.slice_layer_3d_payload(ln)
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "layer not found"})
+            else:
+                self._send_bytes(200, buf, "application/octet-stream")
+            return
         if p.startswith("/api/slice/layer/") and p.endswith("/gcode"):
             mid = p[len("/api/slice/layer/"):-len("/gcode")]
             try:
@@ -2389,6 +2619,9 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
 
         try:
+            if p == "/api/telemetry":
+                self._send_json(200, HUB.record_telemetry(self._read_json()))
+                return
             if p == "/api/open":
                 body = self._read_json()
                 st = HUB.open_file(

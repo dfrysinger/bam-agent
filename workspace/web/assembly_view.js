@@ -4,6 +4,7 @@
 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { reportTelemetry, setTelemetryBreadcrumb, recordRenderFrame } from '/telemetry.js';
 
 const DEFAULT_FINISHES = {
   matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
@@ -449,6 +450,10 @@ export class AssemblyView {
     this._nozzleKeepVisibleAtEnd = false;
     this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
     this._pivotHideTimer = null;
+    this._dirtyFrames = 4;
+    this._lastCamPos = new THREE.Vector3(NaN, NaN, NaN);
+    this._lastCamTgt = new THREE.Vector3(NaN, NaN, NaN);
+    this._lastCamFov = NaN;
 
     // Renderer (preserveDrawingBuffer not needed because we render right before toBlob!)
     // Cap pixel ratio at 1.5 on phones (vs 3x native) to keep WebGL VRAM well under iOS Safari's jetsam limit!
@@ -457,8 +462,10 @@ export class AssemblyView {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobScreen ? 1.5 : 2));
     this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
+      reportTelemetry('webgl_context_lost', { view_mode: this.view3dMode });
     });
     this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      reportTelemetry('webgl_context_restored', { view_mode: this.view3dMode });
       this.renderer.render(this.scene, this.camera);
     });
     this.renderer.shadowMap.enabled = true;
@@ -975,9 +982,10 @@ export class AssemblyView {
     if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && !this.modelRoot.visible) {
       const mv = this.pickSliceMoveAtClient(clientX, clientY);
       if (!mv) return null;
-      const lay = this.slice3d.hdr.layers?.[mv.layerIdx];
-      const segAbs = (lay?.start || 0) + Math.max(0, (mv.segInLayer || 1) - 1);
-      const fi = this.slice3d.attrs?.[segAbs * 4];
+      const src = this._layerSource(mv.layerIdx);
+      const lay = src?.lay;
+      const segAbs = (src?.start || 0) + Math.max(0, (mv.segInLayer || 1) - 1);
+      const fi = src?.attrs?.[segAbs * 4];
       const featName = this.slice3d.hdr.feat_names?.[fi] || 'Extrusion';
       const p = mv.worldPt.clone();
       p.y += (lay?.height || 0.2) * 0.5;
@@ -1062,6 +1070,7 @@ export class AssemblyView {
     if (ud.crosshair) ud.crosshair.visible = showSurfaceAnchor;
     if (ud.shadow) ud.shadow.visible = showSurfaceAnchor;
     this.previewPinMesh.visible = true;
+    this.markDirty(2);
     return s;
   }
 
@@ -1102,6 +1111,7 @@ export class AssemblyView {
       };
     }
     this.previewPinMesh.visible = false;
+    this.markDirty(2);
     return info;
   }
 
@@ -1129,6 +1139,7 @@ export class AssemblyView {
   clearPinPreview() {
     this._pinDropAnim = null;
     this.previewPinMesh.visible = false;
+    this.markDirty(2);
   }
 
   _closestVertexOnScreen(ndc, recs, onScreenOnly = true) {
@@ -1165,12 +1176,12 @@ export class AssemblyView {
 
   _closestSlicePointOnScreen(ndc, onScreenOnly = true) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
-    const { hdr, coords, belowMode, layerIdx, segInLayer } = this.slice3d;
+    const { hdr, belowMode, layerIdx, minLayerIdx, segInLayer } = this.slice3d;
     const layers = hdr.layers;
     const { cx, cy, cz } = this.originOffset;
     const adx = this.sliceAlign?.dx || 0;
     const ady = this.sliceAlign?.dy || 0;
-    const minIdx = belowMode === 'single' ? layerIdx : 0;
+    const minIdx = belowMode === 'single' ? layerIdx : Math.max(0, Math.min(layerIdx, minLayerIdx || 0));
     // Sample active top layer densely + a handful of lower layers so cursor always snaps to visible beads
     const sampleLayers = [layerIdx];
     if (minIdx < layerIdx) {
@@ -1182,12 +1193,15 @@ export class AssemblyView {
     const worldV = new THREE.Vector3();
     const projV = new THREE.Vector3();
     for (const li of sampleLayers) {
-      const lay = layers[li];
-      const segLimit = li === layerIdx ? Math.max(0, segInLayer ?? lay.count) : lay.count;
+      const src = this._layerSource(li);
+      if (!src) continue;
+      const lay = src.lay;
+      const segLimit = li === layerIdx ? Math.max(0, Math.min(src.count, segInLayer ?? src.count)) : src.count;
       if (segLimit <= 0) continue;
       const yMid = (lay.z - (lay.height || 0.2) * 0.5) - cz;
       const step = Math.max(1, Math.floor(segLimit / (li === layerIdx ? 700 : 180)));
-      const start = lay.start;
+      const start = src.start;
+      const coords = src.coords;
       for (let s = 0; s < segLimit; s += step) {
         const c4 = (start + s) * 4;
         const mx = (((coords[c4] + coords[c4 + 2]) * 0.5) + adx) - cx;
@@ -1278,15 +1292,17 @@ export class AssemblyView {
     const dist = Math.max(10, this.camera.position.distanceTo(pt));
     this.pivotDot.scale.setScalar(dist * 0.014);
     this.pivotDot.visible = true;
+    this.markDirty(2);
     clearTimeout(this._pivotHideTimer);
     if (autoHideMs > 0) {
-      this._pivotHideTimer = setTimeout(() => { this.pivotDot.visible = false; }, autoHideMs);
+      this._pivotHideTimer = setTimeout(() => { this.pivotDot.visible = false; this.markDirty(2); }, autoHideMs);
     }
   }
 
   _hidePivotDot() {
     clearTimeout(this._pivotHideTimer);
     this.pivotDot.visible = false;
+    this.markDirty(2);
   }
 
   _syncClipPlanes() {
@@ -1360,6 +1376,7 @@ export class AssemblyView {
     this.camera.position.add(move);
     this.controls.target.add(move);
     this._syncClipPlanes();
+    this.markDirty(3);
   }
 
   panByScreenPixelsAnimated(dxPx, dyPx, dur = 240) {
@@ -1506,8 +1523,8 @@ export class AssemblyView {
       }
 
       if ((this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && this.slice3d && this.cb.onPickSliceMove) {
-        const curLay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
-        const partial = curLay && (this.slice3d.segInLayer ?? curLay.count) < curLay.count;
+        const curSrc = this._layerSource(this.slice3d.layerIdx);
+        const partial = curSrc && (this.slice3d.segInLayer ?? curSrc.count) < curSrc.count;
         const mv = this.pickSliceMoveAtClient(cx, cy, { currentLayerOnly: partial });
         if (mv) {
           this.cb.onPickSliceMove(mv);
@@ -1953,11 +1970,17 @@ export class AssemblyView {
     });
   }
 
+  markDirty(frames = 2) {
+    this._dirtyFrames = Math.max(this._dirtyFrames || 0, frames);
+  }
+
   _animate() {
     requestAnimationFrame(() => this._animate());
     if (this.host.classList.contains('hidden')) return;
-    this.resize();
+    const resized = this.resize();
+    let activeMotion = false;
     if (this._anim) {
+      activeMotion = true;
       const a = this._anim;
       const t = Math.min(1, (performance.now() - a.t0) / a.dur);
       const ease = 1 - Math.pow(1 - t, 3);
@@ -1992,6 +2015,7 @@ export class AssemblyView {
       this.controls.update();
     }
     if (this._pinDropAnim && this.previewPinMesh.visible) {
+      activeMotion = true;
       const a = this._pinDropAnim;
       const t = Math.min(1, (performance.now() - a.t0) / a.dur);
       const body = this.previewPinMesh.userData.pinBody;
@@ -2016,11 +2040,25 @@ export class AssemblyView {
         this._pinDropAnim = null;
       }
     }
+    const camMoved =
+      !Number.isFinite(this._lastCamPos.x)
+      || this.camera.position.distanceToSquared(this._lastCamPos) > 1e-8
+      || this.controls.target.distanceToSquared(this._lastCamTgt) > 1e-8
+      || Math.abs(this.camera.fov - this._lastCamFov) > 1e-4;
+    if (!resized && !activeMotion && !camMoved && this._dirtyFrames <= 0) {
+      return;
+    }
+    if (this._dirtyFrames > 0) this._dirtyFrames -= 1;
+    this._lastCamPos.copy(this.camera.position);
+    this._lastCamTgt.copy(this.controls.target);
+    this._lastCamFov = this.camera.fov;
     this._updateUnderPlateLighting();
     this._updatePinScales();
     this._updateSeamScale();
     this._syncViewCube();
+    const _t0 = performance.now();
     this.renderer.render(this.scene, this.camera);
+    recordRenderFrame(performance.now() - _t0);
   }
 
   _updateSeamScale() {
@@ -2330,17 +2368,18 @@ export class AssemblyView {
 
   focusSliceMove(layerIdx, segInLayer, spanMm = 14, animate = true) {
     if (!this.slice3d) return false;
-    const lay = this.slice3d.hdr.layers?.[layerIdx];
-    if (!lay || !lay.count) return false;
+    const src = this._layerSource(layerIdx);
+    if (!src || !src.count) return false;
+    const lay = src.lay;
     const pose = this._nozzlePoseOverride;
     if (pose && Array.isArray(pose.pos) && pose.pos.length >= 3) {
       this.focusCadPoint(pose.pos[0], pose.pos[1], pose.pos[2], spanMm, null, animate);
       return true;
     }
-    const idx = Math.max(0, Math.min(lay.count - 1, Math.round(segInLayer) - 1));
-    const c4 = (lay.start + idx) * 4;
-    const mx = (this.slice3d.coords[c4] + this.slice3d.coords[c4 + 2]) * 0.5;
-    const my = (this.slice3d.coords[c4 + 1] + this.slice3d.coords[c4 + 3]) * 0.5;
+    const idx = Math.max(0, Math.min(src.count - 1, Math.round(segInLayer) - 1));
+    const c4 = (src.start + idx) * 4;
+    const mx = (src.coords[c4] + src.coords[c4 + 2]) * 0.5;
+    const my = (src.coords[c4 + 1] + src.coords[c4 + 3]) * 0.5;
     this.focusCadPoint(mx, my, lay.z, spanMm, null, animate);
     return true;
   }
@@ -2348,13 +2387,14 @@ export class AssemblyView {
   // Minimal-reframe look-ahead nozzle tracking (delegates directly to generalized framePoint!)
   panToNozzle(layerIdx, segInLayer, opts = {}) {
     if (!this.slice3d || this.view3dMode === 'model') return false;
-    const lay = this.slice3d.hdr.layers?.[layerIdx];
-    if (!lay || !lay.count) return false;
-    const segN = Math.max(0, Math.min(lay.count, Math.round(segInLayer)));
-    const segAbs = segN > 0 ? (lay.start + segN - 1) : lay.start;
-    if (segAbs >= (this.slice3d.hdr.seg_total || 0)) return false;
+    const src = this._layerSource(layerIdx);
+    if (!src || !src.count) return false;
+    const lay = src.lay;
+    const segN = Math.max(0, Math.min(src.count, Math.round(segInLayer)));
+    const segAbs = segN > 0 ? (src.start + segN - 1) : src.start;
+    if (!src.isRaw && segAbs >= (this.slice3d.hdr.seg_total || 0)) return false;
 
-    const coords = this.slice3d.coords;
+    const coords = src.coords;
     const segPt = (idx, useEnd = true) => {
       const c4 = idx * 4;
       return this._cadToWorld(useEnd ? coords[c4 + 2] : coords[c4], useEnd ? coords[c4 + 3] : coords[c4 + 1], lay.z);
@@ -2373,8 +2413,8 @@ export class AssemblyView {
     let prevPt = P;
     for (let k = 1; k <= 16; k++) {
       const nextLocal = (segN > 0 ? segN - 1 : 0) + dirSign * k;
-      if (nextLocal < 0 || nextLocal >= lay.count) break;
-      const np = segPt(lay.start + nextLocal, true);
+      if (nextLocal < 0 || nextLocal >= src.count) break;
+      const np = segPt(src.start + nextLocal, true);
       if (np.distanceTo(prevPt) > 18) break;
       const wt = 1 / (1 + k * 0.14);
       const diff = np.clone().sub(P);
@@ -2415,7 +2455,10 @@ export class AssemblyView {
       this.renderer.setSize(w, h, true);
       this.camera.aspect = w / Math.max(1, h);
       this.camera.updateProjectionMatrix();
+      this.markDirty(2);
+      return true;
     }
+    return false;
   }
 
   _clearModel() {
@@ -2429,6 +2472,7 @@ export class AssemblyView {
     this.selectionHelpers.clear();
     this.selectedPartId = null;
     this.selectedIds.clear();
+    this.markDirty(2);
   }
 
   _makeMaterial(hex, finishName) {
@@ -2581,11 +2625,13 @@ export class AssemblyView {
     this.meta.parts = discovered;
     this.cb.onPartsDiscovered(discovered);
     this.fitCamera('iso');
+    this.markDirty(3);
   }
 
   setBackdrop(name) {
     const b = BACKDROPS[name] || BACKDROPS.studio;
     this.scene.background = new THREE.Color(b.bg);
+    this.markDirty(2);
     this.ground.material.opacity = b.shadowOp;
     this.scene.remove(this.grid);
     this.grid.geometry.dispose();
@@ -2626,21 +2672,33 @@ export class AssemblyView {
 
   _disposeSlice3DMeshes() {
     if (!this.slice3d) return;
-    if (this.slice3d.belowGeo) this.slice3d.belowGeo.dispose();
-    if (this.slice3d.belowMat) this.slice3d.belowMat.dispose();
-    if (this.slice3d.topMesh) {
-      this.slice3d.topMesh.geometry?.dispose();
-      this.slice3d.topMesh.material?.dispose();
+    const s = this.slice3d;
+    if (s.shellMesh) {
+      s.shellMesh.geometry?.dispose();
+      s.shellMesh.material?.dispose();
     }
-    if (this.slice3d.topJointMesh) {
-      this.slice3d.topJointMesh.geometry?.dispose();
+    if (s.interiorMesh) {
+      s.interiorMesh.geometry?.dispose();
+      s.interiorMesh.material?.dispose();
     }
-    if (this.slice3d.seamMesh) {
-      this.slice3d.seamMesh.geometry?.dispose();
-      this.slice3d.seamMesh.material?.dispose();
+    if (s.belowGeo) s.belowGeo.dispose();
+    if (s.topMesh) {
+      s.topMesh.geometry?.dispose();
+      s.topMesh.material?.dispose();
+      s.topMesh.dispose?.();
     }
-    if (this.slice3d.topSeamMesh) {
-      this.slice3d.topSeamMesh.material?.dispose();
+    if (s.topJointMesh) {
+      s.topJointMesh.geometry?.dispose();
+      s.topJointMesh.dispose?.();
+    }
+    if (s.seamMesh) {
+      s.seamMesh.geometry?.dispose();
+      s.seamMesh.material?.dispose();
+      s.seamMesh.dispose?.();
+    }
+    if (s.topSeamMesh) {
+      s.topSeamMesh.material?.dispose();
+      s.topSeamMesh.dispose?.();
     }
   }
 
@@ -2659,6 +2717,7 @@ export class AssemblyView {
   }
 
   loadSlice3D(arrayBuffer) {
+    const _loadT0 = performance.now();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -2681,6 +2740,14 @@ export class AssemblyView {
     const env = new Uint16Array(arrayBuffer, offEnv, n * 2);
     const seams = seamN > 0 ? new Float32Array(arrayBuffer, offSeams, seamN * 4) : new Float32Array(0);
 
+    const estVramMb = Math.round(((n * 20) + (seamN * 80)) / (1024 * 1024) * 10) / 10;
+    setTelemetryBreadcrumb({
+      phase: 'load_slice_3d',
+      segs: n,
+      layers: hdr.layers?.length || 0,
+      est_vram_mb: estVramMb,
+    }, { forcePersist: true });
+
     if (this.buildPlateMode) {
       this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
     } else if (this.partMeshes.size === 0 && hdr.bbox) {
@@ -2700,71 +2767,142 @@ export class AssemblyView {
     const fastBeadGeo = makeFastBeadGeometry();
     const beadGeo = makeBeadGeometry();
     const jointGeo = makeJointCapGeometry(10);
-    // Lightweight Lambert material for below layers (~4x faster GPU fragment shader on mobile)
-    // with width-invariant rounded capsule ends scaled in the vertex shader (0 MB extra VRAM!).
-    const beadMat = new THREE.MeshLambertMaterial({
-      color: 0xffffff, vertexColors: true,
-    });
-    beadMat.onBeforeCompile = (shader) => {
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float aCapX;')
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          #ifdef USE_INSTANCING
-            if (aCapX != 0.0) {
-              float _segLen = max(0.001, length(instanceMatrix[0].xyz));
-              float _segW   = length(instanceMatrix[2].xyz);
-              transformed.x += aCapX * (_segW / _segLen);
-            }
-          #endif`
-        );
-    };
-    beadMat.customProgramCacheKey = () => 'fast-capsule-bead-v1';
 
-    // 100% faithful G-code geometry on ALL layers (every wall, inner wall, infill, bridge, and prime tower
-    // at exact coordinates — never drop, skip, or merge a single bead!).
-    // Split below layers into compact per-layer InstancedMeshes (~2 MB each instead of one huge 66 MB Metal
-    // buffer!) using 6-tri open-bottom Lambert beads.
+    // Classify interior-only features (buried inside solid shells when >2..3 layers away from cut planes)
+    const interiorFeatSet = new Set();
+    (hdr.feat_names || []).forEach((nm, fi) => {
+      const low = String(nm || '').toLowerCase();
+      if (low.includes('inner wall') || low.includes('sparse infill') || low.includes('internal solid') || low.includes('gap infill')) {
+        interiorFeatSet.add(fi);
+      }
+    });
+
+    // Shared dual-handle range uniforms (dragging bottom OR top handle updates 2 ints at 60fps with 0 buffer rebuilds!)
+    const sliceCutUniforms = {
+      uMinLayer: { value: 0.0 },
+      uMaxLayer: { value: Math.max(0, (hdr.layers?.length || 1) - 1) },
+    };
+
+    const makeCompactBeadMat = (isInterior) => {
+      const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uMinLayer = sliceCutUniforms.uMinLayer;
+        shader.uniforms.uMaxLayer = sliceCutUniforms.uMaxLayer;
+        shader.uniforms.uInteriorBand = { value: isInterior ? 1.0 : 0.0 };
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            attribute vec4 aSeg0;
+            attribute vec4 aSeg1;
+            attribute vec4 aCol;
+            attribute float aCapX;
+            uniform float uMinLayer;
+            uniform float uMaxLayer;
+            uniform float uInteriorBand;`
+          )
+          .replace(
+            '#include <color_vertex>',
+            `#include <color_vertex>
+            vColor.rgb *= aCol.rgb;`
+          )
+          .replace(
+            '#include <beginnormal_vertex>',
+            `vec2 _p0n = aSeg0.xy * 0.01;
+            vec2 _p1n = aSeg0.zw * 0.01;
+            vec2 _dn = _p1n - _p0n;
+            float _lenN = max(0.001, length(_dn));
+            vec2 _un = _dn / _lenN;
+            vec2 _pn = vec2(-_un.y, _un.x);
+            vec3 objectNormal = normalize(vec3(
+              _un.x * normal.x + _pn.x * normal.z,
+              normal.y,
+              _un.y * normal.x + _pn.y * normal.z
+            ));`
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `float _li = aSeg1.w;
+            bool _bamCulled = (_li < uMinLayer) || (_li >= uMaxLayer);
+            if (!_bamCulled && uInteriorBand > 0.5) {
+              _bamCulled = (_li > uMinLayer + 2.0) && (_li < uMaxLayer - 3.0);
+            }
+            vec2 _p0 = aSeg0.xy * 0.01;
+            vec2 _p1 = aSeg0.zw * 0.01;
+            vec2 _d = _p1 - _p0;
+            float _segLen = max(0.001, length(_d));
+            vec2 _u = _d / _segLen;
+            vec2 _perp = vec2(-_u.y, _u.x);
+            float _yMid = aSeg1.x * 0.01;
+            float _segW = max(0.05, aSeg1.y * 0.005);
+            float _segHy = max(0.01, aSeg1.z * 0.005);
+            float _lx = position.x * _segLen + aCapX * _segW;
+            float _ly = position.y * _segHy;
+            float _lz = position.z * _segW;
+            vec2 _midXZ = (_p0 + _p1) * 0.5;
+            vec3 transformed = _bamCulled ? vec3(0.0) : vec3(
+              _midXZ.x + _u.x * _lx + _perp.x * _lz,
+              _yMid + _ly,
+              _midXZ.y + _u.y * _lx + _perp.y * _lz
+            );`
+          )
+          .replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+            if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+          );
+      };
+      mat.customProgramCacheKey = () => (isInterior ? 'compact-bead-int-v1' : 'compact-bead-shell-v1');
+      return mat;
+    };
+
+    // Count shell vs interior segments + max active-layer segment count
     let maxLaySegs = 1;
     let maxLaySeams = 1;
-    for (const lay of hdr.layers) {
-      if (lay.count > maxLaySegs) maxLaySegs = lay.count;
+    let shellCount = 0;
+    let interiorCount = 0;
+    for (let li = 0; li < hdr.layers.length; li++) {
+      const lay = hdr.layers[li];
+      const cnt = Math.max(0, lay.count || 0);
+      const rawCnt = Math.max(cnt, lay.raw_count || 0);
+      if (rawCnt > maxLaySegs) maxLaySegs = rawCnt;
       if ((lay.seam_count || 0) > maxLaySeams) maxLaySeams = lay.seam_count;
+      const start = lay.start;
+      for (let si = 0; si < cnt; si++) {
+        const fi = attrs[(start + si) * 4];
+        if (interiorFeatSet.has(fi)) interiorCount += 1;
+        else shellCount += 1;
+      }
     }
 
-    const layerMeshes = [];
+    const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
+    const shellSeg0 = new Int16Array(Math.max(1, shellCount) * 4);
+    const shellSeg1 = new Int16Array(Math.max(1, shellCount) * 4);
+    const shellCol = new Uint8Array(Math.max(1, shellCount) * 4);
+    const shellSrcIdx = new Uint32Array(Math.max(1, shellCount));
+
+    const intSeg0 = new Int16Array(Math.max(1, interiorCount) * 4);
+    const intSeg1 = new Int16Array(Math.max(1, interiorCount) * 4);
+    const intCol = new Uint8Array(Math.max(1, interiorCount) * 4);
+    const intSrcIdx = new Uint32Array(Math.max(1, interiorCount));
+
+    const shellLayerEnd = new Uint32Array(hdr.layers.length);
+    const intLayerEnd = new Uint32Array(hdr.layers.length);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const lay of hdr.layers) {
+    let sCur = 0;
+    let iCur = 0;
+    for (let li = 0; li < hdr.layers.length; li++) {
+      const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
-      if (cnt === 0) {
-        layerMeshes.push(null);
-        continue;
-      }
-      const lm = new THREE.InstancedMesh(fastBeadGeo, beadMat, cnt);
-      lm.frustumCulled = false;
-      lm.castShadow = false;
-      lm.receiveShadow = false;
-      const matArr = lm.instanceMatrix.array;
       const layH = lay.height || 0.2;
+      const start = lay.start;
       for (let si = 0; si < cnt; si++) {
-        const i = lay.start + si;
+        const i = start + si;
         const c4 = i * 4;
         const x0 = (coords[c4] + adx) - cx;
         const z0 = -((coords[c4 + 1] + ady) - cy);
         const x1 = (coords[c4 + 2] + adx) - cx;
         const z1 = -((coords[c4 + 3] + ady) - cy);
-        const dx = x1 - x0;
-        const dz = z1 - z0;
-        const len = Math.hypot(dx, dz);
-        const m16 = si * 16;
-        if (len < 1e-4) {
-          matArr.fill(0, m16, m16 + 16);
-          matArr[m16 + 15] = 1;
-          continue;
-        }
-        const ux = dx / len, uz = dz / len;
-        const px = -uz, pz = ux;
         const d2 = i * 2;
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
@@ -2775,35 +2913,61 @@ export class AssemblyView {
           ? ((lay.z - layH) + physH * 0.5) - cz
           : (lay.z - physH * 0.5) - cz;
         const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
-        const lCap = len;
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
-        matArr[m16 + 0] = ux * lCap;
-        matArr[m16 + 1] = 0;
-        matArr[m16 + 2] = uz * lCap;
-        matArr[m16 + 3] = 0;
-        matArr[m16 + 4] = 0;
-        matArr[m16 + 5] = hy;
-        matArr[m16 + 6] = 0;
-        matArr[m16 + 7] = 0;
-        matArr[m16 + 8] = px * w;
-        matArr[m16 + 9] = 0;
-        matArr[m16 + 10] = pz * w;
-        matArr[m16 + 11] = 0;
-        matArr[m16 + 12] = mx;
-        matArr[m16 + 13] = yMid;
-        matArr[m16 + 14] = mz;
-        matArr[m16 + 15] = 1;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
         if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
+
+        const fi = attrs[c4];
+        const isInt = interiorFeatSet.has(fi);
+        const o4 = (isInt ? iCur : sCur) * 4;
+        const seg0Arr = isInt ? intSeg0 : shellSeg0;
+        const seg1Arr = isInt ? intSeg1 : shellSeg1;
+        seg0Arr[o4 + 0] = clampI16(Math.round(x0 * 100));
+        seg0Arr[o4 + 1] = clampI16(Math.round(z0 * 100));
+        seg0Arr[o4 + 2] = clampI16(Math.round(x1 * 100));
+        seg0Arr[o4 + 3] = clampI16(Math.round(z1 * 100));
+        seg1Arr[o4 + 0] = clampI16(Math.round(yMid * 100));
+        seg1Arr[o4 + 1] = clampI16(Math.round(w * 200));
+        seg1Arr[o4 + 2] = clampI16(Math.round(hy * 200));
+        seg1Arr[o4 + 3] = clampI16(li);
+        if (isInt) {
+          intSrcIdx[iCur] = i;
+          iCur += 1;
+        } else {
+          shellSrcIdx[sCur] = i;
+          sCur += 1;
+        }
       }
-      lm.instanceMatrix.needsUpdate = true;
-      lm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cnt * 3), 3);
-      lm.count = cnt;
-      this.slice3dGroup.add(lm);
-      layerMeshes.push(lm);
+      shellLayerEnd[li] = sCur;
+      intLayerEnd[li] = iCur;
     }
+
+    const buildPackedMesh = (seg0, seg1, col, count, isInterior) => {
+      if (count <= 0) return null;
+      const g = new THREE.InstancedBufferGeometry();
+      g.index = fastBeadGeo.index;
+      g.setAttribute('position', fastBeadGeo.attributes.position);
+      g.setAttribute('normal', fastBeadGeo.attributes.normal);
+      g.setAttribute('color', fastBeadGeo.attributes.color);
+      g.setAttribute('aCapX', fastBeadGeo.attributes.aCapX);
+      g.setAttribute('aSeg0', new THREE.InstancedBufferAttribute(seg0, 4));
+      g.setAttribute('aSeg1', new THREE.InstancedBufferAttribute(seg1, 4));
+      const colAttr = new THREE.InstancedBufferAttribute(col, 4, true);
+      g.setAttribute('aCol', colAttr);
+      g.instanceCount = count;
+      const mat = makeCompactBeadMat(isInterior);
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.frustumCulled = false;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      this.slice3dGroup.add(mesh);
+      return mesh;
+    };
+
+    const shellMesh = buildPackedMesh(shellSeg0, shellSeg1, shellCol, shellCount, false);
+    const interiorMesh = buildPackedMesh(intSeg0, intSeg1, intCol, interiorCount, true);
 
     // Dedicated full-detail opaque InstancedMesh for ONLY the active top layer (100% of every segment + rounded 3D corners!)
     const topMat = new THREE.MeshPhysicalMaterial({
@@ -2828,10 +2992,8 @@ export class AssemblyView {
     this.slice3dGroup.add(topJointMesh);
     const topSegJointCount = new Int32Array(maxLaySegs);
 
-    // Precompute normalized 0..1 arc-length progression along EACH scarf ramp run (both floor-up 0x8000 AND ceiling-down 0x4000!)
-    // so the Start (frost) -> End (slate-indigo) scarf gradient is crisp from top, 2D top, iso, AND side views!
-    const scarfT = new Float32Array(n);
-    scarfT.fill(-1);
+    // Compact 1-byte scarf progress per segment (0 = not scarf, 1..255 = normalized 0..1 gradient)
+    const scarfU8 = new Uint8Array(n);
     const computeScarfRuns = (flagMask) => {
       for (const lay of hdr.layers) {
         const end = lay.start + lay.count;
@@ -2853,7 +3015,8 @@ export class AssemblyView {
           }
           const denom = cumLen > 1e-4 ? cumLen : 1;
           for (const item of run) {
-            scarfT[item.idx] = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+            const t = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+            scarfU8[item.idx] = 1 + Math.round(t * 254);
           }
         }
       }
@@ -2862,27 +3025,44 @@ export class AssemblyView {
     computeScarfRuns(0x4000);
 
     // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.32mm) & true open gaps (red, 0.44mm).
-    // Scarf seams omit dots completely because the start->end color gradient on the scarf beads shows them cleanly!
     let seamMesh = null;
     let topSeamMesh = null;
     const seamScaleUniform = { value: 1.0 };
-    const applySeamScaleShader = (mat, cacheKey) => {
+    const applySeamScaleShader = (mat, cacheKey, clipRange = false) => {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uSeamScale = seamScaleUniform;
-        shader.vertexShader = 'uniform float uSeamScale;\n' + shader.vertexShader;
-        shader.vertexShader = shader.vertexShader.replace(
-          '#include <begin_vertex>',
-          '#include <begin_vertex>\n  transformed *= uSeamScale;'
-        );
+        if (clipRange) {
+          shader.uniforms.uMinLayer = sliceCutUniforms.uMinLayer;
+          shader.uniforms.uMaxLayer = sliceCutUniforms.uMaxLayer;
+          shader.vertexShader = 'uniform float uSeamScale;\nuniform float uMinLayer;\nuniform float uMaxLayer;\nattribute float aSeamLay;\n' + shader.vertexShader;
+          shader.vertexShader = shader.vertexShader
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\n  bool _seamCut = (aSeamLay < uMinLayer) || (aSeamLay >= uMaxLayer);\n  transformed *= (_seamCut ? 0.0 : uSeamScale);')
+            .replace('#include <project_vertex>', '#include <project_vertex>\n  if (_seamCut) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }');
+        } else {
+          shader.vertexShader = 'uniform float uSeamScale;\n' + shader.vertexShader;
+          shader.vertexShader = shader.vertexShader.replace(
+            '#include <begin_vertex>',
+            '#include <begin_vertex>\n  transformed *= uSeamScale;'
+          );
+        }
       };
       mat.customProgramCacheKey = () => cacheKey;
     };
     const seamSegs = seamN > 0 ? new Int32Array(seamN) : null;
     if (seamN > 0) {
       const sGeo = new THREE.SphereGeometry(0.32, 12, 12);
+      const seamLayArr = new Float32Array(seamN);
+      for (let li = 0; li < hdr.layers.length; li++) {
+        const lay = hdr.layers[li];
+        const ss = lay.seam_start || 0;
+        const sc = lay.seam_count || 0;
+        seamLayArr.fill(li, ss, ss + sc);
+      }
+      const sGeoBelow = sGeo.clone();
+      sGeoBelow.setAttribute('aSeamLay', new THREE.InstancedBufferAttribute(seamLayArr, 1));
       const sMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.34, metalness: 0.05 });
-      applySeamScaleShader(sMat, 'seam_zoom_scale_v1');
-      seamMesh = new THREE.InstancedMesh(sGeo, sMat, seamN);
+      applySeamScaleShader(sMat, 'seam_zoom_clip_v1', true);
+      seamMesh = new THREE.InstancedMesh(sGeoBelow, sMat, seamN);
       seamMesh.frustumCulled = false;
       const smArr = seamMesh.instanceMatrix.array;
       const scArr = new Float32Array(seamN * 3);
@@ -2916,7 +3096,7 @@ export class AssemblyView {
       this.slice3dGroup.add(seamMesh);
 
       const tsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
-      applySeamScaleShader(tsMat, 'seam_zoom_scale_v1');
+      applySeamScaleShader(tsMat, 'seam_zoom_scale_v1', false);
       topSeamMesh = new THREE.InstancedMesh(sGeo, tsMat, maxLaySeams);
       topSeamMesh.frustumCulled = false;
       topSeamMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySeams * 3), 3);
@@ -2931,27 +3111,137 @@ export class AssemblyView {
 
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, attrs, dims, env, scarfT,
-      layerMeshes, belowGeo: fastBeadGeo, belowMat: beadMat,
+      hdr, coords, attrs, dims, env, seams, scarfU8,
+      belowGeo: fastBeadGeo,
+      shellMesh, shellSrcIdx, shellCount, shellLayerEnd,
+      interiorMesh, intSrcIdx, interiorCount, intLayerEnd,
+      sliceCutUniforms,
       topMesh, topJointMesh, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
+      rawActiveLayer: null, // Optional 100% raw unsimplified active layer override when hdr.simplified is true
       colorMode: 'feature',
       showSeams: true,
-      belowMode: 'ghost', // 'solid' | 'ghost' | 'single'
+      belowMode: 'solid', // 'solid' (range minLayerIdx..layerIdx) | 'single' (active layer only)
+      minLayerIdx: 0,
       layerIdx: topIdx,
       segInLayer: hdr.layers[topIdx]?.count || 0,
       _copiedTopIdx: -1,
       _colorFn: null,
+      _colorFnSrc: null,
     };
     this._updateSeamScale();
     this.setSlice3DColorMode('feature');
-    this.setBelowLayerMode('ghost');
+    this.setBelowLayerMode('solid');
     this.setSlice3DLayerIndex(topIdx);
     this.setView3DMode(this.view3dMode);
     if (this.partMeshes.size === 0 && bboxBox) {
       this.fitCamera('iso', false);
     }
+
+    reportTelemetry('slice_3d_loaded', {
+      segs: n,
+      raw_segs: hdr.raw_seg_total || n,
+      simplified: Boolean(hdr.simplified),
+      shell_segs: shellCount,
+      interior_segs: interiorCount,
+      layers: hdr.layers?.length || 0,
+      payload_mb: Math.round((arrayBuffer.byteLength / (1024 * 1024)) * 10) / 10,
+      est_vram_mb: estVramMb,
+      build_ms: Math.round(performance.now() - _loadT0),
+    });
+    setTelemetryBreadcrumb({ phase: 'slice_3d_ready', active_layer: topIdx, min_layer: 0 });
     return hdr;
+  }
+
+  /** Resolve active segment arrays for a layer (returns 100% raw unsimplified layer when loaded for active layer). */
+  _layerSource(layerIdx) {
+    const s = this.slice3d;
+    const lay = s?.hdr?.layers?.[layerIdx];
+    if (!lay) return null;
+    if (s.rawActiveLayer && s.rawActiveLayer.layer === lay.layer) {
+      const r = s.rawActiveLayer;
+      return {
+        lay,
+        count: r.count,
+        start: 0,
+        isRaw: true,
+        coords: r.coords,
+        attrs: r.attrs,
+        dims: r.dims,
+        env: r.env,
+        scarfU8: r.scarfU8,
+      };
+    }
+    return {
+      lay,
+      count: lay.count || 0,
+      start: lay.start || 0,
+      isRaw: false,
+      coords: s.coords,
+      attrs: s.attrs,
+      dims: s.dims,
+      env: s.env,
+      scarfU8: s.scarfU8,
+    };
+  }
+
+  /** Apply 100% raw unsimplified G-code segments for the active inspection layer (when stack is simplified). */
+  applyRawActiveLayer3D(layerNum, arrayBuffer) {
+    if (!this.slice3d || !arrayBuffer) return null;
+    const s = this.slice3d;
+    const curLay = s.hdr.layers?.[s.layerIdx];
+    if (!curLay || curLay.layer !== layerNum) return null;
+    const dv = new DataView(arrayBuffer);
+    const hdrLen = dv.getUint32(0, true);
+    const lhdr = JSON.parse(new TextDecoder().decode(new Uint8Array(arrayBuffer, 4, hdrLen)));
+    const cap = s.topMesh?.instanceMatrix?.count || 0;
+    const cnt = Math.min(lhdr.count || 0, cap > 0 ? cap : (lhdr.count || 0));
+    const offCoords = 4 + hdrLen;
+    const offAttrs = offCoords + (lhdr.count || 0) * 16;
+    const offDims = offAttrs + (lhdr.count || 0) * 4;
+    const offEnv = offDims + (lhdr.count || 0) * 4;
+    const coords = new Float32Array(arrayBuffer, offCoords, cnt * 4);
+    const attrs = new Uint8Array(arrayBuffer, offAttrs, cnt * 4);
+    const dims = new Uint16Array(arrayBuffer, offDims, cnt * 2);
+    const env = new Uint16Array(arrayBuffer, offEnv, cnt * 2);
+    const scarfU8 = new Uint8Array(cnt);
+    const markRuns = (flagMask) => {
+      let i = 0;
+      while (i < cnt) {
+        if ((dims[i * 2] & flagMask) === 0) { i += 1; continue; }
+        const run = [];
+        let cumLen = 0, prevX = null, prevY = null;
+        while (i < cnt && (dims[i * 2] & flagMask) !== 0) {
+          const c4 = i * 4;
+          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
+          if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
+          const sl = Math.hypot(x1 - x0, y1 - y0);
+          run.push({ idx: i, mid: cumLen + sl * 0.5 });
+          cumLen += sl; prevX = x1; prevY = y1; i += 1;
+        }
+        const denom = cumLen > 1e-4 ? cumLen : 1;
+        for (const it of run) {
+          const t = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, it.mid / denom));
+          scarfU8[it.idx] = 1 + Math.round(t * 254);
+        }
+      }
+    };
+    markRuns(0x8000);
+    markRuns(0x4000);
+    const prevCount = s.rawActiveLayer?.layer === layerNum ? s.rawActiveLayer.count : (curLay.count || 0);
+    const wasAtEnd = (s.segInLayer == null || s.segInLayer >= prevCount);
+    const frac = prevCount > 0 ? Math.max(0, Math.min(1, (s.segInLayer ?? prevCount) / prevCount)) : 1;
+    s.rawActiveLayer = { layer: layerNum, count: cnt, coords, attrs, dims, env, scarfU8 };
+    this._syncTopLayerBuffers(true);
+    const nextSeg = wasAtEnd ? cnt : Math.max(0, Math.min(cnt, Math.round(frac * cnt)));
+    s.segInLayer = nextSeg;
+    s.topMesh.count = nextSeg;
+    if (s.topJointMesh && s.topSegJointCount) {
+      s.topJointMesh.count = nextSeg > 0 ? (s.topSegJointCount[Math.min(cnt - 1, nextSeg - 1)] || 0) : 0;
+    }
+    this._updateNozzleMarker(curLay, nextSeg);
+    this.markDirty(2);
+    return { count: cnt, segInLayer: nextSeg };
   }
 
   _clearFindingOutline() {
@@ -2963,20 +3253,21 @@ export class AssemblyView {
     this.findingHighlightGroup.visible = false;
   }
 
-  _matchedFindingSegSet(lay) {
+  _matchedFindingSegSet(lay, srcOverride = null) {
     const f = this.highlightedFinding;
     if (!f || !lay || !this.slice3d || f.layer !== lay.layer) return null;
+    const src = srcOverride || { count: lay.count || 0, start: lay.start || 0, coords: this.slice3d.coords };
     const matched = new Set();
-    if (Array.isArray(f.seg_indices) && f.seg_indices.length > 0) {
+    if (Array.isArray(f.seg_indices) && f.seg_indices.length > 0 && (!this.slice3d.hdr.simplified || src.isRaw)) {
       for (const ix of f.seg_indices) {
-        if (ix >= 0 && ix < lay.count) matched.add(ix);
+        if (ix >= 0 && ix < src.count) matched.add(ix);
       }
     } else if (Array.isArray(f.bbox) && f.bbox.length === 4) {
       const [bx0, by0, bx1, by1] = f.bbox;
       const pad = 0.5;
-      const coords = this.slice3d.coords;
-      const start = lay.start;
-      for (let si = 0; si < lay.count; si++) {
+      const coords = src.coords;
+      const start = src.start;
+      for (let si = 0; si < src.count; si++) {
         const c4 = (start + si) * 4;
         const mx = (coords[c4] + coords[c4 + 2]) * 0.5;
         const my = (coords[c4 + 1] + coords[c4 + 3]) * 0.5;
@@ -3040,26 +3331,29 @@ export class AssemblyView {
   _syncTopLayerBuffers(force = false) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
     const s = this.slice3d;
-    const lay = s.hdr.layers[s.layerIdx];
-    if (!lay) return;
+    const src = this._layerSource(s.layerIdx);
+    if (!src) return;
+    const lay = src.lay;
     if (force || s._copiedTopIdx !== s.layerIdx) {
       s._copiedTopIdx = s.layerIdx;
       const { cx, cy, cz } = this.originOffset;
       const adx = this.sliceAlign?.dx || 0;
       const ady = this.sliceAlign?.dy || 0;
-      const coords = s.coords;
-      const dims = s.dims;
-      const colorFn = s._colorFn;
+      const coords = src.coords;
+      const dims = src.dims;
+      const colorFnSrc = s._colorFnSrc;
       const layH = lay.height || 0.2;
+      const cnt = src.count;
+      const start = src.start;
 
-      if (lay.count > 0 && colorFn) {
+      if (cnt > 0 && colorFnSrc) {
         const topMat = s.topMesh.instanceMatrix.array;
         const topCol = s.topMesh.instanceColor.array;
         const topJMat = s.topJointMesh.instanceMatrix.array;
         const topJCol = s.topJointMesh.instanceColor.array;
         const topJCap = s.maxTopJoints || 1;
         const topSegJ = s.topSegJointCount;
-        const matched = this._matchedFindingSegSet(lay);
+        const matched = this._matchedFindingSegSet(lay, src);
         const hasMatch = !!(matched && matched.size > 0);
         const hiCol = hasMatch ? new THREE.Color('#ff1f2d') : null;
 
@@ -3079,9 +3373,9 @@ export class AssemblyView {
           jCur += 1;
         };
 
-        const end = lay.start + lay.count;
-        for (let si = 0; si < lay.count; si++) {
-          const i = lay.start + si;
+        const end = start + cnt;
+        for (let si = 0; si < cnt; si++) {
+          const i = start + si;
           const c4 = i * 4;
           const x0 = (coords[c4] + adx) - cx;
           const z0 = -((coords[c4 + 1] + ady) - cy);
@@ -3092,7 +3386,7 @@ export class AssemblyView {
           const len = Math.hypot(dx, dz);
           const m16 = si * 16;
           const c3 = si * 3;
-          const rgb = colorFn(i);
+          const rgb = colorFnSrc(src, i);
           let r = rgb[0], g = rgb[1], b = rgb[2];
           let isHi = false;
           if (hasMatch) {
@@ -3184,10 +3478,7 @@ export class AssemblyView {
     const s = this.slice3d;
     const wantSeams = !!s.showSeams;
     if (s.seamMesh) {
-      s.seamMesh.visible = wantSeams && s.belowMode !== 'single';
-      s.seamMesh.material.transparent = s.belowMode === 'ghost';
-      s.seamMesh.material.opacity = s.belowMode === 'ghost' ? 0.25 : 1.0;
-      s.seamMesh.material.needsUpdate = true;
+      s.seamMesh.visible = wantSeams && s.belowMode !== 'single' && s.layerIdx > (s.minLayerIdx || 0);
     }
     if (s.topSeamMesh) {
       s.topSeamMesh.visible = wantSeams;
@@ -3197,38 +3488,53 @@ export class AssemblyView {
   _refreshBelowLayerVisibility() {
     if (!this.slice3d) return;
     const s = this.slice3d;
-    const showBelow = s.belowMode !== 'single';
     const curIdx = s.layerIdx;
-    for (let li = 0; li < s.layerMeshes.length; li++) {
-      const lm = s.layerMeshes[li];
-      if (!lm) continue;
-      lm.visible = showBelow && li < curIdx;
+    const minIdx = s.minLayerIdx || 0;
+    const showBelow = s.belowMode !== 'single' && curIdx > minIdx;
+    if (s.sliceCutUniforms) {
+      s.sliceCutUniforms.uMinLayer.value = minIdx;
+      s.sliceCutUniforms.uMaxLayer.value = curIdx;
     }
+    if (s.shellMesh) {
+      s.shellMesh.visible = showBelow;
+      s.shellMesh.geometry.instanceCount = (showBelow && curIdx > 0 && s.shellLayerEnd)
+        ? s.shellLayerEnd[curIdx - 1]
+        : 0;
+    }
+    if (s.interiorMesh) {
+      s.interiorMesh.visible = showBelow;
+      s.interiorMesh.geometry.instanceCount = (showBelow && curIdx > 0 && s.intLayerEnd)
+        ? s.intLayerEnd[curIdx - 1]
+        : 0;
+    }
+    this.markDirty(2);
   }
 
   setBelowLayerMode(mode) {
     if (!this.slice3d) return;
-    const next = (mode === 'ghost' || mode === 'single') ? mode : 'solid';
+    const next = (mode === 'single') ? 'single' : 'solid';
     this.slice3d.belowMode = next;
-    const mat = this.slice3d.belowMat;
-    if (next === 'ghost') {
-      mat.transparent = true;
-      mat.opacity = 0.16;
-      mat.depthWrite = false;
-      mat.needsUpdate = true;
-    } else if (next === 'solid') {
-      mat.transparent = false;
-      mat.opacity = 1.0;
-      mat.depthWrite = true;
-      mat.needsUpdate = true;
-    }
     this._refreshBelowLayerVisibility();
     this._refreshSeamVisibility();
+    this._updatePinScales();
+    this.markDirty(2);
+  }
+
+  setSlice3DMinLayerIndex(minIdx) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return 0;
+    const s = this.slice3d;
+    const clamped = Math.max(0, Math.min(s.layerIdx, Math.round(minIdx || 0)));
+    s.minLayerIdx = clamped;
+    this._refreshBelowLayerVisibility();
+    this._refreshSeamVisibility();
+    this._updatePinScales();
+    setTelemetryBreadcrumb({ min_layer: clamped });
+    return clamped;
   }
 
   // Ultra-fast (<3ms) analytical ray-plane + 2D segment hit-test across visible sliced layers.
   // When opts.currentLayerOnly is true (e.g. timeline < 100%), intersects ONLY the active layer
-  // across ALL segments 0..lay.count so tapping positions the print head as closely as possible
+  // across ALL segments 0..src.count so tapping positions the print head as closely as possible
   // without ever switching layers!
   pickSliceMoveAtClient(clientX, clientY, opts = {}) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
@@ -3236,12 +3542,11 @@ export class AssemblyView {
     if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
     this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
     const { origin: O, direction: D } = this._raycaster.ray;
-    const { hdr, coords, belowMode, layerIdx, segInLayer } = this.slice3d;
-    const layers = hdr.layers;
+    const { hdr, belowMode, layerIdx, minLayerIdx, segInLayer } = this.slice3d;
     const { cx, cy, cz } = this.originOffset;
     const bbox = hdr.bbox || [0, 0, 256, 256];
     const onlyCur = !!opts.currentLayerOnly;
-    const minIdx = (onlyCur || belowMode === 'single') ? layerIdx : 0;
+    const minIdx = (onlyCur || belowMode === 'single') ? layerIdx : Math.max(0, Math.min(layerIdx, minLayerIdx || 0));
 
     let bestT = Infinity;
     let bestHit = null;
@@ -3256,8 +3561,10 @@ export class AssemblyView {
 
     if (Math.abs(D.y) > 1e-4) {
       for (let li = layerIdx; li >= minIdx; li--) {
-        const lay = layers[li];
-        const segLimit = (!onlyCur && li === layerIdx) ? Math.max(0, segInLayer ?? lay.count) : lay.count;
+        const src = this._layerSource(li);
+        if (!src) continue;
+        const lay = src.lay;
+        const segLimit = (!onlyCur && li === layerIdx) ? Math.max(0, Math.min(src.count, segInLayer ?? src.count)) : src.count;
         if (segLimit <= 0) continue;
         const yPlane = (lay.z - (lay.height || 0.2) * 0.5) - cz;
         const t = (yPlane - O.y) / D.y;
@@ -3268,7 +3575,8 @@ export class AssemblyView {
 
         let layBestD2 = tolSq;
         let layBestSeg = -1;
-        const start = lay.start;
+        const start = src.start;
+        const coords = src.coords;
         for (let s = 0; s < segLimit; s++) {
           const c4 = (start + s) * 4;
           const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
@@ -3299,21 +3607,22 @@ export class AssemblyView {
   // Paint an Ableton-style feature/debug color minimap strip of the active layer into a 2D <canvas>
   paintLayerMinimap(canvas, layerIdx) {
     if (!canvas || !this.slice3d) return;
-    const lay = this.slice3d.hdr.layers?.[layerIdx];
+    const src = this._layerSource(layerIdx);
     const w = Math.max(120, Math.round(canvas.clientWidth || 400));
     const h = Math.max(8, Math.round(canvas.clientHeight || 10));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
-    if (!lay || !lay.count) return;
-    const colorFn = this.slice3d._colorFn;
+    if (!src || !src.count) return;
+    const lay = src.lay;
+    const colorFnSrc = this.slice3d._colorFnSrc;
     const useTopCol = (layerIdx === this.slice3d.layerIdx) && this.slice3d.topMesh?.instanceColor;
     const topColArr = useTopCol ? this.slice3d.topMesh.instanceColor.array : null;
-    const start = lay.start;
-    const count = lay.count;
+    const start = src.start;
+    const count = src.count;
     const img = ctx.createImageData(w, 1);
     const data = img.data;
-    const matched = this._matchedFindingSegSet(lay);
+    const matched = this._matchedFindingSegSet(lay, src);
     for (let x = 0; x < w; x++) {
       const si = Math.min(count - 1, Math.floor((x / w) * count));
       const o = x * 4;
@@ -3324,8 +3633,8 @@ export class AssemblyView {
         if (topColArr) {
           const c3 = si * 3;
           lr = topColArr[c3]; lg = topColArr[c3 + 1]; lb = topColArr[c3 + 2];
-        } else if (colorFn) {
-          const rgb = colorFn(start + si);
+        } else if (colorFnSrc) {
+          const rgb = colorFnSrc(src, start + si);
           lr = rgb[0]; lg = rgb[1]; lb = rgb[2];
         } else {
           lr = 0.6; lg = 0.65; lb = 0.7;
@@ -3349,45 +3658,61 @@ export class AssemblyView {
 
   setSlice3DLayerIndex(idx, segInLayer = null) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
-    const layers = this.slice3d.hdr.layers;
+    const s = this.slice3d;
+    const layers = s.hdr.layers;
     const clamped = Math.max(0, Math.min(layers.length - 1, idx));
     const lay = layers[clamped];
-    const segN = segInLayer == null ? lay.count : Math.max(0, Math.min(lay.count, segInLayer));
-    this.slice3d.layerIdx = clamped;
-    this.slice3d.segInLayer = segN;
+    if (s.rawActiveLayer && s.rawActiveLayer.layer !== lay.layer) {
+      s.rawActiveLayer = null;
+    }
+    if ((s.minLayerIdx || 0) > clamped) {
+      s.minLayerIdx = clamped;
+    }
+    const src = this._layerSource(clamped);
+    const totalCnt = src ? src.count : (lay.count || 0);
+    const segN = segInLayer == null ? totalCnt : Math.max(0, Math.min(totalCnt, segInLayer));
+    s.layerIdx = clamped;
+    s.segInLayer = segN;
     this._syncTopLayerBuffers(false);
-    // Below layers live in per-layer `layerMeshes[0..clamped-1]`; active top layer lives in `topMesh` [0..segN) + `topJointMesh`
+    // Below layers live in compact 2-draw-call GPU buffers clipped by [uMinLayer, uMaxLayer); active layer lives in topMesh + topJointMesh
     this._refreshBelowLayerVisibility();
-    this.slice3d.topMesh.count = segN;
-    if (this.slice3d.topJointMesh && this.slice3d.topSegJointCount) {
-      const topJCount = segN > 0 ? (this.slice3d.topSegJointCount[Math.min(lay.count - 1, segN - 1)] || 0) : 0;
-      this.slice3d.topJointMesh.count = topJCount;
+    this._refreshSeamVisibility();
+    s.topMesh.count = segN;
+    if (s.topJointMesh && s.topSegJointCount) {
+      const topJCount = (segN > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, segN - 1)] || 0) : 0;
+      s.topJointMesh.count = topJCount;
     }
-    if (this.slice3d.seamMesh) {
-      this.slice3d.seamMesh.count = lay.seam_start || 0;
+    if (s.seamMesh) {
+      s.seamMesh.count = lay.seam_start || 0;
     }
-    if (this.slice3d.topSeamMesh) {
+    if (s.topSeamMesh) {
       const ss = lay.seam_start || 0;
       const sc = lay.seam_count || 0;
-      const sSegs = this.slice3d.seamSegs;
+      const sSegs = s.seamSegs;
       let visSeams = 0;
       if (segN > 0 && sc > 0 && sSegs) {
+        const scaleRatio = (lay.raw_count && totalCnt > 0 && !src?.isRaw) ? (lay.raw_count / totalCnt) : 1;
+        const cmpSeg = segN * scaleRatio;
         for (let k = 0; k < sc; k++) {
           const triggerSeg = sSegs[ss + k];
-          if (triggerSeg <= segN) visSeams = k + 1;
+          if (triggerSeg <= cmpSeg) visSeams = k + 1;
           else break;
         }
       }
-      this.slice3d.topSeamMesh.count = visSeams;
+      s.topSeamMesh.count = visSeams;
     }
     this._updateNozzleMarker(lay, segN);
+    this._updatePinScales();
+    this.markDirty(2);
+    setTelemetryBreadcrumb({ active_layer: clamped, min_layer: s.minLayerIdx || 0 });
   }
 
   setNozzleKeepVisibleAtEnd(keep) {
     this._nozzleKeepVisibleAtEnd = !!keep;
     if (this.slice3d) {
       const lay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
-      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay.count);
+      const src = this._layerSource(this.slice3d.layerIdx);
+      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? src?.count ?? lay.count);
     }
   }
 
@@ -3395,21 +3720,24 @@ export class AssemblyView {
     this._nozzlePoseOverride = pose;
     if (this.slice3d) {
       const lay = this.slice3d.hdr.layers?.[this.slice3d.layerIdx];
-      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay.count);
+      const src = this._layerSource(this.slice3d.layerIdx);
+      if (lay) this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? src?.count ?? lay.count);
     }
   }
 
   _updateNozzleMarker(lay, segN) {
     const pose = this._nozzlePoseOverride;
     const keepAtEnd = this._nozzleKeepVisibleAtEnd || !!(pose && pose.forceVisible);
-    if (!this.slice3d || !lay || this.view3dMode === 'model' || (segN >= lay.count && !keepAtEnd)) {
+    const src = this.slice3d ? this._layerSource(this.slice3d.layerIdx) : null;
+    const totalCnt = src ? src.count : (lay?.count || 0);
+    if (!this.slice3d || !lay || !src || this.view3dMode === 'model' || (segN >= totalCnt && !keepAtEnd)) {
       this.nozzleGroup.visible = false;
       if (this._transitionTrail) this._transitionTrail.visible = false;
       if (this._amsStations) this._amsStations.visible = false;
       return;
     }
-    const segAbs = segN > 0 ? Math.min(lay.start + lay.count - 1, lay.start + segN - 1) : lay.start;
-    if (segAbs >= (this.slice3d.hdr.seg_total || 0)) {
+    const segAbs = segN > 0 ? Math.min(src.start + totalCnt - 1, src.start + segN - 1) : src.start;
+    if (!src.isRaw && segAbs >= (this.slice3d.hdr.seg_total || 0)) {
       this.nozzleGroup.visible = false;
       return;
     }
@@ -3423,8 +3751,8 @@ export class AssemblyView {
       z = -((pose.pos[1] + ady) - cy);
     } else {
       const c4 = segAbs * 4;
-      x = ((segN > 0 ? this.slice3d.coords[c4 + 2] : this.slice3d.coords[c4]) + adx) - cx;
-      z = -(((segN > 0 ? this.slice3d.coords[c4 + 3] : this.slice3d.coords[c4 + 1]) + ady) - cy);
+      x = ((segN > 0 ? src.coords[c4 + 2] : src.coords[c4]) + adx) - cx;
+      z = -(((segN > 0 ? src.coords[c4 + 3] : src.coords[c4 + 1]) + ady) - cy);
       y = lay.z - cz;
     }
     this.nozzleGroup.position.set(x, y, z);
@@ -3432,7 +3760,7 @@ export class AssemblyView {
     // Match the molten filament puddle & stream color, width, and bead cross-section dynamically — hide when retracted!
     if (this._nozFilamentMat && this.slice3d.topMesh?.instanceColor) {
       const colArr = this.slice3d.topMesh.instanceColor.array;
-      const localSi = Math.max(0, Math.min(lay.count - 1, segAbs - lay.start));
+      const localSi = Math.max(0, Math.min(totalCnt - 1, segAbs - src.start));
       const c3 = localSi * 3;
       const r = colArr[c3] ?? 0.9;
       const g = colArr[c3 + 1] ?? 0.6;
@@ -3441,15 +3769,15 @@ export class AssemblyView {
     }
     if (this._nozFilamentMesh) {
       this._nozFilamentMesh.visible = !isRetracted;
-      if (!isRetracted && this.slice3d.dims) {
+      if (!isRetracted && src.dims) {
         const d2 = segAbs * 2;
-        const dim0 = this.slice3d.dims[d2] || 0;
+        const dim0 = src.dims[d2] || 0;
         const isScarfFloor = (dim0 & 0x8000) !== 0;
         const isScarfTop = (dim0 & 0x4000) !== 0;
         const wMm = Math.max(0.15, (dim0 & 0x3fff) / 100.0);
         const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.24);
         const layH = lay.height || 0.2;
-        const physH = Math.max(0.015, (this.slice3d.dims[d2 + 1] || 40) / 200.0);
+        const physH = Math.max(0.015, (src.dims[d2 + 1] || 40) / 200.0);
         const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
         const localYMid = isScarfFloor ? (-layH + physH * 0.5) : (-physH * 0.5);
         if (this._nozPuddleMesh) {
@@ -3498,8 +3826,9 @@ export class AssemblyView {
 
   setSlice3DColorMode(colorMode) {
     if (!this.slice3d) return;
-    this.slice3d.colorMode = colorMode || 'feature';
-    const { hdr, attrs, dims, env, scarfT, layerMeshes, showSeams } = this.slice3d;
+    const s = this.slice3d;
+    s.colorMode = colorMode || 'feature';
+    const { hdr, attrs, dims, env, scarfU8, shellMesh, shellSrcIdx, shellCount, interiorMesh, intSrcIdx, interiorCount, showSeams } = s;
     const tmp = new THREE.Color();
 
     const featRgb = (hdr.feat_colors || []).map((hx) => { tmp.set(hx || '#bbbbbb'); return [tmp.r, tmp.g, tmp.b]; });
@@ -3532,14 +3861,14 @@ export class AssemblyView {
     const [wLo, wHi] = hdr.width_range || [0.35, 0.55];
     const wSpan = wHi > wLo + 0.005 ? (wHi - wLo) : 0.20;
 
-    const colorFn = (i) => {
+    const colorFnSrc = (src, i) => {
       const a4 = i * 4;
-      const fi = attrs[a4];
-      const fil = attrs[a4 + 1];
-      const spU8 = attrs[a4 + 2];
-      const flU8 = attrs[a4 + 3];
-      const st = scarfT ? scarfT[i] : -1;
-      if (paintScarfOverlay && st >= 0) return scarfGrad(st);
+      const fi = src.attrs[a4];
+      const fil = src.attrs[a4 + 1];
+      const spU8 = src.attrs[a4 + 2];
+      const flU8 = src.attrs[a4 + 3];
+      const sv = src.scarfU8 ? src.scarfU8[i] : 0;
+      if (paintScarfOverlay && sv > 0) return scarfGrad((sv - 1) / 254);
       if (colorMode === 'filament') return filRgb[fil] || filRgb[0] || fallbackRgb;
       if (colorMode === 'speed') {
         const [r, g, b] = heatRgb(spU8 / 255);
@@ -3552,25 +3881,25 @@ export class AssemblyView {
         return [tmp.r, tmp.g, tmp.b];
       }
       if (colorMode === 'temp') {
-        const tempC = (env[i * 2] || 2200) / 10.0;
+        const tempC = (src.env[i * 2] || 2200) / 10.0;
         const [r, g, b] = heatRgb((tempC - tBase) / tSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         return [tmp.r, tmp.g, tmp.b];
       }
       if (colorMode === 'fan') {
-        const fanPct = (env[i * 2 + 1] || 0) / 10.0;
+        const fanPct = (src.env[i * 2 + 1] || 0) / 10.0;
         const [r, g, b] = heatRgb(fanPct / 100.0);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         return [tmp.r, tmp.g, tmp.b];
       }
       if (colorMode === 'height') {
-        const physH = (dims[i * 2 + 1] || 40) / 200.0;
+        const physH = (src.dims[i * 2 + 1] || 40) / 200.0;
         const [r, g, b] = heatRgb((physH - hLo) / hSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         return [tmp.r, tmp.g, tmp.b];
       }
       if (colorMode === 'width') {
-        const wMm = (dims[i * 2] & 0x3fff) / 100.0;
+        const wMm = (src.dims[i * 2] & 0x3fff) / 100.0;
         const [r, g, b] = heatRgb((wMm - wLo) / wSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         return [tmp.r, tmp.g, tmp.b];
@@ -3578,26 +3907,34 @@ export class AssemblyView {
       if (colorMode === 'seam') return fi === 0 ? seamOuterRgb : dimRgb;
       return featRgb[fi] || fallbackRgb;
     };
-    this.slice3d._colorFn = colorFn;
+    const baseSrc = { attrs, dims, env, scarfU8 };
+    const colorFn = (i) => colorFnSrc(baseSrc, i);
+    s._colorFnSrc = colorFnSrc;
+    s._colorFn = colorFn;
 
-    for (let li = 0; li < hdr.layers.length; li++) {
-      const lm = layerMeshes[li];
-      if (!lm) continue;
-      const lay = hdr.layers[li];
-      const lCol = lm.instanceColor.array;
-      for (let si = 0; si < lay.count; si++) {
-        const rgb = colorFn(lay.start + si);
-        const c3 = si * 3;
-        lCol[c3] = rgb[0];
-        lCol[c3 + 1] = rgb[1];
-        lCol[c3 + 2] = rgb[2];
+    const paintPacked = (mesh, srcIdxArr, count) => {
+      if (!mesh || count <= 0) return;
+      const colAttr = mesh.geometry.attributes.aCol;
+      const arr = colAttr.array;
+      for (let k = 0; k < count; k++) {
+        const rgb = colorFn(srcIdxArr[k]);
+        const o4 = k * 4;
+        arr[o4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
+        arr[o4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
+        arr[o4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
+        arr[o4 + 3] = 255;
       }
-      lm.instanceColor.needsUpdate = true;
-    }
+      colAttr.needsUpdate = true;
+    };
+    paintPacked(shellMesh, shellSrcIdx, shellCount);
+    paintPacked(interiorMesh, intSrcIdx, interiorCount);
+
     this._syncTopLayerBuffers(true);
     this._refreshSeamVisibility();
-    const curLay = hdr.layers?.[this.slice3d.layerIdx];
-    if (curLay) this._updateNozzleMarker(curLay, this.slice3d.segInLayer ?? curLay.count);
+    const curLay = hdr.layers?.[s.layerIdx];
+    const curSrc = this._layerSource(s.layerIdx);
+    if (curLay) this._updateNozzleMarker(curLay, s.segInLayer ?? curSrc?.count ?? curLay.count);
+    this.markDirty(2);
   }
 
   setView3DMode(mode) {
@@ -3632,6 +3969,7 @@ export class AssemblyView {
       this._updateNozzleMarker(lay, this.slice3d.segInLayer ?? lay?.count ?? 0);
       this._rebuildFindingOutline(lay);
     }
+    this.markDirty(3);
   }
 
   frameSelection(animate = true) {
@@ -3732,6 +4070,7 @@ export class AssemblyView {
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
+    this.markDirty(3);
   }
 
   _refreshSelectionBoxes() {
@@ -3753,6 +4092,7 @@ export class AssemblyView {
     this.selectedIds = new Set((ids || []).filter((id) => this.partMeshes.has(id)));
     this.selectedPartId = this.selectedIds.size ? [...this.selectedIds][0] : null;
     this._refreshSelectionBoxes();
+    this.markDirty(2);
   }
 
   selectPart(pid) {
@@ -3774,6 +4114,7 @@ export class AssemblyView {
       mat.transparent = mat.opacity < 0.99;
       mat.needsUpdate = true;
     }
+    this.markDirty(2);
   }
 
   setExplode(fraction) {
@@ -3784,6 +4125,7 @@ export class AssemblyView {
       rec.mesh.position.copy(rec.basePos).addScaledVector(rec.dir, fraction * span);
     }
     this._refreshSelectionBoxes();
+    this.markDirty(2);
   }
 
   setHiddenParts(hiddenList) {
@@ -3792,6 +4134,7 @@ export class AssemblyView {
       rec.mesh.visible = !set.has(id);
     }
     this._refreshSelectionBoxes();
+    this.markDirty(2);
   }
 
   _pinWorldPos(pin) {
@@ -3865,13 +4208,14 @@ export class AssemblyView {
   _updatePinScales() {
     const inSliced = (this.view3dMode === 'sliced' || this.view3dMode === 'overlay') && !!this.slice3d;
     const activeLay = inSliced ? (this.slice3d.hdr.layers?.[this.slice3d.layerIdx]?.layer ?? null) : null;
+    const minLay = inSliced ? (this.slice3d.hdr.layers?.[this.slice3d.minLayerIdx || 0]?.layer ?? null) : null;
     const activeOnly = inSliced && this.slice3d?.belowMode === 'single';
 
     for (const m of this.pinGroup.children) {
       const ud = m.userData;
       const pin = ud?.pin;
       if (inSliced && activeLay != null && pin?.layer != null) {
-        if (pin.layer > activeLay || (activeOnly && pin.layer !== activeLay)) {
+        if (pin.layer > activeLay || (minLay != null && pin.layer < minLay) || (activeOnly && pin.layer !== activeLay)) {
           m.visible = false;
           continue;
         }
@@ -3935,6 +4279,7 @@ export class AssemblyView {
 
   setActivePin(pinId) {
     this._activePinId = pinId || null;
+    this.markDirty(2);
   }
 
   zoomToPin(pin, spanMm = 18, animate = true) {
@@ -3974,13 +4319,14 @@ export class AssemblyView {
 
   getSliceMoveInfo(layerIdx, segInLayer) {
     if (!this.slice3d) return null;
-    const lay = this.slice3d.hdr.layers?.[layerIdx];
-    if (!lay || !lay.count) return null;
-    const idx = Math.max(0, Math.min(lay.count - 1, Math.round(segInLayer) - 1));
-    const fi = this.slice3d.attrs?.[(lay.start + idx) * 4];
+    const src = this._layerSource(layerIdx);
+    if (!src || !src.count) return null;
+    const lay = src.lay;
+    const idx = Math.max(0, Math.min(src.count - 1, Math.round(segInLayer) - 1));
+    const fi = src.attrs?.[(src.start + idx) * 4];
     const featName = this.slice3d.hdr.feat_names?.[fi] || 'Extrusion';
     const featHex = this.slice3d.hdr.feat_colors?.[fi] || '#3da5ff';
-    return { layer: lay.layer, z: lay.z, seg: idx + 1, total: lay.count, feature: featName, hex: featHex };
+    return { layer: lay.layer, z: lay.z, seg: idx + 1, total: src.count, feature: featName, hex: featHex };
   }
 
   setPins(pins) {
@@ -3995,6 +4341,7 @@ export class AssemblyView {
       this.pinGroup.add(m);
     }
     this._updatePinScales();
+    this.markDirty(2);
   }
 
   captureThumbDataUrl(allowHidden = true) {
@@ -4180,6 +4527,7 @@ export class AssemblyView {
     this._cutterFillMat.opacity = alert ? 0.34 : 0.14;
     this._cutterEdgeMat.color.setHex(col);
     this._cutterEdgeMat.opacity = alert ? 0.96 : 0.72;
+    this.markDirty(2);
   }
 
   clearViolationHighlight() {
@@ -4190,6 +4538,7 @@ export class AssemblyView {
       if (ch.material) ch.material.dispose();
     }
     this.setCutterZoneAlert(false);
+    this.markDirty(2);
   }
 
   highlightViolation(partId, clipBbox, kind = 'out_of_bounds') {
@@ -4224,6 +4573,7 @@ export class AssemblyView {
       this.selectParts([partId]);
       this.frameSelection(true);
     }
+    this.markDirty(2);
   }
 
   clearDuplicateGhosts() {
@@ -4233,6 +4583,7 @@ export class AssemblyView {
       if (ch.geometry) ch.geometry.dispose();
       if (ch.material) ch.material.dispose();
     }
+    this.markDirty(2);
   }
 
   setDuplicateGhosts(previews) {
@@ -4264,6 +4615,7 @@ export class AssemblyView {
       grp.rotation.y = THREE.MathUtils.degToRad(Number(pv.rot_z_deg || 0));
       this.ghostGroup.add(grp);
     }
+    this.markDirty(2);
   }
 
   revertLastPartDrag() {
@@ -4274,6 +4626,7 @@ export class AssemblyView {
     }
     this._lastDragStartPositions = null;
     this._refreshSelectionBoxes();
+    this.markDirty(2);
   }
 
   setLivePartRotation(partIds, deg) {
@@ -4283,6 +4636,7 @@ export class AssemblyView {
       if (rec) rec.mesh.rotation.y = rad;
     }
     this._refreshSelectionBoxes();
+    this.markDirty(2);
   }
 
   getSelectedScreenAnchor() {
