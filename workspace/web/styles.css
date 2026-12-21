@@ -18,7 +18,8 @@
   --safe-r: env(safe-area-inset-right, 0px);
   --app-h: 100dvh;
   --canvas-h: 100%;
-  --mob-edge-b: max(8px, calc(var(--safe-b) - 14px));
+  --mob-bar-b: max(8px, calc(var(--safe-b) - 14px));
+  --mob-edge-b: var(--mob-bar-b);
   --mob-gc-h: 40%;
 }
 * { box-sizing: border-box; }
@@ -1199,6 +1200,9 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     --topbar-h: 46px;
     --topbar-gap: 6px;
     --canvas-h: 100lvh;
+    --hud-top: calc(env(safe-area-inset-top, 0px) + 6px);
+    --mob-bar-b: max(8px, calc(var(--safe-b) - 14px));
+    --mob-edge-b: calc(var(--mob-bar-b) + var(--topbar-h) + 8px);
   }
   html, body {
     height: var(--canvas-h);
@@ -1235,12 +1239,17 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .mob-only { display: inline-grid; place-items: center; }
   .gc-mob-step-fab.mob-only { display: inline-flex; flex-direction: row; align-items: center; }
 
-  /* Single consolidated floating glass pill toolbar on mobile */
+  /* Single consolidated floating glass pill toolbar anchored at the very bottom for one-handed thumb reach */
   #topbar {
+    top: auto;
+    bottom: var(--mob-bar-b);
     gap: 2px;
     padding: 3px 5px;
     border-radius: 14px;
     max-width: calc(100vw - 14px - var(--safe-l) - var(--safe-r));
+  }
+  body.hud-hidden #topbar {
+    transform: translate(-50%, calc(100% + 28px));
   }
   .tb-inline-group { gap: 2px; }
   .tb-icon-btn {
@@ -1266,8 +1275,8 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
      never snaps out of full-bleed mode! */
   #left-panel, #right-panel {
     position: fixed;
-    top: calc(var(--hud-top) + 8px);
-    bottom: calc(var(--mob-edge-b) + 8px);
+    top: calc(var(--hud-top) + 6px);
+    bottom: var(--mob-edge-b);
     width: min(calc(100vw - 16px - var(--safe-l) - var(--safe-r)), 460px);
     z-index: 60;
     border-radius: 16px;
@@ -1463,7 +1472,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     max-height: 70%;
   }
   .toast {
-    bottom: calc(var(--mob-edge-b) + 52px);
+    bottom: calc(var(--mob-edge-b) + 106px);
     max-width: calc(100vw - 32px);
     text-align: center;
   }
@@ -1509,7 +1518,15 @@ html.pwa-standalone body {
 
 /* Landscape phone mode: dock G-code drawer on the right so 3D canvas keeps full vertical height! */
 @media (max-width: 1000px) and (orientation: landscape) and (max-height: 520px) {
-  :root { --topbar-h: 40px; --topbar-gap: 4px; }
+  :root {
+    --topbar-h: 40px;
+    --topbar-gap: 4px;
+    --hud-top: calc(env(safe-area-inset-top, 0px) + 4px);
+    --mob-bar-b: max(6px, calc(var(--safe-b) - 14px));
+    --mob-edge-b: calc(var(--mob-bar-b) + var(--topbar-h) + 6px);
+  }
+  #topbar { top: auto; bottom: var(--mob-bar-b); }
+  body.hud-hidden #topbar { transform: translate(-50%, calc(100% + 28px)); }
   .tb-icon-btn { width: 34px; height: 34px; }
   .icon-pill-btn { width: 34px; height: 32px; }
   .tab { min-height: 30px; padding: 0 10px; font-size: 12.5px; }
@@ -2169,17 +2186,17 @@ html.pwa-standalone body {
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72), 0 -4px 18px rgba(0, 0, 0, 0.38);
   }
   .print-drawer {
-    top: calc(var(--hud-top) + 8px);
+    top: calc(var(--hud-top) + 6px);
     left: calc(8px + var(--safe-l));
     right: calc(8px + var(--safe-r));
-    bottom: calc(var(--mob-edge-b) + 8px);
+    bottom: calc(var(--mob-bar-b) + 4px);
     width: auto;
     border-radius: 16px;
   }
   .dup-dock, .violation-bar, .print-bulk-chip, .autoslice-pill {
-    bottom: calc(var(--mob-edge-b) + 8px);
+    bottom: calc(var(--mob-edge-b) + 4px);
   }
-  .part-ctx-menu { bottom: calc(var(--mob-edge-b) + 60px); }
+  .part-ctx-menu { bottom: calc(var(--mob-edge-b) + 56px); }
 }
 
 

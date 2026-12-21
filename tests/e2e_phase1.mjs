@@ -213,6 +213,20 @@ try {
   await page.click('#btn-mob-left');
   await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 4000 });
   await page.waitForSelector('#z-rot-handle:not(.hidden)', { timeout: 4000 });
+  // Verify #topbar sits at the very bottom on mobile, below selection chip & ViewCube!
+  const bottomBarCheck = await page.evaluate(() => {
+    const vh = window.innerHeight;
+    const tb = document.getElementById('topbar').getBoundingClientRect();
+    const chip = document.getElementById('sel-float-chip').getBoundingClientRect();
+    const hud = document.getElementById('canvas-hud').getBoundingClientRect();
+    return {
+      vh, tbTop: tb.top, tbBottom: tb.bottom,
+      chipBottom: chip.bottom, hudBottom: hud.bottom,
+      atBottom: tb.bottom >= vh - 20 && tb.top > vh - 80,
+      belowBottomItems: chip.bottom <= tb.top + 1 && hud.bottom <= tb.top + 1,
+    };
+  });
+  assert(bottomBarCheck.atBottom && bottomBarCheck.belowBottomItems, `Mobile bottom toolbar check failed: ${JSON.stringify(bottomBarCheck)}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '03_mobile_selected_zhandle.png') });
 
   // Open Context Menu via ⋯ -> verify items & outside-tap dismissal

@@ -3019,28 +3019,31 @@ function visibleCanvasInsets(worldKind = 'print') {
   const isMob = window.innerWidth <= 900 || (window.matchMedia('(pointer: coarse)').matches && window.innerHeight <= 520);
   const isMobLandscape = isMob && window.innerWidth > window.innerHeight && window.innerHeight <= 520;
   const tbRect = !hudHidden ? $('topbar')?.getBoundingClientRect() : null;
-  const topBarBottom = tbRect ? Math.round(tbRect.bottom) : 0;
   const hostEl = worldKind === 'assembly' ? $('assembly-host') : $('print-host');
   const layRect = $('layout')?.getBoundingClientRect();
+  const layoutTop = layRect ? layRect.top : 0;
   const layoutH = layRect ? layRect.height : window.innerHeight;
   const layoutBottom = layRect ? layRect.bottom : window.innerHeight;
   const hostRect = hostEl?.getBoundingClientRect();
   const hostTop = hostRect ? hostRect.top : 0;
   const hostH = hostRect ? hostRect.height : layoutH;
   const extraBottom = Math.max(0, Math.round((hostTop + hostH) - layoutBottom));
+  const isBottomBar = Boolean(tbRect && tbRect.top > layoutTop + layoutH * 0.5);
+  const topBarBottom = tbRect && !isBottomBar ? Math.round(tbRect.bottom) : Math.round(layoutTop);
+  const barBottomPad = tbRect && isBottomBar ? Math.max(0, Math.round(layoutBottom - tbRect.top) + 8) : 0;
   const top = Math.max(12, Math.round(topBarBottom - hostTop) + (hudHidden ? 16 : 14));
   if (worldKind === 'assembly') {
-    return { left: 16, right: 16, top, bottom: (hudHidden ? 16 : (isMob ? 56 : 24)) + extraBottom };
+    return { left: 16, right: 16, top, bottom: (hudHidden ? 16 : (isMob ? 56 : 24)) + barBottomPad + extraBottom };
   }
   const hasRails = !hudHidden && $('stage')?.classList.contains('slicer-rails-active');
   let right = hasRails ? 48 : 16;
-  let bottom = (hasRails ? (isMob ? 74 : 56) : (hudHidden ? 16 : (isMob ? 52 : 24))) + extraBottom;
+  let bottom = (hasRails ? (isMob ? 74 : 56) : (hudHidden ? 16 : (isMob ? 52 : 24))) + barBottomPad + extraBottom;
   const left = 14;
   if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
     if (isMob && !isMobLandscape) {
       const gh = gp ? gp.getBoundingClientRect().height : layoutH * 0.40;
-      bottom = Math.round(gh + (hasRails ? 74 : 50)) + extraBottom;
+      bottom = Math.round(gh + (hasRails ? 74 : 50)) + barBottomPad + extraBottom;
     } else {
       const gw = gp ? gp.getBoundingClientRect().width : 330;
       right = Math.round(gw + (hasRails ? 50 : 16));
@@ -3996,7 +3999,13 @@ $('btn-color-menu').onclick = (e) => {
     const pw = pop.offsetWidth || 196;
     const cx = Math.max(pw * 0.5 + 8, Math.min(window.innerWidth - pw * 0.5 - 8, br.left + br.width * 0.5));
     pop.style.left = `${Math.round(cx)}px`;
-    pop.style.top = `${Math.round(br.bottom + 8)}px`;
+    if (br.top > window.innerHeight * 0.5) {
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.round(window.innerHeight - br.top + 8)}px`;
+    } else {
+      pop.style.bottom = 'auto';
+      pop.style.top = `${Math.round(br.bottom + 8)}px`;
+    }
   }
 };
 document.querySelectorAll('#color-menu-pop .cmenu-opt').forEach((btn) => {
