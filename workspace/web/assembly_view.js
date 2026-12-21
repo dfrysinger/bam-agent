@@ -2026,10 +2026,12 @@ export class AssemblyView {
   _updateSeamScale() {
     const u = this.slice3d?.seamScaleUniform;
     if (!u || !this.camera || !this.controls) return;
-    // Current 0.32mm radius is the MAX at plate-scale zoom (>=240mm) or farther out;
-    // shrinks smoothly as the user zooms in close so dots stay crisp relative to individual beads.
+    // Current 0.32mm radius is the MAX at plate-scale zoom (>=200mm) or farther out;
+    // uses a gentle sub-linear taper as you zoom in, flooring at 0.42x (~0.135mm radius)
+    // so dots shrink smoothly relative to beads without turning into tiny specks!
     const camDist = this.camera.position.distanceTo(this.controls.target);
-    u.value = THREE.MathUtils.clamp(camDist / 240.0, 0.22, 1.0);
+    const t = THREE.MathUtils.clamp(camDist / 200.0, 0.0, 1.0);
+    u.value = THREE.MathUtils.lerp(0.42, 1.0, Math.pow(t, 0.65));
   }
 
   _updateUnderPlateLighting() {
