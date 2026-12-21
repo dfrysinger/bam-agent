@@ -482,9 +482,39 @@ class WorkspaceHub:
         return st
 
     def remove_plate(self, plate_id):
+        return self.remove_plates([plate_id])["state"]
+
+    def remove_plates(self, plate_ids):
+        rem_ids = [str(x) for x in (plate_ids or []) if x]
+        rem_set = set(rem_ids)
+        if not rem_set:
+            with self.lock:
+                return {"ok": True, "deleted": 0, "state": self.snapshot_state()}
         with self.lock:
-            self.plates = [pl for pl in self.plates if pl["id"] != plate_id]
-            if self.state["active_plate_id"] == plate_id:
+            to_remove = [pl for pl in self.plates if pl["id"] in rem_set]
+            if not to_remove:
+                return {"ok": True, "deleted": 0, "state": self.snapshot_state()}
+            # If a deleted plate shares its .3mf file with other remaining plates, also remove it from
+            # the working copy so future edits on that .3mf never resurrect the deleted plate.
+            # If ALL plates of a .3mf are being removed, simply drop them from memory without touching disk (I1).
+            by_file = {}
+            for pl in to_remove:
+                by_file.setdefault(pl["file"], []).append(pl)
+            touched_sessions = []
+            for fpath, group in by_file.items():
+                remaining_same = [x for x in self.plates if x["file"] == fpath and x["id"] not in rem_set]
+                if remaining_same and fpath.lower().endswith(".3mf"):
+                    sess, _ = self._ensure_plate_session_locked(group[0]["id"])
+                    for pl in group:
+                        sess.delete_plate(pl["plate_num"])
+                    touched_sessions.append(sess)
+
+            was_active_removed = self.state.get("active_plate_id") in rem_set
+            self.plates = [pl for pl in self.plates if pl["id"] not in rem_set]
+            for sess in touched_sessions:
+                self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
+
+            if was_active_removed or (self.state.get("active_plate_id") and not any(x["id"] == self.state.get("active_plate_id") for x in self.plates)):
                 if self.plates:
                     self._activate_plate_locked(self.plates[0]["id"])
                 else:
@@ -504,7 +534,7 @@ class WorkspaceHub:
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
-        return st
+        return {"ok": True, "deleted": len(to_remove), "state": st}
 
     def plate_thumb(self, plate_id):
         with self.lock:
@@ -1563,9 +1593,17 @@ class WorkspaceHub:
                     ] if not part_ids_filter else []
                     total_before = len(self.plates) if not pids else len(pids)
                     if other_file_plates:
-                        # Cross-.3mf Consolidate: import all other open plates onto the active plate's working .3mf, then pack!
+                        # Cross-.3mf Consolidate: import selected other-file plates onto the anchored plate's working .3mf, then pack!
+                        same_file_pnums = [
+                            x["plate_num"] for x in self.plates
+                            if x["file"] == sess.working_path and x["id"] in set(pids)
+                        ] if pids else None
+                        if same_file_pnums is not None and pn not in same_file_pnums:
+                            same_file_pnums.append(pn)
                         sess._push_undo("Consolidate across %d plates" % total_before)
                         saved_others = []
+                        src_sessions_to_sync = []
+                        other_ids = {x["id"] for x in other_file_plates}
                         for opl in other_file_plates:
                             osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
                             sess.import_from_3mf(
@@ -1573,11 +1611,21 @@ class WorkspaceHub:
                                 auto_pack=False, push_undo=False,
                                 bed_mm=bed_mm, exclude_mm=excl_mm,
                             )
-                            saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
-                        other_ids = {x["id"] for x in other_file_plates}
+                            remaining_in_other = [
+                                x for x in self.plates
+                                if x["file"] == osess.working_path and x["id"] not in other_ids
+                            ]
+                            if remaining_in_other:
+                                osess.delete_plate(opl_ref["plate_num"])
+                                if osess not in src_sessions_to_sync:
+                                    src_sessions_to_sync.append(osess)
+                            else:
+                                saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
                         self.plates = [x for x in self.plates if x["id"] not in other_ids]
+                        for osess in src_sessions_to_sync:
+                            self._sync_plates_after_edit_locked(osess, preferred_plate_num=None)
                         res = sess.consolidate(
-                            plate_nums=None,
+                            plate_nums=same_file_pnums,
                             spacing_mm=float(body.get("spacing_mm") or 4.0),
                             add_brim=bool(body.get("add_brim", False)),
                             auto_rotate=bool(body.get("auto_rotate", True)),
@@ -1595,7 +1643,7 @@ class WorkspaceHub:
                         self.cross_file_undo.append({
                             "dst_wp": sess.working_path,
                             "dst_rev": sess.revision,
-                            "src_sessions": [],
+                            "src_sessions": src_sessions_to_sync,
                             "restored_plates": saved_others,
                         })
                         res["plates_before"] = total_before
@@ -2254,6 +2302,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/plates/create":
                 self._send_json(200, HUB.plate_edit("create_plate", self._read_json()))
+                return
+            if p == "/api/plates/delete-bulk":
+                body = self._read_json()
+                self._send_json(200, HUB.remove_plates(body.get("plate_ids") or []))
                 return
             if p == "/api/plates/merge":
                 self._send_json(200, HUB.plate_edit("merge", self._read_json()))

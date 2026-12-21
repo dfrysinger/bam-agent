@@ -17,6 +17,8 @@ export function createPlatesUI(ctx) {
 
   let expandedPlateIds = new Set();
   let selectMode = false;
+  let plateSelectMode = false;
+  let selectedPlateIds = new Set();
   let lastActivePlateId = null;
   let dupBarOpen = false;
   let dupCount = 3;
@@ -262,6 +264,26 @@ export function createPlatesUI(ctx) {
     window.addEventListener('pointercancel', onCancel, true);
   }
 
+  function enterPlateSelectMode() {
+    plateSelectMode = true;
+    selectedPlateIds.clear();
+    // Mutually exclusive with Part Select mode: close expanded accordions and clear part selection
+    selectMode = false;
+    expandedPlateIds.clear();
+    if (printView.selectedIds.size > 0) {
+      printView.selectParts([]);
+      renderSelectionUI();
+      if (ctx.renderContextChip) ctx.renderContextChip();
+    }
+    renderPlatesDrawer();
+  }
+
+  function exitPlateSelectMode() {
+    plateSelectMode = false;
+    selectedPlateIds.clear();
+    renderPlatesDrawer();
+  }
+
   function renderPlatesDrawer() {
     const st = getState();
     const list = $('plate-list');
@@ -270,11 +292,39 @@ export function createPlatesUI(ctx) {
     if (!list || !st) return;
 
     const plates = st.plates || [];
+    const plateIdSet = new Set(plates.map((p) => p.id));
+    for (const pid of [...selectedPlateIds]) {
+      if (!plateIdSet.has(pid)) selectedPlateIds.delete(pid);
+    }
+    if (plates.length === 0 && plateSelectMode) {
+      plateSelectMode = false;
+      selectedPlateIds.clear();
+    }
+
     if (badge) badge.textContent = String(plates.length);
     if (lastActivePlateId !== st.active_plate_id) {
       selectMode = false;
       lastActivePlateId = st.active_plate_id || null;
     }
+
+    // Header buttons for Plate Select mode
+    const btnPlSelMode = $('btn-plates-select-mode');
+    const btnPlSelAll = $('btn-plates-select-all');
+    const btnAddPlate = $('btn-add-plate');
+    const plToolbar = document.querySelector('.plates-toolbar');
+    const allPlatesSelected = plates.length > 0 && plates.every((p) => selectedPlateIds.has(p.id));
+    if (btnPlSelMode) {
+      btnPlSelMode.classList.toggle('hidden', plates.length === 0);
+      btnPlSelMode.textContent = plateSelectMode ? 'Done' : 'Select';
+      btnPlSelMode.classList.toggle('primary', plateSelectMode);
+    }
+    if (btnPlSelAll) {
+      btnPlSelAll.classList.toggle('hidden', !plateSelectMode || plates.length === 0);
+      btnPlSelAll.textContent = allPlatesSelected ? 'Deselect All' : 'Select All';
+    }
+    if (btnAddPlate) btnAddPlate.classList.toggle('hidden', plateSelectMode);
+    if (plToolbar) plToolbar.classList.toggle('hidden', plateSelectMode);
+
     const meta = getPrintMeta();
     const activeParts = (meta?.parts || []);
     const activeObjs = groupPlateObjects(activeParts);
@@ -282,7 +332,8 @@ export function createPlatesUI(ctx) {
     list.innerHTML = '';
     plates.forEach((pl, idx) => {
       const isAct = pl.id === st.active_plate_id;
-      const isExp = expandedPlateIds.has(pl.id);
+      const isExp = !plateSelectMode && expandedPlateIds.has(pl.id);
+      const isPlateSel = plateSelectMode && selectedPlateIds.has(pl.id);
       const isBusy = busyPlateId === pl.id;
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
@@ -290,14 +341,20 @@ export function createPlatesUI(ctx) {
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
       const card = document.createElement('div');
-      card.className = 'pl-card' + (isAct ? ' active' : '') + (isExp && isAct ? ' expanded' : '') + (isBusy ? ' is-busy' : '');
+      card.className = 'pl-card'
+        + (isAct && !plateSelectMode ? ' active' : '')
+        + (isPlateSel ? ' checked' : '')
+        + (isExp && isAct ? ' expanded' : '')
+        + (isBusy ? ' is-busy' : '');
       card.dataset.plateId = pl.id;
       card.dataset.plateLabel = displayName;
 
       const main = document.createElement('div');
       main.className = 'pl-card-main';
       main.innerHTML = `
-        <span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>
+        ${plateSelectMode
+          ? `<span class="pl-chk ${isPlateSel ? 'on' : ''}">${isPlateSel ? '✓' : ''}</span>`
+          : `<span class="pl-grip" title="Drag onto another plate to consolidate" aria-label="Drag plate">${SVG_GRIP}</span>`}
         <div class="pl-thumb-box">
           ${pl.has_thumb ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb?v=${st.version}" alt="" />` : `<span class="pl-thumb-ph">${SVG_PLATE_PH}</span>`}
         </div>
@@ -307,43 +364,53 @@ export function createPlatesUI(ctx) {
             ${isBusy ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>` : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
           </div>
         </div>
-        <button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>
+        ${plateSelectMode ? '' : `<button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>`}
       `;
 
-      main.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
-        startPointerDrag(e, card, { type: 'plate', plateId: pl.id }, list);
-      });
+      if (plateSelectMode) {
+        main.onclick = () => {
+          if (selectedPlateIds.has(pl.id)) selectedPlateIds.delete(pl.id);
+          else selectedPlateIds.add(pl.id);
+          renderPlatesDrawer();
+        };
+      } else {
+        main.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
+          startPointerDrag(e, card, { type: 'plate', plateId: pl.id }, list);
+        });
 
-      const selectPlate = async () => {
-        if (!isAct) {
-          try {
-            const r = await apiPost('/api/plates/select', { plate_id: pl.id });
-            if (r.state) await onStateUpdated(r.state);
-          } catch (err) {
-            toast(`Switch plate failed: ${err.message}`, 2600);
+        const selectPlate = async () => {
+          if (!isAct) {
+            try {
+              const r = await apiPost('/api/plates/select', { plate_id: pl.id });
+              if (r.state) await onStateUpdated(r.state);
+            } catch (err) {
+              toast(`Switch plate failed: ${err.message}`, 2600);
+            }
           }
-        }
-      };
-      main.querySelector('.pl-info').onclick = selectPlate;
-      main.querySelector('.pl-thumb-box').onclick = selectPlate;
-      main.querySelector('.pl-exp-btn').onclick = async (e) => {
-        e.stopPropagation();
-        if (!isAct) {
-          try {
-            const r = await apiPost('/api/plates/select', { plate_id: pl.id });
-            if (r.state) await onStateUpdated(r.state);
-          } catch (err) {
-            toast(`Switch plate failed: ${err.message}`, 2600);
-            return;
+        };
+        main.querySelector('.pl-info').onclick = selectPlate;
+        main.querySelector('.pl-thumb-box').onclick = selectPlate;
+        main.querySelector('.pl-exp-btn').onclick = async (e) => {
+          e.stopPropagation();
+          if (!isAct) {
+            try {
+              const r = await apiPost('/api/plates/select', { plate_id: pl.id });
+              if (r.state) await onStateUpdated(r.state);
+            } catch (err) {
+              toast(`Switch plate failed: ${err.message}`, 2600);
+              return;
+            }
+            expandedPlateIds.add(pl.id);
+          } else {
+            if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
+            else expandedPlateIds.add(pl.id);
           }
-        }
-        if (expandedPlateIds.has(pl.id)) expandedPlateIds.delete(pl.id);
-        else expandedPlateIds.add(pl.id);
-        renderPlatesDrawer();
-      };
+          renderPlatesDrawer();
+        };
+      }
       card.appendChild(main);
 
-      // Expandable Parts List for active plate
+      // Expandable Parts List for active plate (hidden during Plate Select mode)
       if (isExp && isAct) {
         const plist = document.createElement('div');
         plist.className = 'pl-parts-list';
@@ -381,6 +448,8 @@ export function createPlatesUI(ctx) {
             enterSelBtn.id = 'btn-pl-select-mode';
             enterSelBtn.textContent = 'Select';
             enterSelBtn.onclick = () => {
+              plateSelectMode = false;
+              selectedPlateIds.clear();
               selectMode = true;
               renderPlatesDrawer();
             };
@@ -456,14 +525,31 @@ export function createPlatesUI(ctx) {
       list.appendChild(card);
     });
 
-    // Unified Bottom Bulk Bar: driven by the SAME printView.selectedIds when in Select mode (or multi-selected)
+    // Floating / Sticky Selected-Items Toolbar (mutually exclusive: Plates OR Parts, Print world only)
     if (bulkEl) {
-      const selObjCount = activeObjs.filter((o) => o.part_ids.some((id) => printView.selectedIds.has(id))).length;
-      const showBulk = selObjCount > 0 && (selectMode || selObjCount > 1);
-      bulkEl.classList.toggle('hidden', !showBulk);
-      if (showBulk) {
-        const lbl = bulkEl.querySelector('#plates-bulk-count');
-        if (lbl) lbl.textContent = `${selObjCount} part${selObjCount === 1 ? '' : 's'} selected`;
+      const inPrint = st.world === 'print';
+      const partsActs = $('pbb-parts-acts');
+      const platesActs = $('pbb-plates-acts');
+      const lbl = bulkEl.querySelector('#plates-bulk-count');
+      if (inPrint && plateSelectMode && selectedPlateIds.size > 0) {
+        const n = selectedPlateIds.size;
+        bulkEl.classList.remove('hidden');
+        if (partsActs) partsActs.classList.add('hidden');
+        if (platesActs) platesActs.classList.remove('hidden');
+        if (lbl) lbl.textContent = `${n} plate${n === 1 ? '' : 's'} selected`;
+        const consBtn = $('btn-bulk-plates-consolidate');
+        if (consBtn) consBtn.textContent = n >= 2 ? 'Consolidate' : 'Pack Plate';
+      } else if (inPrint && !plateSelectMode) {
+        const selObjCount = activeObjs.filter((o) => o.part_ids.some((id) => printView.selectedIds.has(id))).length;
+        const showPartsBulk = selObjCount > 0 && (selectMode || selObjCount > 1);
+        bulkEl.classList.toggle('hidden', !showPartsBulk);
+        if (partsActs) partsActs.classList.toggle('hidden', !showPartsBulk);
+        if (platesActs) platesActs.classList.add('hidden');
+        if (showPartsBulk && lbl) {
+          lbl.textContent = `${selObjCount} part${selObjCount === 1 ? '' : 's'} selected`;
+        }
+      } else {
+        bulkEl.classList.add('hidden');
       }
     }
   }
@@ -531,13 +617,78 @@ export function createPlatesUI(ctx) {
       });
     }
 
-    // Bulk bar actions
+    // Plate Select mode header buttons
+    const btnPlSelMode = $('btn-plates-select-mode');
+    const btnPlSelAll = $('btn-plates-select-all');
+    if (btnPlSelMode) {
+      btnPlSelMode.onclick = () => {
+        if (plateSelectMode) exitPlateSelectMode();
+        else enterPlateSelectMode();
+      };
+    }
+    if (btnPlSelAll) {
+      btnPlSelAll.onclick = () => {
+        const plates = getState()?.plates || [];
+        const allSel = plates.length > 0 && plates.every((p) => selectedPlateIds.has(p.id));
+        if (allSel) selectedPlateIds.clear();
+        else plates.forEach((p) => selectedPlateIds.add(p.id));
+        renderPlatesDrawer();
+      };
+    }
+
+    // Bulk bar actions (shared floating bar for Parts OR Plates)
     const bulkPlate = $('btn-bulk-to-plate');
     const bulkHide = $('btn-bulk-hide');
     const bulkDel = $('btn-bulk-del');
     const bulkPack = $('btn-bulk-pack');
     const bulkClear = $('btn-bulk-clear');
-    if (bulkClear) bulkClear.onclick = () => { selectMode = false; printView.selectParts([]); renderPlatesDrawer(); renderSelectionUI(); if (ctx.renderContextChip) ctx.renderContextChip(); };
+    const bulkPlatesCons = $('btn-bulk-plates-consolidate');
+    const bulkPlatesDel = $('btn-bulk-plates-del');
+
+    if (bulkClear) {
+      bulkClear.onclick = () => {
+        if (plateSelectMode) {
+          exitPlateSelectMode();
+        } else {
+          selectMode = false;
+          printView.selectParts([]);
+          renderPlatesDrawer();
+          renderSelectionUI();
+          if (ctx.renderContextChip) ctx.renderContextChip();
+        }
+      };
+    }
+    if (bulkPlatesCons) {
+      bulkPlatesCons.onclick = async () => {
+        const pids = [...selectedPlateIds];
+        if (!pids.length) return;
+        const anchorId = pids.includes(activePlateId()) ? activePlateId() : pids[0];
+        plateSelectMode = false;
+        selectedPlateIds.clear();
+        await runConsolidate({ plate_id: anchorId, plate_ids: pids, part_ids: null });
+      };
+    }
+    if (bulkPlatesDel) {
+      bulkPlatesDel.onclick = async () => {
+        const pids = [...selectedPlateIds];
+        if (!pids.length || plateOpBusy) return;
+        plateOpBusy = true;
+        showBusyToast(`Removing ${pids.length} plate${pids.length === 1 ? '' : 's'}…`);
+        try {
+          const res = await apiPost('/api/plates/delete-bulk', { plate_ids: pids });
+          plateSelectMode = false;
+          selectedPlateIds.clear();
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          const n = res.deleted ?? pids.length;
+          toast(`Removed ${n} plate${n === 1 ? '' : 's'}`, 2200);
+        } catch (err) {
+          toast(`Delete failed: ${err.message}`, 3000);
+        } finally {
+          plateOpBusy = false;
+          renderPlatesDrawer();
+        }
+      };
+    }
     if (bulkPlate) {
       bulkPlate.onclick = async () => {
         const pid = activePlateId();

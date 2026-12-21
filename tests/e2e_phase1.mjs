@@ -152,10 +152,48 @@ try {
   await page.locator('.pl-part-row').nth(1).click();
   const bulkCountTxt = await page.locator('#plates-bulk-count').textContent();
   assert(bulkCountTxt.includes('2 parts selected'), `Expected 2 parts selected in bulk bar, got: ${bulkCountTxt}`);
+  // Verify floating/sticky bulk bar stays fully visible inside the Left Drawer viewport!
+  const partsBarVis = await page.evaluate(() => {
+    const p = document.getElementById('left-panel').getBoundingClientRect();
+    const b = document.getElementById('plates-bulk-bar').getBoundingClientRect();
+    return { top: b.top, bottom: b.bottom, pTop: p.top, pBottom: p.bottom, inside: b.top >= p.top - 2 && b.bottom <= p.bottom + 2 };
+  });
+  assert(partsBarVis.inside, `Floating parts bulk bar fell outside #left-panel viewport: ${JSON.stringify(partsBarVis)}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '02b_mobile_plates_select_mode.png') });
-  await page.click('#btn-bulk-clear');
-  await page.waitForTimeout(150);
-  assert((await page.locator('.pl-part-row .pl-chk').count()) === 0, 'Clearing should exit Select mode cleanly');
+
+  // Create a new empty plate, then test Plate Select mode mutual exclusivity & multi-plate Delete!
+  const plateCountBeforeNew = await page.locator('.pl-card').count();
+  await page.click('#btn-new-plate');
+  await page.waitForTimeout(450);
+  const plateCountAfterNew = await page.locator('.pl-card').count();
+  assert(plateCountAfterNew === plateCountBeforeNew + 1, `Expected ${plateCountBeforeNew + 1} plates after + Plate, got ${plateCountAfterNew}`);
+  // Re-expand Plate 1 and enter Part Select mode, then tap Plates "Select" -> must collapse parts & switch cleanly to Plate Select!
+  await page.locator('.pl-card .pl-exp-btn').first().click();
+  await page.waitForSelector('#btn-pl-select-mode', { timeout: 3000 });
+  await page.click('#btn-pl-select-mode');
+  await page.waitForSelector('.pl-part-row .pl-chk', { timeout: 3000 });
+  await page.click('#btn-plates-select-mode');
+  await page.waitForSelector('.pl-card .pl-chk', { timeout: 3000 });
+  assert((await page.locator('.pl-parts-list').count()) === 0, 'Entering Plate Select mode must collapse expanded parts');
+  assert((await page.locator('.pl-card .pl-chk').count()) === plateCountAfterNew, `Expected ${plateCountAfterNew} plate checkboxes in Plate Select mode`);
+  // Select the newly created empty plate and verify floating plate toolbar + Delete!
+  await page.locator('.pl-card .pl-card-main').nth(plateCountAfterNew - 1).click();
+  const plBulkTxt = await page.locator('#plates-bulk-count').textContent();
+  assert(plBulkTxt.includes('1 plate selected'), `Expected 1 plate selected in bulk bar, got: ${plBulkTxt}`);
+  const plBarVis = await page.evaluate(() => {
+    const p = document.getElementById('left-panel').getBoundingClientRect();
+    const b = document.getElementById('plates-bulk-bar').getBoundingClientRect();
+    return { inside: b.top >= p.top - 2 && b.bottom <= p.bottom + 2, platesActsVis: !document.getElementById('pbb-plates-acts').classList.contains('hidden') };
+  });
+  assert(plBarVis.inside && plBarVis.platesActsVis, `Floating plate bulk bar check failed: ${JSON.stringify(plBarVis)}`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '02c_mobile_plate_select_mode.png') });
+  await page.click('#btn-bulk-plates-del');
+  await page.waitForTimeout(450);
+  assert((await page.locator('.pl-card').count()) === plateCountBeforeNew, `Expected ${plateCountBeforeNew} plates remaining after deleting new plate`);
+  assert((await page.locator('.pl-card .pl-chk').count()) === 0, 'Deleting selected plates should exit Plate Select mode');
+  // Re-expand Plate 1 for subsequent drawer checks
+  await page.locator('.pl-card .pl-exp-btn').first().click();
+  await page.waitForSelector('.pl-part-row', { timeout: 3000 });
 
   // Capture clean expanded Plates Drawer screenshot before gear popover
   await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer_expanded.png') });

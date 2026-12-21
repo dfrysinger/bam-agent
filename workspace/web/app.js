@@ -3509,6 +3509,7 @@ async function switchWorld(world, sync = true) {
   $('empty-state').classList.toggle('hidden', hasContent);
 
   if (inAsm) {
+    $('plates-bulk-bar')?.classList.add('hidden');
     $('print-host').classList.add('hidden');
     $('plate-view-switcher').classList.add('hidden');
     $('slice-v-rail').classList.add('hidden');
