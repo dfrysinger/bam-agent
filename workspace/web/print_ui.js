@@ -60,14 +60,19 @@ export function createPrintUI(ctx) {
     return sliceQueue?.by_plate?.[pid] || null;
   }
 
-  function applySliceQueue(sq) {
+  function applySliceQueue(sq, { fromHttp = false } = {}) {
     if (!sq || typeof sq !== 'object') return;
     const prevRunPid = lastRunningPlateId;
     const prevRunKey = lastRunningSliceKey;
+    const nextQueued = Array.isArray(sq.queued) ? sq.queued : [];
+    // Guard against stale HTTP response arriving AFTER SSE already promoted the job from queued -> running!
+    if (fromHttp && !sq.running && sliceQueue.running && nextQueued.some((q) => q.plate_id === sliceQueue.running.plate_id)) {
+      return;
+    }
     sliceQueue = {
       running: sq.running || null,
-      queued: Array.isArray(sq.queued) ? sq.queued : [],
-      queued_count: Number(sq.queued_count || (sq.queued || []).length || 0),
+      queued: nextQueued,
+      queued_count: Number(sq.queued_count || nextQueued.length || 0),
       by_plate: sq.by_plate || {},
     };
     const run = sliceQueue.running;
@@ -82,6 +87,13 @@ export function createPrintUI(ctx) {
       });
       lastRunningPlateId = run.plate_id;
       lastRunningSliceKey = run.slice_key || null;
+    } else if (nextQueued.length === 1 && nextQueued[0]?.plate_id) {
+      // Single item just enqueued into an idle worker — start its monotonic progress immediately!
+      const q0 = nextQueued[0];
+      progMgr.ensure(sliceTrackKey(q0.plate_id), {
+        steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(q0) }],
+        initialElapsedMs: 0,
+      });
     } else {
       if (prevRunPid) {
         const oldKey = sliceTrackKey(prevRunPid);
@@ -238,9 +250,13 @@ export function createPrintUI(ctx) {
         const cancelBtn = $('btn-swc-cancel');
         const actKey = activePid ? sliceTrackKey(activePid) : skey;
         const actCtrl = actKey ? progMgr.get(actKey) : null;
-        if (queuedForActive && !activePlateRunning) {
+        // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
+        const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid);
+        if (waitingOnOtherPlate) {
           if (titleEl) titleEl.textContent = 'Queued to slice…';
-          if (subEl) subEl.textContent = `Waiting for ${run?.plate_label || 'current plate'} (${Math.round(run?.pct || 0)}%)`;
+          const otherPl = (st?.plates || []).find((p) => p.id === runPid);
+          const otherLbl = otherPl?.name || run.plate_label || `Plate ${run.plate_num || 1}`;
+          if (subEl) subEl.textContent = `Behind ${otherLbl} (${Math.round(run.pct || 0)}%)`;
           if (pctEl) pctEl.textContent = 'Queued';
           if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
           if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
@@ -249,7 +265,7 @@ export function createPrintUI(ctx) {
           const curPlate = (st?.plates || []).find((p) => p.id === activePid);
           const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
           if (titleEl) titleEl.textContent = lbl;
-          if (subEl) subEl.textContent = run?.stage || 'Generating 3D toolpaths';
+          if (subEl) subEl.textContent = run?.stage || 'Starting slicer…';
           if (prioBtn) prioBtn.classList.add('hidden');
           if (cancelBtn) cancelBtn.dataset.plateId = activePid || runPid || '';
           const bindKey = actCtrl ? actKey : skey;
@@ -441,7 +457,7 @@ export function createPrintUI(ctx) {
         timelapse: opts.video.timelapse,
         mapping: buildMappingPayload(),
       });
-      if (res.queue) applySliceQueue(res.queue);
+      if (res.queue) applySliceQueue(res.queue, { fromHttp: true });
       if (res.state === 'done') {
         const hadTrack = Boolean(progMgr.get(skey));
         const finish = async () => {
@@ -452,7 +468,7 @@ export function createPrintUI(ctx) {
         };
         if (hadTrack) progMgr.complete(skey, finish);
         else await finish();
-      } else if (res.state === 'queued' && !drawerOpen) {
+      } else if (res.state === 'queued' && !drawerOpen && sliceQueue.running && sliceQueue.running.plate_id !== pid) {
         toast(`Queued behind ${sliceQueue.running?.plate_label || 'current slice'}`, 2000);
       }
     } catch (e) {
@@ -1499,6 +1515,24 @@ export function createPrintUI(ctx) {
       if (!pid) return;
       const skey = sliceTrackKey(pid);
       const isActivePlate = (pid === getState()?.active_plate_id);
+      if (ev.state === 'running') {
+        // Keep live stage/pct fresh & recover cleanly if an HTTP snapshot lagged behind worker startup
+        const prev = sliceQueue.running?.plate_id === pid ? sliceQueue.running : {};
+        sliceQueue.running = {
+          ...prev,
+          plate_id: pid,
+          plate_num: ev.plate_num ?? prev.plate_num ?? 1,
+          plate_label: prev.plate_label || `Plate ${ev.plate_num || 1}`,
+          state: 'running',
+          pct: ev.pct ?? prev.pct ?? 5,
+          stage: ev.stage || prev.stage || 'Slicing…',
+        };
+        sliceQueue.queued = (sliceQueue.queued || []).filter((q) => q.plate_id !== pid);
+        sliceQueue.queued_count = sliceQueue.queued.length;
+        progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(sliceQueue.running) }] });
+        updateAutoSlicePill();
+        return;
+      }
       if (ev.state === 'done') {
         const hadTrack = Boolean(progMgr.get(skey));
         const finishDone = () => {
