@@ -3,55 +3,58 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>BamStudio — Phase 1 Approved Prototype: Plate Layout, AMS, Slicing &amp; Print</title>
+<title>BamStudio — Complete Phase 1 Master Prototype (All Settled Screens)</title>
 <!--
 decisions:
-  status: APPROVED (Final Phase 1 UI Contract)
-  round: 3M-final
+  status: APPROVED (User approved complete 5-tab UX wireframe baseline on 2026-12-20; zero rejected chrome)
+  round: master-v2-approved
+  wireframe_framing: >
+    These screens are UX & information-architecture wireframes (starting point, not final visual polish or final copy).
+    During implementation: keep UI copy minimal and consistent, treat all inline icons/illustrations as disposable
+    placeholders to be replaced with generated artwork and cohesive icons, and plan a dedicated visual/UI polish pass
+    after Phase 1 is working end-to-end.
   decision_sentence: >
-    How should Phase 1 plate layout controls (touch move/rotate, multi-select,
-    duplicate N×, move across plates, auto-arrange/consolidate) and the basic
-    print loop (2-up printer + plate visual cards, HA smart-plug auto-wake,
-    live & cached AMS slot mapping, RFID & non-RFID profile editing,
-    speculative background slicing with morphing summary bar & inline breakdown,
-    video + calibration + bed preheat options, 3D off-bed highlights, and
-    active fire-and-forget print execution) fit into BamStudio's mobile Print
-    Plates screens without crowding the 3D canvas or breaking iOS 26 Safari
-    full-bleed?
+    Complete end-to-end mobile UX for BamStudio Phase 1: plate layout (direct XY
+    drag, outward-precision Z-rotate, long-press context menu, hold+tap
+    multi-select, collision-free duplicate/clone), direct-action Left Plates
+    Drawer (drag plate-to-plate consolidate, drag parts, per-plate Select All,
+    Hide/Delete, Split by Material & Color), and unified Print Drawer (morphing
+    Slicing->Split bar, inline Slice Breakdown, multi-error & lint stack with
+    Show/Auto-Fix, 2-up Printer & Plate cards with HA smart-plug boot, Gestalt
+    AMS-first mapping & RFID/non-RFID Profile Editor, Video | Calib | Preheat
+    options with concise closed-state summaries, active host-owned execution,
+    inline hardware recovery, and 3D red off-bed highlights).
   settled:
-    - round_0: Baseline Print Plates canvas confirmed (floating top pill, World Portal, ViewCube, inset left drawer, Sliced rails, reusable inset right drawer).
-    - round_1: >
-        Option A (stay in Model view, no separate Edit Plate mode):
-        - Direct XY drag on selected part (no Move button); drag empty canvas to orbit; tap empty canvas or × to deselect.
+    - canvas_and_parts: >
+        Option A (no Edit Plate mode, no topbar ⊞ button):
+        - Direct XY drag on selected part; drag empty canvas to orbit; tap empty canvas or × to deselect.
         - Single unobtrusive Z-rotate handle on plate plane with outward-precision radial snap (45° inner -> 15° mid -> 1° outer).
-        - Slim bottom selection chip ([● Name | + | ⋯ | ×]); expands to quick bulk pills only when multiple parts selected.
-        - Long-press / ⋯ contextual menu houses Duplicate ×N, Move to Plate, Select Multiple, Select All on Plate, Auto-Arrange Plate, dedicated Rotate 3D/Lay Flat & Scale tools, Drop Pin Here, Hide, Delete.
-        - Multi-select: hold finger 1 on selected part + tap other parts with finger 2; tapping anywhere outside the long-press menu immediately dismisses it even while finger 1 stays held so multi-select can continue seamlessly; plus + button / menu fallback.
-        - Clone / Duplicate always auto-places collision-free (packs onto fewest plates when auto-pack is ON; otherwise nearest open spot on plate, or parked off-bed beside plate if full — never colliding).
-    - round_2: >
-        Direct-Action Left Plates Drawer (no topbar ⊞ button):
-        - Plates named "Plate 1", "Plate 2", etc. (never P1/P2, avoiding confusion with P1S/P2S printers).
-        - Drag any plate onto another plate to merge/consolidate; drag parts between plates.
-        - Expandable per-plate part lists with Hide & Delete controls on both plates and parts, checkboxes, per-plate Select All, and bulk Move / Dup / Hide / Delete / Consolidate bar.
+        - Slim bottom selection chip ([sq Name | + | ⋯ | ×]); expands to bulk pills (Dup ×N, To Plate, Pack, ⋯, All) only on multi-select.
+        - Long-press / ⋯ contextual menu: Duplicate ×N, Move to Plate, Select Multiple, Select All on Plate, Auto-Arrange Plate, Rotate 3D / Lay Flat, Scale, Drop Pin Here, Hide, Delete.
+        - Hold+tap multi-select: hold finger 1 on selected part + tap others with finger 2; tapping anywhere outside an open long-press menu dismisses it immediately even while finger 1 stays held so multi-select continues seamlessly.
+        - Duplicate ×N is a compact bottom card replacing the selection chip/bar (no full-screen scrim, keeping the 3D plate visible with live placement preview; ‹ returns to selection chip, × closes); always auto-places collision-free (packs onto fewest plates when auto-pack ON, else nearest open spot or parked off-bed beside plate if full).
+    - left_plates_drawer: >
+        Direct-Action Left Plates Drawer (inset floating card):
+        - Plates named "Plate 1", "Plate 2", "Plate 3" (never P1/P2).
+        - Drag plate onto plate to merge/consolidate; drag part row onto another plate to move.
+        - Expandable parts with checkboxes, per-plate Select All, Hide & Delete on both plates and parts, bulk bar (To Plate, Dup ×N, Hide, Delete, Consolidate).
         - 1-tap Consolidate acts on checked items (or all plates if none checked) with Undo toast.
-        - Quiet ⚙ popover next to Consolidate offers FFT Tight vs Bambu CLI, spacing (2/4/6mm/+Brim), 24-angle auto-rotate, Split by Material (default ON, bed-temp guard), and Split by Color (for solid-color parts).
-    - round_3: >
-        Unified Print Drawer & Fire-and-Forget Print Loop (no separate Confirm screen):
-        - Auto-slice when switching top segmented toggle to Sliced on an unsliced/edited plate.
-        - Opening Print drawer starts parallel speculative background slice AND HA smart-plug auto-wake if printer is OFF (multi-printer switching wakes new printer and turns off previous one ONLY if BamStudio woke it).
-        - Morphing Summary Card: shows MakerWorld/3MF pre-slice stats + blue Slicing… progress bar (no divider, spinner, or plate name), morphing cleanly into the 3-color Model/Flush/Tower bar with zero layout jump; tapping expands Slice Breakdown inline (solid/striped spool-color By-Filament bars, clickable Time|Weight By-Feature bars, deterministic 1-tap Split by Color tip).
-        - 2-up visual Hardware cards (always visible): Printer Card (custom illustration, live status/errors, boot progress bar inside; dropdown selector when >1 printer) beside Build Plate Card (Textured PEI/Smooth/SuperTack/Engineering illustration, no "Build Plate" label).
-        - AMS Filaments: subtle loading spinner beside header while booting/syncing (no verbose text); Gestalt single-line rows in canonical order [Slot] [24px rounded-square swatch] [Name] [Material tag] [right-aligned ~g]; aligned model row below with ↳, compact 13px amber ! between ↳ and uncovered 16px model swatch only for unconfirmed auto-pick color diffs, and right-aligned needed grams; red ⚠ on AMS grams when low; blank remaining for non-RFID; compatible-first dropdown (matching bright, incompatible dimmed 44%, left ✓ never hides grams).
-        - RFID & Non-RFID AMS Profile Editor: BOTH RFID trays (profile override for cloned RFIDs/custom profiles) and non-RFID trays editable; quick Material filter chips (narrowing profiles to that material) + Filament Profile picker + rounded-square color swatches on top, searchable My Spools & Profiles below.
-        - 3-up option dropdowns above Print CTA in order: [Video] (High-FPS Print Video, Keep Only on Failure, Bambu SD Timelapse) | [Calib] (Auto Bed Leveling, Flow Dynamics Calibration) | [Preheat] (Bed Preheat Soak temp + duration, auto-on for ASA/ABS/PA/PC).
-        - Direct Print CTA + Active Verbs: topbar & drawer show live verbs (Booting… -> Slicing… -> Preheating 24m… -> Sending… -> Printing), never "Queued"; Mac mini server finishes full pipeline even if app is closed, verifies live AMS matches cache on boot, and auto-aborts turning topbar Print button red with ! on any failure.
-        - Inline hardware recovery inside full Print Drawer (never hides settings): AMS offline shows inline Retry and auto-selects EXT External Spool so user can print immediately; Printer Not Responding stays inline with ↻ Retry & Cycle Plug.
-        - 3D Off-Bed / Cutter-Zone Highlight paints exact offending mesh corner glowing red + auto-frames on Show + 1-tap Auto-Fix / Fix & Slice.
-  open: []
-  constraints:
-    - iOS 26 Safari full-bleed: all floating drawers/sheets/popovers stay inset (>= 8px) from top:0 and bottom:0 and use visibility:hidden / display:none when closed.
-    - Apple HIG mobile touch targets (>= 44px rows/buttons, >= 38px pill controls).
-    - Official signed Bambu Studio + official cloud mode ON + Developer Mode OFF (bsgui :8011 + printer_gateway :8010 + HA smart outlet); never silently send a print if live AMS differs from cached AMS or if slice/lint/hardware errors occur.
+        - Quiet ⚙ popover: FFT Tight vs Bambu CLI, spacing (2/4/6mm/+Brim), 24-angle auto-rotate, Split by Material (default ON, bed-temp guard), Split by Color (solid-color parts).
+    - print_drawer_and_ams: >
+        Unified Print Drawer (no separate Confirm screen, no Re-Slice button):
+        - Auto-slice when switching top pill to Sliced on unsliced/edited plate.
+        - Opening Print starts parallel speculative background slice + HA smart-plug auto-wake if printer OFF.
+        - Morphing Summary Card: MakerWorld/3MF pre-slice stats + Slicing… progress bar (no divider/spinner/plate-name) morphing cleanly into exact stats + 3-color Model/Flush/Tower bar; tap to expand Slice Breakdown inline (single-column aligned breakdown, deterministic 1-tap Split by Color tip, color-safe solid/striped By-Filament bars, clickable Time|Weight By-Feature bars).
+        - 2-up visual Hardware cards (always visible): Printer Card (mini P1S illustration, boot bar inside, live status/errors; dropdown only if >1 printer — switching wakes new printer and shuts off previous ONLY if BamStudio woke it) + Build Plate Card (Textured PEI visual, no "Build Plate" label).
+        - AMS Filaments: subtle loading spinner beside header while booting/syncing; single-line Gestalt rows [Slot] [24px rounded-sq] [Name] [Mat] [aligned ~g]; aligned model row below with ↳, compact 13px ! cleanly between ↳ and uncovered 16px swatch ONLY for unconfirmed auto-pick color diffs, right-aligned needed g; red ⚠ on low AMS weight; blank remaining for non-RFID; compatible-first dropdown (matching bright, incompatible dimmed 44%, left ✓ never hides grams).
+        - RFID & Non-RFID AMS Profile Editor: BOTH RFID trays (profile override for cloned RFIDs/custom profiles) and non-RFID trays editable; quick Material filter chips narrow Profile picker & list below to that material, plus rounded-square color swatches on top.
+        - 3-up option dropdowns in order: [Video] (High-FPS, Keep Only on Failure, Bambu Timelapse -> closed summaries: Off / Hi-FPS / Hi-FPS · Fail / Timelapse / Hi-FPS + TL / Fail + TL) | [Calib] (Auto Bed Leveling, Flow Calibration -> Off / Bed Level / Flow / Bed + Flow) | [Preheat] (Bed Preheat Soak temp + time -> Off / 100° · 30m, auto-on for ASA/ABS/PA/PC).
+        - Multi-error & multi-type handling in Print Drawer: stacked by severity — (1) Hardware inline blockers (Printer/AMS offline with Retry/Cycle Plug/auto-EXT), (2) Blocking Slice Errors (red, always expanded with Show + 1-tap Auto-Fix; blocks Print CTA), (3) Non-blocking Lint Warnings (amber, collapsible summary when >1 warning with per-item Show/Swap; never blocks Print CTA).
+        - Active verbs (Booting… -> Slicing… -> Preheating 24m… -> Sending… -> Printing) — never "Queued"; host server completes pipeline even if app is closed, verifies live AMS on boot, and auto-aborts turning topbar Print button red with ! on any failure.
+        - Inline hardware recovery inside full Print Drawer: AMS offline shows inline Retry & auto-selects EXT so user can print immediately; Printer offline stays inline with ↻ Retry & Cycle Plug.
+        - 3D Off-Bed / Cutter-Zone Highlight paints exact clipped mesh region glowing red + auto-frames on Show + 1-tap Auto-Fix / Fix & Slice.
+  open:
+    - Confirm this complete 5-tab master prototype reflects every settled decision accurately with nothing lost before proceeding to design-doc.
 -->
 <style>
   :root {
@@ -77,16 +80,12 @@ decisions:
   }
 
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body {
-    margin: 0; padding: 0;
-    background: var(--board-bg); color: var(--text);
-    font: 13px/1.4 var(--sans);
-  }
+  html, body { margin: 0; padding: 0; background: var(--board-bg); color: var(--text); font: 13px/1.4 var(--sans); }
 
-  .board { max-width: 1460px; margin: 0 auto; padding: 20px 18px 40px; }
+  .board { max-width: 1620px; margin: 0 auto; padding: 18px 16px 44px; }
   .board-head {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--border);
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
   }
   .board-head h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
   .round-pill {
@@ -94,34 +93,54 @@ decisions:
     color: var(--ok); border: 1px solid rgba(56, 211, 123, 0.45); background: rgba(56, 211, 123, 0.12);
     padding: 6px 10px; border-radius: 999px;
   }
-  .board-sub { width: 100%; margin: 2px 0 0; color: var(--muted); max-width: 980px; font-size: 13px; }
+  .board-sub { width: 100%; margin: 2px 0 0; color: var(--muted); max-width: 1040px; font-size: 13px; }
 
-  .mob-switcher {
-    display: none; position: sticky; top: 8px; z-index: 30;
-    gap: 5px; padding: 5px; margin-bottom: 12px;
+  /* Always-available top 5-section navigation strip (great on BOTH phone and desktop!) */
+  .nav-tabs {
+    position: sticky; top: 8px; z-index: 40;
+    display: flex; gap: 5px; padding: 5px; margin-bottom: 16px;
     background: var(--glass-strong); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--glass-border); border-radius: 14px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    border: 1px solid var(--glass-border); border-radius: 14px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+    overflow-x: auto; -webkit-overflow-scrolling: touch;
   }
-  .mob-tab {
-    flex: 1 1 0; min-height: 40px; padding: 6px 5px; border-radius: 10px;
+  .nav-tab {
+    flex: 1 0 auto; min-height: 40px; padding: 6px 12px; border-radius: 10px;
     border: 1px solid transparent; background: transparent; color: var(--muted);
-    font: 600 11.5px/1.15 var(--sans); cursor: pointer; text-align: center;
+    font: 600 12px/1.15 var(--sans); cursor: pointer; white-space: nowrap; text-align: center;
   }
-  .mob-tab.active { background: var(--active-bg); border-color: var(--active-ring); color: var(--text); }
+  .nav-tab.active { background: var(--active-bg); border-color: var(--active-ring); color: #fff; }
 
-  .frames { display: grid; grid-template-columns: repeat(3, minmax(340px, 1fr)); gap: 22px; align-items: start; }
-  @media (max-width: 1120px) { .frames { grid-template-columns: repeat(2, minmax(330px, 1fr)); } }
+  /* Each major section displays its screens side-by-side on desktop, or tabbed cleanly on mobile */
+  .section-pane { display: none; }
+  .section-pane.active { display: block; }
 
-  .screen-col { display: flex; flex-direction: column; gap: 10px; }
-  .screen-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; }
-  .screen-head h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
+  .sec-intro {
+    margin: 0 0 14px; padding: 10px 13px; border-radius: 11px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-size: 12.5px; color: var(--muted);
+  }
+  .sec-intro strong { color: var(--text); }
+
+  .frames {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 390px));
+    gap: 20px;
+    align-items: start;
+    justify-content: start;
+  }
+
+  .screen-col { display: flex; flex-direction: column; gap: 9px; }
+  .screen-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
+  .screen-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
   .tag {
     font: 600 10px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.05em;
-    padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border);
+    padding: 4px 7px; border-radius: 6px; border: 1px solid var(--border);
     color: var(--muted); background: var(--panel); white-space: nowrap;
   }
   .tag.ok { color: var(--ok); border-color: rgba(56, 211, 123, 0.45); background: rgba(56, 211, 123, 0.10); }
   .tag.accent { color: var(--accent); border-color: var(--active-ring); background: rgba(61, 165, 255, 0.10); }
+  .tag.warn { color: var(--warn); border-color: rgba(244, 194, 68, 0.45); background: rgba(244, 194, 68, 0.10); }
   .tag.err { color: #ff9e9e; border-color: rgba(255, 84, 84, 0.45); background: rgba(255, 84, 84, 0.10); }
 
   .state-bar { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -130,17 +149,19 @@ decisions:
     border: 1px solid var(--border); background: var(--panel); color: var(--muted);
     font: 500 11.5px/1 var(--sans); cursor: pointer;
   }
-  .state-pill.active { background: var(--active-bg); border-color: var(--active-ring); color: var(--text); }
+  .state-pill.active { background: var(--active-bg); border-color: var(--active-ring); color: #fff; }
 
   .phone {
-    position: relative; width: 100%; max-width: 390px; height: 752px;
-    background: radial-gradient(circle at 40% 44%, rgba(86, 98, 122, 0.34), rgba(34, 39, 49, 0.92) 72%), #343a46;
+    position: relative; width: 100%; max-width: 390px; height: 744px;
+    background: radial-gradient(circle at 46% 44%, rgba(86, 98, 122, 0.34), rgba(34, 39, 49, 0.92) 72%), #343a46;
     border: 1.5px solid #3c4558; border-radius: 36px; overflow: hidden;
     box-shadow: 0 22px 50px rgba(0, 0, 0, 0.55);
   }
   .safe-top { height: 24px; display: flex; align-items: center; justify-content: center; }
   .notch { width: 88px; height: 18px; border-radius: 999px; background: #0d1015; }
+  .safe-home { position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%); width: 114px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.26); z-index: 25; }
 
+  /* Shared Topbar (clean: NO ⊞ button!) */
   .topbar {
     margin: 4px 10px 0; height: 46px; padding: 4px 5px;
     display: flex; align-items: center; justify-content: space-between; gap: 4px;
@@ -154,598 +175,734 @@ decisions:
     display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     font: 600 11.5px/1 var(--sans); white-space: nowrap; position: relative;
   }
+  .tb-btn.active { background: var(--active-bg); border-color: var(--active-ring); color: #fff; }
   .tb-btn.print-cta { background: rgba(30, 77, 130, 0.85); border-color: var(--active-ring); color: #fff; }
+  .tb-btn.print-ready { background: rgba(34, 118, 70, 0.72); border-color: rgba(56, 211, 123, 0.55); color: #e9fff1; }
   .tb-btn.print-err { background: rgba(168, 34, 40, 0.90); border-color: rgba(255, 110, 110, 0.85); color: #fff; box-shadow: 0 0 14px rgba(255, 84, 84, 0.55); }
   .tb-err-badge { position: absolute; top: -4px; right: -4px; width: 16px; height: 16px; border-radius: 999px; background: var(--err); border: 1.5px solid #16181f; color: #fff; font: 900 10px/13px var(--sans); text-align: center; }
   .tb-seg { display: inline-flex; padding: 2px; border-radius: 10px; background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(255, 255, 255, 0.08); gap: 2px; }
   .tb-seg span { padding: 7px 9px; border-radius: 8px; font: 600 11.5px/1 var(--sans); color: var(--muted); }
   .tb-seg span.active { background: var(--active-bg); color: var(--text); box-shadow: inset 0 0 0 1px var(--active-ring); }
   .tb-sep { width: 1px; height: 20px; background: rgba(255, 255, 255, 0.14); }
+  .tb-drop { height: 34px; padding: 0 7px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); display: inline-flex; align-items: center; gap: 4px; font: 600 11px/1 var(--sans); white-space: nowrap; }
+  .dot-cyan { width: 6px; height: 6px; border-radius: 999px; background: #47e0ff; }
   .scrim { position: absolute; inset: 0; background: rgba(8, 10, 14, 0.42); z-index: 6; }
 
-  .r-drawer {
-    position: absolute; top: 80px; right: 8px; bottom: 18px;
-    width: 336px; max-width: calc(100% - 16px);
-    padding: 11px; border-radius: 16px;
-    background: var(--glass-strong); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--glass-border); box-shadow: 0 18px 46px rgba(0, 0, 0, 0.70);
-    display: flex; flex-direction: column; gap: 9px; overflow-y: auto; z-index: 12;
-  }
-  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex: 0 0 auto; }
-  .drawer-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
-  .close-x { width: 28px; height: 28px; border-radius: 8px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; font-size: 14px; flex: 0 0 auto; }
+  /* Common Icons & Dots */
   .dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex: 0 0 auto; }
   .dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
   .dot.warn { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
   .dot.err { background: var(--err); box-shadow: 0 0 6px var(--err); }
-
+  .dot.off { background: #6b768c; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .mini-spin {
-    width: 12px; height: 12px; border-radius: 999px;
-    border: 2px solid rgba(244, 194, 68, 0.25); border-top-color: var(--warn);
-    display: inline-block; flex: 0 0 auto; animation: spin 0.9s linear infinite;
-  }
+  .mini-spin { width: 12px; height: 12px; border-radius: 999px; border: 2px solid rgba(244, 194, 68, 0.25); border-top-color: var(--warn); display: inline-block; flex: 0 0 auto; animation: spin 0.9s linear infinite; }
+  .mini-spin.white { border-color: rgba(255,255,255,0.25); border-top-color: #fff; }
+  .close-x { width: 28px; height: 28px; border-radius: 8px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; font-size: 14px; flex: 0 0 auto; }
 
-  /* ==================== MORPHING SUMMARY CARD (ZERO LAYOUT SHIFT!) ==================== */
-  /* Same bar slot morphs seamlessly from blue Slicing progress -> 3-color Model/Flush/Tower bar! */
-  .telemetry-card {
-    padding: 10px 11px; border-radius: 12px;
-    background: var(--card); border: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto;
+  /* ==================== TAB 1: CANVAS & PART MANIPULATION ==================== */
+  .portal { position: absolute; top: 82px; left: 10px; width: 52px; height: 52px; border-radius: 12px; background: linear-gradient(145deg, #273041, #191e28); border: 1px solid var(--glass-border); box-shadow: 0 8px 20px rgba(0,0,0,0.42); display: flex; flex-direction: column; align-items: center; justify-content: center; font: 600 8.5px/1.1 var(--sans); color: var(--muted); z-index: 4; }
+  .portal-mini { width: 26px; height: 20px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.22); background: linear-gradient(135deg, #e86a24 0 45%, #3a4659 45% 100%); margin-bottom: 3px; }
+  .undo-pill { position: absolute; top: 82px; right: 10px; height: 36px; padding: 3px; border-radius: 11px; background: var(--glass); backdrop-filter: blur(12px); border: 1px solid var(--glass-border); display: flex; align-items: center; gap: 3px; z-index: 5; }
+  .undo-pill span { width: 30px; height: 28px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; background: rgba(255,255,255,0.06); }
+  .undo-pill span.dim { color: rgba(143,154,174,0.42); background: transparent; }
+  .viewcube { position: absolute; left: 12px; bottom: 20px; width: 46px; height: 46px; border-radius: 10px; background: rgba(20, 24, 32, 0.80); backdrop-filter: blur(10px); border: 1px solid var(--glass-border); display: flex; align-items: center; justify-content: center; font: 700 8.5px/1.15 var(--mono); color: var(--muted); text-align: center; z-index: 4; }
+  .viewcube.lifted { bottom: 106px; }
+
+  .bed-wrap { position: absolute; inset: 138px 14px 96px 14px; display: flex; align-items: center; justify-content: center; }
+  .bed {
+    position: relative; width: 294px; height: 290px; border-radius: 14px;
+    background: linear-gradient(to right, rgba(255,255,255,0.06) 1px, transparent 1px) 0 0 / 28px 28px, linear-gradient(to bottom, rgba(255,255,255,0.06) 1px, transparent 1px) 0 0 / 28px 28px, linear-gradient(180deg, #272d38, #1f242e);
+    border: 1.5px solid #525c6e; box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
   }
+  .bed-meta { position: absolute; top: 8px; left: 10px; font: 600 10px/1 var(--mono); color: var(--muted); }
+  .excl-zone { position: absolute; left: 6px; bottom: 6px; width: 34px; height: 44px; border-radius: 5px; border: 1px dashed rgba(244,194,68,0.55); background: repeating-linear-gradient(-45deg, rgba(244,194,68,0.12) 0 4px, transparent 4px 8px); display: flex; align-items: center; justify-content: center; font: 600 7.5px/1.1 var(--mono); color: rgba(244,194,68,0.85); text-align: center; }
+
+  .part { position: absolute; border-radius: 9px; padding: 6px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; font: 600 10.5px/1.2 var(--sans); color: #fff; box-shadow: 0 6px 14px rgba(0,0,0,0.35); }
+  .part.orange { background: linear-gradient(155deg, #d86b2b, #a84918); border: 1.5px solid rgba(255,190,140,0.45); }
+  .part.slate { background: linear-gradient(155deg, #4b5669, #313947); border: 1.5px solid rgba(190,205,230,0.28); }
+  .part.blue { background: linear-gradient(155deg, #2d6fb8, #1e4b80); border: 1.5px solid rgba(140,200,255,0.4); }
+  .part.selected { box-shadow: 0 0 0 2.5px var(--accent), 0 0 18px rgba(61,165,255,0.42); }
+  .part .sub { font: 500 9px/1 var(--mono); color: rgba(255,255,255,0.80); margin-top: 2px; }
+  .sel-badge { position: absolute; top: -8px; right: -8px; width: 20px; height: 20px; border-radius: 999px; background: var(--accent); color: #0b1420; font: 700 10px/20px var(--mono); text-align: center; }
+  .z-tether { position: absolute; left: 50%; top: -22px; width: 1.5px; height: 22px; background: rgba(61,165,255,0.78); transform: translateX(-50%); }
+  .z-handle { position: absolute; left: 50%; top: -42px; transform: translateX(-50%); width: 28px; height: 28px; border-radius: 999px; background: rgba(20,24,32,0.92); border: 2px solid var(--accent); color: #fff; font-size: 14px; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
+  .drag-hint { position: absolute; left: 50%; bottom: -21px; transform: translateX(-50%); padding: 2px 7px; border-radius: 999px; background: rgba(17,19,24,0.86); border: 1px solid rgba(61,165,255,0.45); font: 600 9px/1.2 var(--mono); color: #dceeff; white-space: nowrap; }
+
+  .radial-stage { position: absolute; left: 50%; top: 48%; transform: translate(-50%, -50%); width: 256px; height: 256px; pointer-events: none; }
+  .ring { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 999px; }
+  .ring.r45 { width: 112px; height: 112px; border: 1.5px dashed rgba(255,255,255,0.25); }
+  .ring.r15 { width: 176px; height: 176px; border: 2px solid rgba(61,165,255,0.72); background: rgba(61,165,255,0.07); }
+  .ring.r1 { width: 244px; height: 244px; border: 1.5px dashed rgba(255,255,255,0.18); }
+  .ring-lbl { position: absolute; left: 50%; transform: translateX(-50%); padding: 2px 6px; border-radius: 6px; font: 600 8.5px/1 var(--mono); white-space: nowrap; }
+  .ring-lbl.l45 { top: 68px; background: rgba(17,19,24,0.85); color: var(--muted); }
+  .ring-lbl.l15 { top: 32px; background: var(--active-bg); color: #fff; border: 1px solid var(--active-ring); }
+  .ring-lbl.l1 { top: -3px; background: rgba(17,19,24,0.85); color: var(--muted); }
+  .finger-tether { position: absolute; left: 50%; top: 50%; width: 88px; height: 2px; background: linear-gradient(90deg, rgba(61,165,255,0.4), var(--accent)); transform-origin: left center; transform: rotate(-30deg); }
+  .finger-puck { position: absolute; right: -14px; top: -13px; width: 28px; height: 28px; border-radius: 999px; background: rgba(61,165,255,0.28); border: 2px solid var(--accent); display: flex; align-items: center; justify-content: center; font-size: 11px; color: #fff; }
+  .angle-hud { position: absolute; top: 82px; left: 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--active-ring); font: 700 11.5px/1 var(--mono); color: #fff; display: flex; align-items: center; gap: 7px; white-space: nowrap; z-index: 9; }
+
+  .slim-chip { position: absolute; right: 10px; bottom: 20px; left: 68px; min-height: 46px; padding: 4px 5px 4px 10px; border-radius: 14px; background: var(--glass-strong); backdrop-filter: blur(16px); border: 1px solid rgba(61,165,255,0.45); box-shadow: 0 12px 30px rgba(0,0,0,0.55); display: flex; align-items: center; gap: 6px; z-index: 12; }
+  .slim-chip.bulk { left: 10px; flex-direction: column; align-items: stretch; padding: 7px 8px; gap: 6px; }
+  .chip-row { display: flex; align-items: center; gap: 6px; min-height: 32px; }
+  .chip-title { flex: 1 1 auto; font: 600 12.5px/1.15 var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip-title small { color: var(--muted); font-weight: 500; font-size: 10px; display: block; }
+  .chip-btn { min-width: 34px; height: 34px; padding: 0 9px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); color: var(--text); font: 600 11.5px/1 var(--sans); display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; }
+  .chip-btn.on { background: var(--active-bg); border-color: var(--active-ring); }
+  .chip-btn.primary { background: var(--cta); border-color: var(--active-ring); color: #fff; }
+  .bulk-row { display: flex; gap: 5px; }
+  .bulk-row .chip-btn { flex: 1 1 0; height: 38px; }
+  .part.ghost { background: rgba(61,165,255,0.14); border: 1.5px dashed rgba(61,165,255,0.62); color: #cde6ff; box-shadow: none; }
+  .dup-dock { position: absolute; left: 10px; right: 10px; bottom: 20px; padding: 9px 10px; border-radius: 15px; background: var(--glass-strong); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border: 1px solid var(--active-ring); box-shadow: 0 14px 34px rgba(0,0,0,0.64); display: flex; flex-direction: column; gap: 7px; z-index: 14; }
+  .dup-head { display: flex; align-items: center; gap: 6px; }
+  .dup-head strong { flex: 1 1 auto; font: 600 12.5px/1.15 var(--sans); }
+  .dup-step-row { display: flex; align-items: center; gap: 5px; }
+  .dup-stepper { display: inline-flex; align-items: center; gap: 5px; padding: 2px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border); }
+  .dup-stepper span { width: 26px; height: 26px; border-radius: 7px; background: var(--card); display: inline-flex; align-items: center; justify-content: center; font: 700 13px/1 var(--mono); }
+  .dup-stepper strong { min-width: 24px; text-align: center; font: 700 12px/1 var(--mono); }
+  .dup-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dup-pack-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+
+  .ctx-menu { position: absolute; left: 20px; right: 20px; bottom: 22px; border-radius: 16px; background: rgba(24,29,38,0.97); backdrop-filter: blur(22px); border: 1px solid rgba(255,255,255,0.16); box-shadow: 0 22px 54px rgba(0,0,0,0.75); overflow: hidden; z-index: 15; }
+  .ctx-head { padding: 9px 13px; border-bottom: 1px solid rgba(255,255,255,0.10); display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+  .ctx-head strong { color: var(--text); font-size: 13px; }
+  .ctx-item { min-height: 41px; padding: 0 13px; display: flex; align-items: center; justify-content: space-between; font: 500 13px/1 var(--sans); border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .ctx-item:last-child { border-bottom: none; }
+  .ctx-item.sep-top { border-top: 4px solid rgba(0,0,0,0.35); }
+  .ctx-item.danger { color: #ff7a7a; }
+  .ctx-item .hint { font-size: 11px; color: var(--muted); }
+
+  /* ==================== TAB 2: DIRECT-ACTION LEFT PLATES DRAWER ==================== */
+  .l-drawer { position: absolute; top: 80px; left: 8px; bottom: 18px; width: 334px; max-width: calc(100% - 16px); padding: 10px; border-radius: 16px; background: var(--glass-strong); backdrop-filter: blur(18px); border: 1px solid var(--glass-border); box-shadow: 0 18px 46px rgba(0,0,0,0.68); display: flex; flex-direction: column; gap: 8px; overflow-y: auto; z-index: 12; }
+  .sec-box { border: 1px solid var(--border); border-radius: 12px; background: rgba(24,28,35,0.85); padding: 8px; display: flex; flex-direction: column; gap: 6px; position: relative; }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .sec-title { font: 700 10px/1 var(--sans); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
+  .count-pill { padding: 2px 6px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--text); font: 600 10px/1 var(--mono); }
+  .tiny-btn { min-height: 29px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); font: 600 11px/1 var(--sans); display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .tiny-btn.primary { background: var(--active-bg); border-color: var(--active-ring); color: #fff; }
+  .tiny-btn.icon-only { padding: 0; width: 29px; justify-content: center; }
+
+  .plate-card { border-radius: 11px; border: 1px solid var(--border); background: var(--card); overflow: hidden; }
+  .plate-card.active { border-color: var(--active-ring); background: #1c2c3f; }
+  .plate-card.drop-target { border: 2px solid var(--ok); background: rgba(26,62,46,0.65); }
+  .drop-banner { padding: 5px 9px; background: rgba(56,211,123,0.20); border-top: 1px solid rgba(56,211,123,0.45); font: 600 10.5px/1.2 var(--sans); color: #c3f7d8; display: flex; justify-content: space-between; }
+  .plate-main { min-height: 50px; padding: 6px 8px; display: flex; align-items: center; gap: 7px; }
+  .grip { color: rgba(143,154,174,0.52); font: 700 12px/1 var(--mono); letter-spacing: -2px; flex: 0 0 auto; }
+  .bed-thumb { width: 34px; height: 34px; border-radius: 6px; border: 1px solid #49556b; background: #171b22; position: relative; flex: 0 0 auto; overflow: hidden; }
+  .bt-p { position: absolute; border-radius: 2px; }
+  .plate-info { flex: 1 1 auto; min-width: 0; }
+  .plate-name { font: 600 12px/1.2 var(--sans); }
+  .plate-sub { font-size: 10px; color: var(--muted); margin-top: 2px; display: flex; align-items: center; gap: 4px; }
+  .icon-sq { width: 28px; height: 28px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.04); color: var(--muted); display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; flex: 0 0 auto; }
+  .icon-sq.danger { color: #ff8c8c; }
+  .floating-drag { position: absolute; left: 22px; right: 6px; top: 128px; padding: 7px 9px; border-radius: 11px; background: rgba(34,43,58,0.97); border: 1.5px solid var(--accent); box-shadow: 0 18px 34px rgba(0,0,0,0.72); transform: rotate(2deg); display: flex; align-items: center; gap: 7px; z-index: 20; }
+
+  .part-list { border-top: 1px solid rgba(255,255,255,0.08); background: rgba(14,17,23,0.58); padding: 5px 6px; display: flex; flex-direction: column; gap: 4px; }
+  .part-list-bar { display: flex; align-items: center; justify-content: space-between; padding: 1px 3px 2px; font-size: 10px; color: var(--muted); }
+  .link-pill { padding: 2px 7px; border-radius: 6px; border: 1px solid rgba(61,165,255,0.4); background: rgba(61,165,255,0.10); color: var(--accent); font: 600 10px/1.2 var(--sans); }
+  .part-item { min-height: 36px; padding: 4px 6px; border-radius: 7px; background: rgba(255,255,255,0.035); border: 1px solid transparent; display: flex; align-items: center; gap: 6px; font-size: 11.5px; }
+  .part-item.checked { background: rgba(30,66,104,0.45); border-color: rgba(61,165,255,0.45); }
+  .part-item.hidden-part { opacity: 0.48; }
+  .chk { width: 17px; height: 17px; border-radius: 5px; border: 1.5px solid #596780; display: inline-flex; align-items: center; justify-content: center; font-size: 10.5px; flex: 0 0 auto; }
+  .chk.on { background: var(--accent); border-color: var(--accent); color: #0b1420; font-weight: 800; }
+
+  .drawer-bulk { margin-top: auto; padding: 7px; border-radius: 11px; background: rgba(22,34,52,0.96); border: 1px solid var(--active-ring); display: flex; flex-direction: column; gap: 6px; }
+  .drawer-bulk-btns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .db-btn { min-height: 36px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06); color: var(--text); font: 600 10.5px/1 var(--sans); display: flex; align-items: center; justify-content: center; }
+  .db-btn.primary { background: var(--cta); border-color: var(--active-ring); color: #fff; }
+  .db-btn.danger { color: #ff8c8c; }
+  .accord-row { min-height: 36px; padding: 5px 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(24,28,35,0.85); display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .accord-row strong { color: var(--text); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; }
+
+  /* ==================== TAB 3-5: UNIFIED PRINT DRAWER, AMS, OPTIONS & ERRORS ==================== */
+  .r-drawer { position: absolute; top: 80px; right: 8px; bottom: 18px; width: 336px; max-width: calc(100% - 16px); padding: 11px; border-radius: 16px; background: var(--glass-strong); backdrop-filter: blur(18px); border: 1px solid var(--glass-border); box-shadow: 0 18px 46px rgba(0,0,0,0.70); display: flex; flex-direction: column; gap: 9px; overflow-y: auto; z-index: 12; }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex: 0 0 auto; }
+  .drawer-head h3 { margin: 0; font-size: 14.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+
+  .telemetry-card { padding: 9px 11px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto; }
+  .telemetry-card.expanded { border-color: var(--active-ring); }
   .stat-row { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 6px; align-items: center; }
   .stat { text-align: center; }
   .stat strong { display: block; font: 700 14.5px/1.1 var(--mono); color: var(--text); }
-  .stat strong.est { color: rgba(230, 235, 242, 0.65); }
+  .stat strong.est { color: rgba(230,235,242,0.65); }
   .stat span { display: block; font-size: 9.5px; color: var(--muted); margin-top: 2px; }
-  .morph-track { height: 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; display: flex; }
+  .morph-track { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; display: flex; }
   .morph-slice { width: 54%; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2b7de9, #57c7ff); }
-  .morph-sub {
-    display: flex; justify-content: space-between; align-items: center;
-    margin-top: -3px;
-    font: 500 10px/1 var(--mono); color: var(--muted);
-  }
+  .morph-sub { display: flex; justify-content: space-between; margin-top: -3px; font: 500 10px/1 var(--mono); color: var(--muted); }
 
-  /* 2-Up Hardware Cards */
+  /* Inline Expanded Slice Breakdown */
+  .inline-bd { border-top: 1px solid rgba(255,255,255,0.08); padding-top: 8px; display: flex; flex-direction: column; gap: 9px; }
+  .b-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+  .b-dot { width: 9px; height: 9px; border-radius: 3px; flex: 0 0 auto; }
+  .b-lbl { flex: 1 1 auto; }
+  .b-val { font: 600 11.5px/1 var(--mono); }
+  .b-pct { width: 32px; text-align: right; font: 500 10.5px/1 var(--mono); color: var(--muted); }
+  .tip-strip { padding: 7px 9px; border-radius: 9px; background: rgba(61,165,255,0.10); border: 1px solid rgba(61,165,255,0.35); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: #cde6ff; }
+  .tip-action { padding: 5px 8px; border-radius: 7px; background: var(--cta); border: 1px solid var(--active-ring); color: #fff; font: 600 10px/1 var(--sans); white-space: nowrap; }
+  .spool-bd { display: flex; flex-direction: column; gap: 4px; }
+  .spool-bd-top { display: flex; align-items: center; gap: 7px; font-size: 11px; }
+  .spool-bd-bar { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; display: flex; }
+  .hatch-orange { background: repeating-linear-gradient(-45deg, rgba(232,106,36,0.75) 0 3px, rgba(16,20,28,0.78) 3px 6px); }
+  .hatch-yellow { background: repeating-linear-gradient(-45deg, rgba(242,201,76,0.78) 0 3px, rgba(16,20,28,0.78) 3px 6px); }
+  .mini-seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border); gap: 2px; }
+  .mini-seg button { border: none; background: transparent; color: var(--muted); padding: 3px 8px; border-radius: 5px; font: 600 10px/1 var(--sans); cursor: pointer; }
+  .mini-seg button.active { background: var(--active-bg); color: #fff; box-shadow: inset 0 0 0 1px var(--active-ring); }
+  .ft-row { display: flex; flex-direction: column; gap: 3px; }
+  .ft-top { display: flex; justify-content: space-between; font-size: 11px; }
+  .ft-top span { display: inline-flex; align-items: center; gap: 5px; }
+  .ft-top strong { font: 600 10.5px/1 var(--mono); color: var(--muted); }
+  .ft-track { height: 5px; border-radius: 999px; background: rgba(255,255,255,0.07); overflow: hidden; }
+  .ft-fill { height: 100%; border-radius: 999px; }
+
   .hw-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; flex: 0 0 auto; }
-  .hw-card {
-    padding: 8px 9px; border-radius: 12px;
-    background: var(--card); border: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 6px; min-height: 68px; justify-content: space-between;
-  }
-  .hw-card.waking { border-color: rgba(244, 194, 68, 0.45); }
-  .hw-card.err { border-color: rgba(255, 84, 84, 0.62); background: rgba(54, 18, 22, 0.70); }
+  .hw-card { padding: 8px 9px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; min-height: 66px; justify-content: space-between; }
+  .hw-card.waking { border-color: rgba(244,194,68,0.45); }
+  .hw-card.err { border-color: rgba(255,84,84,0.62); background: rgba(54,18,22,0.70); }
   .hw-top { display: flex; align-items: center; gap: 8px; }
   .hw-meta { flex: 1 1 auto; min-width: 0; }
-  .hw-meta strong { display: block; font: 600 12px/1.15 var(--sans); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .hw-meta span { display: flex; align-items: center; gap: 4px; font: 500 9.5px/1.2 var(--mono); color: var(--muted); margin-top: 2px; white-space: nowrap; }
-
-  .printer-illus {
-    width: 30px; height: 34px; border-radius: 5px; flex: 0 0 auto; position: relative;
-    background: linear-gradient(160deg, #3c4452, #252b35); border: 1.5px solid #637086;
-    display: flex; align-items: center; justify-content: center;
-  }
+  .hw-meta strong { display: block; font: 600 12px/1.15 var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hw-meta span { display: flex; align-items: center; gap: 4px; font: 500 9.5px/1.2 var(--mono); color: var(--muted); margin-top: 2px; }
+  .printer-illus { width: 30px; height: 34px; border-radius: 5px; flex: 0 0 auto; position: relative; background: linear-gradient(160deg, #3c4452, #252b35); border: 1.5px solid #637086; display: flex; align-items: center; justify-content: center; }
   .printer-illus::before { content: ""; width: 20px; height: 20px; border-radius: 2px; background: linear-gradient(145deg, rgba(61,165,255,0.14), rgba(14,17,22,0.85)); border: 1px solid rgba(255,255,255,0.22); margin-top: 4px; }
   .printer-illus::after { content: ""; position: absolute; top: 3px; left: 5px; right: 5px; height: 2px; border-radius: 99px; background: var(--ok); }
   .printer-illus.waking::after { background: var(--warn); }
   .printer-illus.err::after { background: var(--err); }
-  .boot-track { height: 4px; border-radius: 999px; background: rgba(0, 0, 0, 0.45); overflow: hidden; }
+  .boot-track { height: 4px; border-radius: 999px; background: rgba(0,0,0,0.45); overflow: hidden; }
   .boot-fill { width: 42%; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #d99b26, #f4c244); }
-
-  .plate-illus {
-    width: 32px; height: 28px; border-radius: 5px; flex: 0 0 auto; position: relative;
-    background: radial-gradient(rgba(255, 224, 150, 0.28) 1px, transparent 1px) 0 0 / 5px 5px, linear-gradient(145deg, #6d572a, #41341b);
-    border: 1.5px solid #a88844;
-  }
+  .plate-illus { width: 32px; height: 28px; border-radius: 5px; flex: 0 0 auto; position: relative; background: radial-gradient(rgba(255,224,150,0.28) 1px, transparent 1px) 0 0 / 5px 5px, linear-gradient(145deg, #6d572a, #41341b); border: 1.5px solid #a88844; }
   .plate-illus::after { content: ""; position: absolute; bottom: -4px; left: 50%; transform: translateX(-50%); width: 12px; height: 4px; border-radius: 0 0 3px 3px; background: #8c7036; border: 1px solid #a88844; border-top: none; }
 
-  /* Compact Inline Hardware Error Strip (keeps the entire Print Drawer intact!) */
-  .inline-strip {
-    padding: 7px 9px; border-radius: 10px;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    font-size: 11px; flex: 0 0 auto;
-  }
-  .inline-strip.err { background: rgba(58, 18, 22, 0.86); border: 1px solid rgba(255, 84, 84, 0.55); color: #ffd0d0; }
-  .inline-strip.warn { background: rgba(54, 42, 16, 0.78); border: 1px solid rgba(244, 194, 68, 0.48); color: #f8d778; }
-  .strip-acts { display: inline-flex; gap: 5px; flex: 0 0 auto; }
-  .strip-btn {
-    padding: 4px 8px; border-radius: 7px;
-    background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.22);
-    color: #fff; font: 600 10.5px/1 var(--sans); white-space: nowrap;
-  }
-
   .sec-row { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; flex: 0 0 auto; }
-  .sec-title { font: 700 10px/1 var(--sans); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
   .tiny-link { font: 600 11px/1 var(--sans); color: var(--accent); }
 
-  /* AMS Cards — small crisp 13px ! sits cleanly next to Sky Blue WITHOUT overlapping ↳ OR the swatch! */
   .map-list { display: flex; flex-direction: column; gap: 6px; position: relative; flex: 0 0 auto; }
   .ams-card { border-radius: 11px; background: var(--card); border: 1px solid var(--border); overflow: hidden; }
+  .ams-card.open { border-color: var(--active-ring); }
   .ams-row { min-height: 42px; padding: 5px 9px; display: flex; align-items: center; gap: 8px; }
-  .slot-tag { font: 700 10.5px/1 var(--mono); padding: 4px 0; width: 28px; text-align: center; border-radius: 6px; background: rgba(255, 255, 255, 0.10); color: #fff; flex: 0 0 auto; }
-  .slot-tag.ext { background: rgba(61, 165, 255, 0.20); color: #b8dcff; border: 1px solid rgba(61, 165, 255, 0.40); }
-  .sq-swatch { width: 22px; height: 22px; border-radius: 6px; border: 1.5px solid rgba(255, 255, 255, 0.35); flex: 0 0 auto; }
-  .sq-swatch-sm { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid rgba(255, 255, 255, 0.35); flex: 0 0 auto; }
+  .slot-tag { font: 700 10.5px/1 var(--mono); padding: 4px 0; width: 28px; text-align: center; border-radius: 6px; background: rgba(255,255,255,0.10); color: #fff; flex: 0 0 auto; }
+  .slot-tag.ext { background: rgba(61,165,255,0.20); color: #b8dcff; border: 1px solid rgba(61,165,255,0.40); }
+  .sq-swatch { width: 22px; height: 22px; border-radius: 6px; border: 1.5px solid rgba(255,255,255,0.35); flex: 0 0 auto; }
+  .sq-swatch-sm { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid rgba(255,255,255,0.35); flex: 0 0 auto; }
   .name-mat { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 5px; }
   .spool-nm { font: 600 12px/1.15 var(--sans); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mat-tag { font: 600 9.5px/1 var(--mono); padding: 2px 5px; border-radius: 5px; background: rgba(255, 255, 255, 0.08); color: var(--muted); flex: 0 0 auto; }
-  .mat-tag.match { background: rgba(61, 165, 255, 0.16); color: #b9e0ff; border: 1px solid rgba(61, 165, 255, 0.35); }
-  .grams-col { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 50px; font: 600 11px/1 var(--mono); color: var(--muted); white-space: nowrap; flex: 0 0 auto; }
+  .mat-tag { font: 600 9.5px/1 var(--mono); padding: 2px 5px; border-radius: 5px; background: rgba(255,255,255,0.08); color: var(--muted); flex: 0 0 auto; }
+  .mat-tag.match { background: rgba(61,165,255,0.16); color: #b9e0ff; border: 1px solid rgba(61,165,255,0.35); }
+  .grams-col { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 52px; font: 600 11px/1 var(--mono); color: var(--muted); white-space: nowrap; flex: 0 0 auto; }
+  .grams-col.low { color: #ff7b7b; font-weight: 700; }
   .chev-slot { width: 11px; text-align: right; color: var(--muted); font-size: 11px; flex: 0 0 auto; }
-
-  .model-row { min-height: 27px; padding: 3px 9px; border-top: 1px solid rgba(255, 255, 255, 0.06); background: rgba(13, 16, 22, 0.55); display: flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--muted); }
-  /* Clean two-slot left gutter: ↳ on far left, tiny 13px ! right beside swatch — zero overlap! */
+  .model-row { min-height: 27px; padding: 3px 9px; border-top: 1px solid rgba(255,255,255,0.06); background: rgba(13,16,22,0.55); display: flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--muted); }
   .model-gutter { width: 28px; display: flex; align-items: center; justify-content: space-between; padding: 0 1px; flex: 0 0 auto; }
-  .arrow-sub { font: 600 10.5px/1 var(--mono); color: rgba(143, 154, 174, 0.45); }
-  .warn-sm {
-    width: 13px; height: 13px; border-radius: 999px;
-    background: var(--warn); color: #16181f;
-    font: 900 9px/13px var(--sans); text-align: center;
-    flex: 0 0 auto;
-  }
+  .arrow-sub { font: 600 10.5px/1 var(--mono); color: rgba(143,154,174,0.45); }
+  .warn-sm { width: 13px; height: 13px; border-radius: 999px; background: var(--warn); color: #16181f; font: 900 9px/13px var(--sans); text-align: center; flex: 0 0 auto; }
   .model-sw-wrap { width: 22px; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 
-  /* ==================== 3-UP COMPACT OPTIONS STRIP (PREHEAT | CALIB | VIDEO) ==================== */
+  .ams-popover { position: absolute; left: 0; right: 0; top: 74px; border-radius: 13px; background: rgba(18,22,30,0.99); border: 1px solid var(--active-ring); box-shadow: 0 20px 48px rgba(0,0,0,0.85); overflow: hidden; z-index: 25; }
+  .dd-sec-lbl { padding: 6px 10px 4px; font: 700 9.5px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: rgba(255,255,255,0.02); }
+  .dd-item { min-height: 42px; padding: 0 10px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12px; }
+  .dd-item.sel { background: rgba(30,66,104,0.62); box-shadow: inset 3px 0 0 var(--accent); }
+  .dd-item.dimmed { opacity: 0.44; }
+  .dd-item.foot { background: rgba(61,165,255,0.09); color: var(--accent); font-weight: 600; justify-content: space-between; border-bottom: none; }
+  .sel-chk { width: 13px; font-size: 12px; font-weight: 800; color: var(--accent); text-align: center; flex: 0 0 auto; }
+
+  /* 3-Up Options Strip: Video | Calib | Preheat (Approved Final Order!) */
   .opt3-strip { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; flex: 0 0 auto; }
-  .opt3-btn {
-    min-height: 40px; padding: 5px 7px; border-radius: 10px;
-    background: var(--card); border: 1px solid var(--border);
-    display: flex; flex-direction: column; justify-content: center; gap: 2px;
-    position: relative;
-  }
-  .opt3-btn.heat-on {
-    border-color: rgba(244, 162, 68, 0.55);
-    background: rgba(68, 42, 18, 0.45);
-  }
-  .opt3-btn.open { border-color: var(--active-ring); background: var(--active-bg); }
-  .opt3-btn strong { font-size: 9px; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; display: flex; justify-content: space-between; align-items: center; }
+  .opt3-btn { min-height: 40px; padding: 5px 7px; border-radius: 10px; background: var(--card); border: 1px solid var(--border); display: flex; flex-direction: column; justify-content: center; gap: 2px; }
+  .opt3-btn.heat-on { border-color: rgba(244,162,68,0.55); background: rgba(68,42,18,0.45); }
+  .opt3-btn strong { font-size: 9px; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; display: flex; justify-content: space-between; }
   .opt3-btn span { font-size: 11px; color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .opt3-btn.heat-on span { color: #ffd49c; }
 
-  /* Preheat Popover (Col 2) */
-  .pop-card {
-    padding: 11px; border-radius: 14px;
-    background: rgba(18, 22, 30, 0.99); border: 1px solid rgba(244, 162, 68, 0.50);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78);
-    display: flex; flex-direction: column; gap: 10px;
-  }
-  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .toggle { width: 40px; height: 24px; border-radius: 999px; background: #364054; position: relative; flex: 0 0 auto; }
-  .toggle.on { background: #e88a34; }
-  .toggle::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 999px; background: #fff; }
-  .toggle.on::after { left: auto; right: 3px; }
-  .chip-row { display: flex; gap: 5px; }
-  .p-chip {
-    flex: 1 1 0; min-height: 34px; border-radius: 8px;
-    border: 1px solid var(--border); background: var(--card); color: var(--muted);
-    font: 600 11.5px/1 var(--mono); display: flex; align-items: center; justify-content: center;
-  }
-  .p-chip.on { background: rgba(232, 138, 52, 0.24); border-color: rgba(244, 162, 68, 0.65); color: #ffe0b5; }
-  .heat-note {
-    padding: 7px 9px; border-radius: 9px;
-    background: rgba(244, 162, 68, 0.10); border: 1px solid rgba(244, 162, 68, 0.30);
-    font-size: 11px; color: #f6d3a0; line-height: 1.35;
-  }
-
-  /* CTA */
   .cta-stack { margin-top: auto; display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
-  .btn-print-hero {
-    min-height: 50px; padding: 7px 14px; border-radius: 13px;
-    background: linear-gradient(180deg, #279c5b, #1d7a46);
-    border: 1px solid rgba(56, 211, 123, 0.65); color: #fff;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-    box-shadow: 0 8px 20px rgba(29, 122, 70, 0.35);
-  }
-  .btn-print-hero.disabled { background: #252b36; border-color: rgba(255, 84, 84, 0.45); box-shadow: none; }
+  .btn-print-hero { min-height: 50px; padding: 7px 14px; border-radius: 13px; background: linear-gradient(180deg, #279c5b, #1d7a46); border: 1px solid rgba(56,211,123,0.65); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; box-shadow: 0 8px 20px rgba(29,122,70,0.35); }
+  .btn-print-hero.disabled { background: #252b36; border-color: rgba(255,84,84,0.45); box-shadow: none; }
   .btn-print-hero.disabled strong { color: #ff9e9e; }
   .btn-print-hero strong { font: 700 14px/1 var(--sans); }
   .btn-print-hero span { display: inline-flex; align-items: center; gap: 5px; font: 500 10px/1 var(--mono); color: #d6ffe6; }
+  .cta-row { display: flex; gap: 7px; }
+  .btn-cta { flex: 1 1 auto; min-height: 40px; border-radius: 10px; border: 1px solid var(--active-ring); background: var(--cta); color: #fff; font: 700 12.5px/1 var(--sans); display: flex; align-items: center; justify-content: center; }
+  .btn-sec { min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font: 600 12px/1 var(--sans); display: flex; align-items: center; justify-content: center; }
 
-  .notes { padding: 12px 13px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); font-size: 12px; color: var(--muted); }
+  /* Popovers, Checkboxes, Profile Editor, Inline Recovery, 3D Error */
+  .chk-pop { padding: 8px; border-radius: 12px; background: rgba(18,22,30,0.99); border: 1px solid var(--active-ring); display: flex; flex-direction: column; gap: 4px; }
+  .chk-row { min-height: 38px; padding: 5px 8px; border-radius: 8px; display: flex; align-items: center; gap: 8px; font-size: 12px; background: rgba(255,255,255,0.03); }
+  .chk-row.sub { margin-left: 18px; background: rgba(61,165,255,0.07); border: 1px solid rgba(61,165,255,0.22); }
+  .chk-lbl small { display: block; font-size: 10px; color: var(--muted); }
+
+  .chip-group { display: flex; gap: 5px; flex-wrap: wrap; }
+  .g-chip { min-height: 30px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font: 600 11px/1 var(--mono); display: inline-flex; align-items: center; }
+  .g-chip.on { background: var(--active-bg); border-color: var(--active-ring); color: #fff; }
+  .profile-pick { min-height: 44px; padding: 7px 10px; border-radius: 10px; background: var(--card); border: 1px solid var(--active-ring); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .profile-pick strong { display: block; font-size: 12.5px; }
+  .profile-pick span { display: block; font: 500 10px/1.2 var(--mono); color: #b8dcff; margin-top: 2px; }
+  .swatch-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .sw-pick { width: 30px; height: 30px; border-radius: 8px; border: 2px solid rgba(255,255,255,0.18); }
+  .sw-pick.on { border-color: #fff; box-shadow: 0 0 0 2.5px var(--accent); }
+  .lib-row { min-height: 40px; padding: 5px 9px; border-radius: 9px; background: var(--card); border: 1px solid var(--border); display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .lib-meta { font: 500 9.5px/1.2 var(--mono); color: var(--muted); display: block; }
+  .tray-card { min-height: 50px; padding: 7px 9px; border-radius: 11px; background: var(--card); border: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  .tray-card.editing { border-color: var(--active-ring); background: #1c2c3f; }
+  .rfid-badge { font: 600 9px/1 var(--mono); padding: 2px 5px; border-radius: 4px; background: rgba(56,211,123,0.14); border: 1px solid rgba(56,211,123,0.35); color: var(--ok); }
+  .edit-btn { min-height: 28px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--active-ring); background: rgba(61,165,255,0.14); color: #fff; font: 600 11px/1 var(--sans); display: inline-flex; align-items: center; }
+
+  .toggle { width: 38px; height: 22px; border-radius: 999px; background: #364054; position: relative; flex: 0 0 auto; }
+  .toggle.on { background: var(--accent); }
+  .toggle.heat { background: #e88a34; }
+  .toggle::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 999px; background: #fff; }
+  .toggle.on::after, .toggle.heat::after { left: auto; right: 2px; }
+
+  .inline-strip { padding: 7px 9px; border-radius: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; flex: 0 0 auto; }
+  .inline-strip.err { background: rgba(58,18,22,0.86); border: 1px solid rgba(255,84,84,0.55); color: #ffd0d0; }
+  .inline-strip.warn { background: rgba(54,42,16,0.78); border: 1px solid rgba(244,194,68,0.48); color: #f8d778; }
+  .strip-btn { padding: 4px 8px; border-radius: 7px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.22); color: #fff; font: 600 10.5px/1 var(--sans); white-space: nowrap; }
+
+  .issue-group { border-radius: 11px; overflow: hidden; flex: 0 0 auto; }
+  .issue-group.err { background: rgba(58,18,22,0.86); border: 1px solid rgba(255,84,84,0.55); }
+  .issue-group.warn { background: rgba(52,40,16,0.80); border: 1px solid rgba(244,194,68,0.48); }
+  .issue-head { min-height: 34px; padding: 6px 9px; display: flex; align-items: center; justify-content: space-between; gap: 6px; font: 700 11px/1.2 var(--sans); cursor: pointer; }
+  .issue-group.err .issue-head { color: #ffb4b4; border-bottom: 1px solid rgba(255,84,84,0.25); }
+  .issue-group.warn .issue-head { color: #f8d778; }
+  .issue-group.warn.open .issue-head { border-bottom: 1px solid rgba(244,194,68,0.22); }
+  .issue-body { display: flex; flex-direction: column; }
+  .issue-group.warn:not(.open) .issue-body { display: none; }
+  .issue-row { padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 7px; font-size: 11px; border-top: 1px solid rgba(255,255,255,0.06); }
+  .issue-row:first-child { border-top: none; }
+  .issue-txt { flex: 1 1 auto; min-width: 0; }
+  .issue-txt strong { display: block; font-size: 11px; color: var(--text); }
+  .issue-txt span { display: block; font-size: 10px; color: var(--muted); margin-top: 1px; }
+  .issue-acts { display: flex; gap: 4px; flex: 0 0 auto; }
+  .chk-row { cursor: pointer; user-select: none; }
+  .g-chip { cursor: pointer; user-select: none; }
+  .wireframe-note {
+    width: 100%; margin-top: 4px; padding: 8px 11px; border-radius: 10px;
+    background: rgba(61,165,255,0.08); border: 1px dashed rgba(61,165,255,0.38);
+    font-size: 11.5px; color: #c7e2ff;
+  }
+  .wireframe-note strong { color: #fff; }
+
+  .pipe-card { padding: 11px; border-radius: 13px; background: rgba(24,42,66,0.72); border: 1px solid var(--active-ring); display: flex; flex-direction: column; gap: 9px; }
+  .pipe-step { display: flex; align-items: center; gap: 9px; font-size: 12px; }
+  .step-ico { width: 22px; height: 22px; border-radius: 999px; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; font: 700 11px/1 var(--mono); }
+  .step-ico.done { background: rgba(56,211,123,0.22); color: var(--ok); border: 1px solid rgba(56,211,123,0.55); }
+  .step-ico.run { background: rgba(61,165,255,0.22); color: var(--accent); border: 1px solid var(--active-ring); }
+  .step-ico.wait { background: rgba(255,255,255,0.06); color: var(--muted); border: 1px solid var(--border); }
+
+  .bed-err-edge { position: absolute; left: -2px; bottom: -2px; width: 76px; height: 92px; border-left: 3px solid var(--err); border-bottom: 3px solid var(--err); border-bottom-left-radius: 14px; box-shadow: -4px 4px 18px rgba(255,84,84,0.45); pointer-events: none; }
+  .excl-zone-err { position: absolute; left: 4px; bottom: 4px; width: 46px; height: 58px; border-radius: 6px; border: 2px dashed var(--err); background: repeating-linear-gradient(-45deg, rgba(255,84,84,0.24) 0 4px, rgba(255,84,84,0.06) 4px 8px); display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px; font: 700 7.5px/1 var(--mono); color: #ffb4b4; }
+  .part-clip-red { position: absolute; left: 0; bottom: 0; width: 42px; height: 50px; background: repeating-linear-gradient(-45deg, rgba(255,58,58,0.88) 0 5px, rgba(200,24,24,0.88) 5px 10px); border-top: 2px solid #fff; border-right: 2px solid #fff; box-shadow: 0 0 18px rgba(255,64,64,0.85); }
+  .clip-callout { position: absolute; left: 10px; bottom: 86px; padding: 5px 9px; border-radius: 9px; background: rgba(54,16,20,0.96); border: 1.5px solid var(--err); box-shadow: 0 8px 22px rgba(0,0,0,0.65); font: 600 10.5px/1.2 var(--sans); color: #ffd0d0; white-space: nowrap; z-index: 8; }
+  .clip-callout::after { content: ""; position: absolute; left: 26px; bottom: -6px; width: 10px; height: 10px; background: rgba(54,16,20,0.96); border-right: 1.5px solid var(--err); border-bottom: 1.5px solid var(--err); transform: rotate(45deg); }
+
+  .toast-bar { position: absolute; left: 14px; right: 14px; bottom: 22px; min-height: 44px; padding: 7px 12px; border-radius: 13px; background: rgba(17,22,30,0.96); border: 1px solid rgba(56,211,123,0.50); box-shadow: 0 14px 32px rgba(0,0,0,0.65); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; z-index: 14; }
+  .notes { padding: 10px 12px; border-radius: 11px; border: 1px solid var(--border); background: var(--panel); font-size: 11.5px; color: var(--muted); }
   .notes strong { color: var(--text); }
-  .notes ul { margin: 6px 0 0; padding-left: 16px; }
-  .notes li { margin: 3px 0; }
 
   .view-state { display: none; }
   .view-state.active { display: block; }
-  .safe-home { position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%); width: 114px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.26); z-index: 20; }
 
-  @media (max-width: 740px) {
+  @media (max-width: 760px) {
     .board { padding: 10px 10px 30px; }
-    .board-head { padding-bottom: 10px; margin-bottom: 10px; gap: 6px; }
+    .board-head { padding-bottom: 8px; margin-bottom: 10px; gap: 6px; }
     .board-head h1 { font-size: 15.5px; }
     .board-sub { font-size: 12px; }
-    .mob-switcher { display: flex; }
-    .frames { display: block; }
-    .screen-col { display: none; }
-    .screen-col.mob-active { display: flex; }
+    .frames { grid-template-columns: 1fr; }
     .phone { max-width: 100%; width: 100%; height: min(76dvh, 710px); border-radius: 24px; }
-    .r-drawer { width: calc(100% - 16px); max-width: none; }
+    .l-drawer, .r-drawer { width: calc(100% - 16px); max-width: none; }
   }
 </style>
 </head>
 <body>
 <div class="board">
   <div class="board-head">
-    <h1>BamStudio Phase 1 · Approved UI Prototype</h1>
-    <span class="round-pill">Approved · Final</span>
+    <h1>BamStudio Phase 1 — UX Wireframes (Master Baseline)</h1>
+    <span class="round-pill">UX Wireframes · 5 Sections</span>
     <p class="board-sub">
-      Final approved Phase 1 UI contract: 3-up options ordered <strong>Video | Calib | Preheat</strong>, morphing <strong>Slicing…</strong> → split bar,
-      2-up visual Printer &amp; Plate cards, Gestalt AMS-first rows with clean left <code>!</code>, and inline hardware recovery.
+      All settled Phase 1 flows consolidated with <strong>zero rejected chrome</strong>. Reviewer notes live strictly outside the phone frames; everything inside each frame is product UI.
     </p>
+    <div class="wireframe-note">
+      <strong>Wireframe starting point:</strong> Copy should be minimized and made consistent during build (not treated as final prose). All icons and printer/plate illustrations here are disposable placeholders — production will use real generated artwork &amp; cohesive icons, followed by a dedicated visual/UI polish pass once Phase 1 works end-to-end.
+    </div>
   </div>
 
-  <div class="mob-switcher" role="tablist">
-    <button class="mob-tab active" type="button" data-col="0">1. Print Drawer<br/>(Morph + Preheat)</button>
-    <button class="mob-tab" type="button" data-col="1">2. Bed Preheat<br/>Popover</button>
-    <button class="mob-tab" type="button" data-col="2">3. Inline Hardware<br/>Recovery</button>
+  <div class="nav-tabs" role="tablist">
+    <button class="nav-tab active" type="button" data-sec="0">1. Canvas &amp; Drag</button>
+    <button class="nav-tab" type="button" data-sec="1">2. Plates Drawer</button>
+    <button class="nav-tab" type="button" data-sec="2">3. Print Drawer</button>
+    <button class="nav-tab" type="button" data-sec="3">4. Options &amp; AMS</button>
+    <button class="nav-tab" type="button" data-sec="4">5. Live &amp; Errors</button>
   </div>
 
-  <div class="frames">
-
-    <!-- ==================== COL 1: MORPHING BAR + 3-UP OPTIONS + CLEAN ! ==================== -->
-    <div class="screen-col mob-active" data-col="0">
-      <div class="screen-head">
-        <h2>1. Print Drawer · Zero-Jump Morph</h2>
-        <span class="tag ok">Preheat + Morph Bar</span>
-      </div>
-
-      <div class="state-bar" data-group="r3m1">
-        <button class="state-pill active" type="button" data-state="m-slice">Slicing + Booting</button>
-        <button class="state-pill" type="button" data-state="m-done">Morphed (Sliced Ready)</button>
-      </div>
-
-      <div class="phone">
-        <div class="safe-top"><div class="notch"></div></div>
-        <div class="topbar">
-          <span class="tb-btn">≡</span>
-          <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
-          <span class="tb-sep"></span>
-          <span class="tb-btn">Pin</span>
-          <span class="tb-btn">◐</span>
-          <span class="tb-btn print-cta">Print</span>
+  <!-- ====================================================================== -->
+  <!-- SECTION 1: CANVAS, DIRECT XY DRAG, RADIAL Z-ROTATE, CONTEXT MENU, DUP  -->
+  <!-- ====================================================================== -->
+  <div class="section-pane active" data-sec="0">
+    <p class="sec-intro">
+      <strong>Settled in Round 1:</strong> Stay directly in <code>Model</code> view (no Edit mode, no topbar <code>⊞</code>). Tap part → drag directly on it for XY slide; single Z-rotate handle gets more precise as you pull outward (<code>45° → 15° → 1°</code>); slim bottom chip; long-press/<code>⋯</code> menu (outside-tap dismisses even while holding finger 1 for hold+tap multi-select); collision-free <code>Duplicate ×N</code>.
+    </p>
+    <div class="frames">
+      <!-- 1A: Direct XY & Outward Z-Rotate -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Direct XY Drag &amp; Radial Z-Rotate</h2><span class="tag ok">Model View</span></div>
+        <div class="state-bar" data-group="s1a">
+          <button class="state-pill active" type="button" data-state="xy">Selected (Direct XY)</button>
+          <button class="state-pill" type="button" data-state="zrot">Z-Rotate (45°→15°→1°)</button>
         </div>
-        <div class="scrim"></div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn">≡</span>
+            <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+            <span class="tb-sep"></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-cta">Print</span>
+          </div>
 
-        <!-- STATE 1A: Slicing bar sits in the EXACT split-bar slot (no divider, no spinner, no plate name!) -->
-        <div class="view-state active" data-group="r3m1" data-state="m-slice">
-          <div class="r-drawer">
-            <div class="drawer-head">
-              <h3>Plate 1 · Main Parts</h3>
-              <span class="close-x">×</span>
-            </div>
-
-            <div class="telemetry-card">
-              <div class="stat-row">
-                <div class="stat"><strong class="est">~1h 42m</strong><span>Time</span></div>
-                <div class="stat"><strong class="est">~58g</strong><span>Total</span></div>
-                <div class="stat"><strong class="est">~42</strong><span>Swaps</span></div>
-                <span style="color:var(--muted);font-size:14px;opacity:0.35;">›</span>
-              </div>
-              <div class="morph-track"><div class="morph-slice"></div></div>
-              <div class="morph-sub">
-                <span>Slicing…</span>
-                <span style="color:var(--accent);">54%</span>
-              </div>
-            </div>
-
-            <div class="hw-grid">
-              <div class="hw-card waking">
-                <div class="hw-top">
-                  <div class="printer-illus waking"></div>
-                  <div class="hw-meta">
-                    <strong>P1S</strong>
-                    <span style="color:#f8d778;">Booting ~18s</span>
-                  </div>
+          <div class="view-state active" data-group="s1a" data-state="xy">
+            <div class="portal"><div class="portal-mini"></div>Assembly</div>
+            <div class="undo-pill"><span>↶</span><span class="dim">↷</span></div>
+            <div class="bed-wrap">
+              <div class="bed">
+                <span class="bed-meta">Plate 1 · 256×256mm</span>
+                <div class="excl-zone">CUT<br/>ZONE</div>
+                <div class="part orange selected" style="left:40px;top:74px;width:110px;height:62px;">
+                  <div class="z-tether"></div><div class="z-handle">↻</div>
+                  Crane Arm<span class="sub">X:84 Y:162 · 0°</span>
                 </div>
-                <div class="boot-track"><div class="boot-fill"></div></div>
-              </div>
-
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="plate-illus"></div>
-                  <div class="hw-meta">
-                    <strong>Textured PEI</strong>
-                    <span>100°C bed</span>
-                  </div>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">256×256mm</div>
+                <div class="part slate" style="right:20px;top:76px;width:80px;height:52px;">Clamp A</div>
+                <div class="part blue" style="left:64px;bottom:34px;width:144px;height:60px;">Base Plate</div>
               </div>
             </div>
-
-            <div class="sec-row">
-              <span class="sec-title">AMS Filaments <span class="mini-spin"></span></span>
-              <span class="tiny-link">Edit AMS</span>
+            <div class="viewcube">VIEW<br/>CUBE</div>
+            <div class="slim-chip">
+              <span class="sq-swatch-sm" style="background:#d86b2b;"></span>
+              <span class="chip-title">Crane Arm<small>Plate 1</small></span>
+              <span class="chip-btn">+</span>
+              <span class="chip-btn">⋯</span>
+              <span class="chip-btn">×</span>
             </div>
+          </div>
 
-            <div class="map-list">
-              <div class="ams-card">
-                <div class="ams-row">
-                  <span class="slot-tag">A1</span>
-                  <span class="sq-swatch" style="background:#e86a24;"></span>
-                  <span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col">~820g</span>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div class="model-row">
-                  <span class="model-gutter"><span class="arrow-sub">↳</span></span>
-                  <span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span>
-                  <span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span>
-                  <span class="grams-col">~34g</span>
-                  <span class="chev-slot"></span>
-                </div>
-              </div>
-
-              <!-- Small 13px ! sits cleanly between ↳ and Sky Blue — zero overlap on either! -->
-              <div class="ams-card">
-                <div class="ams-row">
-                  <span class="slot-tag">A3</span>
-                  <span class="sq-swatch" style="background:#5a6578;"></span>
-                  <span class="name-mat"><span class="spool-nm">Sunlu Dark Grey</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col"></span>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div class="model-row">
-                  <span class="model-gutter"><span class="arrow-sub">↳</span><span class="warn-sm">!</span></span>
-                  <span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#3da5ff;"></span></span>
-                  <span class="name-mat"><span>Sky Blue</span><span class="mat-tag">ASA</span></span>
-                  <span class="grams-col">~24g</span>
-                  <span class="chev-slot"></span>
+          <div class="view-state" data-group="s1a" data-state="zrot">
+            <div class="angle-hud"><span>Z: 60°</span><span style="color:var(--accent);font-size:10px;">15° snap</span></div>
+            <div class="bed-wrap">
+              <div class="bed">
+                <span class="bed-meta">Plate 1 · 256×256mm</span>
+                <div class="excl-zone">CUT<br/>ZONE</div>
+                <div class="part orange selected" style="left:92px;top:110px;width:110px;height:62px;transform:rotate(60deg);">Crane Arm</div>
+                <div class="radial-stage">
+                  <div class="ring r1"></div><div class="ring r15"></div><div class="ring r45"></div>
+                  <span class="ring-lbl l45">45°</span>
+                  <span class="ring-lbl l15">15°</span>
+                  <span class="ring-lbl l1">1°</span>
+                  <div class="finger-tether"><div class="finger-puck">↻</div></div>
                 </div>
               </div>
             </div>
+            <div class="viewcube">VIEW<br/>CUBE</div>
+            <div class="slim-chip">
+              <span class="sq-swatch-sm" style="background:#d86b2b;"></span>
+              <span class="chip-title">Crane Arm<small>Z: 60°</small></span>
+              <span class="chip-btn">0°</span><span class="chip-btn">×</span>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Behavior note:</strong> Drag selected part directly for XY slide; drag empty canvas to orbit; tap chip name to frame; pull the Z-rotate handle further out for finer snap (<code>45° → 15° → 1°</code>).</div>
+      </div>
 
-            <!-- 3-Up Options Strip: Video (most used) | Calib | Preheat (far right, auto-on for ASA) -->
-            <div class="opt3-strip">
-              <div class="opt3-btn">
-                <strong>Video <span>▾</span></strong>
-                <span>Hi-FPS</span>
-              </div>
-              <div class="opt3-btn">
-                <strong>Calib <span>▾</span></strong>
-                <span>Bed Level</span>
-              </div>
-              <div class="opt3-btn heat-on">
-                <strong>Preheat <span>▾</span></strong>
-                <span>100° · 30m</span>
+      <!-- 1B: Long-Press Menu & Hold+Tap Multi-Select -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Context Menu &amp; Multi-Select</h2><span class="tag accent">Hold + Tap</span></div>
+        <div class="state-bar" data-group="s1b">
+          <button class="state-pill active" type="button" data-state="ctx">Long-Press / ⋯ Menu</button>
+          <button class="state-pill" type="button" data-state="multi">Multi-Select (3)</button>
+          <button class="state-pill" type="button" data-state="dup">Duplicate ×N Bar</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn">≡</span>
+            <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+            <span class="tb-sep"></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-cta">Print</span>
+          </div>
+
+          <div class="view-state active" data-group="s1b" data-state="ctx">
+            <div class="scrim"></div>
+            <div class="ctx-menu">
+              <div class="ctx-head"><strong>Crane Arm</strong><span>Plate 1</span></div>
+              <div class="ctx-item"><span>Duplicate ×N…</span><span class="hint">›</span></div>
+              <div class="ctx-item"><span>Move to Plate…</span><span class="hint">›</span></div>
+              <div class="ctx-item"><span>Select Multiple</span><span class="hint">+</span></div>
+              <div class="ctx-item"><span>Select All on Plate</span><span class="hint">All</span></div>
+              <div class="ctx-item"><span>Auto-Arrange Plate 1</span><span class="hint">⊞</span></div>
+              <div class="ctx-item sep-top"><span>Rotate 3D / Lay Flat</span><span class="hint">›</span></div>
+              <div class="ctx-item"><span>Scale…</span><span class="hint">100%</span></div>
+              <div class="ctx-item"><span>Drop Pin Here</span><span class="hint">📍</span></div>
+              <div class="ctx-item sep-top"><span>Hide Part</span><span class="hint">👁</span></div>
+              <div class="ctx-item danger"><span>Delete Part</span><span class="hint">⌫</span></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s1b" data-state="multi">
+            <div class="portal"><div class="portal-mini"></div>Assembly</div>
+            <div class="bed-wrap">
+              <div class="bed">
+                <span class="bed-meta">Plate 1 · 3 selected</span>
+                <div class="excl-zone">CUT<br/>ZONE</div>
+                <div class="part orange selected" style="left:40px;top:68px;width:110px;height:60px;"><span class="sel-badge">1</span>Crane Arm</div>
+                <div class="part slate selected" style="right:20px;top:72px;width:80px;height:52px;"><span class="sel-badge">2</span>Clamp A</div>
+                <div class="part blue selected" style="left:64px;bottom:34px;width:144px;height:60px;"><span class="sel-badge">3</span>Base Plate</div>
               </div>
             </div>
-
-            <div class="cta-stack">
-              <div class="btn-print-hero">
-                <strong>Print on P1S</strong>
-                <span>Preheat 30m → Print once ready</span>
+            <div class="viewcube lifted">VIEW<br/>CUBE</div>
+            <div class="slim-chip bulk">
+              <div class="chip-row">
+                <span class="sq-swatch-sm" style="background:var(--accent);"></span>
+                <span class="chip-title">3 parts selected<small>Plate 1</small></span>
+                <span class="chip-btn on">Multi ✓</span><span class="chip-btn">All</span><span class="chip-btn">×</span>
+              </div>
+              <div class="bulk-row">
+                <span class="chip-btn primary">⧉ Dup ×N</span>
+                <span class="chip-btn">◫ To Plate</span>
+                <span class="chip-btn">⊞ Pack</span>
+                <span class="chip-btn">⋯</span>
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- STATE 1B: Exact same layout morphed to finished Split Bar! -->
-        <div class="view-state" data-group="r3m1" data-state="m-done">
-          <div class="r-drawer">
-            <div class="drawer-head">
-              <h3>Plate 1 · Main Parts</h3>
-              <span class="close-x">×</span>
-            </div>
-
-            <div class="telemetry-card">
-              <div class="stat-row">
-                <div class="stat"><strong>1h 42m</strong><span>Time</span></div>
-                <div class="stat"><strong>58.0g</strong><span>Total</span></div>
-                <div class="stat"><strong style="color:var(--warn);">42</strong><span>Swaps</span></div>
-                <span style="color:var(--muted);font-size:14px;">›</span>
-              </div>
-              <div class="morph-track">
-                <div style="width:66%;background:var(--accent);"></div>
-                <div style="width:25%;background:var(--warn);"></div>
-                <div style="width:9%;background:#a78bfa;"></div>
-              </div>
-              <div class="morph-sub">
-                <span>Model 38.4g · Flush 19.6g</span>
-                <span>Details ›</span>
+          <div class="view-state" data-group="s1b" data-state="dup">
+            <div class="bed-wrap" style="inset:96px 14px 190px 14px;">
+              <div class="bed" style="width:274px;height:256px;">
+                <span class="bed-meta">Plate 1 · Preview (+2 copies)</span>
+                <div class="excl-zone">CUT<br/>ZONE</div>
+                <div class="part orange selected" style="left:28px;top:36px;width:96px;height:50px;">Crane Arm</div>
+                <div class="part ghost" style="right:24px;top:36px;width:96px;height:50px;">Copy 1</div>
+                <div class="part ghost" style="left:28px;top:98px;width:96px;height:50px;">Copy 2</div>
+                <div class="part slate" style="right:24px;top:98px;width:76px;height:48px;">Clamp A</div>
+                <div class="part blue" style="left:58px;bottom:24px;width:136px;height:52px;">Base Plate</div>
               </div>
             </div>
-
-            <div class="hw-grid">
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="printer-illus"></div>
-                  <div class="hw-meta">
-                    <strong>P1S</strong>
-                    <span style="color:var(--ok);"><span class="dot ok"></span>Idle · 24°C</span>
-                  </div>
-                </div>
-                <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">AMS online</div>
+            <div class="dup-dock">
+              <div class="dup-head">
+                <span class="chip-btn" style="min-width:28px;height:28px;padding:0;">‹</span>
+                <span class="sq-swatch-sm" style="background:#d86b2b;"></span>
+                <strong>Duplicate · Crane Arm</strong>
+                <span class="chip-btn" style="min-width:28px;height:28px;padding:0;">×</span>
               </div>
-
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="plate-illus"></div>
-                  <div class="hw-meta">
-                    <strong>Textured PEI</strong>
-                    <span>100°C bed</span>
-                  </div>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div>
+              <div class="dup-step-row">
+                <div class="dup-stepper"><span>−</span><strong>3</strong><span>+</span></div>
+                <span class="g-chip" style="flex:1;justify-content:center;min-height:30px;">×2</span>
+                <span class="g-chip on" style="flex:1;justify-content:center;min-height:30px;">×3</span>
+                <span class="g-chip" style="flex:1;justify-content:center;min-height:30px;">×5</span>
+                <span class="g-chip" style="flex:1;justify-content:center;min-height:30px;">×10</span>
               </div>
-            </div>
-
-            <div class="sec-row">
-              <span class="sec-title">AMS Filaments</span>
-              <span class="tiny-link">Edit AMS</span>
-            </div>
-
-            <div class="map-list">
-              <div class="ams-card">
-                <div class="ams-row">
-                  <span class="slot-tag">A1</span>
-                  <span class="sq-swatch" style="background:#e86a24;"></span>
-                  <span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col">~820g</span>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div class="model-row">
-                  <span class="model-gutter"><span class="arrow-sub">↳</span></span>
-                  <span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span>
-                  <span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span>
-                  <span class="grams-col">34.2g</span>
-                  <span class="chev-slot"></span>
-                </div>
-              </div>
-
-              <div class="ams-card">
-                <div class="ams-row">
-                  <span class="slot-tag">A3</span>
-                  <span class="sq-swatch" style="background:#5a6578;"></span>
-                  <span class="name-mat"><span class="spool-nm">Sunlu Dark Grey</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col"></span>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div class="model-row">
-                  <span class="model-gutter"><span class="arrow-sub">↳</span><span class="warn-sm">!</span></span>
-                  <span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#3da5ff;"></span></span>
-                  <span class="name-mat"><span>Sky Blue</span><span class="mat-tag">ASA</span></span>
-                  <span class="grams-col">23.8g</span>
-                  <span class="chev-slot"></span>
-                </div>
-              </div>
-            </div>
-
-            <div class="opt3-strip">
-              <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS</span></div>
-              <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
-              <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
-            </div>
-
-            <div class="cta-stack">
-              <div class="btn-print-hero">
-                <strong>Print on P1S</strong>
-                <span>Preheat 100°C (30m) → Start print</span>
+              <div class="dup-foot">
+                <span class="dup-pack-toggle"><span class="toggle on" style="transform:scale(0.82);transform-origin:left center;"></span><span>Auto-pack · 1 plate</span></span>
+                <span class="chip-btn primary" style="height:34px;padding:0 13px;">Duplicate (3)</span>
               </div>
             </div>
           </div>
+          <div class="safe-home"></div>
         </div>
-
-        <div class="safe-home"></div>
-      </div>
-
-      <div class="notes">
-        <strong>Seamless zero-jump morph:</strong>
-        <ul>
-          <li>Toggle between <code>Slicing + Booting</code> and <code>Morphed (Sliced Ready)</code> — the exact same bar morphs from blue <code>Slicing… 54%</code> into the 3-color Model/Flush/Tower bar with zero height shift!</li>
-          <li>Compact <code>13px !</code> sits cleanly between <code>↳</code> and Sky Blue with zero overlap.</li>
-        </ul>
+        <div class="notes"><strong>Behavior note:</strong> Tapping outside the long-press menu dismisses it even while finger 1 stays held so hold+tap multi-select continues. <code>Duplicate ×N</code> replaces the bottom selection chip in-place (no scrim) so the 3D plate stays visible; <code>‹</code> returns to the selection bar and <code>×</code> closes.</div>
       </div>
     </div>
+  </div>
 
-    <!-- ==================== COL 2: BED PREHEAT POPOVER ==================== -->
-    <div class="screen-col" data-col="1">
-      <div class="screen-head">
-        <h2>2. Bed Preheat (Chamber Soak)</h2>
-        <span class="tag accent">Auto-On for ASA/ABS</span>
-      </div>
-
-      <div class="state-bar" data-group="r3m2">
-        <button class="state-pill active" type="button" data-state="h-pop">Preheat Picker</button>
-      </div>
-
-      <div class="phone">
-        <div class="safe-top"><div class="notch"></div></div>
-        <div class="topbar">
-          <span class="tb-btn">≡</span>
-          <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
-          <span class="tb-sep"></span>
-          <span class="tb-btn">Pin</span>
-          <span class="tb-btn">◐</span>
-          <span class="tb-btn print-cta">Print</span>
+  <!-- ====================================================================== -->
+  <!-- SECTION 2: DIRECT-ACTION LEFT PLATES DRAWER                            -->
+  <!-- ====================================================================== -->
+  <div class="section-pane" data-sec="1">
+    <p class="sec-intro">
+      <strong>Settled in Round 2:</strong> Everything plate-level lives in the Left Plates Drawer (<code>Plate 1</code>, <code>Plate 2</code>, <code>Plate 3</code>). Drag plates onto each other to consolidate; drag parts between plates; Hide &amp; Delete on both plates and parts; per-plate <code>Select All</code>; 1-tap <code>⤓ Consolidate</code> + Undo toast; quiet <code>⚙</code> popover with <code>Split by Material</code> &amp; <code>Split by Color</code>.
+    </p>
+    <div class="frames">
+      <!-- 2A: Drag Plates & Parts + Hide/Delete/Select All -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Direct-Action Plates Drawer</h2><span class="tag ok">Drag &amp; Drop</span></div>
+        <div class="state-bar" data-group="s2a">
+          <button class="state-pill active" type="button" data-state="d-merge">Drag Plate → Merge</button>
+          <button class="state-pill" type="button" data-state="d-parts">Parts + Hide/Delete/All</button>
         </div>
-        <div class="scrim"></div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn active">≡</span>
+            <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+            <span class="tb-sep"></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-cta">Print</span>
+          </div>
+          <div class="scrim"></div>
 
-        <div class="view-state active" data-group="r3m2" data-state="h-pop">
-          <div class="r-drawer">
-            <div class="drawer-head">
-              <h3>Plate 1 · Main Parts</h3>
-              <span class="close-x">×</span>
-            </div>
-
-            <div class="pop-card">
-              <div class="toggle-row">
-                <div>
-                  <strong style="font-size:14px;">Bed Preheat Soak</strong>
-                  <div style="font-size:11px;color:var(--muted);">Auto-enabled for ASA / ABS / PA</div>
+          <div class="view-state active" data-group="s2a" data-state="d-merge">
+            <div class="l-drawer">
+              <div class="sec-box">
+                <div class="sec-head">
+                  <span class="sec-title">Plates <span class="count-pill">3</span></span>
+                  <div style="display:flex;gap:4px;">
+                    <span class="tiny-btn primary">⤓ Consolidate</span>
+                    <span class="tiny-btn icon-only">⚙</span>
+                  </div>
                 </div>
+                <div class="plate-card drop-target">
+                  <div class="plate-main">
+                    <span class="grip">⋮⋮</span>
+                    <div class="bed-thumb"><span class="bt-p" style="left:5px;top:6px;width:13px;height:8px;background:#d86b2b;"></span><span class="bt-p" style="left:8px;bottom:5px;width:16px;height:8px;background:#3a7dc4;"></span></div>
+                    <div class="plate-info"><div class="plate-name">Plate 1 · Main Parts</div><div class="plate-sub"><span class="dot warn"></span><span>3 parts · 42%</span></div></div>
+                    <span class="icon-sq">👁</span><span class="icon-sq">▾</span>
+                  </div>
+                  <div class="drop-banner"><span>⤓ Drop to consolidate Plate 1 + 2</span><span style="font-family:var(--mono);">→ 68%</span></div>
+                </div>
+                <div class="plate-card" style="opacity:0.35;border-style:dashed;"><div class="plate-main" style="justify-content:center;font-size:11px;color:var(--muted);">Moving Plate 2…</div></div>
+                <div class="floating-drag">
+                  <span class="grip" style="color:var(--accent);">⋮⋮</span>
+                  <div class="bed-thumb"><span class="bt-p" style="left:7px;top:7px;width:8px;height:8px;background:#60708a;"></span><span class="bt-p" style="right:7px;top:7px;width:8px;height:8px;background:#60708a;"></span></div>
+                  <div class="plate-info"><div class="plate-name">Plate 2 · Clamps</div><div class="plate-sub"><span>3 parts · 28%</span></div></div>
+                </div>
+                <div class="plate-card">
+                  <div class="plate-main">
+                    <span class="grip">⋮⋮</span>
+                    <div class="bed-thumb"><span class="bt-p" style="left:9px;top:10px;width:14px;height:12px;background:#3a7dc4;"></span></div>
+                    <div class="plate-info"><div class="plate-name">Plate 3 · Base Cap</div><div class="plate-sub"><span>Model · 2 parts · 18%</span></div></div>
+                    <span class="icon-sq">👁</span><span class="icon-sq danger">⌫</span><span class="icon-sq">▾</span>
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:space-between;"><span class="tiny-btn">+ New Plate</span><span class="tiny-btn">+ Open File</span></div>
+              </div>
+              <div class="accord-row"><span><strong>Lint Findings</strong> <span class="count-pill">2</span></span><span>▸</span></div>
+              <div class="accord-row"><span><strong>Shared Pins</strong> <span class="count-pill">1</span></span><span>▸</span></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s2a" data-state="d-parts">
+            <div class="l-drawer">
+              <div class="sec-box">
+                <div class="sec-head">
+                  <span class="sec-title">Plates <span class="count-pill">3</span></span>
+                  <div style="display:flex;gap:4px;"><span class="tiny-btn primary">⤓ Consolidate</span><span class="tiny-btn icon-only">⚙</span></div>
+                </div>
+                <div class="plate-card active">
+                  <div class="plate-main">
+                    <span class="grip">⋮⋮</span>
+                    <div class="bed-thumb"><span class="bt-p" style="left:5px;top:6px;width:13px;height:8px;background:#d86b2b;"></span><span class="bt-p" style="left:8px;bottom:5px;width:16px;height:8px;background:#3a7dc4;"></span></div>
+                    <div class="plate-info"><div class="plate-name">Plate 1 · Main Parts</div><div class="plate-sub"><span class="dot warn"></span><span>3 parts · 42%</span></div></div>
+                    <span class="icon-sq" style="color:var(--accent);">▴</span>
+                  </div>
+                  <div class="part-list">
+                    <div class="part-list-bar"><span>3 parts</span><span class="link-pill">Select All</span></div>
+                    <div class="part-item checked"><span class="chk on">✓</span><span class="sq-swatch-sm" style="background:#d86b2b;"></span><span style="flex:1;">Crane Arm</span><span class="icon-sq" style="width:24px;height:24px;">👁</span><span class="icon-sq danger" style="width:24px;height:24px;">⌫</span><span class="grip">⋮⋮</span></div>
+                    <div class="part-item hidden-part"><span class="chk"></span><span class="sq-swatch-sm" style="background:#60708a;"></span><span style="flex:1;">Clamp A (hidden)</span><span class="icon-sq" style="width:24px;height:24px;color:var(--accent);">👁</span><span class="icon-sq danger" style="width:24px;height:24px;">⌫</span><span class="grip">⋮⋮</span></div>
+                    <div class="part-item checked"><span class="chk on">✓</span><span class="sq-swatch-sm" style="background:#3a7dc4;"></span><span style="flex:1;">Base Plate</span><span class="icon-sq" style="width:24px;height:24px;">👁</span><span class="icon-sq danger" style="width:24px;height:24px;">⌫</span><span class="grip">⋮⋮</span></div>
+                  </div>
+                </div>
+              </div>
+              <div class="drawer-bulk">
+                <div style="display:flex;justify-content:space-between;font-size:11px;"><strong>2 parts selected</strong><span><span style="color:var(--accent);margin-right:8px;">All</span><span style="color:var(--muted);">Clear</span></span></div>
+                <div class="drawer-bulk-btns">
+                  <span class="db-btn">◫ Plate</span>
+                  <span class="db-btn">👁 Hide</span>
+                  <span class="db-btn danger">⌫ Del</span>
+                  <span class="db-btn primary">⤓ Pack</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Direct-action drawer:</strong> Hide &amp; Delete live on both plates and parts, plus per-plate <code>Select All</code> and bulk actions.</div>
+      </div>
+
+      <!-- 2B: Quiet ⚙ Consolidate Settings + 1-Tap Undo Toast -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Consolidate ⚙ &amp; 1-Tap Undo</h2><span class="tag accent">Material &amp; Color Split</span></div>
+        <div class="state-bar" data-group="s2b">
+          <button class="state-pill active" type="button" data-state="gear">Quiet ⚙ Settings</button>
+          <button class="state-pill" type="button" data-state="toast">1-Tap Result + Undo</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn">≡</span>
+            <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+            <span class="tb-sep"></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-cta">Print</span>
+          </div>
+
+          <div class="view-state active" data-group="s2b" data-state="gear">
+            <div class="scrim"></div>
+            <div class="r-drawer" style="left:12px;right:12px;width:auto;bottom:auto;top:110px;">
+              <div class="drawer-head"><h3>Consolidate Settings</h3><span class="close-x">×</span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <div><strong>Packer</strong><div style="font-size:10px;color:var(--muted);">True 2D outline centered</div></div>
+                <div class="chip-group"><span class="g-chip on">FFT Tight</span><span class="g-chip">Bambu CLI</span></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <strong>Spacing</strong>
+                <div class="chip-group"><span class="g-chip">2mm</span><span class="g-chip on">4mm</span><span class="g-chip">6mm</span><span class="g-chip">+Brim</span></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <strong>Auto-Rotate (24 angles)</strong><div class="toggle on"></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <div><strong>Split by Material</strong><div style="font-size:10px;color:var(--muted);">Keeps ASA (100°C) &amp; PLA (55°C) apart</div></div>
                 <div class="toggle on"></div>
               </div>
-
-              <div>
-                <div style="font:700 10px/1 var(--sans);text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);margin-bottom:6px;">Bed Temperature</div>
-                <div class="chip-row">
-                  <span class="p-chip">90°C</span>
-                  <span class="p-chip on">100°C</span>
-                  <span class="p-chip">105°C</span>
-                  <span class="p-chip">110°C</span>
-                </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                <div><strong>Split by Color (Solid Parts)</strong><div style="font-size:10px;color:var(--muted);">Groups single-color parts to avoid purge waste</div></div>
+                <div class="toggle"></div>
               </div>
-
-              <div>
-                <div style="font:700 10px/1 var(--sans);text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);margin-bottom:6px;">Soak Duration</div>
-                <div class="chip-row">
-                  <span class="p-chip">15m</span>
-                  <span class="p-chip on">30m</span>
-                  <span class="p-chip">45m</span>
-                  <span class="p-chip">60m</span>
-                </div>
-              </div>
-
-              <div class="heat-note">
-                Holds bed at <strong>100°C for 30 min</strong> before starting the print so the chamber warms up (topbar shows <code>Preheating 24m…</code>; safe to close app).
-              </div>
-            </div>
-
-            <div class="opt3-strip" style="margin-top:auto;">
-              <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS</span></div>
-              <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
-              <div class="opt3-btn open"><strong>Preheat <span>▴</span></strong><span>100° · 30m</span></div>
-            </div>
-
-            <div class="btn-print-hero">
-              <strong>Print on P1S</strong>
-              <span>Preheat 100°C (30m) → Start print</span>
             </div>
           </div>
+
+          <div class="view-state" data-group="s2b" data-state="toast">
+            <div class="bed-wrap">
+              <div class="bed">
+                <span class="bed-meta">Plate 1 · FFT Tightly Centered (74%)</span>
+                <div class="excl-zone">CUT<br/>ZONE</div>
+                <div class="part orange" style="left:36px;top:40px;width:96px;height:50px;">Crane Arm</div>
+                <div class="part blue" style="right:32px;top:40px;width:110px;height:50px;">Base Cap</div>
+                <div class="part slate" style="left:36px;top:100px;width:66px;height:46px;">Clamp A</div>
+                <div class="part slate" style="left:110px;top:100px;width:66px;height:46px;">Clamp B</div>
+                <div class="part orange" style="right:32px;top:100px;width:66px;height:46px;">Pin Cap</div>
+                <div class="part blue" style="left:56px;bottom:42px;width:180px;height:54px;">Base Plate</div>
+              </div>
+            </div>
+            <div class="toast-bar">
+              <span><strong style="color:var(--ok);">✓</strong> Consolidated 3 plates → 1 (74%)</span>
+              <span class="chip-btn on" style="height:30px;">Undo</span>
+            </div>
+          </div>
+          <div class="safe-home"></div>
         </div>
-
-        <div class="safe-home"></div>
-      </div>
-
-      <div class="notes">
-        <strong>Chamber heat soak built into Phase 1:</strong>
-        <ul>
-          <li>Automatically turns ON (<code>100°C · 30m</code>) whenever a plate uses ASA / ABS / PA / PC, and stays OFF for PLA / PETG.</li>
-          <li>Server-side pipeline runs <code>Booting…</code> → <code>Slicing…</code> → <code>Preheating 24m…</code> → <code>Sending…</code> → <code>Printing</code> even after you close the app.</li>
-        </ul>
+        <div class="notes"><strong>Instant by default:</strong> 1-tap <code>⤓ Consolidate</code> runs immediately with Undo; <code>⚙</code> holds Split by Material &amp; Split by Color.</div>
       </div>
     </div>
+  </div>
 
-    <!-- ==================== COL 3: INLINE HARDWARE RECOVERY (FULL DRAWER INTACT!) ==================== -->
-    <div class="screen-col" data-col="2">
-      <div class="screen-head">
-        <h2>3. Inline Hardware Recovery</h2>
-        <span class="tag err">Full Context Kept</span>
-      </div>
-
-      <div class="state-bar" data-group="r3m3">
-        <button class="state-pill active" type="button" data-state="i-ams">AMS Offline (Auto EXT)</button>
-        <button class="state-pill" type="button" data-state="i-prn">Printer Offline (Inline)</button>
-      </div>
-
-      <div class="phone">
-        <div class="safe-top"><div class="notch"></div></div>
-
-        <!-- STATE 3A: AMS Not Responding INLINE — auto-selects EXT so user can hit Print immediately! -->
-        <div class="view-state active" data-group="r3m3" data-state="i-ams">
+  <!-- ====================================================================== -->
+  <!-- SECTION 3: UNIFIED PRINT DRAWER, INLINE BREAKDOWN & AMS DROPDOWN       -->
+  <!-- ====================================================================== -->
+  <div class="section-pane" data-sec="2">
+    <p class="sec-intro">
+      <strong>Settled in Rounds 3A–3M:</strong> Morphing <code>Slicing…</code> → 3-color split bar (zero jump); tapping expands rich <strong>Slice Breakdown inline</strong> (hatched flush bars, clickable <code>Time | Weight</code>, deterministic 1-tap <code>Split by Color</code>); 2-up Printer (boot bar inside) &amp; Textured PEI cards; AMS spinner + Gestalt rows with clean <code>↳ !</code> left gutter; compatible-first AMS dropdown; 3-up <strong><code>Video | Calib | Preheat</code></strong> strip; direct <code>Print on P1S</code>.
+    </p>
+    <div class="frames">
+      <!-- 3A: Print Drawer (Morphing Slicing + Booting -> Ready) -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Unified Print Drawer · Plate 1</h2><span class="tag ok">Zero-Jump Morph</span></div>
+        <div class="state-bar" data-group="s3a">
+          <button class="state-pill active" type="button" data-state="boot">Slicing + Booting</button>
+          <button class="state-pill" type="button" data-state="ready">Sliced + Online</button>
+          <button class="state-pill" type="button" data-state="amsdd">AMS Dropdown</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
           <div class="topbar">
             <span class="tb-btn">≡</span>
             <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
@@ -756,199 +913,572 @@ decisions:
           </div>
           <div class="scrim"></div>
 
-          <div class="r-drawer">
-            <div class="drawer-head">
-              <h3>Plate 1 · Main Parts</h3>
-              <span class="close-x">×</span>
-            </div>
-
-            <div class="telemetry-card">
-              <div class="stat-row">
-                <div class="stat"><strong>1h 12m</strong><span>Time</span></div>
-                <div class="stat"><strong>38.4g</strong><span>Total</span></div>
-                <div class="stat"><strong>0</strong><span>Swaps</span></div>
-                <span style="color:var(--muted);font-size:14px;">›</span>
-              </div>
-              <div class="morph-track"><div style="width:100%;background:var(--accent);"></div></div>
-            </div>
-
-            <div class="hw-grid">
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="printer-illus"></div>
-                  <div class="hw-meta">
-                    <strong>P1S</strong>
-                    <span style="color:var(--ok);"><span class="dot ok"></span>Idle · 24°C</span>
-                  </div>
+          <!-- Slicing + Booting -->
+          <div class="view-state active" data-group="s3a" data-state="boot">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="telemetry-card">
+                <div class="stat-row">
+                  <div class="stat"><strong class="est">~1h 42m</strong><span>Time</span></div>
+                  <div class="stat"><strong class="est">~58g</strong><span>Total</span></div>
+                  <div class="stat"><strong class="est">~42</strong><span>Swaps</span></div>
+                  <span style="color:var(--muted);opacity:0.35;">›</span>
                 </div>
-                <div style="font:500 9.5px/1 var(--mono);color:#f8d778;">⚠ AMS offline</div>
+                <div class="morph-track"><div class="morph-slice"></div></div>
+                <div class="morph-sub"><span>Slicing…</span><span style="color:var(--accent);">54%</span></div>
               </div>
-
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="plate-illus"></div>
-                  <div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div>
-                  <span class="chev-slot">▾</span>
+              <div class="hw-grid">
+                <div class="hw-card waking">
+                  <div class="hw-top"><div class="printer-illus waking"></div><div class="hw-meta"><strong>P1S</strong><span style="color:#f8d778;">Booting ~18s</span></div></div>
+                  <div class="boot-track"><div class="boot-fill"></div></div>
                 </div>
-                <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div>
-              </div>
-            </div>
-
-            <!-- Inline AMS offline notice right inside the full drawer — EXT already selected! -->
-            <div class="inline-strip warn">
-              <span><strong>AMS not responding</strong> · Using External</span>
-              <span class="strip-acts"><span class="strip-btn">Retry</span></span>
-            </div>
-
-            <div class="map-list">
-              <div class="ams-card" style="border-color:var(--active-ring);">
-                <div class="ams-row">
-                  <span class="slot-tag ext">EXT</span>
-                  <span class="sq-swatch" style="background:#e86a24;"></span>
-                  <span class="name-mat"><span class="spool-nm">External Spool</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col"></span>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div class="model-row">
-                  <span class="model-gutter"><span class="arrow-sub">↳</span></span>
-                  <span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span>
-                  <span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span>
-                  <span class="grams-col">38.4g</span>
-                  <span class="chev-slot"></span>
+                <div class="hw-card">
+                  <div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div>
+                  <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">256×256mm</div>
                 </div>
               </div>
+              <div class="sec-row"><span class="sec-title">AMS Filaments <span class="mini-spin"></span></span><span class="tiny-link">Edit AMS</span></div>
+              <div class="map-list">
+                <div class="ams-card">
+                  <div class="ams-row"><span class="slot-tag">A1</span><span class="sq-swatch" style="background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span><span class="grams-col low">⚠ ~20g</span><span class="chev-slot">▾</span></div>
+                  <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span><span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span><span class="grams-col">~34g</span><span class="chev-slot"></span></div>
+                </div>
+                <div class="ams-card">
+                  <div class="ams-row"><span class="slot-tag">A3</span><span class="sq-swatch" style="background:#5a6578;"></span><span class="name-mat"><span class="spool-nm">Sunlu Dark Grey</span><span class="mat-tag match">ASA</span></span><span class="grams-col"></span><span class="chev-slot">▾</span></div>
+                  <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span><span class="warn-sm">!</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#3da5ff;"></span></span><span class="name-mat"><span>Sky Blue</span><span class="mat-tag">ASA</span></span><span class="grams-col">~24g</span><span class="chev-slot"></span></div>
+                </div>
+              </div>
+              <div class="opt3-strip">
+                <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS · Fail</span></div>
+                <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
+                <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
+              </div>
+              <div class="cta-stack"><div class="btn-print-hero"><strong>Print on P1S</strong><span>Preheat 30m → Print once ready</span></div></div>
             </div>
+          </div>
 
-            <div class="opt3-strip">
-              <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS</span></div>
-              <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
-              <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
+          <!-- Sliced + Online Ready -->
+          <div class="view-state" data-group="s3a" data-state="ready">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="telemetry-card">
+                <div class="stat-row">
+                  <div class="stat"><strong>1h 42m</strong><span>Time</span></div>
+                  <div class="stat"><strong>58.0g</strong><span>Total</span></div>
+                  <div class="stat"><strong style="color:var(--warn);">42</strong><span>Swaps</span></div>
+                  <span style="color:var(--muted);">›</span>
+                </div>
+                <div class="morph-track"><div style="width:66%;background:var(--accent);"></div><div style="width:25%;background:var(--warn);"></div><div style="width:9%;background:#a78bfa;"></div></div>
+                <div class="morph-sub"><span>Model 38.4g · Flush 19.6g</span><span>Details ›</span></div>
+              </div>
+              <div class="hw-grid">
+                <div class="hw-card">
+                  <div class="hw-top"><div class="printer-illus"></div><div class="hw-meta"><strong>P1S</strong><span style="color:var(--ok);"><span class="dot ok"></span>Idle · 24°C</span></div></div>
+                  <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">AMS online</div>
+                </div>
+                <div class="hw-card">
+                  <div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div>
+                  <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div>
+                </div>
+              </div>
+              <div class="sec-row"><span class="sec-title">AMS Filaments</span><span class="tiny-link">Edit AMS</span></div>
+              <div class="map-list">
+                <div class="ams-card">
+                  <div class="ams-row"><span class="slot-tag">A1</span><span class="sq-swatch" style="background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span><span class="grams-col">~820g</span><span class="chev-slot">▾</span></div>
+                  <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span><span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span><span class="grams-col">34.2g</span><span class="chev-slot"></span></div>
+                </div>
+                <div class="ams-card">
+                  <div class="ams-row"><span class="slot-tag">A3</span><span class="sq-swatch" style="background:#5a6578;"></span><span class="name-mat"><span class="spool-nm">Sunlu Dark Grey</span><span class="mat-tag match">ASA</span></span><span class="grams-col"></span><span class="chev-slot">▾</span></div>
+                  <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span><span class="warn-sm">!</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#3da5ff;"></span></span><span class="name-mat"><span>Sky Blue</span><span class="mat-tag">ASA</span></span><span class="grams-col">23.8g</span><span class="chev-slot"></span></div>
+                </div>
+              </div>
+              <div class="opt3-strip">
+                <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS · Fail</span></div>
+                <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
+                <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
+              </div>
+              <div class="cta-stack"><div class="btn-print-hero"><strong>Print on P1S</strong><span>Preheat 100°C (30m) → Start print</span></div></div>
             </div>
+          </div>
 
-            <!-- Ready to Print right away via External Spool! -->
-            <div class="cta-stack">
-              <div class="btn-print-hero">
-                <strong>Print via External Spool</strong>
-                <span>P1S Idle · Preheat 30m → Print</span>
+          <!-- Compatible-First AMS Dropdown -->
+          <div class="view-state" data-group="s3a" data-state="amsdd">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="map-list">
+                <div class="ams-card open">
+                  <div class="ams-row" style="background:rgba(30,66,104,0.45);"><span class="slot-tag">A1</span><span class="sq-swatch" style="background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span><span class="grams-col low">⚠ ~20g</span><span class="chev-slot" style="color:var(--accent);">▴</span></div>
+                  <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span><span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span><span class="grams-col">34.2g</span><span class="chev-slot"></span></div>
+                </div>
+                <div class="ams-popover">
+                  <div class="dd-sec-lbl">Matching ASA</div>
+                  <div class="dd-item sel"><span class="sel-chk">✓</span><span class="slot-tag">A1</span><span class="sq-swatch" style="width:19px;height:19px;background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span><span class="grams-col low">⚠ ~20g</span></div>
+                  <div class="dd-item"><span class="sel-chk"></span><span class="slot-tag">A3</span><span class="sq-swatch" style="width:19px;height:19px;background:#5a6578;"></span><span class="name-mat"><span class="spool-nm">Sunlu Dark Grey</span><span class="mat-tag match">ASA</span></span><span class="grams-col"></span></div>
+                  <div class="dd-sec-lbl">Other Materials (Requires Re-Slice)</div>
+                  <div class="dd-item dimmed"><span class="sel-chk"></span><span class="slot-tag">A2</span><span class="sq-swatch" style="width:19px;height:19px;background:#262b33;"></span><span class="name-mat"><span class="spool-nm">Matte Black</span><span class="mat-tag">PLA</span></span><span class="grams-col">~640g</span></div>
+                  <div class="dd-item dimmed"><span class="sel-chk"></span><span class="slot-tag">A4</span><span class="sq-swatch" style="width:19px;height:19px;background:#e8edf5;"></span><span class="name-mat"><span class="spool-nm">White</span><span class="mat-tag">PETG</span></span><span class="grams-col"></span></div>
+                  <div class="dd-item dimmed"><span class="sel-chk"></span><span class="slot-tag">EXT</span><span class="sq-swatch" style="width:19px;height:19px;background:#49556b;"></span><span class="name-mat"><span class="spool-nm">External Spool</span></span><span class="grams-col"></span></div>
+                  <div class="dd-item foot"><span>Edit AMS Spools &amp; Profiles…</span><span>›</span></div>
+                </div>
               </div>
             </div>
           </div>
+          <div class="safe-home"></div>
         </div>
+        <div class="notes"><strong>Final 3-up order:</strong> <code>Video | Calib | Preheat</code>. Compatible AMS materials stand out; incompatible dim to 44%; grams never hidden on selected row.</div>
+      </div>
 
-        <!-- STATE 3B: Printer Not Responding INLINE (all settings preserved; Retry / Cycle right in place!) -->
-        <div class="view-state" data-group="r3m3" data-state="i-prn">
+      <!-- 3B: Inline Expanded Slice Breakdown + Multi-Error & Lint Stack -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Breakdown &amp; Errors / Lint</h2><span class="tag accent">Inline &amp; Collapsible</span></div>
+        <div class="state-bar" data-group="s3b">
+          <button class="state-pill active" type="button" data-state="bd">Inline Breakdown</button>
+          <button class="state-pill" type="button" data-state="errs">Slice Errors + Lint</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn">≡</span>
+            <div class="tb-seg"><span>Model</span><span class="active">Sliced</span></div>
+            <span class="tb-drop">Feature ▾ <span class="dot-cyan"></span></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-ready">▶</span>
+          </div>
+          <div class="scrim"></div>
+
+          <!-- Inline Breakdown -->
+          <div class="view-state active" data-group="s3b" data-state="bd">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="telemetry-card expanded">
+                <div class="stat-row">
+                  <div class="stat"><strong>1h 42m</strong><span>Time</span></div>
+                  <div class="stat"><strong>58.0g</strong><span>Total</span></div>
+                  <div class="stat"><strong style="color:var(--warn);">42</strong><span>Swaps</span></div>
+                  <span style="color:var(--accent);">⌄</span>
+                </div>
+                <div class="morph-track" style="height:9px;"><div style="width:66%;background:var(--accent);"></div><div style="width:25%;background:var(--warn);"></div><div style="width:9%;background:#a78bfa;"></div></div>
+                <div class="inline-bd">
+                  <div style="display:flex;flex-direction:column;gap:5px;">
+                    <div class="b-row"><span class="b-dot" style="background:var(--accent);"></span><span class="b-lbl">Model Parts</span><span class="b-val">38.4g</span><span class="b-pct">66%</span></div>
+                    <div class="b-row"><span class="b-dot" style="background:var(--warn);"></span><span class="b-lbl">Flushed</span><span class="b-val">14.2g</span><span class="b-pct">25%</span></div>
+                    <div class="b-row"><span class="b-dot" style="background:#a78bfa;"></span><span class="b-lbl">Prime Tower</span><span class="b-val">5.4g</span><span class="b-pct">9%</span></div>
+                  </div>
+                  <div class="tip-strip">
+                    <span>Single-color parts — saves <strong>19.6g</strong> &amp; <strong>18m</strong>.</span>
+                    <span class="tip-action">Split by Color</span>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:6px;">
+                    <div class="sec-row"><span class="sec-title">By Filament</span><span style="font:600 10px/1 var(--mono);color:var(--muted);">Solid · Striped flush</span></div>
+                    <div class="spool-bd">
+                      <div class="spool-bd-top"><span class="sq-swatch-sm" style="background:#e86a24;"></span><span style="flex:1;">Bambu Orange <span class="mat-tag">ASA</span></span><strong style="font:600 11px/1 var(--mono);">34.2g</strong></div>
+                      <div class="spool-bd-bar"><div style="width:70%;background:#e86a24;"></div><div class="hatch-orange" style="width:30%;"></div></div>
+                    </div>
+                    <div class="spool-bd">
+                      <div class="spool-bd-top"><span class="sq-swatch-sm" style="background:#f2c94c;"></span><span style="flex:1;">Sunlu Yellow <span class="mat-tag">ASA</span></span><strong style="font:600 11px/1 var(--mono);">23.8g</strong></div>
+                      <div class="spool-bd-bar"><div style="width:60%;background:#f2c94c;"></div><div class="hatch-yellow" style="width:40%;"></div></div>
+                    </div>
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:6px;">
+                    <div class="sec-row">
+                      <span class="sec-title">By Feature</span>
+                      <div class="mini-seg" id="master-fm-seg">
+                        <button type="button" class="active" data-fm="time">Time</button>
+                        <button type="button" data-fm="weight">Weight</button>
+                      </div>
+                    </div>
+                    <div id="master-ft-time" style="display:flex;flex-direction:column;gap:5px;">
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:#e8853a;"></span>Outer Wall</span><strong>28m · 27%</strong></div><div class="ft-track"><div class="ft-fill" style="width:27%;background:#e8853a;"></div></div></div>
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:#d9b343;"></span>Inner Wall</span><strong>21m · 21%</strong></div><div class="ft-track"><div class="ft-fill" style="width:21%;background:#d9b343;"></div></div></div>
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:var(--warn);"></span>Filament Changes (42×)</span><strong>18m · 18%</strong></div><div class="ft-track"><div class="ft-fill" style="width:18%;background:var(--warn);"></div></div></div>
+                    </div>
+                    <div id="master-ft-weight" style="display:none;flex-direction:column;gap:5px;">
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:var(--warn);"></span>Flushed</span><strong>14.2g · 25%</strong></div><div class="ft-track"><div class="ft-fill" style="width:25%;background:var(--warn);"></div></div></div>
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:#e8853a;"></span>Outer Wall</span><strong>12.4g · 21%</strong></div><div class="ft-track"><div class="ft-fill" style="width:21%;background:#e8853a;"></div></div></div>
+                      <div class="ft-row"><div class="ft-top"><span><span class="b-dot" style="background:#d9b343;"></span>Inner Wall</span><strong>11.6g · 20%</strong></div><div class="ft-track"><div class="ft-fill" style="width:20%;background:#d9b343;"></div></div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <!-- Natural scroll continuation: real Hardware cards below -->
+              <div class="hw-grid" style="opacity:0.85;">
+                <div class="hw-card"><div class="hw-top"><div class="printer-illus"></div><div class="hw-meta"><strong>P1S</strong><span style="color:var(--ok);"><span class="dot ok"></span>Idle</span></div></div></div>
+                <div class="hw-card"><div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Multiple Slice Errors + Collapsible Lint Warnings in Print Drawer -->
+          <div class="view-state" data-group="s3b" data-state="errs">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <!-- Blocking Slice Errors (always expanded) -->
+              <div class="issue-group err">
+                <div class="issue-head"><span>⛔ 2 Blocking Slice Errors</span><span>Fix all</span></div>
+                <div class="issue-body">
+                  <div class="issue-row">
+                    <div class="issue-txt"><strong>Base Plate · In cutter zone</strong><span>4.2mm past front-left limit</span></div>
+                    <div class="issue-acts"><span class="strip-btn">Show</span><span class="strip-btn" style="background:rgba(61,165,255,0.28);border-color:var(--active-ring);">Auto-Fix</span></div>
+                  </div>
+                  <div class="issue-row">
+                    <div class="issue-txt"><strong>Crane Arm · Floating region</strong><span>Layer 12 overhang unsupported</span></div>
+                    <div class="issue-acts"><span class="strip-btn">Show</span><span class="strip-btn">Supports</span></div>
+                  </div>
+                </div>
+              </div>
+              <!-- Non-blocking Lint Warnings (collapsible when >1 — tap header!) -->
+              <div class="issue-group warn" id="lint-warn-group">
+                <div class="issue-head" id="lint-warn-toggle"><span>⚠ 3 Lint Warnings</span><span id="lint-warn-chev">▾</span></div>
+                <div class="issue-body">
+                  <div class="issue-row">
+                    <div class="issue-txt"><strong>Clamp A · Thin wall (0.32mm)</strong><span>Below 0.40mm nozzle width</span></div>
+                    <div class="issue-acts"><span class="strip-btn">Show</span></div>
+                  </div>
+                  <div class="issue-row">
+                    <div class="issue-txt"><strong>A1 Bambu Orange low</strong><span>~20g left · needs 34.2g</span></div>
+                    <div class="issue-acts"><span class="strip-btn">Swap</span></div>
+                  </div>
+                  <div class="issue-row">
+                    <div class="issue-txt"><strong>Sky Blue → Dark Grey</strong><span>Auto-picked closest ASA</span></div>
+                    <div class="issue-acts"><span class="strip-btn">Swap</span></div>
+                  </div>
+                </div>
+              </div>
+              <div class="hw-grid">
+                <div class="hw-card"><div class="hw-top"><div class="printer-illus"></div><div class="hw-meta"><strong>P1S</strong><span style="color:var(--ok);"><span class="dot ok"></span>Idle · 24°C</span></div></div></div>
+                <div class="hw-card"><div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div></div>
+              </div>
+              <div class="opt3-strip">
+                <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS · Fail</span></div>
+                <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed + Flow</span></div>
+                <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
+              </div>
+              <div class="cta-stack">
+                <div class="btn-print-hero disabled"><strong>Fix 2 Errors to Print</strong><span style="color:var(--muted);">Warnings alone never block printing</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Severity stack &amp; inline scroll:</strong> Breakdown expands inline so you just scroll to Hardware/AMS. Errors stack by severity: Hardware → Blocking Slice Errors (red, expanded, blocks CTA) → Lint Warnings (amber, collapsible — tap header to test; never blocks Print).</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 4: VIDEO / CALIB / PREHEAT, AMS PROFILE EDITOR & MULTI-PRINTER -->
+  <!-- ====================================================================== -->
+  <div class="section-pane" data-sec="3">
+    <p class="sec-intro">
+      <strong>Settled in Rounds 3G–3M:</strong> Multi-select checkbox dropdowns for <code>Video</code> &amp; <code>Calib</code>, <code>Preheat</code> temp/soak picker (auto-on for ASA/ABS/PA), <strong>Material-filtered Filament Profile Editor</strong> for BOTH RFID (cloned/custom profiles) and non-RFID AMS trays, and smart-outlet handoff when switching between multiple printers.
+    </p>
+    <div class="frames">
+      <!-- 4A: Video / Calib / Preheat Popovers -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Video, Calib &amp; Preheat Pickers</h2><span class="tag ok">3-Up Strip</span></div>
+        <div class="state-bar" data-group="s4a">
+          <button class="state-pill active" type="button" data-state="vid">Video &amp; Calib</button>
+          <button class="state-pill" type="button" data-state="heat">Bed Preheat</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
           <div class="topbar">
             <span class="tb-btn">≡</span>
             <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
             <span class="tb-sep"></span>
             <span class="tb-btn">Pin</span>
             <span class="tb-btn">◐</span>
-            <span class="tb-btn print-err">Print<span class="tb-err-badge">!</span></span>
+            <span class="tb-btn print-cta">Print</span>
           </div>
           <div class="scrim"></div>
 
-          <div class="r-drawer">
-            <div class="drawer-head">
-              <h3>Plate 1 · Main Parts</h3>
-              <span class="close-x">×</span>
-            </div>
-
-            <div class="telemetry-card">
-              <div class="stat-row">
-                <div class="stat"><strong>1h 42m</strong><span>Time</span></div>
-                <div class="stat"><strong>58.0g</strong><span>Total</span></div>
-                <div class="stat"><strong style="color:var(--warn);">42</strong><span>Swaps</span></div>
-                <span style="color:var(--muted);font-size:14px;">›</span>
+          <div class="view-state active" data-group="s4a" data-state="vid">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Video &amp; Calibration</h3><span class="close-x">×</span></div>
+              <div class="sec-row"><span class="sec-title">Video</span></div>
+              <div class="chk-pop">
+                <div class="chk-row" data-opt="hifps"><span class="chk on" id="chk-hifps">✓</span><div class="chk-lbl"><strong>High-FPS Video</strong><small>Continuous host camera capture</small></div></div>
+                <div class="chk-row sub" data-opt="failonly"><span class="chk on" id="chk-failonly">✓</span><div class="chk-lbl"><strong>Keep Only on Failure</strong><small>Auto-deletes if print succeeds</small></div></div>
+                <div class="chk-row" data-opt="timelapse"><span class="chk" id="chk-timelapse"></span><div class="chk-lbl"><strong>Bambu SD Timelapse</strong><small>On-printer layer timelapse</small></div></div>
               </div>
-              <div class="morph-track">
-                <div style="width:66%;background:var(--accent);"></div>
-                <div style="width:25%;background:var(--warn);"></div>
-                <div style="width:9%;background:#a78bfa;"></div>
+              <div class="sec-row"><span class="sec-title">Calibration</span></div>
+              <div class="chk-pop">
+                <div class="chk-row" data-opt="bedlevel"><span class="chk on" id="chk-bedlevel">✓</span><div class="chk-lbl"><strong>Auto Bed Leveling</strong><small>Mesh probe before print</small></div></div>
+                <div class="chk-row" data-opt="flow"><span class="chk" id="chk-flow"></span><div class="chk-lbl"><strong>Flow Calibration</strong><small>Auto K-factor check</small></div></div>
               </div>
-            </div>
-
-            <div class="hw-grid">
-              <div class="hw-card err">
-                <div class="hw-top">
-                  <div class="printer-illus err"></div>
-                  <div class="hw-meta">
-                    <strong>P1S</strong>
-                    <span style="color:#ff9e9e;"><span class="dot err"></span>Not responding</span>
-                  </div>
-                </div>
-                <div style="font:500 9.5px/1 var(--mono);color:#ffb4b4;">Plug ON · timeout</div>
-              </div>
-
-              <div class="hw-card">
-                <div class="hw-top">
-                  <div class="plate-illus"></div>
-                  <div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div>
-                  <span class="chev-slot">▾</span>
-                </div>
-                <div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div>
-              </div>
-            </div>
-
-            <!-- Inline recovery strip right under Hardware cards — AMS & Options stay intact below! -->
-            <div class="inline-strip err">
-              <span><strong>P1S offline</strong></span>
-              <span class="strip-acts">
-                <span class="strip-btn">↻ Retry</span>
-                <span class="strip-btn" style="border-color:rgba(255,84,84,0.6);">Cycle Plug</span>
-              </span>
-            </div>
-
-            <div class="map-list" style="opacity:0.75;">
-              <div class="ams-card">
-                <div class="ams-row">
-                  <span class="slot-tag">A1</span>
-                  <span class="sq-swatch" style="background:#e86a24;"></span>
-                  <span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span>
-                  <span class="grams-col">~820g</span>
-                  <span class="chev-slot">▾</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="opt3-strip">
-              <div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS</span></div>
-              <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div>
-              <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div>
-            </div>
-
-            <div class="cta-stack">
-              <div class="btn-print-hero disabled">
-                <strong>Retry Connection to Print</strong>
-                <span style="color:var(--muted);">Tap ↻ Retry after checking P1S</span>
+              <div class="opt3-strip" style="margin-top:auto;">
+                <div class="opt3-btn" style="border-color:var(--active-ring);background:var(--active-bg);"><strong>Video <span>▴</span></strong><span id="sum-video">Hi-FPS · Fail</span></div>
+                <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span id="sum-calib">Bed Level</span></div>
+                <div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span id="sum-heat-a">100° · 30m</span></div>
               </div>
             </div>
           </div>
-        </div>
 
-        <div class="safe-home"></div>
+          <div class="view-state" data-group="s4a" data-state="heat">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Bed Preheat</h3><span class="close-x">×</span></div>
+              <div class="chk-pop" style="border-color:rgba(244,162,68,0.5);padding:11px;gap:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <div><strong>Preheat Bed Before Print</strong><div style="font-size:10.5px;color:var(--muted);">Auto-on for ASA / ABS / PA / PC</div></div>
+                  <div class="toggle heat" id="heat-toggle" style="cursor:pointer;"></div>
+                </div>
+                <div>
+                  <div style="font:700 10px/1 var(--sans);color:var(--muted);margin-bottom:5px;">BED TEMPERATURE</div>
+                  <div class="chip-group" id="heat-temp"><span class="g-chip" data-val="90°" style="flex:1;justify-content:center;">90°C</span><span class="g-chip on" data-val="100°" style="flex:1;justify-content:center;">100°C</span><span class="g-chip" data-val="105°" style="flex:1;justify-content:center;">105°C</span><span class="g-chip" data-val="110°" style="flex:1;justify-content:center;">110°C</span></div>
+                </div>
+                <div>
+                  <div style="font:700 10px/1 var(--sans);color:var(--muted);margin-bottom:5px;">SOAK DURATION</div>
+                  <div class="chip-group" id="heat-time"><span class="g-chip" data-val="15m" style="flex:1;justify-content:center;">15m</span><span class="g-chip on" data-val="30m" style="flex:1;justify-content:center;">30m</span><span class="g-chip" data-val="45m" style="flex:1;justify-content:center;">45m</span><span class="g-chip" data-val="60m" style="flex:1;justify-content:center;">60m</span></div>
+                </div>
+                <div style="font-size:11px;color:#f6d3a0;" id="heat-desc">Holds bed at <strong>100°C for 30m</strong> before printing.</div>
+              </div>
+              <div class="opt3-strip" style="margin-top:auto;">
+                <div class="opt3-btn"><strong>Video <span>▾</span></strong><span id="sum-video-b">Hi-FPS · Fail</span></div>
+                <div class="opt3-btn"><strong>Calib <span>▾</span></strong><span id="sum-calib-b">Bed Level</span></div>
+                <div class="opt3-btn" style="border-color:var(--active-ring);background:var(--active-bg);"><strong>Preheat <span>▴</span></strong><span id="sum-heat-b">100° · 30m</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Interactive closed-state preview:</strong> Tap any checkbox or chip above to see the closed tile summary update live (<code>Off</code> · <code>Hi-FPS</code> · <code>Hi-FPS · Fail</code> · <code>Timelapse</code> · <code>Hi-FPS + TL</code> · <code>Fail + TL</code>; Calib: <code>Off</code> · <code>Bed Level</code> · <code>Flow</code> · <code>Bed + Flow</code>).</div>
       </div>
 
-      <div class="notes">
-        <strong>Errors never wipe out your drawer:</strong>
-        <ul>
-          <li><strong>AMS offline (Tab 3A):</strong> shows inline <code>Retry</code> and automatically selects <code>EXT</code> External Spool on single-color prints so you can hit <strong>Print via External Spool</strong> immediately.</li>
-          <li><strong>Printer not responding (Tab 3B):</strong> keeps all your plate/AMS/preheat settings right on screen with inline <code>↻ Retry</code> and <code>Cycle Plug</code>.</li>
-        </ul>
+      <!-- 4B: RFID & Non-RFID Material-Filtered Profile Editor + Multi-Printer -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>AMS Profiles &amp; Multi-Printer</h2><span class="tag accent">RFID + Non-RFID</span></div>
+        <div class="state-bar" data-group="s4b">
+          <button class="state-pill active" type="button" data-state="trays">All Trays (All Editable)</button>
+          <button class="state-pill" type="button" data-state="prof">Edit Slot (ASA Filtered)</button>
+          <button class="state-pill" type="button" data-state="prns">Multi-Printer Swap</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+          <div class="topbar">
+            <span class="tb-btn">≡</span>
+            <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+            <span class="tb-sep"></span>
+            <span class="tb-btn">Pin</span>
+            <span class="tb-btn">◐</span>
+            <span class="tb-btn print-cta">Print</span>
+          </div>
+          <div class="scrim"></div>
+
+          <div class="view-state active" data-group="s4b" data-state="trays">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>‹ AMS Spools</h3><span class="tiny-link">↻ Sync</span></div>
+              <div class="tray-card editing"><span class="slot-tag" style="background:var(--active-bg);color:var(--accent);">A1</span><span class="sq-swatch" style="background:#e86a24;"></span><div style="flex:1;min-width:0;"><div style="display:flex;align-items:center;gap:5px;"><span class="spool-nm">Bambu Orange</span><span class="rfid-badge">RFID</span></div><div class="lib-meta" style="color:#9ecbff;">My Tuned ASA · ~820g</div></div><span class="edit-btn">Edit</span></div>
+              <div class="tray-card"><span class="slot-tag">A2</span><span class="sq-swatch" style="background:#262b33;"></span><div style="flex:1;min-width:0;"><div style="display:flex;align-items:center;gap:5px;"><span class="spool-nm">Matte Black</span><span class="rfid-badge">RFID</span></div><div class="lib-meta">Bambu PLA Matte · ~640g</div></div><span class="edit-btn">Edit</span></div>
+              <div class="tray-card"><span class="slot-tag">A3</span><span class="sq-swatch" style="background:#5a6578;"></span><div style="flex:1;min-width:0;"><span class="spool-nm">Sunlu Dark Grey</span><div class="lib-meta" style="color:#9ecbff;">Sunlu ASA @BBL P1S</div></div><span class="edit-btn">Edit</span></div>
+              <div class="tray-card"><span class="slot-tag">A4</span><span class="sq-swatch" style="background:#e8edf5;"></span><div style="flex:1;min-width:0;"><span class="spool-nm">Polymaker White</span><div class="lib-meta">Polymaker PETG</div></div><span class="edit-btn">Edit</span></div>
+              <div class="tray-card"><span class="slot-tag">EXT</span><span class="sq-swatch" style="background:#2a3140;border-style:dashed;"></span><div style="flex:1;"><span class="spool-nm" style="color:var(--muted);">External Spool</span></div><span class="edit-btn">Set</span></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s4b" data-state="prof">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>‹ Edit Slot A3</h3><span class="close-x">×</span></div>
+              <div class="chip-group"><span class="g-chip">All</span><span class="g-chip">PLA</span><span class="g-chip">PETG</span><span class="g-chip on">ASA</span><span class="g-chip">ABS</span><span class="g-chip">TPU</span></div>
+              <div class="profile-pick"><div><strong>Sunlu ASA @BBL P1S</strong><span>260°C nozzle · 100°C bed · 12 mm³/s</span></div><span style="color:var(--accent);">▾</span></div>
+              <div class="swatch-grid">
+                <span class="sw-pick" style="background:#1c2026;"></span><span class="sw-pick on" style="background:#5a6578;"></span><span class="sw-pick" style="background:#e8edf5;"></span><span class="sw-pick" style="background:#e86a24;"></span><span class="sw-pick" style="background:#d93838;"></span><span class="sw-pick" style="background:#2d7dd2;"></span><span class="sw-pick" style="background:#38a169;"></span><span class="sw-pick" style="background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red);"></span>
+              </div>
+              <div class="sec-row"><span class="sec-title">ASA Profiles &amp; My Spools (14)</span></div>
+              <div style="display:flex;flex-direction:column;gap:5px;">
+                <div class="lib-row" style="border-color:var(--active-ring);background:#1c2c3f;"><span class="sq-swatch-sm" style="background:#5a6578;"></span><div style="flex:1;"><strong>Sunlu ASA</strong><span class="lib-meta">User Profile · 260° / 100°C</span></div><span style="color:var(--accent);font-weight:700;">✓</span></div>
+                <div class="lib-row"><span class="sq-swatch-sm" style="background:#2d7dd2;"></span><div style="flex:1;"><strong>Polymaker PolyLite ASA</strong><span class="lib-meta">System Profile · 255° / 100°C</span></div></div>
+                <div class="lib-row"><span class="sq-swatch-sm" style="background:#e86a24;"></span><div style="flex:1;"><strong>Bambu ASA</strong><span class="lib-meta">System Profile · 260° / 100°C</span></div></div>
+              </div>
+              <div class="cta-stack"><div class="cta-row"><span class="btn-sec">Cancel</span><span class="btn-cta">Save Profile to A3</span></div></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s4b" data-state="prns">
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>‹ Select Printer</h3><span class="close-x">×</span></div>
+              <div class="tray-card editing"><div class="printer-illus waking"></div><div style="flex:1;"><strong>P1S · Office</strong><span class="lib-meta">Smart Plug · Waking (~18s)</span></div><span class="rfid-badge" style="color:var(--warn);border-color:rgba(244,194,68,0.45);background:rgba(244,194,68,0.14);">Waking</span></div>
+              <div class="tray-card"><div class="printer-illus"></div><div style="flex:1;"><strong>P1S · Garage</strong><span class="lib-meta">Smart Plug · Off</span></div><span class="edit-btn">Wake</span></div>
+              <div class="tray-card" style="opacity:0.55;"><div class="printer-illus"></div><div style="flex:1;"><strong>A1 Mini · Desk</strong><span class="lib-meta">Printing 62% · 28m left</span></div></div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Behavior note:</strong> Material chips filter profiles immediately; RFID trays allow profile override while preserving RFID color/grams. Switching to another printer wakes it and turns the previous one back OFF only if BamStudio woke it.</div>
       </div>
     </div>
-
   </div>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 5: LIVE ACTIVE VERBS, INLINE RECOVERY & 3D OFF-BED HIGHLIGHT   -->
+  <!-- ====================================================================== -->
+  <div class="section-pane" data-sec="4">
+    <p class="sec-intro">
+      <strong>Settled in Rounds 3I–3M:</strong> Tapping <code>Sliced</code> auto-slices; tapping <code>Print on P1S</code> runs server-side with active verbs (<code>Booting… → Slicing… → Preheating 24m… → Sending…</code>, safe to close app); failures turn topbar Print button red with <code>!</code>; hardware errors stay <strong>inline inside the full Print Drawer</strong> (AMS offline auto-selects <code>EXT</code>); off-bed/cutter violations glow red right on the 3D part with <code>Auto-Fix</code>.
+    </p>
+    <div class="frames">
+      <!-- 5A: Active Pipeline + Inline Hardware Recovery -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>Active Print &amp; Inline Recovery</h2><span class="tag accent">Full Context Kept</span></div>
+        <div class="state-bar" data-group="s5a">
+          <button class="state-pill active" type="button" data-state="live">Active Verbs (Server)</button>
+          <button class="state-pill" type="button" data-state="amsoff">AMS Offline (Auto EXT)</button>
+          <button class="state-pill" type="button" data-state="prnoff">Printer Offline (Inline)</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+
+          <div class="view-state active" data-group="s5a" data-state="live">
+            <div class="topbar">
+              <span class="tb-btn">≡</span>
+              <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+              <span class="tb-sep"></span>
+              <span class="tb-btn">Pin</span>
+              <span class="tb-btn">◐</span>
+              <span class="tb-btn print-cta"><span class="mini-spin white"></span>Preheating…</span>
+            </div>
+            <div class="scrim"></div>
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Starting Print · Plate 1</h3><span class="close-x">×</span></div>
+              <div class="pipe-card">
+                <div class="pipe-step"><span class="step-ico done">✓</span><div><strong>P1S Online &amp; AMS Verified</strong><span class="lib-meta">Smart plug ON · Spools match cache</span></div></div>
+                <div class="pipe-step"><span class="step-ico done">✓</span><div><strong>Sliced &amp; Lint Passed</strong><span class="lib-meta">1h 42m · 58.0g · Textured PEI</span></div></div>
+                <div class="pipe-step"><span class="step-ico run"><span class="mini-spin"></span></span><div><strong>Preheating Bed (100°C · 24m left)</strong><span class="lib-meta">Chamber soak before print start</span></div></div>
+                <div class="pipe-step"><span class="step-ico wait">4</span><div><strong>Send Print &amp; Start Hi-FPS Video</strong><span class="lib-meta">Handled on host computer</span></div></div>
+              </div>
+              <div style="padding:8px 10px;border-radius:10px;background:rgba(56,211,123,0.10);border:1px solid rgba(56,211,123,0.35);font-size:11px;color:#c3f7d8;">
+                <strong>Safe to close app</strong> — your host computer finishes preheating and starts the print automatically.
+              </div>
+              <div class="cta-stack"><div class="btn-sec" style="color:#ff9e9e;border-color:rgba(255,84,84,0.45);">Cancel Print</div></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s5a" data-state="amsoff">
+            <div class="topbar">
+              <span class="tb-btn">≡</span>
+              <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+              <span class="tb-sep"></span><span class="tb-btn">Pin</span><span class="tb-btn">◐</span><span class="tb-btn print-cta">Print</span>
+            </div>
+            <div class="scrim"></div>
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="hw-grid">
+                <div class="hw-card"><div class="hw-top"><div class="printer-illus"></div><div class="hw-meta"><strong>P1S</strong><span style="color:var(--ok);"><span class="dot ok"></span>Idle · 24°C</span></div></div><div style="font:500 9.5px/1 var(--mono);color:#f8d778;">⚠ AMS offline</div></div>
+                <div class="hw-card"><div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div><div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div></div>
+              </div>
+              <div class="inline-strip warn"><span><strong>AMS not responding</strong> · Using External</span><span class="strip-btn">Retry</span></div>
+              <div class="ams-card" style="border-color:var(--active-ring);">
+                <div class="ams-row"><span class="slot-tag ext">EXT</span><span class="sq-swatch" style="background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">External Spool</span><span class="mat-tag match">ASA</span></span><span class="grams-col"></span><span class="chev-slot">▾</span></div>
+                <div class="model-row"><span class="model-gutter"><span class="arrow-sub">↳</span></span><span class="model-sw-wrap"><span class="sq-swatch-sm" style="background:#e86a24;"></span></span><span class="name-mat"><span>Orange</span><span class="mat-tag">ASA</span></span><span class="grams-col">38.4g</span><span class="chev-slot"></span></div>
+              </div>
+              <div class="opt3-strip"><div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS · Fail</span></div><div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div><div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div></div>
+              <div class="cta-stack"><div class="btn-print-hero"><strong>Print via External Spool</strong><span>P1S Idle · Preheat 30m → Print</span></div></div>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s5a" data-state="prnoff">
+            <div class="topbar">
+              <span class="tb-btn">≡</span>
+              <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+              <span class="tb-sep"></span><span class="tb-btn">Pin</span><span class="tb-btn">◐</span><span class="tb-btn print-err">Print<span class="tb-err-badge">!</span></span>
+            </div>
+            <div class="scrim"></div>
+            <div class="r-drawer">
+              <div class="drawer-head"><h3>Plate 1 · Main Parts</h3><span class="close-x">×</span></div>
+              <div class="hw-grid">
+                <div class="hw-card err"><div class="hw-top"><div class="printer-illus err"></div><div class="hw-meta"><strong>P1S</strong><span style="color:#ff9e9e;"><span class="dot err"></span>Not responding</span></div></div><div style="font:500 9.5px/1 var(--mono);color:#ffb4b4;">Plug ON · timeout</div></div>
+                <div class="hw-card"><div class="hw-top"><div class="plate-illus"></div><div class="hw-meta"><strong>Textured PEI</strong><span>100°C bed</span></div><span class="chev-slot">▾</span></div><div style="font:500 9.5px/1 var(--mono);color:var(--muted);">48 layers</div></div>
+              </div>
+              <div class="inline-strip err"><span><strong>P1S offline</strong></span><span style="display:flex;gap:5px;"><span class="strip-btn">↻ Retry</span><span class="strip-btn">Cycle Plug</span></span></div>
+              <div class="ams-card" style="opacity:0.75;"><div class="ams-row"><span class="slot-tag">A1</span><span class="sq-swatch" style="background:#e86a24;"></span><span class="name-mat"><span class="spool-nm">Bambu Orange</span><span class="mat-tag match">ASA</span></span><span class="grams-col">~820g</span><span class="chev-slot">▾</span></div></div>
+              <div class="opt3-strip"><div class="opt3-btn"><strong>Video <span>▾</span></strong><span>Hi-FPS · Fail</span></div><div class="opt3-btn"><strong>Calib <span>▾</span></strong><span>Bed Level</span></div><div class="opt3-btn heat-on"><strong>Preheat <span>▾</span></strong><span>100° · 30m</span></div></div>
+              <div class="cta-stack"><div class="btn-print-hero disabled"><strong>Retry Connection to Print</strong><span style="color:var(--muted);">Tap ↻ Retry after checking P1S</span></div></div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Always inline:</strong> Hardware errors keep your drawer intact so you can print via <code>EXT</code> or hit <code>↻ Retry</code> and immediately print. Any background failure turns the topbar <code>Print</code> button red with <code>!</code>.</div>
+      </div>
+
+      <!-- 5B: 3D Off-Bed / Cutter-Zone Highlight & Auto-Slice on Sliced Tab -->
+      <div class="screen-col">
+        <div class="screen-head"><h2>3D Off-Bed Highlight &amp; Auto-Slice</h2><span class="tag err">Exact Part &amp; Corner</span></div>
+        <div class="state-bar" data-group="s5b">
+          <button class="state-pill active" type="button" data-state="err3d">3D Off-Bed Highlight</button>
+          <button class="state-pill" type="button" data-state="autoslice">Tap "Sliced" Auto-Slice</button>
+        </div>
+        <div class="phone">
+          <div class="safe-top"><div class="notch"></div></div>
+
+          <div class="view-state active" data-group="s5b" data-state="err3d">
+            <div class="topbar">
+              <span class="tb-btn">≡</span>
+              <div class="tb-seg"><span class="active">Model</span><span>Sliced</span></div>
+              <span class="tb-sep"></span><span class="tb-btn">Pin</span><span class="tb-btn">◐</span>
+              <span class="tb-btn print-err">Print<span class="tb-err-badge">!</span></span>
+            </div>
+            <div class="bed-wrap">
+              <div class="bed">
+                <span class="bed-meta">Plate 1 · 256×256mm</span>
+                <div class="bed-err-edge"></div>
+                <div class="excl-zone-err">CUTTER</div>
+                <div class="part orange" style="left:44px;top:48px;width:110px;height:60px;">Crane Arm</div>
+                <div class="part slate" style="right:22px;top:54px;width:80px;height:50px;">Clamp A</div>
+                <div class="part blue" style="left:12px;bottom:14px;width:160px;height:66px;box-shadow:0 0 0 2px var(--err);overflow:hidden;">
+                  <div class="part-clip-red"></div>
+                  <span style="position:relative;z-index:2;padding-left:24px;">Base Plate</span>
+                </div>
+                <div class="clip-callout"><strong>Base Plate</strong> · 4.2mm inside cutter zone</div>
+              </div>
+            </div>
+            <div class="slim-chip" style="left:10px;border-color:rgba(255,84,84,0.58);">
+              <span class="sq-swatch-sm" style="background:var(--err);"></span>
+              <span class="chip-title">Base Plate</span>
+              <span class="chip-btn">Auto-Fix</span>
+              <span class="chip-btn primary">Fix &amp; Slice</span>
+              <span class="chip-btn">×</span>
+            </div>
+          </div>
+
+          <div class="view-state" data-group="s5b" data-state="autoslice">
+            <div class="topbar">
+              <span class="tb-btn">≡</span>
+              <div class="tb-seg"><span>Model</span><span class="active">Sliced</span></div>
+              <span class="tb-sep"></span><span class="tb-btn">Pin</span><span class="tb-btn">◐</span>
+              <span class="tb-btn print-cta">Print</span>
+            </div>
+            <div style="position:absolute;top:84px;left:16px;right:16px;padding:10px 12px;border-radius:14px;background:var(--glass-strong);border:1px solid var(--active-ring);box-shadow:0 14px 32px rgba(0,0,0,0.58);display:flex;flex-direction:column;gap:6px;z-index:12;">
+              <div class="morph-track"><div class="morph-slice" style="width:64%;"></div></div>
+              <div class="morph-sub"><span>Slicing…</span><span style="color:var(--accent);">64% · Cancel</span></div>
+            </div>
+            <div class="bed-wrap">
+              <div class="bed" style="opacity:0.65;">
+                <span class="bed-meta">Plate 1 · 256×256mm</span>
+                <div class="part orange" style="left:44px;top:48px;width:110px;height:60px;">Crane Arm</div>
+                <div class="part slate" style="right:22px;top:54px;width:80px;height:50px;">Clamp A</div>
+                <div class="part blue" style="left:60px;bottom:34px;width:160px;height:60px;">Base Plate</div>
+              </div>
+            </div>
+          </div>
+          <div class="safe-home"></div>
+        </div>
+        <div class="notes"><strong>Visual pinpointing:</strong> Red highlight directly on the offending 3D corner + auto-frame + 1-tap <code>Auto-Fix</code> / <code>Fix &amp; Slice</code>.</div>
+      </div>
+    </div>
+  </div>
+
 </div>
 
 <script>
   (function () {
-    var mobTabs = document.querySelectorAll('.mob-tab');
-    var cols = document.querySelectorAll('.screen-col');
-    mobTabs.forEach(function (tab) {
+    var navTabs = document.querySelectorAll('.nav-tab');
+    var panes = document.querySelectorAll('.section-pane');
+    navTabs.forEach(function (tab) {
       tab.addEventListener('click', function () {
-        var idx = tab.getAttribute('data-col');
-        mobTabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-col') === idx); });
-        cols.forEach(function (c) { c.classList.toggle('mob-active', c.getAttribute('data-col') === idx); });
+        var idx = tab.getAttribute('data-sec');
+        navTabs.forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-sec') === idx); });
+        panes.forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-sec') === idx); });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       });
     });
 
@@ -964,6 +1494,92 @@ decisions:
         });
       });
     });
+
+    var fmSeg = document.getElementById('master-fm-seg');
+    if (fmSeg) {
+      fmSeg.querySelectorAll('button').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-fm');
+          fmSeg.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b === btn); });
+          document.getElementById('master-ft-time').style.display = mode === 'time' ? 'flex' : 'none';
+          document.getElementById('master-ft-weight').style.display = mode === 'weight' ? 'flex' : 'none';
+        });
+      });
+    }
+
+    var warnToggle = document.getElementById('lint-warn-toggle');
+    var warnGroup = document.getElementById('lint-warn-group');
+    var warnChev = document.getElementById('lint-warn-chev');
+    if (warnToggle && warnGroup) {
+      warnToggle.addEventListener('click', function () {
+        var open = warnGroup.classList.toggle('open');
+        if (warnChev) warnChev.textContent = open ? '▴' : '▾';
+      });
+    }
+
+    /* Interactive Video / Calib / Preheat closed-form summary preview */
+    var optState = { hifps: true, failonly: true, timelapse: false, bedlevel: true, flow: false, heatOn: true, temp: '100°', time: '30m' };
+    function syncOptSummaries() {
+      var vLabel = 'Off';
+      if (optState.hifps && optState.failonly && optState.timelapse) vLabel = 'Fail + TL';
+      else if (optState.hifps && optState.timelapse) vLabel = 'Hi-FPS + TL';
+      else if (optState.hifps && optState.failonly) vLabel = 'Hi-FPS · Fail';
+      else if (optState.hifps) vLabel = 'Hi-FPS';
+      else if (optState.timelapse) vLabel = 'Timelapse';
+
+      var cLabel = 'Off';
+      if (optState.bedlevel && optState.flow) cLabel = 'Bed + Flow';
+      else if (optState.bedlevel) cLabel = 'Bed Level';
+      else if (optState.flow) cLabel = 'Flow';
+
+      var hLabel = optState.heatOn ? (optState.temp + ' · ' + optState.time) : 'Off';
+
+      ['sum-video', 'sum-video-b'].forEach(function (id) { var el = document.getElementById(id); if (el) el.textContent = vLabel; });
+      ['sum-calib', 'sum-calib-b'].forEach(function (id) { var el = document.getElementById(id); if (el) el.textContent = cLabel; });
+      ['sum-heat-a', 'sum-heat-b'].forEach(function (id) { var el = document.getElementById(id); if (el) el.textContent = hLabel; });
+      var desc = document.getElementById('heat-desc');
+      if (desc) desc.innerHTML = optState.heatOn ? ('Holds bed at <strong>' + optState.temp + 'C for ' + optState.time + '</strong> before printing.') : 'Bed preheat soak disabled.';
+
+      ['hifps', 'failonly', 'timelapse', 'bedlevel', 'flow'].forEach(function (k) {
+        var box = document.getElementById('chk-' + k);
+        if (!box) return;
+        box.classList.toggle('on', optState[k]);
+        box.textContent = optState[k] ? '✓' : '';
+      });
+    }
+    document.querySelectorAll('.chk-row[data-opt]').forEach(function (row) {
+      row.addEventListener('click', function () {
+        var k = row.getAttribute('data-opt');
+        optState[k] = !optState[k];
+        if (k === 'hifps' && !optState.hifps) optState.failonly = false;
+        if (k === 'failonly' && optState.failonly) optState.hifps = true;
+        syncOptSummaries();
+      });
+    });
+    var heatTog = document.getElementById('heat-toggle');
+    if (heatTog) {
+      heatTog.addEventListener('click', function () {
+        optState.heatOn = !optState.heatOn;
+        heatTog.classList.toggle('heat', optState.heatOn);
+        syncOptSummaries();
+      });
+    }
+    function bindChipGroup(id, key) {
+      var g = document.getElementById(id);
+      if (!g) return;
+      g.querySelectorAll('.g-chip').forEach(function (c) {
+        c.addEventListener('click', function () {
+          g.querySelectorAll('.g-chip').forEach(function (x) { x.classList.toggle('on', x === c); });
+          optState[key] = c.getAttribute('data-val');
+          optState.heatOn = true;
+          if (heatTog) heatTog.classList.add('heat');
+          syncOptSummaries();
+        });
+      });
+    }
+    bindChipGroup('heat-temp', 'temp');
+    bindChipGroup('heat-time', 'time');
+    syncOptSummaries();
   })();
 </script>
 </body>
