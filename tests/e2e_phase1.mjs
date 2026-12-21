@@ -278,7 +278,7 @@ try {
   await page.click('#btn-mob-left');
   await page.waitForSelector('#left-panel.mob-open', { timeout: 4000 });
   await page.click('#btn-plates-consolidate');
-  await page.waitForSelector('#toast:not(.hidden)', { timeout: 6000 });
+  await page.waitForSelector('#toast .toast-undo-btn', { timeout: 10000 });
   const toastTxt = await page.locator('#toast').textContent();
   assert(toastTxt.includes('2 → 1') && toastTxt.includes('Undo'), `Expected Consolidated 2 → 1 + Undo toast, got: ${toastTxt}`);
   const cardsAfterCons = await page.locator('.pl-card').count();

@@ -26,6 +26,8 @@ export function createPlatesUI(ctx) {
   let activeViolation = null;
   let dragPayload = null;
   let zRotState = null;
+  let plateOpBusy = false;
+  let busyPlateId = null;
 
   async function apiPost(url, body = {}) {
     const r = await fetch(url, {
@@ -102,12 +104,65 @@ export function createPlatesUI(ctx) {
   const SVG_GRIP = `<svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="4" r="1.4"/><circle cx="9.5" cy="4" r="1.4"/><circle cx="4.5" cy="9" r="1.4"/><circle cx="9.5" cy="9" r="1.4"/><circle cx="4.5" cy="14" r="1.4"/><circle cx="9.5" cy="14" r="1.4"/></svg>`;
   const SVG_PLATE_PH = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>`;
 
+  function showBusyToast(msg) {
+    const t = $('toast');
+    if (!t) return;
+    t.innerHTML = `<span class="pd-mini-spin"></span><span>${escapeHtml(msg)}</span>`;
+    t.classList.remove('hidden');
+    clearTimeout(t._timer);
+  }
+
+  function groupPlateObjects(parts) {
+    // Group multi-color sub-meshes sharing the same 3MF `object_id` into one rigid plate object
+    // so part counts match `pl.object_count` consistently and eye/drag/checkbox act on the real 3MF object.
+    const byKey = new Map();
+    const out = [];
+    for (const p of (parts || [])) {
+      const oid = p.object_id != null && String(p.object_id) !== '' ? String(p.object_id) : '';
+      const key = oid || p.id;
+      let g = byKey.get(key);
+      if (!g) {
+        g = {
+          key,
+          id: p.id,
+          object_id: oid,
+          part_ids: [p.id],
+          name: p.name,
+          colors: [p.color_hex || '#60708a'],
+          hidden: Boolean(p.hidden),
+          parked: Boolean(p.parked),
+        };
+        byKey.set(key, g);
+        out.push(g);
+      } else {
+        g.part_ids.push(p.id);
+        const c = p.color_hex || '#60708a';
+        if (!g.colors.includes(c)) g.colors.push(c);
+        g.hidden = g.hidden && Boolean(p.hidden);
+        g.parked = g.parked || Boolean(p.parked);
+      }
+    }
+    return out;
+  }
+
+  function swatchStyleForColors(colors) {
+    if (!colors || colors.length <= 1) return `background:${(colors && colors[0]) || '#60708a'}`;
+    const cols = colors.slice(0, 4);
+    const step = 100 / cols.length;
+    const stops = cols.map((c, i) => `${c} ${Math.round(i * step)}% ${Math.round((i + 1) * step)}%`).join(', ');
+    return `background:linear-gradient(135deg, ${stops})`;
+  }
+
   // ==================== DIRECT-ACTION LEFT PLATES DRAWER ====================
 
   async function executePlateDrop(payload, targetPlate, targetDisplayName) {
-    if (!payload || !targetPlate) return;
+    if (!payload || !targetPlate || plateOpBusy) return;
+    plateOpBusy = true;
+    busyPlateId = targetPlate.id;
+    renderPlatesDrawer();
     try {
       if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
+        showBusyToast(`Consolidating onto ${targetDisplayName}…`);
         const res = await apiPost('/api/plates/merge', {
           plate_id: targetPlate.id,
           source_plate_id: payload.plateId,
@@ -117,20 +172,26 @@ export function createPlatesUI(ctx) {
         if (res.state) await onStateUpdated(res.state, { silent: true });
         showUndoToast(`Consolidated onto ${targetDisplayName}`, targetPlate.id);
       } else if (payload.type === 'part' && payload.sourcePlateId !== targetPlate.id) {
+        showBusyToast(`Moving to ${targetDisplayName}…`);
         const res = await apiPost('/api/plates/move-parts', {
           plate_id: payload.sourcePlateId,
           part_ids: payload.partIds,
           target_plate_id: targetPlate.id,
         });
         if (res.state) await onStateUpdated(res.state, { silent: true });
-        showUndoToast(`Moved ${payload.partIds.length} part(s) to ${targetDisplayName}`, targetPlate.id);
+        showUndoToast(`Moved to ${targetDisplayName}`, targetPlate.id);
       }
     } catch (err) {
       toast(`Plate action failed: ${err.message}`, 3000);
+    } finally {
+      plateOpBusy = false;
+      busyPlateId = null;
+      renderPlatesDrawer();
     }
   }
 
   function startPointerDrag(e, sourceEl, payload, listEl) {
+    if (plateOpBusy) return;
     if (e.button && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
@@ -216,6 +277,7 @@ export function createPlatesUI(ctx) {
     }
     const meta = getPrintMeta();
     const activeParts = (meta?.parts || []);
+    const activeObjs = groupPlateObjects(activeParts);
     const validPartIds = new Set(activeParts.map((p) => p.id));
     for (const cid of [...checkedPartIds]) {
       if (!validPartIds.has(cid)) checkedPartIds.delete(cid);
@@ -225,12 +287,14 @@ export function createPlatesUI(ctx) {
     plates.forEach((pl, idx) => {
       const isAct = pl.id === st.active_plate_id;
       const isExp = expandedPlateIds.has(pl.id);
+      const isBusy = busyPlateId === pl.id;
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
-      const partCount = isAct ? activeParts.length : (pl.object_count ?? '?');
+      const partCount = isAct ? activeObjs.length : (pl.object_count ?? '?');
+      const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
       const card = document.createElement('div');
-      card.className = 'pl-card' + (isAct ? ' active' : '') + (isExp && isAct ? ' expanded' : '');
+      card.className = 'pl-card' + (isAct ? ' active' : '') + (isExp && isAct ? ' expanded' : '') + (isBusy ? ' is-busy' : '');
       card.dataset.plateId = pl.id;
       card.dataset.plateLabel = displayName;
 
@@ -244,8 +308,7 @@ export function createPlatesUI(ctx) {
         <div class="pl-info">
           <div class="pl-title">${escapeHtml(displayName + subName)}</div>
           <div class="pl-meta">
-            <span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span>
-            <span>${partCount} part${partCount === 1 ? '' : 's'}${pl.weight_g ? ` · ${pl.weight_g}g` : ''}</span>
+            ${isBusy ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>` : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`}
           </div>
         </div>
         <button class="pl-sq-btn pl-exp-btn ${isExp && isAct ? 'open' : ''}" title="${isExp && isAct ? 'Hide parts' : 'Show parts'}" aria-label="Expand parts">${SVG_CHEVRON}</button>
@@ -291,8 +354,8 @@ export function createPlatesUI(ctx) {
 
         const bar = document.createElement('div');
         bar.className = 'pl-parts-bar';
-        const allChecked = activeParts.length > 0 && activeParts.every((p) => checkedPartIds.has(p.id));
-        bar.innerHTML = `<span>${activeParts.length} part${activeParts.length === 1 ? '' : 's'}</span>`;
+        const allChecked = activeObjs.length > 0 && activeObjs.every((o) => o.part_ids.some((id) => checkedPartIds.has(id)));
+        bar.innerHTML = `<span>${activeObjs.length} part${activeObjs.length === 1 ? '' : 's'}</span>`;
         const selAllBtn = document.createElement('button');
         selAllBtn.className = 'pl-link-pill';
         selAllBtn.textContent = allChecked ? 'Clear All' : 'Select All';
@@ -311,33 +374,36 @@ export function createPlatesUI(ctx) {
         bar.appendChild(selAllBtn);
         plist.appendChild(bar);
 
-        for (const p of activeParts) {
-          const isChk = checkedPartIds.has(p.id) || printView.selectedIds.has(p.id);
+        for (const obj of activeObjs) {
+          const isChk = obj.part_ids.some((id) => checkedPartIds.has(id) || printView.selectedIds.has(id));
           const row = document.createElement('div');
-          row.className = 'pl-part-row' + (isChk ? ' checked' : '') + (p.hidden ? ' is-hidden' : '');
+          row.className = 'pl-part-row' + (isChk ? ' checked' : '') + (obj.hidden ? ' is-hidden' : '');
 
           row.innerHTML = `
             <span class="pl-chk ${isChk ? 'on' : ''}">${isChk ? '✓' : ''}</span>
-            <span class="pl-sw" style="background:${p.color_hex || '#60708a'}"></span>
-            <span class="pl-part-nm">${escapeHtml(p.name)}${p.hidden ? ' (hidden)' : ''}${p.parked ? ' (parked)' : ''}</span>
-            <button class="pl-sq-sm pl-part-hide ${p.hidden ? 'is-off' : ''}" title="${p.hidden ? 'Show part' : 'Hide part'}" aria-label="${p.hidden ? 'Show part' : 'Hide part'}">${p.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
+            <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
+            <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
+            <button class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" title="${obj.hidden ? 'Show part' : 'Hide part'}" aria-label="${obj.hidden ? 'Show part' : 'Hide part'}">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
             <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
           `;
           row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
-            const dragIds = checkedPartIds.has(p.id) && checkedPartIds.size > 0 ? [...checkedPartIds] : [p.id];
+            const dragIds = obj.part_ids.some((id) => checkedPartIds.has(id)) && checkedPartIds.size > 0
+              ? [...checkedPartIds]
+              : [...obj.part_ids];
             startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
           });
           row.querySelector('.pl-chk').onclick = (e) => {
             e.stopPropagation();
-            if (checkedPartIds.has(p.id)) checkedPartIds.delete(p.id);
-            else checkedPartIds.add(p.id);
+            const currentlyOn = obj.part_ids.some((id) => checkedPartIds.has(id));
+            if (currentlyOn) obj.part_ids.forEach((id) => checkedPartIds.delete(id));
+            else obj.part_ids.forEach((id) => checkedPartIds.add(id));
             printView.selectParts([...checkedPartIds]);
             renderPlatesDrawer();
             renderSelectionUI();
             if (ctx.renderContextChip) ctx.renderContextChip();
           };
           row.querySelector('.pl-part-nm').onclick = () => {
-            printView.selectParts([p.id]);
+            printView.selectParts([...obj.part_ids]);
             printView.frameSelection(true);
             renderPlatesDrawer();
             renderSelectionUI();
@@ -345,19 +411,19 @@ export function createPlatesUI(ctx) {
           };
           row.querySelector('.pl-part-hide').onclick = async (e) => {
             e.stopPropagation();
-            const nextHidden = !p.hidden;
+            const nextHidden = !obj.hidden;
             // Optimistic UI & 3D canvas update so toggling feels instant with zero flash
-            p.hidden = nextHidden;
-            const nextHiddenIds = activeParts.filter((x) => x.hidden).map((x) => x.id);
-            printView.setHiddenParts(nextHiddenIds);
+            const idSet = new Set(obj.part_ids);
+            activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = nextHidden; });
+            printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
             renderPlatesDrawer();
             try {
               const res = await apiPost('/api/plates/parts/visibility', {
-                plate_id: pl.id, part_ids: [p.id], hidden: nextHidden,
+                plate_id: pl.id, part_ids: [...obj.part_ids], hidden: nextHidden,
               });
               if (res.state) await onStateUpdated(res.state, { silent: true });
             } catch (err) {
-              p.hidden = !nextHidden;
+              activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = !nextHidden; });
               printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
               renderPlatesDrawer();
               toast(err.message, 2500);
@@ -383,6 +449,11 @@ export function createPlatesUI(ctx) {
   }
 
   async function runConsolidate(overrideOpts = {}) {
+    if (plateOpBusy) return null;
+    plateOpBusy = true;
+    busyPlateId = activePlateId();
+    renderPlatesDrawer();
+    showBusyToast('Consolidating plates…');
     try {
       const body = {
         ...packOpts,
@@ -394,13 +465,17 @@ export function createPlatesUI(ctx) {
       if (!body.part_ids) delete body.part_ids;
       const res = await apiPost('/api/plates/consolidate', body);
       checkedPartIds.clear();
-      if (res.state) await onStateUpdated(res.state);
+      if (res.state) await onStateUpdated(res.state, { silent: true });
       const util = res.utilization_pct ? ` (${res.utilization_pct}%)` : '';
       showUndoToast(`✓ Consolidated ${res.plates_before} → ${res.plates_after} plate${res.plates_after === 1 ? '' : 's'}${util}`);
       return res;
     } catch (e) {
       toast(`Consolidate failed: ${e.message}`, 3200);
       return null;
+    } finally {
+      plateOpBusy = false;
+      busyPlateId = null;
+      renderPlatesDrawer();
     }
   }
 

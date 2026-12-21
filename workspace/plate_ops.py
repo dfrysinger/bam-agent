@@ -167,6 +167,111 @@ def _strip_plate_gcode(names_to_drop, plate_nums):
         names_to_drop.add("Metadata/plate_%d.gcode" % int(pn))
         names_to_drop.add("Metadata/plate_%d.gcode.md5" % int(pn))
         names_to_drop.add("Metadata/plate_%d.json" % int(pn))
+        names_to_drop.add("Metadata/plate_%d.png" % int(pn))
+
+
+def _hex_to_rgb(hex_s, default=(120, 136, 162)):
+    s = str(hex_s or "").strip().lstrip("#")
+    if len(s) >= 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def _render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
+    """Render a crisp top-down build-plate PNG thumbnail from grouped 2D object silhouettes."""
+    try:
+        from PIL import Image, ImageDraw
+        import io
+    except ImportError:
+        return None
+    ss = size * 2
+    img = Image.new("RGB", (ss, ss), (22, 26, 35))
+    draw = ImageDraw.Draw(img)
+    pad = int(ss * 0.06)
+    span = ss - 2 * pad
+    bw = max(1.0, float(bed_mm[0]))
+    bh = max(1.0, float(bed_mm[1]))
+
+    def to_px(x_mm, y_mm):
+        # CAD Y=0 is front (bottom of image), CAD Y=bh is back (top of image)
+        px = pad + (float(x_mm) / bw) * span
+        py = pad + (1.0 - float(y_mm) / bh) * span
+        return (px, py)
+
+    # Subtle build-plate border & 4x4 grid
+    draw.rectangle([pad, pad, pad + span, pad + span], fill=(27, 32, 43), outline=(66, 78, 99), width=2)
+    for g in range(1, 4):
+        gx = pad + (g / 4.0) * span
+        gy = pad + (g / 4.0) * span
+        draw.line([(gx, pad), (gx, pad + span)], fill=(38, 46, 60), width=1)
+        draw.line([(pad, gy), (pad + span, gy)], fill=(38, 46, 60), width=1)
+    # Subtle front-left filament-cutter zone hint
+    c0 = to_px(0, 28)
+    c1 = to_px(18, 0)
+    draw.rectangle([c0[0], c0[1], c1[0], c1[1]], fill=(54, 47, 32))
+
+    # Draw each non-hidden rigid object's 2D triangles in its actual filament color(s)
+    for obj in (objs or ()):
+        if obj.get("hidden"):
+            continue
+        subparts = obj.get("subparts") or [{"triangles_2d": obj.get("triangles_2d") or [], "color_hex": obj.get("color_hex")}]
+        for sp in subparts:
+            col = _hex_to_rgb(sp.get("color_hex"))
+            for tri in (sp.get("triangles_2d") or ()):
+                if len(tri) == 3:
+                    pts = [to_px(tri[0][0], tri[0][1]), to_px(tri[1][0], tri[1][1]), to_px(tri[2][0], tri[2][1])]
+                    draw.polygon(pts, fill=col)
+
+    out = img.resize((size, size), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _transform_obj_2d_for_thumb(obj, x_mm, y_mm, rot_z_deg=0.0):
+    """Rotate & translate an object's 2D subparts in memory for instant thumbnail rendering."""
+    cx, cy = float(obj["center"][0]), float(obj["center"][1])
+    tx, ty = float(x_mm), float(y_mm)
+    rad = math.radians(float(rot_z_deg or 0.0))
+    c, s = math.cos(rad), math.sin(rad)
+
+    def _xform_tris(tris):
+        out = []
+        for tri in (tris or ()):
+            if len(tri) == 3:
+                pts = []
+                for px, py in tri:
+                    dx, dy = px - cx, py - cy
+                    pts.append((dx * c - dy * s + tx, dx * s + dy * c + ty))
+                out.append(pts)
+        return out
+
+    sps = obj.get("subparts") or [{"triangles_2d": obj.get("triangles_2d") or [], "color_hex": obj.get("color_hex")}]
+    return {
+        "hidden": bool(obj.get("hidden")),
+        "subparts": [{"triangles_2d": _xform_tris(sp.get("triangles_2d")), "color_hex": sp.get("color_hex")} for sp in sps],
+    }
+
+
+def _part_matches_ids(p, want):
+    if not want:
+        return False
+    if p.get("id") in want or str(p.get("object_id") or "") in want:
+        return True
+    for spid in (p.get("part_ids") or ()):
+        if spid in want:
+            return True
+    return False
+
+
+def _alloc_lowest_unused_plate_num(used_set):
+    n = 1
+    while n in used_set:
+        n += 1
+    return n
 
 
 def _atomic_rewrite_3mf(src_path, dst_path, overrides, drop_names=None):
@@ -223,6 +328,7 @@ def _read_3mf_parts_for_layout(path, plate_num):
         ms_root = ET.fromstring(z.read("Metadata/model_settings.config")) if "Metadata/model_settings.config" in names else None
 
     obj_flags = {}
+    obj_names = {}
     if ms_root is not None:
         for obj in ms_root.findall("object"):
             oid = str(obj.get("id") or "")
@@ -230,12 +336,21 @@ def _read_3mf_parts_for_layout(path, plate_num):
                 "hidden": _get_meta(obj, "bam_hidden") == "true",
                 "parked": _get_meta(obj, "bam_parked") == "true",
             }
+            nm = _get_meta(obj, "name")
+            if nm:
+                obj_names[oid] = str(nm)
 
-    out = []
+    # Group multi-mesh sub-parts that share the same 3MF `object_id` into ONE rigid build-plate
+    # layout object! In Bambu Studio, multi-color painted/assembled models (e.g. base + stripe +
+    # keyhole rings + slot borders) share one <build><item objectid="N"> and MUST move, pack,
+    # and transform together as a single rigid unit.
+    grouped = {}
+    group_order = []
     buffers = asm["buffers"]
     import struct
     for p in asm["parts"]:
         oid = str(p.get("object_id") or "")
+        key = oid if oid else p["id"]
         ext = p.get("extruder")
         mat = fil_types[ext - 1] if (ext and 1 <= ext <= len(fil_types)) else "PLA"
         flags = obj_flags.get(oid) or {}
@@ -253,7 +368,7 @@ def _read_3mf_parts_for_layout(path, plate_num):
                 if ni > 0 and len(buf) >= v_end + ni * 4:
                     idxs = array.array("I")
                     idxs.frombytes(buf[v_end:v_end + ni * 4])
-                    step = max(1, (ni // 3) // 1500)  # cap at ~1500 sampled triangles for fast rasterization
+                    step = max(1, (ni // 3) // 900)
                     for ti in range(0, ni - 2, 3 * step):
                         i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
                         if i0 < nv and i1 < nv and i2 < nv:
@@ -264,7 +379,7 @@ def _read_3mf_parts_for_layout(path, plate_num):
                             ])
                 else:
                     nt = nv // 3
-                    step = max(1, nt // 1500)
+                    step = max(1, nt // 900)
                     for ti in range(0, nt, step):
                         b = ti * 9
                         tris_2d.append([
@@ -272,11 +387,57 @@ def _read_3mf_parts_for_layout(path, plate_num):
                             (verts[b + 3], verts[b + 4]),
                             (verts[b + 6], verts[b + 7]),
                         ])
-        rec = dict(p)
-        rec["material"] = str(mat)
-        rec["hidden"] = bool(flags.get("hidden"))
-        rec["parked"] = bool(flags.get("parked"))
-        rec["triangles_2d"] = tris_2d
+
+        col_hex = str(p.get("color_hex") or "#60708A")
+        if key not in grouped:
+            rec = dict(p)
+            if oid and oid in obj_names:
+                rec["name"] = obj_names[oid]
+            rec["part_ids"] = [p["id"]]
+            rec["material"] = str(mat)
+            rec["colors"] = [col_hex]
+            rec["multi_color"] = False
+            rec["hidden"] = bool(flags.get("hidden"))
+            rec["parked"] = bool(flags.get("parked"))
+            rec["triangles_2d"] = list(tris_2d)
+            rec["subparts"] = [{"triangles_2d": tris_2d, "color_hex": col_hex}]
+            grouped[key] = rec
+            group_order.append(key)
+        else:
+            rec = grouped[key]
+            rec["part_ids"].append(p["id"])
+            if col_hex not in rec["colors"]:
+                rec["colors"].append(col_hex)
+                rec["multi_color"] = len(rec["colors"]) > 1
+            pb = p.get("bbox")
+            rb = rec.get("bbox")
+            if pb and rb and len(pb) == 6 and len(rb) == 6:
+                ub = [
+                    min(rb[0], pb[0]), min(rb[1], pb[1]), min(rb[2], pb[2]),
+                    max(rb[3], pb[3]), max(rb[4], pb[4]), max(rb[5], pb[5]),
+                ]
+                rec["bbox"] = ub
+                rec["center"] = [
+                    round((ub[0] + ub[3]) * 0.5, 3),
+                    round((ub[1] + ub[4]) * 0.5, 3),
+                    round((ub[2] + ub[5]) * 0.5, 3),
+                ]
+                rec["size"] = [
+                    round(ub[3] - ub[0], 3),
+                    round(ub[4] - ub[1], 3),
+                    round(ub[5] - ub[2], 3),
+                ]
+            rec["triangles_2d"].extend(tris_2d)
+            rec["subparts"].append({"triangles_2d": tris_2d, "color_hex": col_hex})
+
+    # Keep total triangles per composite object bounded for fast rasterization
+    out = []
+    for k in group_order:
+        rec = grouped[k]
+        t2 = rec["triangles_2d"]
+        if len(t2) > 1800:
+            step = max(1, len(t2) // 1800)
+            rec["triangles_2d"] = t2[::step]
         out.append(rec)
     return out
 
@@ -367,7 +528,7 @@ class PlateWorkingSession:
         return model_root, res_el, build_el, ms_root, cfg
 
     def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None,
-                    extra_files=None, push_undo=True):
+                    extra_files=None, push_undo=True, refresh_thumbs=None, pre_rendered_thumbs=None):
         if push_undo:
             self._push_undo(label)
         overrides = dict(extra_files or {})
@@ -377,10 +538,30 @@ class PlateWorkingSession:
             overrides["Metadata/model_settings.config"] = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
         if cfg is not None:
             overrides["Metadata/project_settings.config"] = json.dumps(cfg, indent=4).encode("utf-8")
+        pre_thumbs = dict(pre_rendered_thumbs or {})
+        for pn, png in pre_thumbs.items():
+            if png:
+                overrides["Metadata/plate_%d_small.png" % int(pn)] = png
         drop = set()
         if invalidate_plates:
             _strip_plate_gcode(drop, invalidate_plates)
         _atomic_rewrite_3mf(self.working_path, self.working_path, overrides, drop_names=drop)
+
+        # Regenerate top-down thumbnails only for modified plates that weren't pre-rendered in memory
+        thumb_pnums = set(int(x) for x in (refresh_thumbs if refresh_thumbs is not None else (invalidate_plates or ()))) - set(int(k) for k in pre_thumbs.keys())
+        if thumb_pnums:
+            thumb_overrides = {}
+            for pn in sorted(thumb_pnums):
+                try:
+                    objs = self.get_plate_parts(pn)
+                except Exception:
+                    objs = []
+                png = _render_plate_thumb_png(objs)
+                if png:
+                    thumb_overrides["Metadata/plate_%d_small.png" % pn] = png
+            if thumb_overrides:
+                _atomic_rewrite_3mf(self.working_path, self.working_path, thumb_overrides)
+
         self.revision += 1
         return self.revision
 
@@ -421,7 +602,11 @@ class PlateWorkingSession:
         Dragging a parked part back inside [0..bed_w, 0..bed_h] automatically clears `bam_parked`.
         """
         parts = self.get_plate_parts(plate_num)
-        by_pid = {p["id"]: p for p in parts}
+        by_pid = {}
+        for p in parts:
+            by_pid[p["id"]] = p
+            for spid in (p.get("part_ids") or ()):
+                by_pid[spid] = p
         by_oid = {str(p.get("object_id") or ""): p for p in parts}
 
         model_root, _, build_el, ms_root, _ = self._read_xml_state()
@@ -488,7 +673,8 @@ class PlateWorkingSession:
 
     def set_parts_visibility(self, plate_num, part_ids, hidden):
         parts = self.get_plate_parts(plate_num)
-        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        want = set(part_ids)
+        oids = {str(p.get("object_id") or "") for p in parts if _part_matches_ids(p, want)}
         _, _, _, ms_root, _ = self._read_xml_state()
         ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
         changed = 0
@@ -506,7 +692,8 @@ class PlateWorkingSession:
 
     def delete_parts(self, plate_num, part_ids):
         parts = self.get_plate_parts(plate_num)
-        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        want = set(part_ids)
+        oids = {str(p.get("object_id") or "") for p in parts if _part_matches_ids(p, want)}
         if not oids:
             return {"ok": True, "deleted": 0, "revision": self.revision}
         model_root, res_el, build_el, ms_root, _ = self._read_xml_state()
@@ -533,12 +720,12 @@ class PlateWorkingSession:
 
     def create_plate(self, name=None):
         _, _, _, ms_root, _ = self._read_xml_state()
-        existing_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
-        new_num = (max(existing_nums) if existing_nums else 0) + 1
+        existing_nums = {int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)}
+        new_num = _alloc_lowest_unused_plate_num(existing_nums)
         pl = ET.SubElement(ms_root, "plate")
         _set_meta(pl, "plater_id", str(new_num))
         _set_meta(pl, "plater_name", (name or "").strip() or ("Plate %d" % new_num))
-        rev = self._commit_xml("Create Plate %d" % new_num, ms_root=ms_root)
+        rev = self._commit_xml("Create Plate %d" % new_num, ms_root=ms_root, refresh_thumbs=[new_num])
         return {"ok": True, "plate_num": new_num, "name": _get_meta(pl, "plater_name"), "revision": rev}
 
     def delete_plate(self, plate_num):
@@ -569,7 +756,8 @@ class PlateWorkingSession:
 
     def move_parts_to_plate(self, source_plate_num, part_ids, target_plate_num):
         parts = self.get_plate_parts(source_plate_num)
-        oids = {str(p.get("object_id") or "") for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)}
+        want = set(part_ids)
+        oids = {str(p.get("object_id") or "") for p in parts if _part_matches_ids(p, want)}
         if not oids:
             return {"ok": True, "moved": 0, "revision": self.revision}
         model_root, _, build_el, ms_root, _ = self._read_xml_state()
@@ -618,7 +806,8 @@ class PlateWorkingSession:
                         bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM):
         """Duplicate selected parts to `count` total copies, placing collision-free."""
         parts = self.get_plate_parts(plate_num)
-        sel = [p for p in parts if p["id"] in set(part_ids) or str(p.get("object_id") or "") in set(part_ids)]
+        want = set(part_ids)
+        sel = [p for p in parts if _part_matches_ids(p, want)]
         if not sel:
             raise ValueError("no matching parts selected to duplicate")
 
@@ -795,7 +984,7 @@ class PlateWorkingSession:
         src_parts = _read_3mf_parts_for_layout(src_path, src_plate_num)
         if part_ids is not None:
             want = set(part_ids)
-            sel_parts = [p for p in src_parts if p["id"] in want or str(p.get("object_id") or "") in want]
+            sel_parts = [p for p in src_parts if _part_matches_ids(p, want)]
         else:
             sel_parts = [p for p in src_parts if not p.get("hidden") and not p.get("parked")] or list(src_parts)
 
@@ -1032,6 +1221,7 @@ class PlateWorkingSession:
             invalidate_plates=[target_plate_num],
             extra_files=extra_files,
             push_undo=push_undo,
+            refresh_thumbs=([] if (auto_pack and imported_count > 0) else [target_plate_num]),
         )
 
         if auto_pack and imported_count > 0:
@@ -1074,9 +1264,10 @@ class PlateWorkingSession:
 
         all_parts = []
         part_src_plate = {}
+        want_pids = set(part_ids) if part_ids else None
         for pn in target_pnums:
             for p in self.get_plate_parts(pn):
-                if part_ids and p["id"] not in set(part_ids) and str(p.get("object_id") or "") not in set(part_ids):
+                if want_pids and not _part_matches_ids(p, want_pids):
                     continue
                 if not p.get("hidden") and not p.get("parked"):
                     all_parts.append(p)
@@ -1097,20 +1288,42 @@ class PlateWorkingSession:
         part_by_pid = {p["id"]: p for p in all_parts}
         moved_oids = {str(p.get("object_id") or "") for p in all_parts}
 
-        # Remove moved objects from their old plates
+        # Measure actual pre-consolidation plate grid origin per source plate
+        src_origins = {}
+        for pl in ms_root.findall("plate"):
+            pn_i = int(_get_meta(pl, "plater_id", 1))
+            pl_oids = {str(_get_meta(mi, "object_id")) for mi in pl.findall("model_instance") if _get_meta(mi, "object_id")}
+            pl_items = [build_by_oid[o] for o in pl_oids if o in build_by_oid]
+            if pl_items:
+                xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in pl_items]
+                ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in pl_items]
+                src_origins[pn_i] = (
+                    round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM,
+                    round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM,
+                )
+
+        # Remove moved objects from their old plates & prune stale empty plates before allocating overflow plates
         for pl in ms_root.findall("plate"):
             for mi in list(pl.findall("model_instance")):
                 if str(_get_meta(mi, "object_id")) in moved_oids:
                     pl.remove(mi)
+        for pl in list(ms_root.findall("plate")):
+            pn_i = int(_get_meta(pl, "plater_id", 1))
+            if pn_i not in target_pnums and len(pl.findall("model_instance")) == 0:
+                ms_root.remove(pl)
 
-        # Assign packed groups into target_pnums (creating extra plates if needed)
+        # Assign packed groups into target_pnums (allocating lowest unused plate numbers for overflow)
         plate_els = {int(_get_meta(pl, "plater_id", i)): pl for i, pl in enumerate(ms_root.findall("plate"), 1)}
         dest_pnums = list(target_pnums)
+        used_plate_nums = set(plate_els.keys()) | set(dest_pnums)
         while len(dest_pnums) < len(packed):
-            nxt = max(list(plate_els.keys()) + dest_pnums + [0]) + 1
+            nxt = _alloc_lowest_unused_plate_num(used_plate_nums)
+            used_plate_nums.add(nxt)
             dest_pnums.append(nxt)
 
         used_pnums = []
+        seen_placed_oids = set()
+        pre_thumbs = {}
         for idx, pl_data in enumerate(packed):
             pn = dest_pnums[idx]
             used_pnums.append(pn)
@@ -1121,10 +1334,16 @@ class PlateWorkingSession:
                 plate_els[pn] = pl
             tpl = plate_els[pn]
             dst_ox, dst_oy = _plate_grid_origin(pn)
+            thumb_objs = []
             for item_pos in pl_data["items"]:
                 p = part_by_pid[item_pos["part_id"]]
                 oid = str(p.get("object_id") or "")
-                src_ox, src_oy = _plate_grid_origin(part_src_plate[p["id"]])
+                if oid and oid in seen_placed_oids:
+                    continue
+                if oid:
+                    seen_placed_oids.add(oid)
+                src_pn = part_src_plate[p["id"]]
+                src_ox, src_oy = src_origins.get(src_pn, _plate_grid_origin(src_pn))
                 if oid in build_by_oid:
                     cur_m = assembly._parse_3mf_transform(build_by_oid[oid].get("transform"))
                     cx = float(p["center"][0]) + src_ox
@@ -1137,6 +1356,10 @@ class PlateWorkingSession:
                 mi = ET.SubElement(tpl, "model_instance")
                 _set_meta(mi, "object_id", oid)
                 _set_meta(mi, "instance_id", "0")
+                thumb_objs.append(_transform_obj_2d_for_thumb(p, item_pos["x_mm"], item_pos["y_mm"], item_pos["rot_z_deg"]))
+            png = _render_plate_thumb_png(thumb_objs, bed_mm=bed_mm)
+            if png:
+                pre_thumbs[pn] = png
 
         # Prune now-empty plates that were part of target_pnums
         for pl in list(ms_root.findall("plate")):
@@ -1146,7 +1369,10 @@ class PlateWorkingSession:
 
         rev = self._commit_xml(
             "Consolidate %d -> %d plate(s)" % (len(target_pnums), len(used_pnums)),
-            model_root=model_root, ms_root=ms_root, invalidate_plates=set(target_pnums) | set(used_pnums),
+            model_root=model_root, ms_root=ms_root,
+            invalidate_plates=set(target_pnums) | set(used_pnums),
+            refresh_thumbs=set(used_pnums),
+            pre_rendered_thumbs=pre_thumbs,
         )
         util = packed[0]["utilization_pct"] if packed else 0
         return {

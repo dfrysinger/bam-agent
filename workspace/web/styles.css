@@ -1637,6 +1637,7 @@ html.pwa-standalone body {
   overflow: hidden; transition: border-color 0.12s, background 0.12s;
 }
 .pl-card.active { border-color: var(--accent); background: #1c2c3f; }
+.pl-card.is-busy { border-color: var(--accent); box-shadow: inset 0 0 0 1px rgba(61, 165, 255, 0.55); opacity: 0.9; }
 .pl-card.dragging { opacity: 0.35; }
 .pl-card.drop-target { border-color: var(--ok); box-shadow: inset 0 0 0 1.5px var(--ok); background: rgba(56, 211, 123, 0.14); }
 .pl-card-main { display: flex; align-items: center; gap: 8px; padding: 9px 8px; cursor: pointer; }

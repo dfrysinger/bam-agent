@@ -244,6 +244,93 @@ class TestPlateOps(unittest.TestCase):
         self.assertTrue(u["ok"])
         self.assertEqual(len(dst_sess.get_plate_parts(1)), 2)
 
+    def test_multi_subpart_object_stays_rigid_on_consolidate_and_renders_thumb(self):
+        # Build a .3mf where ONE build-plate object (id="5") has 2 large multi-color sub-parts
+        # (like a 210mm disc + inner inlay ring). Previously consolidate treated them as 2 separate
+        # 210mm objects, splitting object 5 across two plates and kicking it off Plate 1!
+        src_multi = os.path.join(self.td.name, "multi_subpart.3mf")
+        v_outer, t_outer = _box_mesh(0, 0, 0, 190, 190, 6)
+        v_inlay, t_inlay = _box_mesh(20, 20, 4, 170, 170, 7)
+
+        def _mesh_xml(verts, tris):
+            vs = "".join('<vertex x="%g" y="%g" z="%g"/>' % v for v in verts)
+            ts = "".join('<triangle v1="%d" v2="%d" v3="%d"/>' % t for t in tris)
+            return "<mesh><vertices>%s</vertices><triangles>%s</triangles></mesh>" % (vs, ts)
+
+        sub_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+            ' <resources>\n'
+            '  <object id="1" type="model">%s</object>\n'
+            '  <object id="2" type="model">%s</object>\n'
+            ' </resources><build/>\n'
+            '</model>\n'
+        ) % (_mesh_xml(v_outer, t_outer), _mesh_xml(v_inlay, t_inlay))
+        root_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">\n'
+            ' <resources>\n'
+            '  <object id="5" type="model"><components>\n'
+            '   <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n'
+            '   <component p:path="/3D/Objects/object_1.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n'
+            '  </components></object>\n'
+            ' </resources>\n'
+            ' <build><item objectid="5" transform="1 0 0 0 1 0 0 0 1 33 33 0"/></build>\n'
+            '</model>\n'
+        )
+        ms_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<config>\n'
+            ' <object id="5"><metadata key="name" value="Big Base"/>'
+            '<part id="1" subtype="normal_part"><metadata key="name" value="base"/><metadata key="extruder" value="1"/></part>'
+            '<part id="2" subtype="normal_part"><metadata key="name" value="inlay"/><metadata key="extruder" value="2"/></part></object>\n'
+            ' <plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Plate 1"/>'
+            '<model_instance><metadata key="object_id" value="5"/><metadata key="instance_id" value="0"/></model_instance></plate>\n'
+            ' <plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value="Plate 2"/></plate>\n'
+            '</config>\n'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/3D/Objects/object_1.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+            '</Relationships>\n'
+        )
+        with zipfile.ZipFile(src_multi, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("3D/3dmodel.model", root_xml)
+            z.writestr("3D/Objects/object_1.model", sub_xml)
+            z.writestr("3D/_rels/3dmodel.model.rels", rels_xml)
+            z.writestr("Metadata/model_settings.config", ms_xml)
+            z.writestr("Metadata/project_settings.config", '{"filament_colour":["#161616","#00B1B7"],"filament_type":["PLA","PLA"]}')
+
+        # Small 25x25 part in a second .3mf
+        small_src = os.path.join(self.td.name, "small_part.3mf")
+        vs, ts = _box_mesh(40, 40, 0, 65, 65, 10)
+        assembly.write_assembly_3mf([{"name": "Small Clip", "vertices": vs, "triangles": ts, "color_hex": "#E86A24"}], small_src)
+
+        sess = plate_ops.PlateWorkingSession(src_multi, work_root=os.path.join(self.td.name, "work_multi"))
+        # Grouped layout sees 1 rigid multi-color object (with 2 subparts), NOT 2 separate objects!
+        objs_before = sess.get_plate_parts(1)
+        self.assertEqual(len(objs_before), 1)
+        self.assertTrue(objs_before[0]["multi_color"])
+
+        res = sess.import_from_3mf(small_src, 1, 1, auto_pack=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["plates_after"], 1)
+
+        plates_after = assembly.inspect_3mf_plates(sess.working_path)
+        self.assertEqual(len(plates_after), 1)
+        self.assertEqual(plates_after[0]["plate_num"], 1)
+        self.assertEqual(plates_after[0]["object_count"], 2)
+        self.assertEqual(plates_after[0]["thumb_file"], "Metadata/plate_1_small.png")
+
+        objs_after = sess.get_plate_parts(1)
+        self.assertEqual(len(objs_after), 2)
+        self.assertEqual(layout.detect_plate_violations(objs_after), [])
+        with zipfile.ZipFile(sess.working_path, "r") as z:
+            png = z.read("Metadata/plate_1_small.png")
+            self.assertTrue(png.startswith(b"\x89PNG"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
