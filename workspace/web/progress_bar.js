@@ -253,7 +253,8 @@ export function createProgressBarManager() {
     if (!track) return;
     track.bindings = track.bindings.filter((b) => (b.fillEl && b.fillEl.isConnected) || (b.pctEl && b.pctEl.isConnected));
     if (fillEl || pctEl) {
-      track.bindings.push({ fillEl, pctEl });
+      const exists = track.bindings.some((b) => b.fillEl === fillEl && b.pctEl === pctEl);
+      if (!exists) track.bindings.push({ fillEl, pctEl });
     }
     applyDom(track, track.ctrl.tick(), true);
     if (track.ctrl.isActive()) ensureLoop();

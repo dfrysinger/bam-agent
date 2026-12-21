@@ -3582,7 +3582,6 @@ function updatePlateViewControls() {
     btn.disabled = (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
     btn.classList.toggle('active', pv === m);
   });
-  if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
   printUI?.updateTopbarPrintBtn();
   const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
   $('plate-view-switcher').classList.toggle('hidden', !showSlicerRails);

@@ -78,15 +78,16 @@ export function createPrintUI(ctx) {
     const run = sliceQueue.running;
     if (run && run.plate_id) {
       const skey = sliceTrackKey(run.plate_id);
-      const isNewJob = (prevRunKey && prevRunKey !== run.slice_key && prevRunPid === run.plate_id);
+      const runKeyStr = run.slice_key != null ? JSON.stringify(run.slice_key) : null;
+      const isNewJob = Boolean(prevRunKey && runKeyStr && prevRunKey !== runKeyStr && prevRunPid === run.plate_id);
       if (isNewJob) progMgr.clear(skey);
-      // Seed monotonic bar from server elapsed_s — NEVER restarts from 0% when reopening or rejoining!
+      // Seed monotonic bar from server elapsed_s — NEVER restarts or jumps backward on tab switches or rejoins!
       progMgr.ensure(skey, {
         steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(run) }],
         initialElapsedMs: Math.max(0, Number(run.elapsed_s || 0) * 1000),
       });
       lastRunningPlateId = run.plate_id;
-      lastRunningSliceKey = run.slice_key || null;
+      lastRunningSliceKey = runKeyStr || prevRunKey || null;
     } else if (nextQueued.length === 1 && nextQueued[0]?.plate_id) {
       // Single item just enqueued into an idle worker — start its monotonic progress immediately!
       const q0 = nextQueued[0];

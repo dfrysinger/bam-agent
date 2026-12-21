@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { createTimeoutProgress } from '../workspace/web/progress_bar.js';
+import { createTimeoutProgress, createProgressBarManager } from '../workspace/web/progress_bar.js';
 
 // 1. Single-step linear fill to timeout T (e.g., Printer Boot 100s)
 {
@@ -62,6 +62,22 @@ import { createTimeoutProgress } from '../workspace/web/progress_bar.js';
   const pDone = ctrl.tick(t + 700);
   assert.equal(pDone, 1.0);
   assert.equal(ctrl.getStatus(), 'done');
+}
+
+// 3. Universal manager: multiple UI views binding the same key stay 100% synced & deduplicated
+{
+  const mgr = createProgressBarManager();
+  mgr.ensure('slice:pl_16', { steps: [{ id: 'slice', timeoutMs: 100_000 }], initialElapsedMs: 69_000 });
+  const makeEl = () => ({ isConnected: true, dataset: { scaleFill: '1' }, style: {}, textContent: '', classList: { toggle() {} } });
+  const cardFill = makeEl(), cardPct = makeEl();
+  const pillFill = makeEl(), pillPct = makeEl();
+  mgr.bind('slice:pl_16', cardFill, cardPct);
+  // Re-ensuring with a stale initialElapsedMs must NEVER reset an active track backward
+  mgr.ensure('slice:pl_16', { steps: [{ id: 'slice', timeoutMs: 100_000 }], initialElapsedMs: 10_000 });
+  mgr.bind('slice:pl_16', pillFill, pillPct);
+  mgr.bind('slice:pl_16', pillFill, pillPct); // duplicate bind
+  assert.equal(pillPct.textContent, cardPct.textContent, 'Switching views must show the exact same progress %');
+  assert(parseInt(pillPct.textContent, 10) >= 69, `Progress must never jump backward, got ${pillPct.textContent}`);
 }
 
 console.log('PROGRESS_BAR_TESTS_PASS');
