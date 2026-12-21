@@ -2725,7 +2725,7 @@ export class AssemblyView {
     }
   }
 
-  clearSlice3D() {
+  clearSlice3D({ keepViewMode = false } = {}) {
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3d = null;
@@ -2736,7 +2736,11 @@ export class AssemblyView {
     this.nozzleGroup.visible = false;
     if (this._transitionTrail) this._transitionTrail.visible = false;
     if (this._amsStations) this._amsStations.visible = false;
-    this.setView3DMode('model');
+    if (keepViewMode) {
+      this.markDirty(2);
+    } else {
+      this.setView3DMode('model');
+    }
   }
 
   loadSlice3D(arrayBuffer) {

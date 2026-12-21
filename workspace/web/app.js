@@ -16,6 +16,8 @@ let asmMeta = null;
 let printMeta = null;
 let loadedAsmFile = null;
 let loadedPlateKey = null;
+let loadedPrintSig = null;
+let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
 let worldThumbs = { assembly: null, print: null };
 let activeLayerIdx = 0;
 let activeMinLayerIdx = 0;
@@ -41,6 +43,7 @@ let activeGcodeLineLn = null;
 let gcodeGlossDismissed = false;
 let loadingProgressTimer = null;
 let loadingHideSeq = 0;
+let restorePollTimer = null;
 const loadProgMgr = createProgressBarManager();
 const APP_LOAD_KEY = 'app_load';
 const APP_LOAD_STEPS = [
@@ -3776,127 +3779,170 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
 let printLoadSeq = 0;
 
 async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
-  const mySeq = ++printLoadSeq;
-  const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
-  const samePlateReload = Boolean(prevPlateId && prevPlateId === st.active_plate_id && printMeta);
-  const preservedCam = samePlateReload ? printView.getCameraState() : null;
-  const preservedSel = samePlateReload ? [...printView.selectedIds] : [];
-  loadedPlateKey = plateKey;
-  sliceMeta = null;
-  printMeta = null;
-  activeGcodeLineLn = null;
-  gcodeCurrentData = null;
-  printHiddenParts.clear();
-  printView.setNozzlePose(null);
-  printView.clearSlice3D();
-  const sig = st.print_sig || '';
-  const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
-  const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
-  if (showUi && !samePlateReload) showLoading(plTitle, 14, 'Fetching plate geometry');
-
-  const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-  const pm = await cachedJson(pmKey, '/api/print/meta');
-  if (mySeq !== printLoadSeq) return false;
-  if (pm) {
-    printMeta = pm;
-    // Update Left Panel immediately once tiny meta JSON arrives — before heavy 3D mesh/slice finishes!
-    platesUI?.renderPlatesDrawer();
-    const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
-    for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
-    const fetchPart = (pid) => {
-      const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-      return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`);
-    };
-    await printView.loadAssembly(printMeta, null, (done, total) => {
-      if (mySeq !== printLoadSeq) return;
-      if (showUi && !samePlateReload) {
-        const span = st.has_slice ? 26 : 78;
-        showLoading(plTitle, 16 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
-      }
-    }, fetchPart);
-    if (mySeq !== printLoadSeq) return false;
-    if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
-    if (preservedSel.length) {
-      const validIds = new Set((pm.parts || []).map((p) => p.id));
-      printView.selectParts(preservedSel.filter((id) => validIds.has(id)));
-    }
+  // Deduplicate concurrent loads for the exact same plateKey (e.g. SSE 'loaded' + 'slice_progress:done' racing)
+  if (inFlightPrintLoad && inFlightPrintLoad.key === plateKey) {
+    return inFlightPrintLoad.promise;
   }
-  if (st.has_slice) {
+  const runPromise = (async () => {
+    const mySeq = ++printLoadSeq;
+    const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
+    const samePlateReload = Boolean(prevPlateId && prevPlateId === st.active_plate_id && printMeta);
+    const sig = st.print_sig || '';
+    const reuseMesh = Boolean(samePlateReload && sig && sig === loadedPrintSig && printMeta && printView.partMeshes.size > 0);
+    const preservedCam = samePlateReload ? printView.getCameraState() : null;
+    const preservedSel = samePlateReload ? [...printView.selectedIds] : [];
+    loadedPlateKey = plateKey;
+    sliceMeta = null;
+    activeGcodeLineLn = null;
     gcodeCurrentData = null;
-    if (showUi) showLoading('Loading Sliced Toolpaths…', 52, 'Reading 3D layers');
-    const sliceSig = `${sig}:${st.slice_version || 0}`;
-    const smKey = sig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
-    const s3Key = sig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
-    const [smData, ab] = await Promise.all([
-      cachedJson(smKey, '/api/slice/meta'),
-      cachedBuffer(s3Key, '/api/slice/3d'),
-    ]);
-    if (mySeq !== printLoadSeq) return false;
-    if (smData) {
-      sliceMeta = smData;
-    }
-    if (ab) {
-      if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
-      setTelemetryBreadcrumb({ plate_id: st.active_plate_id || '', phase: 'building_slice_3d' });
-      rawLayerCache.clear();
-      rawLayerCacheKey = sliceSig || plateKey || '';
-      clearTimeout(rawLayerFetchTimer);
-      const hdr = printView.loadSlice3D(ab);
-      const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
-      const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
-      activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
-      activeMinLayerIdx = 0;
-      const curLay = hdr.layers?.[activeLayerIdx];
-      activeLayerSegMax = curLay?.count || 0;
-      activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
-        ? st.seg_in_layer : activeLayerSegMax;
-      setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
-      setSliceColorMode(st.color_mode || 'feature', false);
-      setBelowLayerMode(st.below_mode === 'single' ? 'single' : 'solid', false, false);
-      printView.setSlice3DMinLayerIndex(0);
-      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-      if (hdr.simplified && curLay) {
-        scheduleRawActiveLayerFetch(curLay, true);
+    printView.setNozzlePose(null);
+    // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
+    printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
+    const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
+    const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
+
+    if (!reuseMesh) {
+      printMeta = null;
+      loadedPrintSig = null;
+      printHiddenParts.clear();
+      if (showUi && !samePlateReload) showLoading(plTitle, 14, 'Fetching plate geometry');
+      const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
+      const pm = await cachedJson(pmKey, '/api/print/meta');
+      if (mySeq !== printLoadSeq) return false;
+      if (pm) {
+        printMeta = pm;
+        loadedPrintSig = sig || null;
+        // Update Left Panel immediately once tiny meta JSON arrives — before heavy 3D mesh/slice finishes!
+        platesUI?.renderPlatesDrawer();
+        const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
+        for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
+        const fetchPart = (pid) => {
+          const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
+          return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`);
+        };
+        await printView.loadAssembly(printMeta, null, (done, total) => {
+          if (mySeq !== printLoadSeq) return;
+          if (showUi && !samePlateReload) {
+            const span = st.has_slice ? 26 : 78;
+            showLoading(plTitle, 16 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
+          }
+        }, fetchPart);
+        if (mySeq !== printLoadSeq) return false;
+        if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
+        if (preservedSel.length) {
+          const validIds = new Set((pm.parts || []).map((p) => p.id));
+          printView.selectParts(preservedSel.filter((id) => validIds.has(id)));
+        }
       }
-      resetProgZoom();
-      resetVLayerZoom();
-      updateLayerReadouts();
-      renderVLayerTrack();
-      requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
-      if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
-      else if (gcodeOpen) loadGcodeForActiveLayer();
     }
+    if (st.has_slice) {
+      gcodeCurrentData = null;
+      if (showUi) showLoading('Loading Sliced Toolpaths…', 52, 'Reading 3D layers');
+      const sliceSig = `${sig}:${st.slice_version || 0}`;
+      const smKey = sig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
+      const s3Key = sig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
+      const [smData, ab] = await Promise.all([
+        cachedJson(smKey, '/api/slice/meta'),
+        cachedBuffer(s3Key, '/api/slice/3d'),
+      ]);
+      if (mySeq !== printLoadSeq) return false;
+      if (smData) {
+        sliceMeta = smData;
+      }
+      if (ab) {
+        if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
+        setTelemetryBreadcrumb({ plate_id: st.active_plate_id || '', phase: 'building_slice_3d' });
+        rawLayerCache.clear();
+        rawLayerCacheKey = sliceSig || plateKey || '';
+        clearTimeout(rawLayerFetchTimer);
+        const hdr = printView.loadSlice3D(ab);
+        const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
+        const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
+        activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
+        activeMinLayerIdx = 0;
+        const curLay = hdr.layers?.[activeLayerIdx];
+        activeLayerSegMax = curLay?.count || 0;
+        activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
+          ? st.seg_in_layer : activeLayerSegMax;
+        setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
+        setSliceColorMode(st.color_mode || 'feature', false);
+        setBelowLayerMode(st.below_mode === 'single' ? 'single' : 'solid', false, false);
+        printView.setSlice3DMinLayerIndex(0);
+        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+        if (hdr.simplified && curLay) {
+          scheduleRawActiveLayerFetch(curLay, true);
+        }
+        resetProgZoom();
+        resetVLayerZoom();
+        updateLayerReadouts();
+        renderVLayerTrack();
+        requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
+        if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
+        else if (gcodeOpen) loadGcodeForActiveLayer();
+      }
+    }
+    if (mySeq !== printLoadSeq) return false;
+    if (!reuseMesh) {
+      const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
+      if (savedPrintCam) {
+        printView.setCameraState(savedPrintCam);
+      } else {
+        printView.fitCamera('iso', false);
+      }
+      const prePrintThumb = printView.captureThumbDataUrl(true);
+      if (prePrintThumb) {
+        worldThumbs.print = prePrintThumb;
+        saveCachedThumb('print', sig, prePrintThumb);
+      }
+    }
+    renderFindingList();
+    platesUI?.renderPlatesDrawer();
+    platesUI?.renderSelectionUI();
+    return true;
+  })();
+  inFlightPrintLoad = { key: plateKey, promise: runPromise };
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightPrintLoad?.promise === runPromise) inFlightPrintLoad = null;
   }
-  if (mySeq !== printLoadSeq) return false;
-  const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
-  if (savedPrintCam) {
-    printView.setCameraState(savedPrintCam);
-  } else {
-    printView.fitCamera('iso', false);
-  }
-  const prePrintThumb = printView.captureThumbDataUrl(true);
-  if (prePrintThumb) {
-    worldThumbs.print = prePrintThumb;
-    saveCachedThumb('print', sig, prePrintThumb);
-  }
-  renderFindingList();
-  platesUI?.renderPlatesDrawer();
-  platesUI?.renderSelectionUI();
-  return true;
 }
 
 async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   if (st?.restoring) {
     state = st;
     showLoading('Restoring Workspace…', 18, 'Loading previous plates');
+    clearTimeout(restorePollTimer);
+    restorePollTimer = setTimeout(async () => {
+      restorePollTimer = null;
+      if (!state?.restoring) return;
+      try {
+        const r = await fetch('/api/state');
+        if (r.ok) {
+          const fresh = await r.json();
+          handleLoaded(fresh);
+        }
+      } catch (_) {}
+    }, 2000);
     return;
   }
+  clearTimeout(restorePollTimer);
+  restorePollTimer = null;
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
+  const wasWaitingSliced = Boolean(samePlate && state?.plate_view === '3d_sliced' && !printView.slice3d);
+  if (wasWaitingSliced && st?.has_slice) {
+    // Preserve Sliced tab (never let server's stale plate_view='3d_model' flash Model view!)
+    st = { ...st, plate_view: '3d_sliced' };
+  }
   const drawerOpen = Boolean(printUI?.isDrawerOpen() || mobDrawer === 'left' || mobDrawer === 'right');
-  const hideOverlay = Boolean(silent || samePlate || drawerOpen);
+  const hideOverlay = Boolean(silent || samePlate || wasWaitingSliced || drawerOpen);
+  if (wasWaitingSliced && st?.has_slice) {
+    // Keep the centered slicer progress card seamlessly running through step 2 ('load_3d')!
+    printUI?.beginSlice3DLoad?.(st.active_plate_id);
+  }
   suppressPush = true;
   closePopover();
   closePinPopover();
@@ -3926,6 +3972,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   }
   if (!st.has_print_world) {
     loadedPlateKey = null;
+    loadedPrintSig = null;
     sliceMeta = null;
     printMeta = null;
     printView.clearSlice3D();
@@ -3976,6 +4023,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     await switchWorld(targetWorld, false);
     renderPins();
   } finally {
+    if (wasWaitingSliced && st?.has_slice) {
+      printUI?.finishSlice3DLoad?.(st.active_plate_id);
+    }
     if (!hideOverlay) hideLoading();
     suppressPush = false;
   }
@@ -5218,10 +5268,19 @@ printUI = createPrintUI({
     try {
       const r = await fetch('/api/state');
       if (r.ok) {
-        const st = await r.json();
+        let st = await r.json();
         const wasWaitingSliced = Boolean(state?.plate_view === '3d_sliced' && !printView.slice3d);
-        await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen() || wasWaitingSliced) });
-        if (st.has_slice && st.world === 'print' && !printUI.isDrawerOpen()) {
+        if (wasWaitingSliced && st.has_slice) {
+          st = { ...st, plate_view: '3d_sliced' };
+        }
+        // If SSE 'loaded' already started loading this exact plateKey, await it cleanly instead of double-loading!
+        const pk = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
+        if (inFlightPrintLoad && pk && inFlightPrintLoad.key === pk) {
+          await inFlightPrintLoad.promise;
+        } else {
+          await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen() || wasWaitingSliced) });
+        }
+        if (st.has_slice && st.world === 'print' && !printUI.isDrawerOpen() && state?.plate_view !== '3d_sliced') {
           await setPlateView('3d_sliced', false);
         }
       }

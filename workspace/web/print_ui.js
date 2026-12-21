@@ -46,12 +46,20 @@ export function createPrintUI(ctx) {
   let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
   let lastRunningSliceKey = null;
   let lastRunningPlateId = null;
+  let loading3DPlateId = null;
   let activeJob = null;
   let pollTimer = null;
   const progMgr = createProgressBarManager();
 
   function sliceTimeoutMs(job = null) {
     return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 180) * 1000);
+  }
+
+  function sliceSteps(job = null) {
+    return [
+      { id: 'slice', timeoutMs: sliceTimeoutMs(job) },
+      { id: 'load_3d', timeoutMs: 25000 },
+    ];
   }
 
   function getPlateSliceJob(plateId = null) {
@@ -81,9 +89,9 @@ export function createPrintUI(ctx) {
       const runKeyStr = run.slice_key != null ? JSON.stringify(run.slice_key) : null;
       const isNewJob = Boolean(prevRunKey && runKeyStr && prevRunKey !== runKeyStr && prevRunPid === run.plate_id);
       if (isNewJob) progMgr.clear(skey);
-      // Seed monotonic bar from server elapsed_s — NEVER restarts or jumps backward on tab switches or rejoins!
+      // Seed monotonic 2-step bar (slice + load_3d) from server elapsed_s — NEVER restarts or jumps backward!
       progMgr.ensure(skey, {
-        steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(run) }],
+        steps: sliceSteps(run),
         initialElapsedMs: Math.max(0, Number(run.elapsed_s || 0) * 1000),
       });
       lastRunningPlateId = run.plate_id;
@@ -92,11 +100,11 @@ export function createPrintUI(ctx) {
       // Single item just enqueued into an idle worker — start its monotonic progress immediately!
       const q0 = nextQueued[0];
       progMgr.ensure(sliceTrackKey(q0.plate_id), {
-        steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(q0) }],
+        steps: sliceSteps(q0),
         initialElapsedMs: 0,
       });
     } else {
-      if (prevRunPid) {
+      if (prevRunPid && prevRunPid !== loading3DPlateId) {
         const oldKey = sliceTrackKey(prevRunPid);
         const ctrl = progMgr.get(oldKey);
         if (ctrl && ctrl.getStatus() === 'running') progMgr.clear(oldKey);
@@ -235,11 +243,12 @@ export function createPrintUI(ctx) {
     const sCtrl = skey ? progMgr.get(skey) : null;
     const activeAnim = Boolean(sCtrl && sCtrl.isActive());
 
-    // Show prominent centered slicing card over the empty plate when user switched to Sliced tab before slicing finished
-    const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && !st?.has_slice);
-    const activePlateRunning = Boolean(run && runPid === activePid);
+    // Show prominent centered slicing card over the empty plate while slicing OR finishing 3D load on Sliced tab!
+    const activePlateLoading3D = Boolean(activePid && loading3DPlateId === activePid);
     const activePlateAnim = Boolean(activePid && progMgr.get(sliceTrackKey(activePid))?.isActive());
-    const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateAnim || queuedForActive || run));
+    const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
+    const activePlateRunning = Boolean(run && runPid === activePid);
+    const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
     if (waitCard) {
       waitCard.classList.toggle('hidden', !showCenterCard);
       if (showCenterCard) {
@@ -252,7 +261,7 @@ export function createPrintUI(ctx) {
         const actKey = activePid ? sliceTrackKey(activePid) : skey;
         const actCtrl = actKey ? progMgr.get(actKey) : null;
         // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
-        const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid);
+        const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid && !activePlateLoading3D);
         if (waitingOnOtherPlate) {
           if (titleEl) titleEl.textContent = 'Queued to slice…';
           const otherPl = (st?.plates || []).find((p) => p.id === runPid);
@@ -261,14 +270,17 @@ export function createPrintUI(ctx) {
           if (pctEl) pctEl.textContent = 'Queued';
           if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
           if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
-          if (cancelBtn) cancelBtn.dataset.plateId = activePid || '';
+          if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = activePid || ''; }
         } else {
           const curPlate = (st?.plates || []).find((p) => p.id === activePid);
           const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
           if (titleEl) titleEl.textContent = lbl;
-          if (subEl) subEl.textContent = run?.stage || 'Starting slicer…';
+          if (subEl) subEl.textContent = activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
           if (prioBtn) prioBtn.classList.add('hidden');
-          if (cancelBtn) cancelBtn.dataset.plateId = activePid || runPid || '';
+          if (cancelBtn) {
+            cancelBtn.classList.toggle('hidden', activePlateLoading3D || (actCtrl?.getStatus() === 'completing'));
+            cancelBtn.dataset.plateId = activePid || runPid || '';
+          }
           const bindKey = actCtrl ? actKey : skey;
           const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
           if (bindCtrl && bindKey) {
@@ -1523,6 +1535,30 @@ export function createPrintUI(ctx) {
     onLintReady() {
       if (drawerOpen) refreshContext().catch(() => {});
     },
+    beginSlice3DLoad(plateId) {
+      if (!plateId) return;
+      loading3DPlateId = plateId;
+      const skey = sliceTrackKey(plateId);
+      const ctrl = progMgr.get(skey);
+      if (ctrl && ctrl.getStatus() === 'running') {
+        ctrl.completeStep('slice');
+      } else if (!ctrl) {
+        progMgr.ensure(skey, { steps: [{ id: 'load_3d', timeoutMs: 25000 }], initialElapsedMs: 2000 });
+      }
+      updateAutoSlicePill();
+    },
+    finishSlice3DLoad(plateId) {
+      if (!plateId) return;
+      const skey = sliceTrackKey(plateId);
+      const finalize = () => {
+        if (loading3DPlateId === plateId) loading3DPlateId = null;
+        progMgr.clear(skey);
+        updateAutoSlicePill();
+        if (drawerOpen) refreshContext().catch(() => {});
+      };
+      if (progMgr.get(skey)) progMgr.complete(skey, finalize);
+      else finalize();
+    },
     onSliceProgressEvent(ev) {
       const pid = ev.plate_id || null;
       if (!pid) return;
@@ -1542,25 +1578,40 @@ export function createPrintUI(ctx) {
         };
         sliceQueue.queued = (sliceQueue.queued || []).filter((q) => q.plate_id !== pid);
         sliceQueue.queued_count = sliceQueue.queued.length;
-        progMgr.ensure(skey, { steps: [{ id: 'slice', timeoutMs: sliceTimeoutMs(sliceQueue.running) }] });
+        progMgr.ensure(skey, { steps: sliceSteps(sliceQueue.running) });
         updateAutoSlicePill();
         return;
       }
       if (ev.state === 'done') {
-        const hadTrack = Boolean(progMgr.get(skey));
-        const finishDone = () => {
-          progMgr.clear(skey);
+        if (isActivePlate) {
+          // Fold 3D toolpath download & GPU build directly into the SAME monotonic progress bar (step 2: load_3d)!
+          loading3DPlateId = pid;
+          const ctrl = progMgr.get(skey);
+          if (ctrl && ctrl.getStatus() === 'running') ctrl.completeStep('slice');
           updateAutoSlicePill();
-          if (pid === getState()?.active_plate_id) {
-            if (drawerOpen) refreshContext().catch(() => {});
-            if (onOpenPlateEditRefresh) onOpenPlateEditRefresh({ silent: drawerOpen });
-          } else if (drawerOpen) {
-            renderDrawer();
-          }
-        };
-        if (hadTrack) progMgr.complete(skey, finishDone);
-        else finishDone();
+          const loadP = onOpenPlateEditRefresh ? Promise.resolve(onOpenPlateEditRefresh({ silent: true })) : Promise.resolve();
+          loadP.finally(() => {
+            const finalize = () => {
+              if (loading3DPlateId === pid) loading3DPlateId = null;
+              progMgr.clear(skey);
+              updateAutoSlicePill();
+              if (drawerOpen) refreshContext().catch(() => {});
+            };
+            if (progMgr.get(skey)) progMgr.complete(skey, finalize);
+            else finalize();
+          });
+        } else {
+          const hadTrack = Boolean(progMgr.get(skey));
+          const finishOther = () => {
+            progMgr.clear(skey);
+            updateAutoSlicePill();
+            if (drawerOpen) renderDrawer();
+          };
+          if (hadTrack) progMgr.complete(skey, finishOther);
+          else finishOther();
+        }
       } else if (ev.state === 'error') {
+        if (loading3DPlateId === pid) loading3DPlateId = null;
         progMgr.fail(skey);
         progMgr.clear(skey);
         updateAutoSlicePill();
