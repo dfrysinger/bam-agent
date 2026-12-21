@@ -545,6 +545,118 @@ class WorkspaceHub:
         threading.Thread(target=_worker, daemon=True).start()
         return pending
 
+    def _slice_disk_cache_dir(self):
+        explicit = os.environ.get("BAM_SLICE_CACHE_DIR")
+        if explicit:
+            return explicit
+        st_dir = os.environ.get("BAM_STATE_DIR")
+        if st_dir:
+            return os.path.join(st_dir, "slice-cache")
+        return os.path.join(os.path.expanduser("~"), ".cache", "bam-agent", "slice-cache")
+
+    @staticmethod
+    def _slice_key_hash(skey):
+        raw = json.dumps(skey, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    def _prune_disk_slice_cache(self, max_entries=12, max_bytes=600 * 1024 * 1024):
+        cdir = self._slice_disk_cache_dir()
+        if not os.path.isdir(cdir):
+            return
+        entries = []
+        total_bytes = 0
+        try:
+            for fn in os.listdir(cdir):
+                if not fn.endswith(".gcode.3mf"):
+                    continue
+                fp = os.path.join(cdir, fn)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, fp, fp[:-len(".gcode.3mf")] + ".json"))
+                total_bytes += st.st_size
+        except OSError:
+            return
+        entries.sort(key=lambda x: x[0])  # oldest first
+        while entries and (len(entries) > max_entries or total_bytes > max_bytes):
+            _, sz, gp, jp = entries.pop(0)
+            total_bytes -= sz
+            for p in (gp, jp):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    def _save_disk_slice_cache(self, skey, gcode_path, cli_res, plate_num):
+        if not skey or not gcode_path or not os.path.isfile(gcode_path):
+            return None
+        cdir = self._slice_disk_cache_dir()
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            h = self._slice_key_hash(skey)
+            dst_g = os.path.join(cdir, f"{h}.gcode.3mf")
+            dst_j = os.path.join(cdir, f"{h}.json")
+            tmp_g = dst_g + f".{uuid.uuid4().hex[:6]}.tmp"
+            tmp_j = dst_j + f".{uuid.uuid4().hex[:6]}.tmp"
+            if os.path.abspath(gcode_path) != os.path.abspath(dst_g):
+                shutil.copy2(gcode_path, tmp_g)
+                os.replace(tmp_g, dst_g)
+            meta = {
+                "slice_key": list(skey) if isinstance(skey, (list, tuple)) else skey,
+                "plate_num": int(plate_num or 1),
+                "cli": dict(cli_res or {}, file=dst_g),
+                "saved_at": round(time.time(), 3),
+            }
+            with open(tmp_j, "w", encoding="utf-8") as f:
+                json.dump(meta, f, separators=(",", ":"), default=str)
+            os.replace(tmp_j, dst_j)
+            self._prune_disk_slice_cache()
+            return dst_g
+        except OSError:
+            return None
+
+    def _lookup_disk_slice_cache(self, skey):
+        if not skey:
+            return None
+        cdir = self._slice_disk_cache_dir()
+        h = self._slice_key_hash(skey)
+        dst_g = os.path.join(cdir, f"{h}.gcode.3mf")
+        dst_j = os.path.join(cdir, f"{h}.json")
+        if not (os.path.isfile(dst_g) and os.path.getsize(dst_g) > 0 and os.path.isfile(dst_j)):
+            return None
+        try:
+            with open(dst_j, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            now = time.time()
+            try:
+                os.utime(dst_g, (now, now))
+                os.utime(dst_j, (now, now))
+            except OSError:
+                pass
+            return dst_g, meta
+        except Exception:
+            return None
+
+    def _default_slice_key_for_plate(self, pl):
+        if not pl or not pl.get("file") or not os.path.isfile(pl["file"]):
+            return None
+        f = pl["file"]
+        pn = int(pl.get("plate_num") or 1)
+        src_key = self.plate_source_map.get(f, f)
+        sess = self.plate_sessions.get(src_key)
+        skip_objs = sess.get_skip_object_ids(pn) if sess else []
+        bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+        print_sig = self._file_sig(f)
+        printer_id = self.orchestrator.selected_printer_id
+        parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
+        try:
+            mapping = self._derive_canonical_mapping(pl, parts, printer_id)
+            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+        except Exception:
+            prof_paths = []
+        return print_pipeline.build_slice_key(print_sig, pn, bed_type, False, skip_objs, prof_paths)
+
     def _ensure_plate_loaded(self, pl):
         """Lazily load and cache mesh + gcode + async lint for a plate record."""
         if pl["has_mesh"] and pl["_loaded_mesh"] is None:
@@ -557,8 +669,21 @@ class WorkspaceHub:
                     })
             except Exception:
                 pl["has_mesh"] = False
+        # Auto-hydrate persisted disk slice cache for unchanged un-sliced source .3mfs across server restarts!
+        if (not pl["has_gcode"]) and pl["_parsed_slice"] is None and pl.get("file") and os.path.isfile(pl["file"]):
+            try:
+                skey = self._default_slice_key_for_plate(pl)
+                hit = self._lookup_disk_slice_cache(skey)
+                if hit:
+                    cached_g, cached_meta = hit
+                    pl["_cached_gcode_path"] = cached_g
+                    pl["_cached_cli_res"] = cached_meta.get("cli")
+                    pl["has_gcode"] = True
+            except Exception:
+                pass
         if pl["has_gcode"] and pl["_parsed_slice"] is None:
-            parsed = gc_parser.parse(pl["file"], plate=pl["plate_num"])
+            gcode_src = pl.get("_cached_gcode_path") or pl["file"]
+            parsed = gc_parser.parse(gcode_src, plate=pl["plate_num"])
             pl["_parsed_slice"] = parsed
             seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values())
             if seg_est > 250_000:
@@ -2466,22 +2591,34 @@ class WorkspaceHub:
         if not src or not os.path.isfile(src):
             raise ValueError("no source .3mf available to slice")
 
-        # Unique per-run directory prevents parallel CLI runs from colliding on result.json!
-        run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
-        os.makedirs(run_dir, exist_ok=True)
-        out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
+        # Check persistent disk slice cache first so unchanged plates survive server restarts without re-slicing!
+        disk_hit = self._lookup_disk_slice_cache(req_key)
+        if disk_hit:
+            out_path, cached_meta = disk_hit
+            cli_res = dict(cached_meta.get("cli") or {}, file=out_path)
+            if progress_cb:
+                progress_cb(75, "Loading cached slice")
+        else:
+            # Unique per-run directory prevents parallel CLI runs from colliding on result.json!
+            run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
+            os.makedirs(run_dir, exist_ok=True)
+            out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
 
-        cli_res = gui_slicer.slice_file(
-            src,
-            plate=plate_num,
-            out_path=out_path,
-            timelapse=bool(slice_req.get("timelapse", False)),
-            min_save=True,
-            skip_objects=slice_req.get("skip_objects") or None,
-            load_filaments=slice_req.get("resolved_filament_profiles") or None,
-            progress_cb=progress_cb,
-            cancel_event=slice_req.get("cancel_event"),
-        )
+            cli_res = gui_slicer.slice_file(
+                src,
+                plate=plate_num,
+                out_path=out_path,
+                timelapse=bool(slice_req.get("timelapse", False)),
+                min_save=True,
+                skip_objects=slice_req.get("skip_objects") or None,
+                load_filaments=slice_req.get("resolved_filament_profiles") or None,
+                progress_cb=progress_cb,
+                cancel_event=slice_req.get("cancel_event"),
+            )
+            saved_g = self._save_disk_slice_cache(req_key, out_path, cli_res, plate_num)
+            if saved_g:
+                out_path = saved_g
+                cli_res = dict(cli_res, file=saved_g)
 
         # Parse resulting G-code & compute Slice Breakdown right away; run heavy gc_lint in background!
         parsed = gc_parser.parse(out_path, plate=plate_num)
@@ -2562,6 +2699,8 @@ class WorkspaceHub:
             if pl is not None:
                 pl["_parsed_slice"] = parsed
                 pl["_lint_report"] = lint_rep
+                pl["_cached_gcode_path"] = result_pkg.get("file") or pl.get("_cached_gcode_path")
+                pl["_cached_cli_res"] = result_pkg.get("cli") or pl.get("_cached_cli_res")
                 pl["_layer_cache"] = {}
                 pl["_slice_3d_cache"] = None
                 pl["has_gcode"] = True
@@ -2680,6 +2819,8 @@ class WorkspaceHub:
             cached_sum = self.slice_summaries.get((f, pn)) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
+            cached_gcode = pl.get("_cached_gcode_path") if pl else None
+            cached_cli = pl.get("_cached_cli_res") if pl else None
             can_undo = bool(sess and sess.undo_stack)
             can_redo = bool(sess and sess.redo_stack)
             picks = manual_picks if manual_picks is not None else (self._manual_ams_picks.get(pl["id"] if pl else "") or {})
@@ -2690,7 +2831,7 @@ class WorkspaceHub:
 
         if cached_sum is None and parsed is not None:
             cached_sum = slice_summary.summarize_slice(
-                parsed, plate_parts=parts, source_path=f, plate_num=pn,
+                parsed, result_json=cached_cli, plate_parts=parts, source_path=cached_gcode or f, plate_num=pn,
                 bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
             )
             if f:

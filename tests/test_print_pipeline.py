@@ -690,6 +690,44 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertIn(k_a2, finished_keys)
         self.assertEqual(max_concurrent[0], 1)
 
+    def test_m_persistent_disk_slice_cache_and_lru_eviction(self):
+        """Verify disk slice cache persists across Hub instances, isolates keys, and enforces LRU eviction."""
+        from workspace import server as ws_server
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "disk_slice_cache")
+            sample_gcode = os.path.join(td, "sample.gcode.3mf")
+            with open(sample_gcode, "wb") as f:
+                f.write(b"PK\x03\x04dummy-gcode-3mf-payload")
+            old_env = os.environ.get("BAM_SLICE_CACHE_DIR")
+            os.environ["BAM_SLICE_CACHE_DIR"] = cache_dir
+            try:
+                hub = ws_server.WorkspaceHub()
+                k1 = print_pipeline.build_slice_key("sig_helmet_v1", 1, "High Temp Plate", False, [], [])
+                k2 = print_pipeline.build_slice_key("sig_helmet_v2", 1, "High Temp Plate", False, [], [])
+                saved = hub._save_disk_slice_cache(k1, sample_gcode, {"estimated_seconds": 1200}, 1)
+                self.assertIsNotNone(saved)
+                self.assertTrue(os.path.isfile(saved))
+
+                # Fresh Hub instance (simulating server restart) gets an instant cache hit for k1, miss for k2
+                hub2 = ws_server.WorkspaceHub()
+                hit1 = hub2._lookup_disk_slice_cache(k1)
+                self.assertIsNotNone(hit1)
+                self.assertEqual(hit1[1]["cli"]["estimated_seconds"], 1200)
+                self.assertIsNone(hub2._lookup_disk_slice_cache(k2))
+
+                # LRU eviction keeps newest entries when exceeding max_entries
+                hub2._save_disk_slice_cache(k2, sample_gcode, {"estimated_seconds": 900}, 1)
+                os.utime(hit1[0], (1000, 1000))
+                hub2._prune_disk_slice_cache(max_entries=1, max_bytes=10 * 1024 * 1024)
+                self.assertIsNone(hub2._lookup_disk_slice_cache(k1))
+                self.assertIsNotNone(hub2._lookup_disk_slice_cache(k2))
+            finally:
+                if old_env is None:
+                    os.environ.pop("BAM_SLICE_CACHE_DIR", None)
+                else:
+                    os.environ["BAM_SLICE_CACHE_DIR"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
