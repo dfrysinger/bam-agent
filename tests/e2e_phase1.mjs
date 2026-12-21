@@ -187,8 +187,36 @@ try {
   });
   assert(plBarVis.inside && plBarVis.platesActsVis, `Floating plate bulk bar check failed: ${JSON.stringify(plBarVis)}`);
   await page.screenshot({ path: path.join(SHOT_DIR, '02c_mobile_plate_select_mode.png') });
+  // Observe the centered blocking busy overlay while deleting Plate 3
+  await page.evaluate(() => {
+    window.__busyOverlaySeen = false;
+    window.__busyOverlayCentered = false;
+    const ov = document.getElementById('plate-busy-overlay');
+    const obs = new MutationObserver(() => {
+      if (!ov.classList.contains('hidden')) {
+        window.__busyOverlaySeen = true;
+        const r = ov.getBoundingClientRect();
+        const c = ov.querySelector('.plate-busy-card').getBoundingClientRect();
+        const cx = Math.abs((c.left + c.right) / 2 - window.innerWidth / 2);
+        const cy = Math.abs((c.top + c.bottom) / 2 - window.innerHeight / 2);
+        window.__busyOverlayCentered = r.width >= window.innerWidth - 2 && r.height >= window.innerHeight - 2 && cx < 4 && cy < 4;
+      }
+    });
+    obs.observe(ov, { attributes: true, attributeFilter: ['class'] });
+    window.__busyObs = obs;
+  });
   await page.click('#btn-bulk-plates-del');
   await page.waitForTimeout(450);
+  const busyCheck = await page.evaluate(() => {
+    window.__busyObs?.disconnect();
+    const ov = document.getElementById('plate-busy-overlay');
+    return {
+      seen: Boolean(window.__busyOverlaySeen),
+      centered: Boolean(window.__busyOverlayCentered),
+      hiddenAfter: ov.classList.contains('hidden'),
+    };
+  });
+  assert(busyCheck.seen && busyCheck.centered && busyCheck.hiddenAfter, `Centered blocking busy overlay check failed: ${JSON.stringify(busyCheck)}`);
   assert((await page.locator('.pl-card').count()) === plateCountBeforeNew, `Expected ${plateCountBeforeNew} plates remaining after deleting new plate`);
   assert((await page.locator('.pl-card .pl-chk').count()) === 0, 'Deleting selected plates should exit Plate Select mode');
   // Re-expand Plate 1 for subsequent drawer checks

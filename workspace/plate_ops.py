@@ -744,30 +744,51 @@ class PlateWorkingSession:
         return {"ok": True, "plate_num": new_num, "name": _get_meta(pl, "plater_name"), "revision": rev}
 
     def delete_plate(self, plate_num):
+        res = self.delete_plates([plate_num])
+        if not res.get("ok"):
+            return res
+        res["deleted_plate"] = int(plate_num)
+        return res
+
+    def delete_plates(self, plate_nums):
+        want = {int(pn) for pn in (plate_nums or [])}
+        if not want:
+            return {"ok": True, "deleted_plates": [], "revision": self.revision}
         model_root, res_el, build_el, ms_root, _ = self._read_xml_state()
-        target = None
+        targets = []
+        remaining_oids = set()
         for pl in ms_root.findall("plate"):
-            if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
-                target = pl
-                break
-        if target is None:
-            return {"ok": False, "error": "plate %s not found" % plate_num}
-        oids = {str(_get_meta(mi, "object_id")) for mi in target.findall("model_instance") if _get_meta(mi, "object_id")}
-        ms_root.remove(target)
-        if build_el is not None:
+            pn = int(_get_meta(pl, "plater_id", 1))
+            pl_oids = {str(_get_meta(mi, "object_id")) for mi in pl.findall("model_instance") if _get_meta(mi, "object_id")}
+            if pn in want:
+                targets.append((pn, pl, pl_oids))
+            else:
+                remaining_oids |= pl_oids
+        if not targets:
+            return {"ok": False, "error": "plate(s) %s not found" % sorted(want)}
+        oids = set()
+        deleted_pnums = []
+        for pn, pl, pl_oids in targets:
+            ms_root.remove(pl)
+            oids |= pl_oids
+            deleted_pnums.append(pn)
+        oids -= remaining_oids
+        if build_el is not None and oids:
             for it in list(build_el):
                 if str(it.get("objectid")) in oids:
                     build_el.remove(it)
-        if res_el is not None:
+        if res_el is not None and oids:
             for obj in list(res_el):
                 if assembly._local(obj.tag) == "object" and str(obj.get("id")) in oids:
                     res_el.remove(obj)
-        for obj in list(ms_root.findall("object")):
-            if str(obj.get("id")) in oids:
-                ms_root.remove(obj)
-        rev = self._commit_xml("Delete Plate %d" % int(plate_num), model_root=model_root, ms_root=ms_root,
-                               invalidate_plates=[plate_num])
-        return {"ok": True, "deleted_plate": int(plate_num), "revision": rev}
+        if oids:
+            for obj in list(ms_root.findall("object")):
+                if str(obj.get("id")) in oids:
+                    ms_root.remove(obj)
+        label = ("Delete Plate %d" % deleted_pnums[0]) if len(deleted_pnums) == 1 else ("Delete %d plates" % len(deleted_pnums))
+        rev = self._commit_xml(label, model_root=model_root, ms_root=ms_root,
+                               invalidate_plates=deleted_pnums)
+        return {"ok": True, "deleted_plates": deleted_pnums, "revision": rev}
 
     def move_parts_to_plate(self, source_plate_num, part_ids, target_plate_num):
         parts = self.get_plate_parts(source_plate_num)

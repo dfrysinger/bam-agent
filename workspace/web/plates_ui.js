@@ -50,23 +50,27 @@ export function createPlatesUI(ctx) {
   }
 
   async function doPlateUndo() {
-    try {
-      const res = await apiPost('/api/plates/undo', { plate_id: activePlateId() });
-      if (res.state) await onStateUpdated(res.state);
-      toast('Undone', 1500);
-    } catch (e) {
-      toast(`Undo failed: ${e.message}`, 2400);
-    }
+    await withPlateBusy('Undoing…', async () => {
+      try {
+        const res = await apiPost('/api/plates/undo', { plate_id: activePlateId() });
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        toast('Undone', 1500);
+      } catch (e) {
+        toast(`Undo failed: ${e.message}`, 2400);
+      }
+    });
   }
 
   async function doPlateRedo() {
-    try {
-      const res = await apiPost('/api/plates/redo', { plate_id: activePlateId() });
-      if (res.state) await onStateUpdated(res.state);
-      toast('Redone', 1500);
-    } catch (e) {
-      toast(`Redo failed: ${e.message}`, 2400);
-    }
+    await withPlateBusy('Redoing…', async () => {
+      try {
+        const res = await apiPost('/api/plates/redo', { plate_id: activePlateId() });
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        toast('Redone', 1500);
+      } catch (e) {
+        toast(`Redo failed: ${e.message}`, 2400);
+      }
+    });
   }
 
   function activePlateId() {
@@ -85,13 +89,15 @@ export function createPlatesUI(ctx) {
     btn.textContent = 'Undo';
     btn.onclick = async () => {
       t.classList.add('hidden');
-      try {
-        const res = await apiPost('/api/plates/undo', { plate_id: pinnedPlateId });
-        if (res.state) await onStateUpdated(res.state);
-        toast('Undone', 1500);
-      } catch (e) {
-        toast(`Undo failed: ${e.message}`, 2600);
-      }
+      await withPlateBusy('Undoing…', async () => {
+        try {
+          const res = await apiPost('/api/plates/undo', { plate_id: pinnedPlateId });
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          toast('Undone', 1500);
+        } catch (e) {
+          toast(`Undo failed: ${e.message}`, 2600);
+        }
+      });
     };
     t.appendChild(sp);
     t.appendChild(btn);
@@ -106,12 +112,32 @@ export function createPlatesUI(ctx) {
   const SVG_GRIP = `<svg width="14" height="18" viewBox="0 0 14 18" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="4" r="1.4"/><circle cx="9.5" cy="4" r="1.4"/><circle cx="4.5" cy="9" r="1.4"/><circle cx="9.5" cy="9" r="1.4"/><circle cx="4.5" cy="14" r="1.4"/><circle cx="9.5" cy="14" r="1.4"/></svg>`;
   const SVG_PLATE_PH = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>`;
 
-  function showBusyToast(msg) {
-    const t = $('toast');
-    if (!t) return;
-    t.innerHTML = `<span class="pd-mini-spin"></span><span>${escapeHtml(msg)}</span>`;
-    t.classList.remove('hidden');
-    clearTimeout(t._timer);
+  function showBusyOverlay(msg) {
+    const ov = $('plate-busy-overlay');
+    const lbl = $('plate-busy-label');
+    if (lbl) lbl.textContent = msg || 'Working…';
+    if (ov) ov.classList.remove('hidden');
+    $('toast')?.classList.add('hidden');
+  }
+
+  function hideBusyOverlay() {
+    $('plate-busy-overlay')?.classList.add('hidden');
+  }
+
+  async function withPlateBusy(msg, fn, targetPlateId = null) {
+    if (plateOpBusy) return null;
+    plateOpBusy = true;
+    busyPlateId = targetPlateId;
+    showBusyOverlay(msg);
+    renderPlatesDrawer();
+    try {
+      return await fn();
+    } finally {
+      plateOpBusy = false;
+      busyPlateId = null;
+      hideBusyOverlay();
+      renderPlatesDrawer();
+    }
   }
 
   function groupPlateObjects(parts) {
@@ -159,37 +185,33 @@ export function createPlatesUI(ctx) {
 
   async function executePlateDrop(payload, targetPlate, targetDisplayName) {
     if (!payload || !targetPlate || plateOpBusy) return;
-    plateOpBusy = true;
-    busyPlateId = targetPlate.id;
-    renderPlatesDrawer();
-    try {
-      if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
-        showBusyToast(`Consolidating onto ${targetDisplayName}…`);
-        const res = await apiPost('/api/plates/merge', {
-          plate_id: targetPlate.id,
-          source_plate_id: payload.plateId,
-          target_plate_id: targetPlate.id,
-          ...packOpts,
-        });
-        if (res.state) await onStateUpdated(res.state, { silent: true });
-        showUndoToast(`Consolidated onto ${targetDisplayName}`, targetPlate.id);
-      } else if (payload.type === 'part' && payload.sourcePlateId !== targetPlate.id) {
-        showBusyToast(`Moving to ${targetDisplayName}…`);
-        const res = await apiPost('/api/plates/move-parts', {
-          plate_id: payload.sourcePlateId,
-          part_ids: payload.partIds,
-          target_plate_id: targetPlate.id,
-        });
-        if (res.state) await onStateUpdated(res.state, { silent: true });
-        showUndoToast(`Moved to ${targetDisplayName}`, targetPlate.id);
+    const label = payload.type === 'plate'
+      ? `Consolidating onto ${targetDisplayName}…`
+      : `Moving to ${targetDisplayName}…`;
+    await withPlateBusy(label, async () => {
+      try {
+        if (payload.type === 'plate' && payload.plateId !== targetPlate.id) {
+          const res = await apiPost('/api/plates/merge', {
+            plate_id: targetPlate.id,
+            source_plate_id: payload.plateId,
+            target_plate_id: targetPlate.id,
+            ...packOpts,
+          });
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          showUndoToast(`Consolidated onto ${targetDisplayName}`, targetPlate.id);
+        } else if (payload.type === 'part' && payload.sourcePlateId !== targetPlate.id) {
+          const res = await apiPost('/api/plates/move-parts', {
+            plate_id: payload.sourcePlateId,
+            part_ids: payload.partIds,
+            target_plate_id: targetPlate.id,
+          });
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          showUndoToast(`Moved to ${targetDisplayName}`, targetPlate.id);
+        }
+      } catch (err) {
+        toast(`Plate action failed: ${err.message}`, 3000);
       }
-    } catch (err) {
-      toast(`Plate action failed: ${err.message}`, 3000);
-    } finally {
-      plateOpBusy = false;
-      busyPlateId = null;
-      renderPlatesDrawer();
-    }
+    }, targetPlate.id);
   }
 
   function startPointerDrag(e, sourceEl, payload, listEl) {
@@ -555,35 +577,28 @@ export function createPlatesUI(ctx) {
   }
 
   async function runConsolidate(overrideOpts = {}) {
-    if (plateOpBusy) return null;
-    plateOpBusy = true;
-    busyPlateId = activePlateId();
-    renderPlatesDrawer();
-    showBusyToast('Consolidating plates…');
-    try {
-      const body = {
-        ...packOpts,
-        ...overrideOpts,
-      };
-      if (overrideOpts.part_ids === undefined && selectMode && printView.selectedIds.size > 0) {
-        body.part_ids = [...printView.selectedIds];
+    return withPlateBusy('Consolidating plates…', async () => {
+      try {
+        const body = {
+          ...packOpts,
+          ...overrideOpts,
+        };
+        if (overrideOpts.part_ids === undefined && selectMode && printView.selectedIds.size > 0) {
+          body.part_ids = [...printView.selectedIds];
+        }
+        if (!body.part_ids) delete body.part_ids;
+        const res = await apiPost('/api/plates/consolidate', body);
+        selectMode = false;
+        printView.selectParts([]);
+        if (res.state) await onStateUpdated(res.state, { silent: true });
+        const util = res.utilization_pct ? ` (${res.utilization_pct}%)` : '';
+        showUndoToast(`✓ Consolidated ${res.plates_before} → ${res.plates_after} plate${res.plates_after === 1 ? '' : 's'}${util}`);
+        return res;
+      } catch (e) {
+        toast(`Consolidate failed: ${e.message}`, 3200);
+        return null;
       }
-      if (!body.part_ids) delete body.part_ids;
-      const res = await apiPost('/api/plates/consolidate', body);
-      selectMode = false;
-      printView.selectParts([]);
-      if (res.state) await onStateUpdated(res.state, { silent: true });
-      const util = res.utilization_pct ? ` (${res.utilization_pct}%)` : '';
-      showUndoToast(`✓ Consolidated ${res.plates_before} → ${res.plates_after} plate${res.plates_after === 1 ? '' : 's'}${util}`);
-      return res;
-    } catch (e) {
-      toast(`Consolidate failed: ${e.message}`, 3200);
-      return null;
-    } finally {
-      plateOpBusy = false;
-      busyPlateId = null;
-      renderPlatesDrawer();
-    }
+    }, activePlateId());
   }
 
   function initPlatesToolbar() {
@@ -595,13 +610,15 @@ export function createPlatesUI(ctx) {
     if (btnCons) btnCons.onclick = () => runConsolidate({ part_ids: null });
     if (btnNew) {
       btnNew.onclick = async () => {
-        try {
-          const res = await apiPost('/api/plates/create', {});
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-          toast(`Created Plate ${res.plate_num}`, 1600);
-        } catch (e) {
-          toast(e.message, 2500);
-        }
+        await withPlateBusy('Creating plate…', async () => {
+          try {
+            const res = await apiPost('/api/plates/create', {});
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+            toast(`Created Plate ${res.plate_num}`, 1600);
+          } catch (e) {
+            toast(e.message, 2500);
+          }
+        });
       };
     }
     if (btnGear && gearPop) {
@@ -671,64 +688,70 @@ export function createPlatesUI(ctx) {
     if (bulkPlatesDel) {
       bulkPlatesDel.onclick = async () => {
         const pids = [...selectedPlateIds];
-        if (!pids.length || plateOpBusy) return;
-        plateOpBusy = true;
-        showBusyToast(`Removing ${pids.length} plate${pids.length === 1 ? '' : 's'}…`);
-        try {
-          const res = await apiPost('/api/plates/delete-bulk', { plate_ids: pids });
-          plateSelectMode = false;
-          selectedPlateIds.clear();
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-          const n = res.deleted ?? pids.length;
-          toast(`Removed ${n} plate${n === 1 ? '' : 's'}`, 2200);
-        } catch (err) {
-          toast(`Delete failed: ${err.message}`, 3000);
-        } finally {
-          plateOpBusy = false;
-          renderPlatesDrawer();
-        }
+        if (!pids.length) return;
+        await withPlateBusy(`Removing ${pids.length} plate${pids.length === 1 ? '' : 's'}…`, async () => {
+          try {
+            const res = await apiPost('/api/plates/delete-bulk', { plate_ids: pids });
+            plateSelectMode = false;
+            selectedPlateIds.clear();
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+            const n = res.deleted ?? pids.length;
+            toast(`Removed ${n} plate${n === 1 ? '' : 's'}`, 2200);
+          } catch (err) {
+            toast(`Delete failed: ${err.message}`, 3000);
+          }
+        });
       };
     }
     if (bulkPlate) {
       bulkPlate.onclick = async () => {
         const pid = activePlateId();
-        if (!printView.selectedIds.size || !pid) return;
-        try {
-          const res = await apiPost('/api/plates/move-parts', {
-            plate_id: pid, part_ids: [...printView.selectedIds], target_plate_id: 'new',
-          });
-          selectMode = false;
-          printView.selectParts([]);
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-          showUndoToast(`Moved to Plate ${res.target_plate_num}`, pid);
-        } catch (err) { toast(`Move failed: ${err.message}`, 2800); }
+        const ids = [...printView.selectedIds];
+        if (!ids.length || !pid) return;
+        await withPlateBusy('Moving parts…', async () => {
+          try {
+            const res = await apiPost('/api/plates/move-parts', {
+              plate_id: pid, part_ids: ids, target_plate_id: 'new',
+            });
+            selectMode = false;
+            printView.selectParts([]);
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+            showUndoToast(`Moved to Plate ${res.target_plate_num}`, pid);
+          } catch (err) { toast(`Move failed: ${err.message}`, 2800); }
+        });
       };
     }
     if (bulkHide) {
       bulkHide.onclick = async () => {
         const pid = activePlateId();
-        if (!printView.selectedIds.size || !pid) return;
-        try {
-          const res = await apiPost('/api/plates/parts/visibility', {
-            plate_id: pid, part_ids: [...printView.selectedIds], hidden: true,
-          });
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-        } catch (err) { toast(`Hide failed: ${err.message}`, 2800); }
+        const ids = [...printView.selectedIds];
+        if (!ids.length || !pid) return;
+        await withPlateBusy('Hiding parts…', async () => {
+          try {
+            const res = await apiPost('/api/plates/parts/visibility', {
+              plate_id: pid, part_ids: ids, hidden: true,
+            });
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+          } catch (err) { toast(`Hide failed: ${err.message}`, 2800); }
+        });
       };
     }
     if (bulkDel) {
       bulkDel.onclick = async () => {
         const pid = activePlateId();
-        if (!printView.selectedIds.size || !pid) return;
-        try {
-          const res = await apiPost('/api/plates/parts/delete', {
-            plate_id: pid, part_ids: [...printView.selectedIds],
-          });
-          selectMode = false;
-          printView.selectParts([]);
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-          showUndoToast(`Deleted ${res.deleted} part(s)`, pid);
-        } catch (err) { toast(`Delete failed: ${err.message}`, 2800); }
+        const ids = [...printView.selectedIds];
+        if (!ids.length || !pid) return;
+        await withPlateBusy('Deleting parts…', async () => {
+          try {
+            const res = await apiPost('/api/plates/parts/delete', {
+              plate_id: pid, part_ids: ids,
+            });
+            selectMode = false;
+            printView.selectParts([]);
+            if (res.state) await onStateUpdated(res.state, { silent: true });
+            showUndoToast(`Deleted ${res.deleted} part(s)`, pid);
+          } catch (err) { toast(`Delete failed: ${err.message}`, 2800); }
+        });
       };
     }
     if (bulkPack) bulkPack.onclick = () => runConsolidate();
@@ -973,7 +996,7 @@ export function createPlatesUI(ctx) {
           } else if (act === 'selall') {
             const allIds = (getPrintMeta()?.parts || []).map((p) => p.id);
             printView.selectParts(allIds);
-            checkedPartIds = new Set(allIds);
+            selectMode = true;
             renderPlatesDrawer();
             renderSelectionUI();
             if (ctx.renderContextChip) ctx.renderContextChip();
@@ -1113,22 +1136,24 @@ export function createPlatesUI(ctx) {
       refreshDupPreview();
     };
     dock.querySelector('#dup-apply').onclick = async () => {
-      try {
-        const res = await apiPost('/api/plates/duplicate', {
-          plate_id: activePlateId(),
-          part_ids: dupPrevSelected,
-          count: dupCount,
-          auto_pack: dupAutoPack,
-          dry_run: false,
-          ...packOpts,
-        });
-        closeDupDock(false);
-        if (res.state) onStateUpdated(res.state);
-        const pk = res.parked_count > 0 ? ` (${res.parked_count} parked off-bed)` : '';
-        showUndoToast(`Created ${res.created} copy${res.created === 1 ? '' : ' copies'}${pk}`);
-      } catch (err) {
-        toast(`Duplicate failed: ${err.message}`, 3000);
-      }
+      await withPlateBusy(`Duplicating ×${dupCount}…`, async () => {
+        try {
+          const res = await apiPost('/api/plates/duplicate', {
+            plate_id: activePlateId(),
+            part_ids: dupPrevSelected,
+            count: dupCount,
+            auto_pack: dupAutoPack,
+            dry_run: false,
+            ...packOpts,
+          });
+          closeDupDock(false);
+          if (res.state) await onStateUpdated(res.state, { silent: true });
+          const pk = res.parked_count > 0 ? ` (${res.parked_count} parked off-bed)` : '';
+          showUndoToast(`Created ${res.created} copy${res.created === 1 ? '' : ' copies'}${pk}`);
+        } catch (err) {
+          toast(`Duplicate failed: ${err.message}`, 3000);
+        }
+      });
     };
   }
 

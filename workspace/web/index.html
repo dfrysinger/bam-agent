@@ -535,6 +535,14 @@
   <div id="print-drawer-scrim" class="pd-scrim hidden"></div>
   <aside id="print-drawer" class="print-drawer hidden" aria-label="Print Settings"></aside>
 
+  <!-- Centered Blocking Processing Overlay (prevents conflicting selections/edits while plate ops run) -->
+  <div id="plate-busy-overlay" class="plate-busy-overlay hidden" role="status" aria-live="polite" aria-busy="true">
+    <div class="plate-busy-card">
+      <span class="plate-busy-ring" aria-hidden="true"></span>
+      <span id="plate-busy-label">Working…</span>
+    </div>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

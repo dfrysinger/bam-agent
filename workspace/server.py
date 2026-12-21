@@ -505,8 +505,7 @@ class WorkspaceHub:
                 remaining_same = [x for x in self.plates if x["file"] == fpath and x["id"] not in rem_set]
                 if remaining_same and fpath.lower().endswith(".3mf"):
                     sess, _ = self._ensure_plate_session_locked(group[0]["id"])
-                    for pl in group:
-                        sess.delete_plate(pl["plate_num"])
+                    sess.delete_plates([pl["plate_num"] for pl in group])
                     touched_sessions.append(sess)
 
             was_active_removed = self.state.get("active_plate_id") in rem_set
