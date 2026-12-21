@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -101,6 +102,8 @@ _INTERIOR_FEATS = frozenset((
 _OUTER_FEATS = frozenset((
     "Outer wall",
     "Overhang wall",
+    "Support",
+    "Support interface",
 ))
 _SURFACE_FEATS = frozenset((
     "Top surface",
@@ -485,8 +488,65 @@ class WorkspaceHub:
             else (self.state["assembly_file"] or self.state["print_file"])
         )
 
+    def _schedule_background_lint(self, pl, parsed, summary_ctx=None):
+        """Run gc_lint.lint(parsed) asynchronously so giant models render immediately while lint finishes."""
+        pending = {"status": "processing", "findings": [], "counts": {}, "summary": {}}
+        with self.lock:
+            pl["_lint_report"] = pending
+            target_sv = pl.get("slice_version")
+            target_pid = pl["id"]
+            if self.state.get("active_plate_id") == target_pid:
+                self.lint_report = pending
+
+        def _worker():
+            try:
+                rep = gc_lint.lint(parsed)
+                if isinstance(rep, dict):
+                    rep = dict(rep)
+                    rep["status"] = "ready"
+            except Exception as e:
+                rep = {"status": "error", "error": str(e), "findings": [], "counts": {}, "summary": {}}
+            broadcast_needed = False
+            with self.lock:
+                cur_pl = next((x for x in self.plates if x["id"] == target_pid), None)
+                if cur_pl is None or cur_pl.get("_parsed_slice") is not parsed:
+                    return
+                if target_sv is not None and cur_pl.get("slice_version") != target_sv:
+                    return
+                cur_pl["_lint_report"] = rep
+                if self.state.get("active_plate_id") == target_pid:
+                    self.lint_report = rep
+                    self.state["version"] += 1
+                    broadcast_needed = True
+                if summary_ctx is not None:
+                    try:
+                        updated_sum = slice_summary.summarize_slice(
+                            parsed,
+                            result_json=summary_ctx.get("cli_res"),
+                            plate_parts=summary_ctx.get("plate_parts") or [],
+                            source_path=summary_ctx.get("out_path") or cur_pl["file"],
+                            plate_num=cur_pl["plate_num"],
+                            bed_mm=summary_ctx.get("bed_mm") or layout.DEFAULT_BED_MM,
+                            exclude_mm=summary_ctx.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM,
+                            lint_report=rep,
+                        )
+                        updated_sum["lint_status"] = rep.get("status", "ready")
+                        self.slice_summaries[(cur_pl["file"], cur_pl["plate_num"])] = updated_sum
+                    except Exception:
+                        pass
+            if broadcast_needed:
+                self.broadcast("lint_ready", {
+                    "plate_id": target_pid,
+                    "slice_version": target_sv,
+                    "status": rep.get("status", "ready"),
+                    "finding_count": len(rep.get("findings") or []),
+                })
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return pending
+
     def _ensure_plate_loaded(self, pl):
-        """Lazily load and cache mesh + gcode + lint for a plate record."""
+        """Lazily load and cache mesh + gcode + async lint for a plate record."""
         if pl["has_mesh"] and pl["_loaded_mesh"] is None:
             try:
                 pl["_loaded_mesh"] = assembly.load(pl["file"], plate_num=pl["plate_num"])
@@ -500,7 +560,15 @@ class WorkspaceHub:
         if pl["has_gcode"] and pl["_parsed_slice"] is None:
             parsed = gc_parser.parse(pl["file"], plate=pl["plate_num"])
             pl["_parsed_slice"] = parsed
-            pl["_lint_report"] = gc_lint.lint(parsed)
+            seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values())
+            if seg_est > 250_000:
+                self._schedule_background_lint(pl, parsed)
+            else:
+                rep = gc_lint.lint(parsed)
+                if isinstance(rep, dict):
+                    rep = dict(rep)
+                    rep["status"] = "ready"
+                pl["_lint_report"] = rep
 
     def _capture_active_plate_view_locked(self):
         cur_id = self.state.get("active_plate_id")
@@ -1512,12 +1580,17 @@ class WorkspaceHub:
             hdr_padded = hdr_bytes + (b" " * pad)
             return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
 
-    def slice_region_3d_payload(self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=220000, include_interior=True):
-        """Pack high-detail (100% raw when within budget) segments inside a 3D frustum region.
+    def slice_region_3d_payload(
+        self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=240000,
+        include_interior=True, cam_pos=None, cam_dir=None, overlap_mm=4.2,
+    ):
+        """Pack foveated high-detail segments inside a 3D frustum region with seamless border overlap.
 
-        Used for zoom-adaptive detail streaming: when the user zooms into part of a giant
-        simplified model, returns raw unsimplified beads for only the visible region so curves
-        are completely smooth up close while keeping mobile GPU VRAM bounded.
+        - Queries an expanded box [rx0-overlap..rx1+overlap] x [ry0-overlap..ry1+overlap] while
+          returning the inner [rx0..rx1] x [ry0..ry1] as the coarse-mesh exclusion box so long
+          coarse chords straddling the patch edge never leave missing gaps or pinholes.
+        - Grades simplification smoothly by 3D distance from camera + distance from camera ray:
+          near focus cone = 0.00mm (100% raw), mid = 0.025mm, periphery = 0.055mm.
         """
         with self.lock:
             p = self.parsed_slice
@@ -1529,6 +1602,9 @@ class WorkspaceHub:
             li1 = max(li0, min(n_layers - 1, int(lmax)))
             rx0, rx1 = (float(x0), float(x1)) if x0 <= x1 else (float(x1), float(x0))
             ry0, ry1 = (float(y0), float(y1)) if y0 <= y1 else (float(y1), float(y0))
+            ov = max(0.0, min(10.0, float(overlap_mm)))
+            qx0, qx1 = rx0 - ov, rx1 + ov
+            qy0, qy1 = ry0 - ov, ry1 + ov
             cap = max(10000, min(400000, int(max_segs)))
 
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
@@ -1538,38 +1614,82 @@ class WorkspaceHub:
             else:
                 sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
 
-            # Use cached 8x8 XY spatial index for <30ms region lookup (even on 8.9M-segment models!)
+            # Use cached 8x8 XY spatial index for <35ms region lookup (even on 8.9M-segment models!)
             grid = self._ensure_region_grid(p)
-            per_layer_map = {}
+            has_cam = (cam_pos is not None and len(cam_pos) == 3)
+            if has_cam:
+                cpx, cpy, cpz = float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])
+                if cam_dir is not None and len(cam_dir) == 3:
+                    cdx, cdy, cdz = float(cam_dir[0]), float(cam_dir[1]), float(cam_dir[2])
+                    cdl = math.sqrt(cdx * cdx + cdy * cdy + cdz * cdz)
+                    if cdl > 1e-6:
+                        cdx, cdy, cdz = cdx / cdl, cdy / cdl, cdz / cdl
+                    else:
+                        cdx = cdy = cdz = 0.0
+                else:
+                    cdx = cdy = cdz = 0.0
+
+            # Bucket matched segments into 3 perceptual distance rings per layer:
+            # ring 0 = focus cone (100% raw 0.0mm), ring 1 = mid (0.025mm), ring 2 = periphery (0.055mm)
+            ring_maps = ({}, {}, {})
             raw_matched = 0
             if grid is not None:
                 gn = grid["gn"]
                 gx0, gy0, inv_x, inv_y = grid["gx0"], grid["gy0"], grid["inv_x"], grid["inv_y"]
-                c_x0 = max(0, min(gn - 1, int((rx0 - gx0) * inv_x)))
-                c_x1 = max(0, min(gn - 1, int((rx1 - gx0) * inv_x)))
-                c_y0 = max(0, min(gn - 1, int((ry0 - gy0) * inv_y)))
-                c_y1 = max(0, min(gn - 1, int((ry1 - gy0) * inv_y)))
+                cell_w = 1.0 / inv_x
+                cell_h = 1.0 / inv_y
+                c_x0 = max(0, min(gn - 1, int((qx0 - gx0) * inv_x)))
+                c_x1 = max(0, min(gn - 1, int((qx1 - gx0) * inv_x)))
+                c_y0 = max(0, min(gn - 1, int((qy0 - gy0) * inv_y)))
+                c_y1 = max(0, min(gn - 1, int((qy1 - gy0) * inv_y)))
                 shell_cells = grid["shell"]
                 int_cells = grid["interior"]
+                layers_dict = p["layers"]
+
+                def _ring_for(cell_mx, cell_my, lz):
+                    if not has_cam:
+                        return 0
+                    vx = cell_mx - cpx
+                    vy = cell_my - cpy
+                    vz = lz - cpz
+                    d_cam = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    d_ray = 0.0
+                    if cdx or cdy or cdz:
+                        proj = vx * cdx + vy * cdy + vz * cdz
+                        if proj > 0.0:
+                            rx_d = vx - proj * cdx
+                            ry_d = vy - proj * cdy
+                            rz_d = vz - proj * cdz
+                            d_ray = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d)
+                    d_eff = d_cam * 0.70 + d_ray * 0.85
+                    if d_eff < 68.0:
+                        return 0
+                    if d_eff < 125.0:
+                        return 1
+                    return 2
+
                 for cy_i in range(c_y0, c_y1 + 1):
                     row_off = cy_i * gn
+                    cell_my = gy0 + (cy_i + 0.5) * cell_h
                     for cx_i in range(c_x0, c_x1 + 1):
                         cell = row_off + cx_i
+                        cell_mx = gx0 + (cx_i + 0.5) * cell_w
                         sc = shell_cells[cell]
                         for li, segs in sc.items():
                             if li < li0 or li > li1:
                                 continue
-                            out_l = per_layer_map.get(li)
+                            rmap = ring_maps[_ring_for(cell_mx, cell_my, layers_dict[layer_nums[li]]["z"])]
+                            out_l = rmap.get(li)
                             for s in segs:
                                 mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                                if mx < rx0 or mx > rx1:
+                                if mx < qx0 or mx > qx1:
                                     continue
                                 my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                                if my < ry0 or my > ry1:
+                                if my < qy0 or my > qy1:
                                     continue
                                 if out_l is None:
                                     out_l = []
-                                    per_layer_map[li] = out_l
+                                    rmap[li] = out_l
                                 out_l.append(s)
                                 raw_matched += 1
                         ic = int_cells[cell]
@@ -1578,46 +1698,66 @@ class WorkspaceHub:
                                 continue
                             if (not include_interior) and li > 2:
                                 continue
-                            out_l = per_layer_map.get(li)
+                            rmap = ring_maps[_ring_for(cell_mx, cell_my, layers_dict[layer_nums[li]]["z"])]
+                            out_l = rmap.get(li)
                             for s in segs:
                                 mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                                if mx < rx0 or mx > rx1:
+                                if mx < qx0 or mx > qx1:
                                     continue
                                 my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
-                                if my < ry0 or my > ry1:
+                                if my < qy0 or my > qy1:
                                     continue
                                 if out_l is None:
                                     out_l = []
-                                    per_layer_map[li] = out_l
+                                    rmap[li] = out_l
                                 out_l.append(s)
                                 raw_matched += 1
-            per_layer = [
-                (li, p["layers"][layer_nums[li]], per_layer_map[li])
-                for li in sorted(per_layer_map.keys())
-            ]
 
-            # Fast adaptive budget:
-            # - <= cap: 100% raw unsimplified G-code immediately!
-            # - cap .. 3.5*cap: single ultra-tight 0.04mm pass so medium-close zoom is still silky smooth!
-            # - > 3.5*cap: return truncated immediately (wait for user to zoom closer instead of burning CPU)
+            # Foveated simplification:
+            # - If total raw fits in cap: 100% raw everywhere!
+            # - Else simplify ring 1 (0.025mm) and ring 2 (0.055mm) while keeping ring 0 (focus cone) 100% RAW!
+            # - If still over cap (and <= 3.8*cap): gently tighten ring 0/1/2 (0.018 / 0.042 / 0.075mm).
+            # - If way over cap: bail cleanly as truncated so client waits for closer zoom.
+            per_layer = []
             patch_tol = 0.0
             truncated = False
-            if raw_matched > int(cap * 3.5):
+            if raw_matched > int(cap * 4.2):
                 truncated = True
-                per_layer = []
-            elif raw_matched > cap:
-                simp_layers = []
-                simp_cnt = 0
-                for li, ld, segs in per_layer:
-                    ss = _simplify_layer_segs(segs, 0.04, 3.5)
-                    simp_layers.append((li, ld, ss))
-                    simp_cnt += len(ss)
-                per_layer = simp_layers
-                raw_matched = simp_cnt
-                patch_tol = 0.04
-                if simp_cnt > cap:
-                    truncated = True
-                    per_layer = []
+            else:
+                def _build_foveated(t0, t1, t2):
+                    out_layers = []
+                    total_c = 0
+                    all_lis = sorted(set(ring_maps[0].keys()) | set(ring_maps[1].keys()) | set(ring_maps[2].keys()))
+                    for li in all_lis:
+                        ld = p["layers"][layer_nums[li]]
+                        combined = []
+                        for r_idx, r_tol in ((0, t0), (1, t1), (2, t2)):
+                            rsegs = ring_maps[r_idx].get(li)
+                            if not rsegs:
+                                continue
+                            if r_tol > 0.0:
+                                combined.extend(_simplify_layer_segs(rsegs, r_tol, 4.0))
+                            else:
+                                combined.extend(rsegs)
+                        if combined:
+                            out_layers.append((li, ld, combined))
+                            total_c += len(combined)
+                    return out_layers, total_c
+
+                if raw_matched <= cap:
+                    per_layer, raw_matched = _build_foveated(0.0, 0.0, 0.0)
+                    patch_tol = 0.0
+                else:
+                    per_layer, cnt_f1 = _build_foveated(0.0, 0.025, 0.055)
+                    patch_tol = 0.025
+                    raw_matched = cnt_f1
+                    if cnt_f1 > cap:
+                        per_layer, cnt_f2 = _build_foveated(0.018, 0.045, 0.08)
+                        patch_tol = 0.045
+                        raw_matched = cnt_f2
+                        if cnt_f2 > cap:
+                            truncated = True
+                            per_layer = []
 
             cnt = 0 if truncated else min(raw_matched, cap)
             coords = bytearray(cnt * 16)
@@ -2343,9 +2483,17 @@ class WorkspaceHub:
             cancel_event=slice_req.get("cancel_event"),
         )
 
-        # Parse resulting G-code & compute rich Slice Breakdown + Lint + 3D violation bounds
+        # Parse resulting G-code & compute Slice Breakdown right away; run heavy gc_lint in background!
         parsed = gc_parser.parse(out_path, plate=plate_num)
-        lint_rep = gc_lint.lint(parsed)
+        seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values())
+        defer_lint = seg_est > 250_000
+        if defer_lint:
+            lint_rep = {"status": "processing", "findings": [], "counts": {}, "summary": {}}
+        else:
+            lint_rep = gc_lint.lint(parsed)
+            if isinstance(lint_rep, dict):
+                lint_rep = dict(lint_rep)
+                lint_rep["status"] = "ready"
         with self.lock:
             pl = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
             mesh = pl.get("_loaded_mesh") if pl else None
@@ -2365,6 +2513,7 @@ class WorkspaceHub:
             source_path=out_path, plate_num=plate_num,
             bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
         )
+        summary["lint_status"] = lint_rep.get("status", "ready")
 
         # Publish to active plate/workspace ONLY if geometry sig AND active slice_key still match (§5.3 / §6)!
         result_pkg = {"file": out_path, "cli": cli_res, "summary": summary, "_parsed": parsed, "_lint": lint_rep}
@@ -2373,6 +2522,17 @@ class WorkspaceHub:
         )
         if published:
             self.broadcast("loaded", self.snapshot_state())
+            if defer_lint and pl is not None:
+                self._schedule_background_lint(
+                    pl, parsed,
+                    summary_ctx={
+                        "cli_res": cli_res,
+                        "plate_parts": plate_parts,
+                        "out_path": out_path,
+                        "bed_mm": bed_mm,
+                        "exclude_mm": excl_mm,
+                    },
+                )
         return result_pkg
 
     def _publish_slice_result_if_current(self, live_src, plate_num, req_sig, req_key, result_pkg, plate_id=None):
@@ -2587,6 +2747,7 @@ class WorkspaceHub:
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
             "slice_summary": cached_sum,
+            "lint_status": (lint_rep or {}).get("status", "ready") if parsed is not None else None,
             "slice_job": sq["by_plate"].get(pl_id) if pl_id else None,
             "slice_queue": sq,
             "pre_slice": pre_est,
@@ -2782,12 +2943,22 @@ class Handler(BaseHTTPRequestHandler):
                 ry1 = float(qs.get("y1", ["256"])[0])
                 lmin = int(qs.get("lmin", ["0"])[0])
                 lmax = int(qs.get("lmax", ["999999"])[0])
-                max_segs = int(qs.get("max_segs", ["220000"])[0])
+                max_segs = int(qs.get("max_segs", ["240000"])[0])
                 inc_int = (qs.get("interior", ["1"])[0] not in ("0", "false", "no"))
+                cam_pos = None
+                cam_dir = None
+                if "cx" in qs and "cy" in qs and "cz" in qs:
+                    cam_pos = (float(qs["cx"][0]), float(qs["cy"][0]), float(qs["cz"][0]))
+                if "dx" in qs and "dy" in qs and "dz" in qs:
+                    cam_dir = (float(qs["dx"][0]), float(qs["dy"][0]), float(qs["dz"][0]))
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid region parameters"})
                 return
-            buf = HUB.slice_region_3d_payload(rx0, ry0, rx1, ry1, lmin, lmax, max_segs=max_segs, include_interior=inc_int)
+            buf = HUB.slice_region_3d_payload(
+                rx0, ry0, rx1, ry1, lmin, lmax,
+                max_segs=max_segs, include_interior=inc_int,
+                cam_pos=cam_pos, cam_dir=cam_dir,
+            )
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
             else:
@@ -3187,12 +3358,26 @@ class WorkspaceHTTPServer(ThreadingHTTPServer):
 
 
 def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1", persist_path=DEFAULT_SESSION_PATH):
-    if persist_path:
-        HUB._persist_path = persist_path
-        HUB.restore_session()
-    if initial_file:
-        HUB.open_file(initial_file, mode=initial_mode)
     srv = WorkspaceHTTPServer((host, port), Handler)
+    if initial_file:
+        if persist_path:
+            HUB._persist_path = persist_path
+        HUB.open_file(initial_file, mode=initial_mode)
+    elif persist_path:
+        HUB._persist_path = persist_path
+        with HUB.lock:
+            HUB.state["restoring"] = True
+
+        def _bg_restore():
+            try:
+                HUB.restore_session()
+            finally:
+                with HUB.lock:
+                    HUB.state["restoring"] = False
+                    HUB.state["version"] = int(HUB.state.get("version") or 0) + 1
+                HUB.broadcast("loaded", HUB.snapshot_state())
+
+        threading.Thread(target=_bg_restore, daemon=True).start()
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()

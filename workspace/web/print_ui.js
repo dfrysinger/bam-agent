@@ -709,6 +709,15 @@ export function createPrintUI(ctx) {
         </div>
       ` : ''}
 
+      <!-- Background Lint Processing Notice -->
+      ${(printCtx.lint_status === 'processing' || sum?.lint_status === 'processing') && !isSlicing ? `
+        <div class="pd-issue-group" style="opacity:0.9">
+          <div class="pd-issue-head" style="cursor:default">
+            <span style="display:inline-flex;align-items:center;gap:8px"><span class="pd-mini-spin"></span><span>Lint analysis: Processing…</span></span>
+          </div>
+        </div>
+      ` : ''}
+
       <!-- Non-Blocking Lint Warnings (smooth animated accordion) -->
       ${lintWarnings.length > 0 ? `
         <div class="pd-issue-group warn ${warningsOpen ? 'open' : ''}" id="pd-warn-group">
@@ -1510,6 +1519,9 @@ export function createPrintUI(ctx) {
     },
     onSliceQueueEvent(sq) {
       applySliceQueue(sq);
+    },
+    onLintReady() {
+      if (drawerOpen) refreshContext().catch(() => {});
     },
     onSliceProgressEvent(ev) {
       const pid = ev.plate_id || null;

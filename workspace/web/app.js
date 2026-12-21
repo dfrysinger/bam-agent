@@ -66,7 +66,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache for large meshes & 3D slice toolpaths (auto-invalidated by file_sig!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v6';
+const CACHE_SCHEMA_VER = 'v7';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -1767,11 +1767,16 @@ async function focusLintFinding(f, { sync = true } = {}) {
 
 function renderFindingList() {
   const list = $('finding-list');
+  const lintStatus = sliceMeta?.lint?.status || 'ready';
   const findings = sliceMeta?.lint?.findings || [];
-  $('finding-badge').textContent = String(findings.length);
+  $('finding-badge').textContent = lintStatus === 'processing' ? '…' : String(findings.length);
   list.innerHTML = '';
   if (!sliceMeta) {
     list.innerHTML = '<div class="muted" style="padding:6px">Slice this plate to run lint checks.</div>';
+    return;
+  }
+  if (lintStatus === 'processing') {
+    list.innerHTML = '<div class="muted" style="padding:8px 6px;display:flex;align-items:center;gap:8px"><span class="pd-mini-spin"></span><span>Processing lint analysis…</span></div>';
     return;
   }
   if (!findings.length) {
@@ -3324,8 +3329,11 @@ function scheduleRegionPatchFetch(delayMs = 180) {
     }
     if (printView.isRegionPatchCovering?.(q)) return;
     const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-    const maxSegs = isMob ? 190000 : 280000;
-    const url = `/api/slice/region?x0=${q.x0}&y0=${q.y0}&x1=${q.x1}&y1=${q.y1}&lmin=${q.lmin}&lmax=${q.lmax}&interior=${q.includeInterior ? 1 : 0}&max_segs=${maxSegs}`;
+    const maxSegs = isMob ? 230000 : 320000;
+    const camQs = (q.camPos && q.camDir)
+      ? `&cx=${q.camPos[0]}&cy=${q.camPos[1]}&cz=${q.camPos[2]}&dx=${q.camDir[0]}&dy=${q.camDir[1]}&dz=${q.camDir[2]}`
+      : '';
+    const url = `/api/slice/region?x0=${q.x0}&y0=${q.y0}&x1=${q.x1}&y1=${q.y1}&lmin=${q.lmin}&lmax=${q.lmax}&interior=${q.includeInterior ? 1 : 0}&max_segs=${maxSegs}${camQs}`;
     const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
     regionPatchAbort = ac;
     try {
@@ -3333,7 +3341,7 @@ function scheduleRegionPatchFetch(delayMs = 180) {
       if (!r.ok || mySeq !== regionPatchSeq) return;
       const ab = await r.arrayBuffer();
       if (mySeq !== regionPatchSeq || !printView.slice3d) return;
-      printView.applyRegionPatch3D(ab);
+      printView.applyRegionPatch3D(ab, q.camPos || null);
     } catch (_) {
       // Ignore abort / transient errors
     } finally {
@@ -3878,6 +3886,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true } = {}) {
 }
 
 async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
+  if (st?.restoring) {
+    state = st;
+    showLoading('Restoring Workspace…', 18, 'Loading previous plates');
+    return;
+  }
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
@@ -4191,6 +4204,18 @@ function connectSSE() {
     if (state) state.slice_queue = sq;
     printUI?.onSliceQueueEvent(sq);
     platesUI?.renderPlatesDrawer();
+  });
+  es.addEventListener('lint_ready', async (e) => {
+    try {
+      const info = JSON.parse(e.data || '{}');
+      if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
+      const r = await fetch('/api/slice/meta');
+      if (r.ok) {
+        sliceMeta = await r.json();
+        renderFindingList();
+      }
+      printUI?.onLintReady?.();
+    } catch (_) {}
   });
   es.addEventListener('print_job', (e) => printUI?.onPrintJobEvent(JSON.parse(e.data)));
 }

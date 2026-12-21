@@ -3610,8 +3610,8 @@ export class AssemblyView {
     const effDist = Math.max(4, Math.min(distTgt, this.camera.position.distanceTo(nearPt) + 16));
     const visH = 2 * effDist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
     const visW = visH * (this.camera.aspect || 1);
-    // Use narrow viewport dimension (important on portrait phones!) — trigger raw detail when zoomed <= ~85mm wide
-    if (Math.min(visH, visW) > 85) return null;
+    // Use narrow viewport dimension (important on portrait phones!) — trigger foveated detail <= ~105mm wide
+    if (Math.min(visH, visW) > 105) return null;
 
     this.camera.updateMatrixWorld();
     const ray = new THREE.Ray();
@@ -3632,8 +3632,8 @@ export class AssemblyView {
       hits += 1;
     };
 
-    // Intersect a 5x5 grid of frustum rays (with 15% pan margin) directly against the active slice world AABB!
-    const samples = [-1.15, -0.58, 0, 0.58, 1.15];
+    // Intersect a 5x5 grid of frustum rays (with generous 22% off-screen margin) against the active slice AABB!
+    const samples = [-1.22, -0.60, 0, 0.60, 1.22];
     const farEnd = new THREE.Vector3();
     for (const nx of samples) {
       for (const ny of samples) {
@@ -3647,8 +3647,9 @@ export class AssemblyView {
         ray.set(farEnd, dir.clone().negate());
         const exit = ray.intersectBox(wBox, new THREE.Vector3());
         if (exit) {
-          // Sample depth proportional to visible screen width so close-up patches stay tight on the inspected region!
-          const maxDepth = Math.max(20, Math.min(70, Math.min(visH, visW) * 1.1));
+          // Extend depth generously (up to 180mm) so oblique views down curved walls stay smooth edge-to-edge
+          // while server foveated distance-ring LOD keeps segment count compact!
+          const maxDepth = Math.max(45, Math.min(180, Math.min(visH, visW) * 2.2));
           const segDist = Math.min(maxDepth, entry.distanceTo(exit));
           const midPt = entry.clone().addScaledVector(dir, segDist * 0.5);
           const deepPt = entry.clone().addScaledVector(dir, segDist);
@@ -3659,13 +3660,13 @@ export class AssemblyView {
     }
     if (!hits) return null;
 
-    const padXY = Math.max(4.0, Math.min(14.0, Math.min(visH, visW) * 0.14));
+    const padXY = Math.max(6.0, Math.min(18.0, Math.min(visH, visW) * 0.20));
     const rx0 = Math.max(bb[0], hitX0 - padXY);
     const rx1 = Math.min(bb[2], hitX1 + padXY);
     const ry0 = Math.max(bb[1], hitY0 - padXY);
     const ry1 = Math.min(bb[3], hitY1 + padXY);
-    const rz0 = hitZ0 - 2.0;
-    const rz1 = hitZ1 + 2.0;
+    const rz0 = hitZ0 - 3.0;
+    const rz1 = hitZ1 + 3.0;
 
     let lmin = maxBelowIdx, lmax = minIdx;
     for (let li = minIdx; li <= maxBelowIdx; li++) {
@@ -3677,6 +3678,19 @@ export class AssemblyView {
     }
     if (lmin > lmax) { lmin = minIdx; lmax = maxBelowIdx; }
     const isCut = (s.layerIdx < layers.length - 1) || (minIdx > 0);
+    // Camera position & look direction in CAD coordinates for server-side camera-ray foveated LOD!
+    const wDir = new THREE.Vector3();
+    this.camera.getWorldDirection(wDir);
+    const camPos = [
+      +(((this.camera.position.x + cx) - adx).toFixed(1)),
+      +(((cy - this.camera.position.z) - ady).toFixed(1)),
+      +((this.camera.position.y + cz).toFixed(1)),
+    ];
+    const camDir = [
+      +(wDir.x.toFixed(3)),
+      +(-wDir.z).toFixed(3),
+      +(wDir.y.toFixed(3)),
+    ];
     return {
       x0: +rx0.toFixed(1),
       y0: +ry0.toFixed(1),
@@ -3685,14 +3699,21 @@ export class AssemblyView {
       lmin,
       lmax,
       includeInterior: isCut,
+      camPos,
+      camDir,
     };
   }
 
-  /** Returns true if an active high-res patch already completely covers the requested query. */
+  /** Returns true if an active high-res patch already covers the requested query & camera angle cleanly. */
   isRegionPatchCovering(q) {
     const p = this.slice3d?.hiResPatch;
     if (!p || !q || !p.hdr || p.hdr.truncated) return false;
     if (Boolean(p.hdr.include_interior) !== Boolean(q.includeInterior)) return false;
+    // If patch used foveated mid/far rings (tol_mm > 0) and camera moved significantly (>20mm), refresh focus cone!
+    if ((p.hdr.tol_mm || 0) > 0 && p.camPos && q.camPos) {
+      const moved = Math.hypot(q.camPos[0] - p.camPos[0], q.camPos[1] - p.camPos[1], q.camPos[2] - p.camPos[2]);
+      if (moved > 22) return false;
+    }
     const [bx0, by0, bx1, by1] = p.hdr.box || [0, 0, 0, 0];
     return q.x0 >= bx0 - 1.5 && q.x1 <= bx1 + 1.5
       && q.y0 >= by0 - 1.5 && q.y1 <= by1 + 1.5
@@ -3715,7 +3736,7 @@ export class AssemblyView {
   }
 
   /** Apply a zoom-adaptive high-res regional segment patch and exclude matching coarse beads cleanly. */
-  applyRegionPatch3D(arrayBuffer) {
+  applyRegionPatch3D(arrayBuffer, camPos = null) {
     const s = this.slice3d;
     if (!s || !arrayBuffer) return false;
     const dv = new DataView(arrayBuffer);
@@ -3815,7 +3836,7 @@ export class AssemblyView {
     mesh.receiveShadow = false;
     mesh.visible = (s.belowMode !== 'single' && s.layerIdx > (s.minLayerIdx || 0));
     this.slice3dGroup.add(mesh);
-    s.hiResPatch = { mesh, hdr: phdr, attrs, dims, env, count: cnt };
+    s.hiResPatch = { mesh, hdr: phdr, attrs, dims, env, count: cnt, camPos };
 
     const [bx0, by0, bx1, by1] = phdr.box;
     const wxA = (bx0 + adx) - cx, wxB = (bx1 + adx) - cx;
