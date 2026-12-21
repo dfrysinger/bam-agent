@@ -1288,6 +1288,7 @@ class WorkspaceHub:
         wp = sess.working_path
         inspected = assembly.inspect_3mf_plates(wp)
         old_for_file = {x["plate_num"]: x for x in self.plates if x["file"] == wp}
+        insert_idx = next((i for i, x in enumerate(self.plates) if x["file"] == wp), None)
         other_plates = [x for x in self.plates if x["file"] != wp]
         new_for_file = []
         for ps in inspected:
@@ -1321,7 +1322,11 @@ class WorkspaceHub:
                 rec["view_state"] = view_st
             new_for_file.append(rec)
 
-        self.plates = other_plates + new_for_file
+        if insert_idx is None:
+            self.plates = other_plates + new_for_file
+        else:
+            # Preserve exact plate order in the Left Drawer (never jump an edited plate to the bottom!)
+            self.plates = other_plates[:insert_idx] + new_for_file + other_plates[insert_idx:]
         # Clear stale slice summaries for this working file
         for k in [k for k in self.slice_summaries if k[0] == wp]:
             self.slice_summaries.pop(k, None)
