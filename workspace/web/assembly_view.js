@@ -2008,12 +2008,12 @@ export class AssemblyView {
 
   _setDragQuality(active) {
     const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-    if (!isMob || this._basePixelRatio <= 1.05) return;
-    const isHeavySlice = this.view3dMode === 'sliced' && (this.slice3d?.hdr?.seg_total || 0) > 250000;
+    if (!isMob || this._basePixelRatio <= 1.25) return;
+    const isHeavySlice = this.view3dMode === 'sliced' && (this.slice3d?.hdr?.seg_total || 0) > 1200000;
     clearTimeout(this._dragResRestoreTimer);
     if (active && isHeavySlice) {
-      if (this.renderer.getPixelRatio() > 1.05) {
-        this.renderer.setPixelRatio(1.0);
+      if (this.renderer.getPixelRatio() > 1.26) {
+        this.renderer.setPixelRatio(1.25);
         this.resize();
       }
     } else if (!active && this.renderer.getPixelRatio() < this._basePixelRatio - 0.05) {
@@ -2112,6 +2112,11 @@ export class AssemblyView {
     this._updateUnderPlateLighting();
     this._updatePinScales();
     this._updateSeamScale();
+    if (this.slice3d?.sliceCutUniforms?.uProjScaleY && this.renderer?.domElement && this.camera) {
+      const hPx = Math.max(1, this.renderer.domElement.height);
+      const tanHalf = Math.max(0.05, Math.tan(THREE.MathUtils.degToRad((this.camera.fov || 38) * 0.5)));
+      this.slice3d.sliceCutUniforms.uProjScaleY.value = (hPx * 0.5) / tanHalf;
+    }
     this._syncViewCube();
     const _t0 = performance.now();
     this.renderer.render(this.scene, this.camera);
@@ -2906,6 +2911,7 @@ export class AssemblyView {
       uTotalLayers: { value: Math.max(1, hdr.layers?.length || 1) },
       uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
       uPatchLayers: { value: new THREE.Vector2(0, 0) },
+      uProjScaleY: { value: 900.0 },
     };
 
     const makeCompactBeadMat = (isInterior, isPatch = false) => {
@@ -2926,6 +2932,7 @@ export class AssemblyView {
         shader.uniforms.uTotalLayers = sliceCutUniforms.uTotalLayers;
         shader.uniforms.uPatchBox = sliceCutUniforms.uPatchBox;
         shader.uniforms.uPatchLayers = sliceCutUniforms.uPatchLayers;
+        shader.uniforms.uProjScaleY = sliceCutUniforms.uProjScaleY;
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
@@ -2949,6 +2956,7 @@ export class AssemblyView {
             uniform float uTotalLayers;
             uniform vec4 uPatchBox;
             uniform vec2 uPatchLayers;
+            uniform float uProjScaleY;
             float _bamMaskAt(vec2 wxz, float bz) {
               vec2 cp = vec2(wxz.x + uPatchCadOffset.x, uPatchCadOffset.y - wxz.y);
               vec2 gxy = clamp(floor((cp - uPatchGridMin.xy) * uPatchGridInv.xy), vec2(0.0), vec2(15.0));
@@ -2961,7 +2969,15 @@ export class AssemblyView {
           .replace(
             '#include <color_vertex>',
             `#include <color_vertex>
-            vColor.rgb *= aCol.rgb;`
+            vec2 _midXZc = (aSeg0.xy + aSeg0.zw) * 0.005;
+            float _yMidC = aSeg1.x * 0.01;
+            float _segHyC = max(0.01, aSeg1.z * 0.005);
+            vec4 _mvBeadC = modelViewMatrix * vec4(_midXZc.x, _yMidC, _midXZc.y, 1.0);
+            float _pxPerBead = (_segHyC / max(1.0, -_mvBeadC.z)) * uProjScaleY;
+            // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
+            // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
+            float _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+            vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;`
           )
           .replace(
             '#include <beginnormal_vertex>',
@@ -2971,10 +2987,17 @@ export class AssemblyView {
             float _lenN = max(0.001, length(_dn));
             vec2 _un = _dn / _lenN;
             vec2 _pn = vec2(-_un.y, _un.x);
+            // Soften high-frequency bead-groove normal oscillation below Nyquist while preserving top/side brightness
+            vec3 _softN = normal;
+            if (normal.y > 0.5) {
+              _softN.z = mix(normal.z * 0.35, normal.z, _beadFade);
+            } else if (normal.y > -0.1 && abs(normal.z) > 0.2) {
+              _softN.y = mix(0.38, normal.y, _beadFade);
+            }
             vec3 objectNormal = normalize(vec3(
-              _un.x * normal.x + _pn.x * normal.z,
-              normal.y,
-              _un.y * normal.x + _pn.y * normal.z
+              _un.x * _softN.x + _pn.x * _softN.z,
+              _softN.y,
+              _un.y * _softN.x + _pn.y * _softN.z
             ));`
           )
           .replace(
@@ -3024,7 +3047,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v5' : (isInterior ? 'compact-bead-int-v5' : 'compact-bead-shell-v5'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v6' : (isInterior ? 'compact-bead-int-v6' : 'compact-bead-shell-v6'));
       return mat;
     };
 
