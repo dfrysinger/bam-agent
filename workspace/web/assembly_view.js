@@ -409,6 +409,7 @@ export class AssemblyView {
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
     this._loadGen = 0;
+    this._modelVox = null;           // compact isotropic 64^3 bitset for <0.01ms Model-view camera wall collision
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
     this.selectedPartId = null;
     this.selectedIds = new Set();
@@ -1351,7 +1352,311 @@ export class AssemblyView {
     }
   }
 
+  _buildModelCollisionGrid() {
+    this._modelVox = null;
+    if (!this.partMeshes || this.partMeshes.size === 0) return;
+    const box = new THREE.Box3();
+    let anyVis = false;
+    for (const rec of this.partMeshes.values()) {
+      const m = rec.mesh;
+      if (!m || !m.visible || !m.geometry) continue;
+      if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
+      if (!m.geometry.boundingBox || m.geometry.boundingBox.isEmpty()) continue;
+      m.updateMatrixWorld();
+      const tb = m.geometry.boundingBox.clone().applyMatrix4(m.matrixWorld);
+      box.union(tb);
+      anyVis = true;
+    }
+    if (!anyVis || box.isEmpty()) return;
+
+    const size = box.getSize(new THREE.Vector3());
+    const maxSpan = Math.max(size.x, size.y, size.z, 1.0);
+    const cell = Math.max(1.0, maxSpan / 60.0);
+    const pad = cell;
+    const minX = box.min.x - pad;
+    const minY = box.min.y - pad;
+    const minZ = box.min.z - pad;
+    const nx = Math.min(64, Math.max(4, Math.ceil((size.x + pad * 2) / cell)));
+    const ny = Math.min(64, Math.max(4, Math.ceil((size.y + pad * 2) / cell)));
+    const nz = Math.min(64, Math.max(4, Math.ceil((size.z + pad * 2) / cell)));
+    const invCell = 1.0 / cell;
+    const totalBits = nx * ny * nz;
+    const bits = new Uint32Array((totalBits + 31) >>> 5);
+
+    const stamp = (wx, wy, wz) => {
+      const ix = Math.floor((wx - minX) * invCell);
+      const iy = Math.floor((wy - minY) * invCell);
+      const iz = Math.floor((wz - minZ) * invCell);
+      if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) return;
+      const bi = (iz * ny + iy) * nx + ix;
+      bits[bi >>> 5] |= (1 << (bi & 31));
+    };
+
+    const edgeThreshSq = (cell * 0.95) * (cell * 0.95);
+    const stampTri = (ax, ay, az, bx, by, bz, cx, cy, cz, depth) => {
+      stamp(ax, ay, az);
+      stamp(bx, by, bz);
+      stamp(cx, cy, cz);
+      stamp((ax + bx + cx) * 0.3333333, (ay + by + cy) * 0.3333333, (az + bz + cz) * 0.3333333);
+      if (depth <= 0) return;
+      const ab = (bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az);
+      const bc = (cx - bx) * (cx - bx) + (cy - by) * (cy - by) + (cz - bz) * (cz - bz);
+      const ca = (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy) + (az - cz) * (az - cz);
+      if (ab <= edgeThreshSq && bc <= edgeThreshSq && ca <= edgeThreshSq) return;
+      const mabX = (ax + bx) * 0.5, mabY = (ay + by) * 0.5, mabZ = (az + bz) * 0.5;
+      const mbcX = (bx + cx) * 0.5, mbcY = (by + cy) * 0.5, mbcZ = (bz + cz) * 0.5;
+      const mcaX = (cx + ax) * 0.5, mcaY = (cy + ay) * 0.5, mcaZ = (cz + az) * 0.5;
+      stampTri(ax, ay, az, mabX, mabY, mabZ, mcaX, mcaY, mcaZ, depth - 1);
+      stampTri(mabX, mabY, mabZ, bx, by, bz, mbcX, mbcY, mbcZ, depth - 1);
+      stampTri(mcaX, mcaY, mcaZ, mbcX, mbcY, mbcZ, cx, cy, cz, depth - 1);
+      stampTri(mabX, mabY, mabZ, mbcX, mbcY, mbcZ, mcaX, mcaY, mcaZ, depth - 1);
+    };
+
+    for (const rec of this.partMeshes.values()) {
+      const m = rec.mesh;
+      if (!m || !m.visible || !m.geometry) continue;
+      const posAttr = m.geometry.attributes?.position;
+      if (!posAttr) continue;
+      const arr = posAttr.array;
+      const e = m.matrixWorld.elements;
+      const isTranslateOnly = (
+        Math.abs(e[0] - 1) < 1e-5 && Math.abs(e[5] - 1) < 1e-5 && Math.abs(e[10] - 1) < 1e-5 &&
+        Math.abs(e[1]) < 1e-5 && Math.abs(e[2]) < 1e-5 && Math.abs(e[4]) < 1e-5 &&
+        Math.abs(e[6]) < 1e-5 && Math.abs(e[8]) < 1e-5 && Math.abs(e[9]) < 1e-5
+      );
+      const ox = e[12], oy = e[13], oz = e[14];
+      const nFloats = arr.length;
+      if (isTranslateOnly) {
+        for (let i = 0; i + 8 < nFloats; i += 9) {
+          stampTri(
+            arr[i] + ox, arr[i + 1] + oy, arr[i + 2] + oz,
+            arr[i + 3] + ox, arr[i + 4] + oy, arr[i + 5] + oz,
+            arr[i + 6] + ox, arr[i + 7] + oy, arr[i + 8] + oz,
+            6
+          );
+        }
+      } else {
+        for (let i = 0; i + 8 < nFloats; i += 9) {
+          const ax = e[0] * arr[i] + e[4] * arr[i + 1] + e[8] * arr[i + 2] + ox;
+          const ay = e[1] * arr[i] + e[5] * arr[i + 1] + e[9] * arr[i + 2] + oy;
+          const az = e[2] * arr[i] + e[6] * arr[i + 1] + e[10] * arr[i + 2] + oz;
+          const bx = e[0] * arr[i + 3] + e[4] * arr[i + 4] + e[8] * arr[i + 5] + ox;
+          const by = e[1] * arr[i + 3] + e[5] * arr[i + 4] + e[9] * arr[i + 5] + oy;
+          const bz = e[2] * arr[i + 3] + e[6] * arr[i + 4] + e[10] * arr[i + 5] + oz;
+          const cx = e[0] * arr[i + 6] + e[4] * arr[i + 7] + e[8] * arr[i + 8] + ox;
+          const cy = e[1] * arr[i + 6] + e[5] * arr[i + 7] + e[9] * arr[i + 8] + oy;
+          const cz = e[2] * arr[i + 6] + e[6] * arr[i + 7] + e[10] * arr[i + 8] + oz;
+          stampTri(ax, ay, az, bx, by, bz, cx, cy, cz, 6);
+        }
+      }
+    }
+
+    this._modelVox = {
+      bits, nx, ny, nz, minX, minY, minZ, cell, invCell,
+      maxX: minX + nx * cell, maxY: minY + ny * cell, maxZ: minZ + nz * cell,
+      diag: size.length(),
+    };
+  }
+
+  _isPointNearModel(pt, clearanceMm) {
+    const v = this._modelVox;
+    if (!v) return false;
+    if (
+      pt.x < v.minX - clearanceMm || pt.x > v.maxX + clearanceMm ||
+      pt.y < v.minY - clearanceMm || pt.y > v.maxY + clearanceMm ||
+      pt.z < v.minZ - clearanceMm || pt.z > v.maxZ + clearanceMm
+    ) {
+      return false;
+    }
+    const gx = Math.floor((pt.x - v.minX) * v.invCell);
+    const gy = Math.floor((pt.y - v.minY) * v.invCell);
+    const gz = Math.floor((pt.z - v.minZ) * v.invCell);
+    const rVox = Math.max(1, Math.min(3, Math.ceil(Math.max(0.1, clearanceMm - v.cell * 0.3) * v.invCell)));
+    const x0 = Math.max(0, gx - rVox), x1 = Math.min(v.nx - 1, gx + rVox);
+    const y0 = Math.max(0, gy - rVox), y1 = Math.min(v.ny - 1, gy + rVox);
+    const z0 = Math.max(0, gz - rVox), z1 = Math.min(v.nz - 1, gz + rVox);
+    const { bits, nx, ny } = v;
+    for (let z = z0; z <= z1; z++) {
+      const zOff = z * ny;
+      for (let y = y0; y <= y1; y++) {
+        const rowOff = (zOff + y) * nx;
+        for (let x = x0; x <= x1; x++) {
+          const bi = rowOff + x;
+          if ((bits[bi >>> 5] & (1 << (bi & 31))) !== 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  _isPointNearSlice(pt, clearanceMm) {
+    const s = this.slice3d;
+    if (!s || !s.hdr?.layers?.length || !s.coords) return false;
+    const layers = s.hdr.layers;
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const px = pt.x + cx - adx;
+    const py = -pt.z + cy - ady;
+    const pz = pt.y + cz;
+    const bbox = s.hdr.bbox;
+    if (bbox && (
+      px < bbox[0] - clearanceMm || px > bbox[2] + clearanceMm ||
+      py < bbox[1] - clearanceMm || py > bbox[3] + clearanceMm
+    )) {
+      return false;
+    }
+    const topIdx = Math.max(0, Math.min(layers.length - 1, s.layerIdx || 0));
+    const minIdx = s.belowMode === 'single' ? topIdx : Math.max(0, Math.min(topIdx, s.minLayerIdx || 0));
+    if (pz < (layers[minIdx]?.z || 0) - clearanceMm - 0.5 || pz > (layers[topIdx]?.z || 0) + clearanceMm + 0.5) {
+      return false;
+    }
+    const rSq = clearanceMm * clearanceMm;
+    const coords = s.coords;
+    const cScale = s.coordScale || 0;
+    const cOx = s.coordOx || 0;
+    const cOy = s.coordOy || 0;
+    const topSegLimit = s.segInLayer != null ? s.segInLayer : Infinity;
+    for (let li = minIdx; li <= topIdx; li++) {
+      const lay = layers[li];
+      const dz = (lay.z || 0) - pz;
+      if (Math.abs(dz) > clearanceMm) continue;
+      const maxXySq = rSq - dz * dz;
+      const maxXy = Math.sqrt(Math.max(0, maxXySq));
+      const start = lay.start || 0;
+      const cnt = li === topIdx ? Math.min(lay.count || 0, topSegLimit) : (lay.count || 0);
+      for (let i = 0; i < cnt; i++) {
+        const o = (start + i) * 4;
+        const x0 = cScale ? (cOx + coords[o] * cScale) : coords[o];
+        const x1 = cScale ? (cOx + coords[o + 2] * cScale) : coords[o + 2];
+        if ((x0 < px - maxXy && x1 < px - maxXy) || (x0 > px + maxXy && x1 > px + maxXy)) continue;
+        const y0 = cScale ? (cOy + coords[o + 1] * cScale) : coords[o + 1];
+        const y1 = cScale ? (cOy + coords[o + 3] * cScale) : coords[o + 3];
+        if ((y0 < py - maxXy && y1 < py - maxXy) || (y0 > py + maxXy && y1 > py + maxXy)) continue;
+        if (pointToSegDistSq2D(px, py, x0, y0, x1, y1) <= maxXySq) return true;
+      }
+    }
+    return false;
+  }
+
+  _isPointCollidingWithGeometry(pt, clearanceMm) {
+    if (this.view3dMode === 'sliced' && this.slice3d) {
+      return this._isPointNearSlice(pt, clearanceMm);
+    }
+    if (this.view3dMode === 'overlay') {
+      return (this.slice3d && this._isPointNearSlice(pt, clearanceMm)) || this._isPointNearModel(pt, clearanceMm);
+    }
+    return this._isPointNearModel(pt, clearanceMm);
+  }
+
+  // Spring-arm camera wall avoidance for manual zoom, orbit, and pan:
+  // - mode 'zoom': clamps zoom-in right before the lens hits plastic (~3mm clearance, zero punch-through)
+  // - mode 'spring': smoothly slides the camera outward along its line of sight whenever orbiting/panning
+  //   brushes into a wall or sweeps across a thin shell — never stalls rotation and still allows flying into open hollows!
+  _resolveCameraWallCollision(prevCam, prevTgt, mode = 'spring') {
+    if (!prevCam || !prevTgt) return;
+    if (this.view3dMode === 'sliced' && !this.slice3d) return;
+    if (this.view3dMode === 'model' && !this._modelVox) return;
+
+    const clearance = THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.5, 3.0, 4.5);
+    const curCam = this.camera.position;
+    const curTgt = this.controls.target;
+    const moveDist = curCam.distanceTo(prevCam);
+    const steps = Math.max(1, Math.min(20, Math.ceil(moveDist / 2.2)));
+    const probe = new THREE.Vector3();
+
+    let firstHitStep = -1;
+    let endHit = false;
+    for (let s = 1; s <= steps; s++) {
+      probe.lerpVectors(prevCam, curCam, s / steps);
+      if (this._isPointCollidingWithGeometry(probe, clearance)) {
+        if (firstHitStep < 0) firstHitStep = s;
+        if (s === steps) endHit = true;
+        if (mode === 'zoom') break;
+      }
+    }
+    if (firstHitStep < 0) return;
+
+    if (mode === 'zoom') {
+      if (this._isPointCollidingWithGeometry(prevCam, clearance)) {
+        // Already touching/inside plastic: block zooming deeper in
+        curCam.copy(prevCam);
+        curTgt.copy(prevTgt);
+        return;
+      }
+      let lo = (firstHitStep - 1) / steps;
+      let hi = firstHitStep / steps;
+      for (let it = 0; it < 6; it++) {
+        const mid = (lo + hi) * 0.5;
+        probe.lerpVectors(prevCam, curCam, mid);
+        if (this._isPointCollidingWithGeometry(probe, clearance)) hi = mid;
+        else lo = mid;
+      }
+      curCam.lerpVectors(prevCam, curCam, lo);
+      curTgt.lerpVectors(prevTgt, curTgt, lo);
+      return;
+    }
+
+    // Spring-arm mode (orbit / pan): slide smoothly outward along backDir until clear of the wall
+    const backDir = curCam.clone().sub(curTgt);
+    const curDist = backDir.length();
+    if (curDist < 1e-4) return;
+    backDir.divideScalar(curDist);
+
+    const stepOut = Math.max(2.0, clearance * 0.7);
+    const clearOut = clearance + 0.8;
+    const maxExtra = Math.max(140, (this._modelVox?.diag || 260) * 1.5);
+    let dStart = curDist;
+
+    // If a fast swipe tunneled across a thin wall so curCam ended in air just behind it,
+    // advance past that crossed wall along +backDir first so we emerge on the outside!
+    if (!endHit) {
+      let sawWall = false;
+      for (let d = curDist; d <= curDist + Math.min(36, moveDist + 8); d += stepOut) {
+        probe.copy(curTgt).addScaledVector(backDir, d);
+        if (this._isPointCollidingWithGeometry(probe, clearOut)) {
+          sawWall = true;
+          dStart = d;
+        } else if (sawWall) {
+          dStart = d;
+          break;
+        }
+      }
+      if (!sawWall) return;
+    }
+
+    let dFree = dStart;
+    let found = false;
+    for (let d = dStart; d <= curDist + maxExtra; d += stepOut) {
+      probe.copy(curTgt).addScaledVector(backDir, d);
+      if (!this._isPointCollidingWithGeometry(probe, clearOut)) {
+        dFree = d;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      curCam.copy(prevCam);
+      curTgt.copy(prevTgt);
+      return;
+    }
+    let lo = Math.max(curDist, dFree - stepOut);
+    let hi = dFree;
+    for (let it = 0; it < 5; it++) {
+      const mid = (lo + hi) * 0.5;
+      probe.copy(curTgt).addScaledVector(backDir, mid);
+      if (this._isPointCollidingWithGeometry(probe, clearOut)) lo = mid;
+      else hi = mid;
+    }
+    const finalDist = hi + 0.8;
+    if (finalDist > curDist + 0.05) {
+      curCam.copy(curTgt).addScaledVector(backDir, finalDist);
+    }
+  }
+
   _orbitAround(pivot, dxPx, dyPx) {
+    const prevCam = this.camera.position.clone();
+    const prevTgt = this.controls.target.clone();
     const dom = this.renderer.domElement;
     const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
     const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
@@ -1390,6 +1695,7 @@ export class AssemblyView {
 
     this.camera.position.copy(pivot).add(camOff);
     this.controls.target.copy(pivot).add(tgtOff);
+    this._resolveCameraWallCollision(prevCam, prevTgt, 'spring');
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
@@ -1397,6 +1703,8 @@ export class AssemblyView {
   }
 
   _panScreen(dxPx, dyPx) {
+    const prevCam = this.camera.position.clone();
+    const prevTgt = this.controls.target.clone();
     const dom = this.renderer.domElement;
     const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
     const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
@@ -1410,6 +1718,8 @@ export class AssemblyView {
       .addScaledVector(up, clampedDy * worldPerPx);
     this.camera.position.add(move);
     this.controls.target.add(move);
+    this._resolveCameraWallCollision(prevCam, prevTgt, 'spring');
+    this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this.markDirty(3);
   }
@@ -1431,6 +1741,8 @@ export class AssemblyView {
   }
 
   _zoomAboutPoint(pt, k) {
+    const prevCam = this.camera.position.clone();
+    const prevTgt = this.controls.target.clone();
     const safeK = THREE.MathUtils.clamp(k, 0.72, 1.38);
     const curDist = this.camera.position.distanceTo(pt);
     const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
@@ -1440,6 +1752,9 @@ export class AssemblyView {
     const tgtVec = this.controls.target.clone().sub(pt);
     this.camera.position.copy(pt).addScaledVector(camVec, ratio);
     this.controls.target.copy(pt).addScaledVector(tgtVec, ratio);
+    if (safeK < 1.0) {
+      this._resolveCameraWallCollision(prevCam, prevTgt, 'zoom');
+    }
     if (this.camera.position.distanceTo(this.controls.target) < 4) {
       this.controls.target.copy(pt);
     }
@@ -2533,6 +2848,7 @@ export class AssemblyView {
 
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
+    this._modelVox = null;
     for (const rec of this.partMeshes.values()) {
       rec.mesh.geometry?.dispose();
       rec.mesh.material?.dispose();
@@ -2685,6 +3001,7 @@ export class AssemblyView {
 
     await Promise.all(workers);
     if (myGen !== this._loadGen) return;
+    this._buildModelCollisionGrid();
     this.fitCamera('iso');
   }
 
@@ -4919,6 +5236,7 @@ export class AssemblyView {
     for (const [id, rec] of this.partMeshes.entries()) {
       rec.mesh.visible = !set.has(id);
     }
+    this._buildModelCollisionGrid();
     this._refreshSelectionBoxes();
     this.markDirty(2);
   }
