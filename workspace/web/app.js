@@ -5403,6 +5403,15 @@ platesUI = createPlatesUI({
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
+  onBeforePlateSwitch: (_pid, label) => {
+    closePinPopover();
+    printView.clearSlice3D?.({ keepViewMode: false });
+    printView.clearModel?.();
+    printView.setPins([]);
+    loadedPlateKey = null;
+    showLoading(label || 'Loading Print Plate…', 10, 'Preparing plate');
+  },
+  onPlateSwitchFailed: () => hideLoading(),
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;

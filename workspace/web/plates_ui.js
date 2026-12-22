@@ -5,6 +5,7 @@ export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
+    onBeforePlateSwitch, onPlateSwitchFailed,
   } = ctx;
 
   const packOpts = {
@@ -23,6 +24,7 @@ export function createPlatesUI(ctx) {
   let lastActivePlateId = null;
   let pendingPlateId = null;
   let desiredPlateId = null;
+  let desiredShowLoading = false;
   let selectInFlight = false;
   const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
   const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
@@ -85,14 +87,20 @@ export function createPlatesUI(ctx) {
     return pendingPlateId || getState()?.active_plate_id || null;
   }
 
-  function requestPlateSwitch(targetId, { expand = false } = {}) {
+  function requestPlateSwitch(targetId, { expand = false, showUi = false } = {}) {
     if (!targetId || plateOpBusy) return;
     pendingPlateId = targetId;
     selectMode = false;
     if (expand) expandedPlateIds.add(targetId);
     // Immediate 0ms visual feedback in Left Panel without waiting for 3D canvas catch-up!
     renderPlatesDrawer();
+    if (showUi) {
+      const pl = (getState()?.plates || []).find((p) => p.id === targetId);
+      const lbl = pl?.name && !/^plate\s+\d+$/i.test(pl.name) ? `Loading ${pl.name}…` : `Loading Plate ${pl?.plate_num || ''}…`;
+      onBeforePlateSwitch?.(targetId, lbl.trim());
+    }
     desiredPlateId = targetId;
+    desiredShowLoading = Boolean(showUi);
     flushPlateSelect();
   }
 
@@ -102,11 +110,14 @@ export function createPlatesUI(ctx) {
     try {
       while (desiredPlateId) {
         const targetId = desiredPlateId;
+        const showUi = desiredShowLoading;
         desiredPlateId = null;
+        desiredShowLoading = false;
         const curSt = getState();
         const curMeta = getPrintMeta();
         if (curSt?.active_plate_id === targetId && curMeta?.plate_id === targetId) {
           if (pendingPlateId === targetId) pendingPlateId = null;
+          if (showUi) onPlateSwitchFailed?.();
           renderPlatesDrawer();
           continue;
         }
@@ -118,11 +129,14 @@ export function createPlatesUI(ctx) {
           }
           if (pendingPlateId === targetId) pendingPlateId = null;
           if (r.state) {
-            // Hand off to 3D canvas asynchronously so rapid plate taps stay 100% instant!
-            onStateUpdated(r.state, { silent: true, nonBlocking: true });
+            // Picker tap: drive the loading bar cleanly to completion; drawer chevron expand: stay non-blocking!
+            onStateUpdated(r.state, showUi ? { silent: false, nonBlocking: false } : { silent: true, nonBlocking: true });
+          } else if (showUi) {
+            onPlateSwitchFailed?.();
           }
         } catch (err) {
           if (pendingPlateId === targetId) pendingPlateId = null;
+          if (showUi) onPlateSwitchFailed?.();
           toast(`Switch plate failed: ${err.message}`, 2600);
           renderPlatesDrawer();
         }
@@ -677,8 +691,9 @@ export function createPlatesUI(ctx) {
 
       const selectPlate = () => {
         if (plateSelectMode || dragPayload) return;
-        if (!entry.isAct) requestPlateSwitch(entry.id, { expand: false });
+        const switching = !entry.isAct;
         onCloseDrawer?.();
+        if (switching) requestPlateSwitch(entry.id, { expand: false, showUi: true });
       };
       main.onclick = () => {
         if (!plateSelectMode) return;
