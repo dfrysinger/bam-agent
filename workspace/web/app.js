@@ -21,6 +21,7 @@ let loadedPlateKey = null;
 let loadedPrintSig = null;
 let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
 let plateSwitchPending = false;
+let pendingSwitchTargetId = null;
 let worldThumbs = { assembly: null, print: null };
 let activeLayerIdx = 0;
 let activeMinLayerIdx = 0;
@@ -780,21 +781,91 @@ function formatDuration(sec) {
 
 let lastHandledLoadedVersion = -1;
 
-async function ensurePrintPlateActive(plateId) {
+function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = {}) {
+  closePinPopover();
+  closeColorMenu();
+  const targetPl = (state?.plates || []).find((p) => p.id === pid);
+  const savedPv = preferredView || targetPl?.plate_view;
+  const targetPv = savedPv === '3d_model'
+    ? '3d_model'
+    : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
+  plateSwitchPending = true;
+  pendingSwitchTargetId = pid || null;
+  platesUI?.setPendingPlateId?.(pid);
+  printMeta = null;
+  sliceMeta = null;
+  printView.clearSlice3D?.({ keepViewMode: targetPv === '3d_sliced' });
+  printView.clearModel?.();
+  printView.setPins([]);
+  if (state) {
+    if (state.world !== 'print') {
+      state.world = 'print';
+      $('asm-host')?.classList.add('hidden');
+      $('print-host')?.classList.remove('hidden');
+    }
+    state.plate_view = targetPv;
+    state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
+  }
+  if (targetPl?.color_mode) {
+    setSliceColorMode(targetPl.color_mode, false);
+  }
+  if (targetPl?.camera_print?.pos) {
+    printView.setCameraState(targetPl.camera_print);
+  }
+  loadedPlateKey = null;
+  updatePlateViewControls();
+  const autoLbl = label || (
+    targetPl?.name && !/^plate\s+\d+$/i.test(targetPl.name)
+      ? `Loading ${targetPl.name}…`
+      : `Loading Plate ${targetPl?.plate_num || ''}…`
+  );
+  showLoading(autoLbl.trim(), 10, 'Preparing plate');
+}
+
+function abortPlateSwitchTransition() {
+  plateSwitchPending = false;
+  pendingSwitchTargetId = null;
+  platesUI?.clearPendingPlateId?.();
+  updatePlateViewControls();
+  hideLoading();
+}
+
+async function ensurePrintPlateActive(plateId, { preferredView = null } = {}) {
   if (plateId) {
     const exists = (state?.plates || []).some((p) => p.id === plateId);
     if (!exists) return false;
   }
   if (plateId && plateId !== state?.active_plate_id) {
-    const r = await fetch('/api/plates/select', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ plate_id: plateId }),
-    });
-    if (!r.ok) return false;
-    const d = await r.json();
-    if (d?.state) {
-      await handleLoaded(d.state);
+    beginPlateSwitchTransition(plateId, { preferredView });
+    try {
+      const r = await fetch('/api/plates/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate_id: plateId }),
+      });
+      if (!r.ok) {
+        abortPlateSwitchTransition();
+        return false;
+      }
+      const d = await r.json();
+      if (d?.state) {
+        const nextSt = (preferredView === '3d_sliced' && d.state.has_slice && d.state.plate_view !== '3d_sliced')
+          ? { ...d.state, plate_view: '3d_sliced' }
+          : d.state;
+        await handleLoaded(nextSt);
+        if (preferredView === '3d_sliced' && d.state.has_slice && d.state.plate_view !== '3d_sliced') {
+          fetch('/api/state', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plate_view: '3d_sliced' }),
+          }).catch(() => {});
+        }
+      } else {
+        abortPlateSwitchTransition();
+      }
+    } catch (_) {
+      abortPlateSwitchTransition();
+      return false;
     }
   }
   if (inFlightPrintLoad?.promise) {
@@ -811,7 +882,9 @@ async function zoomIntoPin(pin) {
   closePinPopover();
   if (isMobileViewport()) setMobDrawer(null);
   if (pin.mode === 'print' || pin.mode === 'slice') {
-    const ok = await ensurePrintPlateActive(pin.plate_id);
+    const ok = await ensurePrintPlateActive(pin.plate_id, {
+      preferredView: pin.layer != null ? '3d_sliced' : null,
+    });
     if (!ok) {
       toast('That pin’s plate is no longer open', 2400);
       return;
@@ -1823,12 +1896,7 @@ function renderPlateList() {
       if (e.target.closest('.plate-del')) return;
       if (isMobileViewport()) setMobDrawer(null);
       if (pl.id === state?.active_plate_id && state?.world === 'print') return;
-      toast(`Loading ${pl.name}...`, 2200);
-      await fetch('/api/plates/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate_id: pl.id }),
-      });
+      await ensurePrintPlateActive(pl.id);
     };
     el.querySelector('.plate-del').onclick = (e) => {
       e.stopPropagation();
@@ -1955,7 +2023,9 @@ function renderPins() {
       if (isMobileViewport()) setMobDrawer(null);
       if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
-        const ok = await ensurePrintPlateActive(pin.plate_id);
+        const ok = await ensurePrintPlateActive(pin.plate_id, {
+          preferredView: pin.layer != null ? '3d_sliced' : null,
+        });
         if (!ok) {
           toast('That pin’s plate is no longer open', 2400);
           return;
@@ -4173,13 +4243,18 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   restorePollTimer = null;
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
-  // If user already tapped a newer plate in Left Panel, skip heavy 3D load for this superseded SSE broadcast!
-  const queuedPid = platesUI?.getDesiredPlateId?.();
+  // If user already tapped a newer plate (drawer or pin), skip heavy 3D load for this superseded SSE broadcast!
+  const queuedPid = platesUI?.getDesiredPlateId?.() || pendingSwitchTargetId;
   if (queuedPid && st?.active_plate_id && st.active_plate_id !== queuedPid) {
     state = st;
     renderPlateList();
     return;
   }
+  if (pendingSwitchTargetId && st?.active_plate_id === pendingSwitchTargetId) {
+    pendingSwitchTargetId = null;
+    platesUI?.clearPendingPlateId?.(st.active_plate_id);
+  }
+  const hadPlateSwitchPending = plateSwitchPending;
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
   const wasWaitingSliced = Boolean(samePlate && state?.plate_view === '3d_sliced' && !printView.slice3d);
@@ -4188,7 +4263,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     st = { ...st, plate_view: '3d_sliced' };
   }
   const drawerOpen = Boolean(printUI?.isDrawerOpen() || mobDrawer === 'left' || mobDrawer === 'right');
-  const hideOverlay = Boolean(silent || samePlate || wasWaitingSliced || drawerOpen);
+  const hideOverlay = Boolean(!hadPlateSwitchPending && (silent || samePlate || wasWaitingSliced || drawerOpen));
   if (wasWaitingSliced && st?.has_slice) {
     // Keep the centered slicer progress card seamlessly running through step 2 ('load_3d')!
     printUI?.beginSlice3DLoad?.(st.active_plate_id);
@@ -4288,7 +4363,11 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     if (wasWaitingSliced && st?.has_slice) {
       printUI?.finishSlice3DLoad?.(st.active_plate_id);
     }
-    if (!hideOverlay) hideLoading();
+    if (hadPlateSwitchPending && plateSwitchPending && !platesUI?.getDesiredPlateId?.() && !pendingSwitchTargetId) {
+      plateSwitchPending = false;
+      updatePlateViewControls();
+    }
+    if (!hideOverlay || hadPlateSwitchPending) hideLoading();
     suppressPush = false;
   }
 
@@ -5484,44 +5563,8 @@ platesUI = createPlatesUI({
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
-  onBeforePlateSwitch: (pid, label) => {
-    closePinPopover();
-    closeColorMenu();
-    const targetPl = (state?.plates || []).find((p) => p.id === pid);
-    const savedPv = targetPl?.plate_view;
-    const targetPv = savedPv === '3d_model'
-      ? '3d_model'
-      : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
-    plateSwitchPending = true;
-    printMeta = null;
-    sliceMeta = null;
-    printView.clearSlice3D?.({ keepViewMode: targetPv === '3d_sliced' });
-    printView.clearModel?.();
-    printView.setPins([]);
-    if (state) {
-      if (state.world !== 'print') {
-        state.world = 'print';
-        $('asm-host')?.classList.add('hidden');
-        $('print-host')?.classList.remove('hidden');
-      }
-      state.plate_view = targetPv;
-      state.has_slice = Boolean(targetPl?.has_gcode);
-    }
-    if (targetPl?.color_mode) {
-      setSliceColorMode(targetPl.color_mode, false);
-    }
-    if (targetPl?.camera_print?.pos) {
-      printView.setCameraState(targetPl.camera_print);
-    }
-    loadedPlateKey = null;
-    updatePlateViewControls();
-    showLoading(label || 'Loading Print Plate…', 10, 'Preparing plate');
-  },
-  onPlateSwitchFailed: () => {
-    plateSwitchPending = false;
-    updatePlateViewControls();
-    hideLoading();
-  },
+  onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
+  onPlateSwitchFailed: () => abortPlateSwitchTransition(),
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;

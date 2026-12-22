@@ -1673,7 +1673,19 @@ export function createPlatesUI(ctx) {
       showUndoToast('Moved part', pid);
     },
     selectPlateById(pid) {
-      requestPlateSwitch(pid, { expand: false });
+      onCloseDrawer?.();
+      requestPlateSwitch(pid, { expand: false, showUi: true });
+    },
+    setPendingPlateId(pid) {
+      if (!pid || pendingPlateId === pid) return;
+      pendingPlateId = pid;
+      renderPlatesDrawer();
+    },
+    clearPendingPlateId(pid = null) {
+      if (!pendingPlateId) return;
+      if (pid && pendingPlateId !== pid) return;
+      pendingPlateId = null;
+      renderPlatesDrawer();
     },
     getDesiredPlateId() {
       return desiredPlateId || null;
