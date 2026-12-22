@@ -2452,7 +2452,7 @@ class WorkspaceHub:
                 return out_map, tot
 
             # Single unified contiguous pass: every accepted brick upgrades ALL active features inside it together!
-            deep_cap = int(cap * 0.78)
+            deep_cap = int(cap * 0.72)
             for bid, fsc, is_deep in ordered_bricks:
                 if used_segs >= (deep_cap if is_deep else cap):
                     break

@@ -22,7 +22,9 @@ let currentMeta = {
 
 let lastPersistAt = 0;
 let slowFrames = 0;
+let slowFrameSumMs = 0;
 let slowFrameMaxMs = 0;
+let slowRenderMaxMs = 0;
 let lastSlowReportAt = 0;
 
 function persistSession(force = false) {
@@ -71,24 +73,39 @@ export function setTelemetryBreadcrumb(patch = {}, { forcePersist = false } = {}
   persistSession(forcePersist);
 }
 
-export function recordRenderFrame(renderMs) {
-  if (renderMs >= 65) {
+export function recordRenderFrame(renderMs, frameDtMs = 0, ctx = null) {
+  const effMs = Math.max(renderMs || 0, frameDtMs || 0);
+  if (effMs >= 48) {
     slowFrames += 1;
-    if (renderMs > slowFrameMaxMs) slowFrameMaxMs = renderMs;
+    slowFrameSumMs += effMs;
+    if (effMs > slowFrameMaxMs) slowFrameMaxMs = effMs;
+    if ((renderMs || 0) > slowRenderMaxMs) slowRenderMaxMs = renderMs || 0;
     const now = Date.now();
-    if (slowFrames >= 6 && now - lastSlowReportAt > 12000) {
+    if (slowFrames >= 6 && now - lastSlowReportAt > 10000) {
       lastSlowReportAt = now;
+      const avgMs = slowFrameSumMs / Math.max(1, slowFrames);
       reportTelemetry('slow_frames', {
         count: slowFrames,
-        max_ms: Math.round(slowFrameMaxMs),
+        fps: Math.round((1000 / Math.max(1, avgMs)) * 10) / 10,
+        avg_frame_ms: Math.round(avgMs),
+        max_frame_ms: Math.round(slowFrameMaxMs),
+        max_render_ms: Math.round(slowRenderMaxMs),
         active_layer: currentMeta.active_layer,
         min_layer: currentMeta.min_layer,
+        ...(ctx || {}),
       });
       slowFrames = 0;
+      slowFrameSumMs = 0;
       slowFrameMaxMs = 0;
+      slowRenderMaxMs = 0;
     }
   } else if (slowFrames > 0) {
     slowFrames = Math.max(0, slowFrames - 1);
+    if (slowFrames === 0) {
+      slowFrameSumMs = 0;
+      slowFrameMaxMs = 0;
+      slowRenderMaxMs = 0;
+    }
   }
 }
 

@@ -206,6 +206,62 @@ function makeFastBeadGeometry() {
   return geo;
 }
 
+// Ultra-lean indexed closed trapezoidal stadium bead (12 tris, 20 verts vs 30 tris / 90 verts):
+// Used for massive >200k-segment base stacks while close-up hiResPatch & active topMesh keep full rounded caps!
+// Cuts base triangles by 2.5x and vertex-shader invocations by 4.5x with identical crown/groove shading & solid underside.
+function makeLeanBeadGeometry() {
+  const pos = [
+    // Shaft ring at x = -0.5 (verts 0..3) & x = +0.5 (verts 4..7): top crown + dark weld-valley side walls
+    -0.5, -0.50, -0.46,  -0.5,  0.48, -0.38,  -0.5,  0.48,  0.38,  -0.5, -0.50,  0.46,
+     0.5, -0.50, -0.46,   0.5,  0.48, -0.38,   0.5,  0.48,  0.38,   0.5, -0.50,  0.46,
+    // Flat underside (verts 8..11)
+    -0.5, -0.50,  0.46,  -0.5, -0.50, -0.46,   0.5, -0.50, -0.46,   0.5, -0.50,  0.46,
+    // +X end cap (verts 12..15)
+     0.5, -0.50, -0.46,   0.5,  0.48, -0.38,   0.5,  0.48,  0.38,   0.5, -0.50,  0.46,
+    // -X end cap (verts 16..19)
+    -0.5, -0.50, -0.46,  -0.5,  0.48, -0.38,  -0.5,  0.48,  0.38,  -0.5, -0.50,  0.46,
+  ];
+  const norm = [
+    0, 0, -1,   0, 0.88, -0.47,   0, 0.88, 0.47,   0, 0, 1,
+    0, 0, -1,   0, 0.88, -0.47,   0, 0.88, 0.47,   0, 0, 1,
+    0, -1, 0,   0, -1, 0,         0, -1, 0,        0, -1, 0,
+    1, 0, 0,    1, 0, 0,          1, 0, 0,         1, 0, 0,
+   -1, 0, 0,   -1, 0, 0,         -1, 0, 0,        -1, 0, 0,
+  ];
+  const aoVals = [
+    0.24, 0.92, 0.92, 0.24,
+    0.24, 0.92, 0.92, 0.24,
+    0.72, 0.72, 0.72, 0.72,
+    0.24, 0.92, 0.92, 0.24,
+    0.24, 0.92, 0.92, 0.24,
+  ];
+  const col = new Float32Array(aoVals.length * 3);
+  for (let i = 0; i < aoVals.length; i++) {
+    col[i * 3] = aoVals[i];
+    col[i * 3 + 1] = aoVals[i];
+    col[i * 3 + 2] = aoVals[i];
+  }
+  const idx = [
+    // Shaft: left wall, top crown, right wall
+    0, 1, 5,  0, 5, 4,
+    1, 2, 6,  1, 6, 5,
+    2, 3, 7,  2, 7, 6,
+    // Underside
+    8, 9, 10,  8, 10, 11,
+    // +X cap
+    12, 13, 14,  12, 14, 15,
+    // -X cap
+    16, 18, 17,  16, 19, 18,
+  ];
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.setAttribute('aCapX', new THREE.Float32BufferAttribute(new Float32Array(20), 1));
+  geo.setIndex(idx);
+  return geo;
+}
+
 // Revolved circular 3D joint cap sharing the EXACT radial cross-section profile, normals, and groove AO
 // of makeBeadGeometry() (unit diameter 1.0 in X/Z, height [-0.495..+0.54] in Y).
 // Placed at every segment endpoint (and disconnected polyline start) with scale (w, hy, w):
@@ -409,7 +465,8 @@ export class AssemblyView {
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
     this._loadGen = 0;
-    this._modelVox = null;           // compact isotropic 64^3 bitset for <0.01ms Model-view camera wall collision
+    this._modelBox = null;           // cached visible model Box3 for geometry-anchored near clip plane
+    this._lastRenderTs = 0;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
     this.selectedPartId = null;
     this.selectedIds = new Set();
@@ -1349,27 +1406,25 @@ export class AssemblyView {
     const cp = this.camera.position;
     if (this.view3dMode === 'sliced' && this.slice3d?.bboxBox && !this.slice3d.bboxBox.isEmpty()) {
       distToContent = this.slice3d.bboxBox.distanceToPoint(cp);
-    } else if (this._modelVox) {
-      const v = this._modelVox;
-      const dx = cp.x < v.minX ? (v.minX - cp.x) : (cp.x > v.maxX ? (cp.x - v.maxX) : 0);
-      const dy = cp.y < v.minY ? (v.minY - cp.y) : (cp.y > v.maxY ? (cp.y - v.maxY) : 0);
-      const dz = cp.z < v.minZ ? (v.minZ - cp.z) : (cp.z > v.maxZ ? (cp.z - v.maxZ) : 0);
-      distToContent = Math.hypot(dx, dy, dz);
+    } else if (this._modelBox && !this._modelBox.isEmpty()) {
+      distToContent = this._modelBox.distanceToPoint(cp);
     } else if (this.slice3d?.bboxBox && !this.slice3d.bboxBox.isEmpty()) {
       distToContent = this.slice3d.bboxBox.distanceToPoint(cp);
     }
     const near = THREE.MathUtils.clamp(Math.max(0.2, distToContent * 0.04), 0.2, 4.0);
     const far = Math.max(8000, dist * 4, distToContent * 8);
-    if (Math.abs(this.camera.near - near) > 0.02 || Math.abs(this.camera.far - far) > 50) {
+    if (Math.abs(this.camera.near - near) > Math.max(0.08, this.camera.near * 0.15) || Math.abs(this.camera.far - far) > 100) {
       this.camera.near = near;
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
     }
   }
 
-  _buildModelCollisionGrid() {
-    this._modelVox = null;
-    if (!this.partMeshes || this.partMeshes.size === 0) return;
+  _updateModelBounds() {
+    if (!this.partMeshes || this.partMeshes.size === 0) {
+      this._modelBox = null;
+      return;
+    }
     const box = new THREE.Box3();
     let anyVis = false;
     for (const rec of this.partMeshes.values()) {
@@ -1378,274 +1433,13 @@ export class AssemblyView {
       if (!m.geometry.boundingBox) m.geometry.computeBoundingBox();
       if (!m.geometry.boundingBox || m.geometry.boundingBox.isEmpty()) continue;
       m.updateMatrixWorld();
-      const tb = m.geometry.boundingBox.clone().applyMatrix4(m.matrixWorld);
-      box.union(tb);
+      box.union(m.geometry.boundingBox.clone().applyMatrix4(m.matrixWorld));
       anyVis = true;
     }
-    if (!anyVis || box.isEmpty()) return;
-
-    const size = box.getSize(new THREE.Vector3());
-    const maxSpan = Math.max(size.x, size.y, size.z, 1.0);
-    const cell = Math.max(1.0, maxSpan / 60.0);
-    const pad = cell;
-    const minX = box.min.x - pad;
-    const minY = box.min.y - pad;
-    const minZ = box.min.z - pad;
-    const nx = Math.min(64, Math.max(4, Math.ceil((size.x + pad * 2) / cell)));
-    const ny = Math.min(64, Math.max(4, Math.ceil((size.y + pad * 2) / cell)));
-    const nz = Math.min(64, Math.max(4, Math.ceil((size.z + pad * 2) / cell)));
-    const invCell = 1.0 / cell;
-    const totalBits = nx * ny * nz;
-    const bits = new Uint32Array((totalBits + 31) >>> 5);
-
-    const stamp = (wx, wy, wz) => {
-      const ix = Math.floor((wx - minX) * invCell);
-      const iy = Math.floor((wy - minY) * invCell);
-      const iz = Math.floor((wz - minZ) * invCell);
-      if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) return;
-      const bi = (iz * ny + iy) * nx + ix;
-      bits[bi >>> 5] |= (1 << (bi & 31));
-    };
-
-    const edgeThreshSq = (cell * 0.95) * (cell * 0.95);
-    const stampTri = (ax, ay, az, bx, by, bz, cx, cy, cz, depth) => {
-      stamp(ax, ay, az);
-      stamp(bx, by, bz);
-      stamp(cx, cy, cz);
-      stamp((ax + bx + cx) * 0.3333333, (ay + by + cy) * 0.3333333, (az + bz + cz) * 0.3333333);
-      if (depth <= 0) return;
-      const ab = (bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az);
-      const bc = (cx - bx) * (cx - bx) + (cy - by) * (cy - by) + (cz - bz) * (cz - bz);
-      const ca = (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy) + (az - cz) * (az - cz);
-      if (ab <= edgeThreshSq && bc <= edgeThreshSq && ca <= edgeThreshSq) return;
-      const mabX = (ax + bx) * 0.5, mabY = (ay + by) * 0.5, mabZ = (az + bz) * 0.5;
-      const mbcX = (bx + cx) * 0.5, mbcY = (by + cy) * 0.5, mbcZ = (bz + cz) * 0.5;
-      const mcaX = (cx + ax) * 0.5, mcaY = (cy + ay) * 0.5, mcaZ = (cz + az) * 0.5;
-      stampTri(ax, ay, az, mabX, mabY, mabZ, mcaX, mcaY, mcaZ, depth - 1);
-      stampTri(mabX, mabY, mabZ, bx, by, bz, mbcX, mbcY, mbcZ, depth - 1);
-      stampTri(mcaX, mcaY, mcaZ, mbcX, mbcY, mbcZ, cx, cy, cz, depth - 1);
-      stampTri(mabX, mabY, mabZ, mbcX, mbcY, mbcZ, mcaX, mcaY, mcaZ, depth - 1);
-    };
-
-    for (const rec of this.partMeshes.values()) {
-      const m = rec.mesh;
-      if (!m || !m.visible || !m.geometry) continue;
-      const posAttr = m.geometry.attributes?.position;
-      if (!posAttr) continue;
-      const arr = posAttr.array;
-      const e = m.matrixWorld.elements;
-      const isTranslateOnly = (
-        Math.abs(e[0] - 1) < 1e-5 && Math.abs(e[5] - 1) < 1e-5 && Math.abs(e[10] - 1) < 1e-5 &&
-        Math.abs(e[1]) < 1e-5 && Math.abs(e[2]) < 1e-5 && Math.abs(e[4]) < 1e-5 &&
-        Math.abs(e[6]) < 1e-5 && Math.abs(e[8]) < 1e-5 && Math.abs(e[9]) < 1e-5
-      );
-      const ox = e[12], oy = e[13], oz = e[14];
-      const nFloats = arr.length;
-      if (isTranslateOnly) {
-        for (let i = 0; i + 8 < nFloats; i += 9) {
-          stampTri(
-            arr[i] + ox, arr[i + 1] + oy, arr[i + 2] + oz,
-            arr[i + 3] + ox, arr[i + 4] + oy, arr[i + 5] + oz,
-            arr[i + 6] + ox, arr[i + 7] + oy, arr[i + 8] + oz,
-            6
-          );
-        }
-      } else {
-        for (let i = 0; i + 8 < nFloats; i += 9) {
-          const ax = e[0] * arr[i] + e[4] * arr[i + 1] + e[8] * arr[i + 2] + ox;
-          const ay = e[1] * arr[i] + e[5] * arr[i + 1] + e[9] * arr[i + 2] + oy;
-          const az = e[2] * arr[i] + e[6] * arr[i + 1] + e[10] * arr[i + 2] + oz;
-          const bx = e[0] * arr[i + 3] + e[4] * arr[i + 4] + e[8] * arr[i + 5] + ox;
-          const by = e[1] * arr[i + 3] + e[5] * arr[i + 4] + e[9] * arr[i + 5] + oy;
-          const bz = e[2] * arr[i + 3] + e[6] * arr[i + 4] + e[10] * arr[i + 5] + oz;
-          const cx = e[0] * arr[i + 6] + e[4] * arr[i + 7] + e[8] * arr[i + 8] + ox;
-          const cy = e[1] * arr[i + 6] + e[5] * arr[i + 7] + e[9] * arr[i + 8] + oy;
-          const cz = e[2] * arr[i + 6] + e[6] * arr[i + 7] + e[10] * arr[i + 8] + oz;
-          stampTri(ax, ay, az, bx, by, bz, cx, cy, cz, 6);
-        }
-      }
-    }
-
-    this._modelVox = {
-      bits, nx, ny, nz, minX, minY, minZ, cell, invCell,
-      maxX: minX + nx * cell, maxY: minY + ny * cell, maxZ: minZ + nz * cell,
-      diag: size.length(),
-    };
-  }
-
-  _isPointNearModel(pt, clearanceMm) {
-    const v = this._modelVox;
-    if (!v) return false;
-    if (
-      pt.x < v.minX - clearanceMm || pt.x > v.maxX + clearanceMm ||
-      pt.y < v.minY - clearanceMm || pt.y > v.maxY + clearanceMm ||
-      pt.z < v.minZ - clearanceMm || pt.z > v.maxZ + clearanceMm
-    ) {
-      return false;
-    }
-    const gx = Math.floor((pt.x - v.minX) * v.invCell);
-    const gy = Math.floor((pt.y - v.minY) * v.invCell);
-    const gz = Math.floor((pt.z - v.minZ) * v.invCell);
-    const rVox = Math.max(1, Math.min(3, Math.ceil(Math.max(0.1, clearanceMm - v.cell * 0.3) * v.invCell)));
-    const x0 = Math.max(0, gx - rVox), x1 = Math.min(v.nx - 1, gx + rVox);
-    const y0 = Math.max(0, gy - rVox), y1 = Math.min(v.ny - 1, gy + rVox);
-    const z0 = Math.max(0, gz - rVox), z1 = Math.min(v.nz - 1, gz + rVox);
-    const { bits, nx, ny } = v;
-    for (let z = z0; z <= z1; z++) {
-      const zOff = z * ny;
-      for (let y = y0; y <= y1; y++) {
-        const rowOff = (zOff + y) * nx;
-        for (let x = x0; x <= x1; x++) {
-          const bi = rowOff + x;
-          if ((bits[bi >>> 5] & (1 << (bi & 31))) !== 0) return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  _isPointNearSlice(pt, clearanceMm) {
-    const s = this.slice3d;
-    if (!s || !s.hdr?.layers?.length || !s.coords) return false;
-    const layers = s.hdr.layers;
-    const { cx, cy, cz } = this.originOffset;
-    const adx = this.sliceAlign?.dx || 0;
-    const ady = this.sliceAlign?.dy || 0;
-    const px = pt.x + cx - adx;
-    const py = -pt.z + cy - ady;
-    const pz = pt.y + cz;
-    const bbox = s.hdr.bbox;
-    if (bbox && (
-      px < bbox[0] - clearanceMm || px > bbox[2] + clearanceMm ||
-      py < bbox[1] - clearanceMm || py > bbox[3] + clearanceMm
-    )) {
-      return false;
-    }
-    const topIdx = Math.max(0, Math.min(layers.length - 1, s.layerIdx || 0));
-    const minIdx = s.belowMode === 'single' ? topIdx : Math.max(0, Math.min(topIdx, s.minLayerIdx || 0));
-    if (pz < (layers[minIdx]?.z || 0) - clearanceMm - 0.5 || pz > (layers[topIdx]?.z || 0) + clearanceMm + 0.5) {
-      return false;
-    }
-
-    // Ultra-fast O(1) per-layer 64x64 spatial bitmask pre-filter: skips 99%+ of non-colliding layers in <0.005ms!
-    const lgrid = s.layerOccGrid;
-    let gx0 = 0, gx1 = 0, gy0 = 0, gy1 = 0;
-    if (lgrid) {
-      const rx = Math.max(1, Math.min(4, Math.ceil(clearanceMm * lgrid.invX)));
-      const ry = Math.max(1, Math.min(4, Math.ceil(clearanceMm * lgrid.invY)));
-      const gx = Math.floor((px - lgrid.x0) * lgrid.invX);
-      const gy = Math.floor((py - lgrid.y0) * lgrid.invY);
-      gx0 = Math.max(0, gx - rx); gx1 = Math.min(63, gx + rx);
-      gy0 = Math.max(0, gy - ry); gy1 = Math.min(63, gy + ry);
-      if (gx0 > gx1 || gy0 > gy1) return false;
-    }
-
-    const rSq = clearanceMm * clearanceMm;
-    const coords = s.coords;
-    const cScale = s.coordScale || 0;
-    const cOx = s.coordOx || 0;
-    const cOy = s.coordOy || 0;
-    const topSegLimit = s.segInLayer != null ? s.segInLayer : Infinity;
-    for (let li = minIdx; li <= topIdx; li++) {
-      const lay = layers[li];
-      const dz = (lay.z || 0) - pz;
-      if (Math.abs(dz) > clearanceMm) continue;
-      if (lgrid) {
-        const baseW = li * 128;
-        const bits = lgrid.bits;
-        let bitHit = false;
-        for (let gy = gy0; gy <= gy1 && !bitHit; gy++) {
-          const row = gy * 64;
-          for (let gx = gx0; gx <= gx1; gx++) {
-            const bi = row + gx;
-            if ((bits[baseW + (bi >>> 5)] & (1 << (bi & 31))) !== 0) {
-              bitHit = true;
-              break;
-            }
-          }
-        }
-        if (!bitHit) continue;
-      }
-      const maxXySq = rSq - dz * dz;
-      const maxXy = Math.sqrt(Math.max(0, maxXySq));
-      const start = lay.start || 0;
-      const cnt = li === topIdx ? Math.min(lay.count || 0, topSegLimit) : (lay.count || 0);
-      for (let i = 0; i < cnt; i++) {
-        const o = (start + i) * 4;
-        const x0 = cScale ? (cOx + coords[o] * cScale) : coords[o];
-        const x1 = cScale ? (cOx + coords[o + 2] * cScale) : coords[o + 2];
-        if ((x0 < px - maxXy && x1 < px - maxXy) || (x0 > px + maxXy && x1 > px + maxXy)) continue;
-        const y0 = cScale ? (cOy + coords[o + 1] * cScale) : coords[o + 1];
-        const y1 = cScale ? (cOy + coords[o + 3] * cScale) : coords[o + 3];
-        if ((y0 < py - maxXy && y1 < py - maxXy) || (y0 > py + maxXy && y1 > py + maxXy)) continue;
-        if (pointToSegDistSq2D(px, py, x0, y0, x1, y1) <= maxXySq) return true;
-      }
-    }
-    return false;
-  }
-
-  _isPointCollidingWithGeometry(pt, clearanceMm) {
-    if (this.view3dMode === 'sliced' && this.slice3d) {
-      return this._isPointNearSlice(pt, clearanceMm);
-    }
-    if (this.view3dMode === 'overlay') {
-      return (this.slice3d && this._isPointNearSlice(pt, clearanceMm)) || this._isPointNearModel(pt, clearanceMm);
-    }
-    return this._isPointNearModel(pt, clearanceMm);
-  }
-
-  // Camera wall stop for manual zoom, orbit, and pan:
-  // Stops the camera cleanly ~2.2-2.8mm outside plastic surfaces instead of punching through
-  // or flinging you backward out of holes when tilting inside a cavity!
-  _resolveCameraWallCollision(prevCam, prevTgt, mode = 'stop') {
-    if (!prevCam || !prevTgt) return;
-    if (this.view3dMode === 'sliced' && !this.slice3d) return;
-    if (this.view3dMode === 'model' && !this._modelVox) return;
-
-    const clearance = mode === 'zoom'
-      ? THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.5, 2.6, 3.8)
-      : THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.2, 2.0, 3.0);
-    const curCam = this.camera.position;
-    const curTgt = this.controls.target;
-    const moveDist = curCam.distanceTo(prevCam);
-    const steps = Math.max(1, Math.min(20, Math.ceil(moveDist / 2.0)));
-    const probe = new THREE.Vector3();
-
-    let firstHitStep = -1;
-    for (let s = 1; s <= steps; s++) {
-      probe.lerpVectors(prevCam, curCam, s / steps);
-      if (this._isPointCollidingWithGeometry(probe, clearance)) {
-        firstHitStep = s;
-        break;
-      }
-    }
-    if (firstHitStep < 0) return;
-
-    if (this._isPointCollidingWithGeometry(prevCam, clearance)) {
-      // If camera started already touching/inside plastic, allow moving out into clear air;
-      // only block if the destination is still colliding.
-      if (!this._isPointCollidingWithGeometry(curCam, clearance)) return;
-      curCam.copy(prevCam);
-      curTgt.copy(prevTgt);
-      return;
-    }
-
-    // Binary-search along prevCam -> curCam so camera stops smoothly right against the wall (zero flinging!)
-    let lo = (firstHitStep - 1) / steps;
-    let hi = firstHitStep / steps;
-    for (let it = 0; it < 6; it++) {
-      const mid = (lo + hi) * 0.5;
-      probe.lerpVectors(prevCam, curCam, mid);
-      if (this._isPointCollidingWithGeometry(probe, clearance)) hi = mid;
-      else lo = mid;
-    }
-    curCam.lerpVectors(prevCam, curCam, lo);
-    curTgt.lerpVectors(prevTgt, curTgt, lo);
+    this._modelBox = (anyVis && !box.isEmpty()) ? box : null;
   }
 
   _orbitAround(pivot, dxPx, dyPx) {
-    const prevCam = this.camera.position.clone();
-    const prevTgt = this.controls.target.clone();
     const dom = this.renderer.domElement;
     const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
     const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
@@ -1684,7 +1478,6 @@ export class AssemblyView {
 
     this.camera.position.copy(pivot).add(camOff);
     this.controls.target.copy(pivot).add(tgtOff);
-    this._resolveCameraWallCollision(prevCam, prevTgt, 'stop');
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
@@ -1692,8 +1485,6 @@ export class AssemblyView {
   }
 
   _panScreen(dxPx, dyPx) {
-    const prevCam = this.camera.position.clone();
-    const prevTgt = this.controls.target.clone();
     const dom = this.renderer.domElement;
     const clampedDx = THREE.MathUtils.clamp(dxPx, -120, 120);
     const clampedDy = THREE.MathUtils.clamp(dyPx, -120, 120);
@@ -1707,7 +1498,6 @@ export class AssemblyView {
       .addScaledVector(up, clampedDy * worldPerPx);
     this.camera.position.add(move);
     this.controls.target.add(move);
-    this._resolveCameraWallCollision(prevCam, prevTgt, 'stop');
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this.markDirty(3);
@@ -1730,8 +1520,6 @@ export class AssemblyView {
   }
 
   _zoomAboutPoint(pt, k) {
-    const prevCam = this.camera.position.clone();
-    const prevTgt = this.controls.target.clone();
     const safeK = THREE.MathUtils.clamp(k, 0.72, 1.38);
     const curDist = this.camera.position.distanceTo(pt);
     const fovScale = Math.tan(THREE.MathUtils.degToRad(19)) / Math.max(0.02, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
@@ -1741,9 +1529,6 @@ export class AssemblyView {
     const tgtVec = this.controls.target.clone().sub(pt);
     this.camera.position.copy(pt).addScaledVector(camVec, ratio);
     this.controls.target.copy(pt).addScaledVector(tgtVec, ratio);
-    if (safeK < 1.0) {
-      this._resolveCameraWallCollision(prevCam, prevTgt, 'zoom');
-    }
     // Keep controls.target anchored at the pivot's depth along the exact look ray so repeated zoom-outs
     // never send target drifting thousands of mm behind the model (keeps pan speed & clip planes rock solid!)
     const fwd = this.controls.target.clone().sub(this.camera.position);
@@ -2322,7 +2107,7 @@ export class AssemblyView {
   _setDragQuality(active) {
     const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
     if (!isMob || this._basePixelRatio <= 1.05) return;
-    const isHeavySlice = this.view3dMode === 'sliced' && (this.slice3d?.hdr?.seg_total || 0) > 400000;
+    const isHeavySlice = this.view3dMode === 'sliced' && (this.slice3d?.hdr?.seg_total || 0) > 250000;
     clearTimeout(this._dragResRestoreTimer);
     if (active && isHeavySlice) {
       // With distance-based bead mipmapping adapting dynamically to canvas height (uProjScaleY),
@@ -2418,6 +2203,7 @@ export class AssemblyView {
       || this.controls.target.distanceToSquared(this._lastCamTgt) > 1e-8
       || Math.abs(this.camera.fov - this._lastCamFov) > 1e-4;
     if (!resized && !activeMotion && !camMoved && this._dirtyFrames <= 0) {
+      this._lastRenderTs = 0;
       return;
     }
     if (this._dirtyFrames > 0) this._dirtyFrames -= 1;
@@ -2434,8 +2220,22 @@ export class AssemblyView {
     }
     this._syncViewCube();
     const _t0 = performance.now();
+    const frameDtMs = ((activeMotion || camMoved) && this._lastRenderTs > 0) ? (_t0 - this._lastRenderTs) : 0;
+    this._lastRenderTs = (activeMotion || camMoved) ? _t0 : 0;
     this.renderer.render(this.scene, this.camera);
-    recordRenderFrame(performance.now() - _t0);
+    const renderMs = performance.now() - _t0;
+    if (renderMs >= 48 || frameDtMs >= 48) {
+      const ri = this.renderer.info?.render;
+      recordRenderFrame(renderMs, frameDtMs, {
+        view_mode: this.view3dMode,
+        cur_dpr: Math.round(this.renderer.getPixelRatio() * 100) / 100,
+        patch_segs: this.slice3d?.hiResPatch?.count || 0,
+        draw_calls: ri?.calls || 0,
+        triangles: ri?.triangles || 0,
+      });
+    } else {
+      recordRenderFrame(renderMs, frameDtMs);
+    }
   }
 
   _updateSeamScale() {
@@ -2848,7 +2648,7 @@ export class AssemblyView {
 
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
-    this._modelVox = null;
+    this._modelBox = null;
     for (const rec of this.partMeshes.values()) {
       rec.mesh.geometry?.dispose();
       rec.mesh.material?.dispose();
@@ -3001,7 +2801,7 @@ export class AssemblyView {
 
     await Promise.all(workers);
     if (myGen !== this._loadGen) return;
-    this._buildModelCollisionGrid();
+    this._updateModelBounds();
     this.fitCamera('iso');
   }
 
@@ -3099,6 +2899,7 @@ export class AssemblyView {
       s.hiResPatch.mesh?.material?.dispose();
     }
     if (s.belowGeo) s.belowGeo.dispose();
+    if (s.baseBelowGeo && s.baseBelowGeo !== s.belowGeo) s.baseBelowGeo.dispose();
     if (s.topMesh) {
       s.topMesh.geometry?.dispose();
       s.topMesh.material?.dispose();
@@ -3192,6 +2993,7 @@ export class AssemblyView {
 
     const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
     const fastBeadGeo = makeFastBeadGeometry();
+    const baseBelowGeo = n > 200000 ? makeLeanBeadGeometry() : fastBeadGeo;
     const beadGeo = makeBeadGeometry();
     const jointGeo = makeJointCapGeometry(10);
 
@@ -3286,40 +3088,7 @@ export class AssemblyView {
           .replace(
             '#include <color_vertex>',
             `#include <color_vertex>
-            vec2 _midXZc = (aSeg0.xy + aSeg0.zw) * 0.005;
-            float _yMidC = aSeg1.x * 0.01;
-            float _segHyC = max(0.01, aSeg1.z * 0.005);
-            float _viewDepthC = -(modelViewMatrix[0].z * _midXZc.x + modelViewMatrix[1].z * _yMidC + modelViewMatrix[2].z * _midXZc.y + modelViewMatrix[3].z);
-            float _pxPerBead = (_segHyC / max(1.0, _viewDepthC)) * uProjScaleY;
-            // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
-            // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-            float _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
-            vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;`
-          )
-          .replace(
-            '#include <beginnormal_vertex>',
-            `vec2 _p0n = aSeg0.xy * 0.01;
-            vec2 _p1n = aSeg0.zw * 0.01;
-            vec2 _dn = _p1n - _p0n;
-            float _lenN = max(0.001, length(_dn));
-            vec2 _un = _dn / _lenN;
-            vec2 _pn = vec2(-_un.y, _un.x);
-            // Soften high-frequency bead-groove normal oscillation below Nyquist while preserving top/side brightness
-            vec3 _softN = normal;
-            if (normal.y > 0.5) {
-              _softN.z = mix(normal.z * 0.35, normal.z, _beadFade);
-            } else if (normal.y > -0.1 && abs(normal.z) > 0.2) {
-              _softN.y = mix(0.38, normal.y, _beadFade);
-            }
-            vec3 objectNormal = normalize(vec3(
-              _un.x * _softN.x + _pn.x * _softN.z,
-              _softN.y,
-              _un.y * _softN.x + _pn.y * _softN.z
-            ));`
-          )
-          .replace(
-            '#include <begin_vertex>',
-            `float _li = aSeg1.w;
+            float _li = aSeg1.w;
             bool _bamCulled = (_li < uMinLayer) || (_li >= (uMaxLayer + uPatchTopInclusive));
             if (!_bamCulled && uInteriorBand > 0.5 && uIsCut < 0.5) {
               // Uncut full model: cull buried interior > 2 layers (keep bottom 0..2 for underside inspection).
@@ -3330,33 +3099,70 @@ export class AssemblyView {
             vec2 _p1 = aSeg0.zw * 0.01;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
             float _yMid = aSeg1.x * 0.01;
+            float _segHy = max(0.01, aSeg1.z * 0.005);
             if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (uPatchUseMask > 0.5) {
-                // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
-                // (p0, mid, AND p1 must all be patched to hide a coarse chord -> mathematically zero boundary holes!)
-                float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
-                float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
-                if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
+              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
+                if (uPatchUseMask > 0.5) {
+                  // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
+                  // (p0, mid, AND p1 must all be patched to hide a coarse chord -> mathematically zero boundary holes!)
+                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
+                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
+                  if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
+                    _bamCulled = true;
+                  }
+                } else {
                   _bamCulled = true;
                 }
-              } else if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
-                _bamCulled = true;
               }
             }
-            vec2 _d = _p1 - _p0;
-            float _segLen = max(0.001, length(_d));
-            vec2 _u = _d / _segLen;
-            vec2 _perp = vec2(-_u.y, _u.x);
-            float _segW = max(0.05, aSeg1.y * 0.005);
-            float _segHy = max(0.01, aSeg1.z * 0.005);
-            float _lx = position.x * _segLen + aCapX * _segW;
-            float _ly = position.y * _segHy;
-            float _lz = position.z * _segW;
-            vec3 transformed = _bamCulled ? vec3(0.0) : vec3(
-              _midXZ.x + _u.x * _lx + _perp.x * _lz,
-              _yMid + _ly,
-              _midXZ.y + _u.y * _lx + _perp.y * _lz
-            );`
+            float _beadFade = 1.0;
+            if (!_bamCulled) {
+              float _viewDepth = -(modelViewMatrix[0].z * _midXZ.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _midXZ.y + modelViewMatrix[3].z);
+              float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
+              // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
+              // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
+              _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+              vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;
+            }`
+          )
+          .replace(
+            '#include <beginnormal_vertex>',
+            `vec2 _u = vec2(1.0, 0.0);
+            vec2 _perp = vec2(0.0, 1.0);
+            float _segLen = 0.001;
+            vec3 objectNormal = vec3(0.0, 1.0, 0.0);
+            if (!_bamCulled) {
+              vec2 _d = _p1 - _p0;
+              _segLen = max(0.001, length(_d));
+              _u = _d / _segLen;
+              _perp = vec2(-_u.y, _u.x);
+              // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
+              vec3 _softN = normal;
+              float _isTop = step(0.5, normal.y);
+              float _isSide = (1.0 - _isTop) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
+              _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isTop);
+              _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
+              objectNormal = normalize(vec3(
+                _u.x * _softN.x + _perp.x * _softN.z,
+                _softN.y,
+                _u.y * _softN.x + _perp.y * _softN.z
+              ));
+            }`
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `vec3 transformed = vec3(0.0);
+            if (!_bamCulled) {
+              float _segW = max(0.05, aSeg1.y * 0.005);
+              float _lx = position.x * _segLen + aCapX * _segW;
+              float _ly = position.y * _segHy;
+              float _lz = position.z * _segW;
+              transformed = vec3(
+                _midXZ.x + _u.x * _lx + _perp.x * _lz,
+                _yMid + _ly,
+                _midXZ.y + _u.y * _lx + _perp.y * _lz
+              );
+            }`
           )
           .replace(
             '#include <project_vertex>',
@@ -3364,7 +3170,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v7' : (isInterior ? 'compact-bead-int-v7' : 'compact-bead-shell-v7'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v9' : (isInterior ? 'compact-bead-int-v9' : 'compact-bead-shell-v9'));
       return mat;
     };
 
@@ -3462,14 +3268,6 @@ export class AssemblyView {
     const intCells = allocCells(intCellCounts);
 
     const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
-    // Compact per-layer 64x64 XY occupancy bitset (512 B/layer) for <0.005ms camera wall collision checks!
-    const occBb = hdr.bbox || [0, 0, 256, 256];
-    const occX0 = occBb[0] - 0.5, occY0 = occBb[1] - 0.5;
-    const occInvX = 64.0 / Math.max(1.0, (occBb[2] + 0.5) - occX0);
-    const occInvY = 64.0 / Math.max(1.0, (occBb[3] + 0.5) - occY0);
-    const occBits = nLayers > 0 ? new Uint32Array(nLayers * 128) : null;
-    const layerOccGrid = occBits ? { bits: occBits, x0: occX0, y0: occY0, invX: occInvX, invY: occInvY } : null;
-
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (let li = 0; li < nLayers; li++) {
       const lay = hdr.layers[li];
@@ -3477,7 +3275,6 @@ export class AssemblyView {
       const layH = lay.height || 0.2;
       const gz = liToSlab[li];
       const start = lay.start;
-      const occBase = li * 128;
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -3485,22 +3282,6 @@ export class AssemblyView {
         const ry0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
         const rx1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
         const ry1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
-        if (occBits) {
-          const g0x = Math.max(0, Math.min(63, ((rx0 - occX0) * occInvX) | 0));
-          const g0y = Math.max(0, Math.min(63, ((ry0 - occY0) * occInvY) | 0));
-          const b0 = (g0y << 6) | g0x;
-          occBits[occBase + (b0 >>> 5)] |= (1 << (b0 & 31));
-          const g1x = Math.max(0, Math.min(63, ((rx1 - occX0) * occInvX) | 0));
-          const g1y = Math.max(0, Math.min(63, ((ry1 - occY0) * occInvY) | 0));
-          const b1 = (g1y << 6) | g1x;
-          occBits[occBase + (b1 >>> 5)] |= (1 << (b1 & 31));
-          if (Math.abs(g1x - g0x) > 1 || Math.abs(g1y - g0y) > 1) {
-            const gmx = (g0x + g1x) >> 1;
-            const gmy = (g0y + g1y) >> 1;
-            const bm = (gmy << 6) | gmx;
-            occBits[occBase + (bm >>> 5)] |= (1 << (bm & 31));
-          }
-        }
         const x0 = (rx0 + adx) - cx;
         const z0 = -((ry0 + ady) - cy);
         const x1 = (rx1 + adx) - cx;
@@ -3561,11 +3342,11 @@ export class AssemblyView {
       for (const b of cells) {
         if (!b || b.count <= 0) continue;
         const g = new THREE.InstancedBufferGeometry();
-        g.index = fastBeadGeo.index;
-        g.setAttribute('position', fastBeadGeo.attributes.position);
-        g.setAttribute('normal', fastBeadGeo.attributes.normal);
-        g.setAttribute('color', fastBeadGeo.attributes.color);
-        g.setAttribute('aCapX', fastBeadGeo.attributes.aCapX);
+        g.index = baseBelowGeo.index;
+        g.setAttribute('position', baseBelowGeo.attributes.position);
+        g.setAttribute('normal', baseBelowGeo.attributes.normal);
+        g.setAttribute('color', baseBelowGeo.attributes.color);
+        g.setAttribute('aCapX', baseBelowGeo.attributes.aCapX);
         g.setAttribute('aSeg0', new THREE.InstancedBufferAttribute(b.seg0, 4));
         g.setAttribute('aSeg1', new THREE.InstancedBufferAttribute(b.seg1, 4));
         g.setAttribute('aCol', new THREE.InstancedBufferAttribute(b.col, 4, true));
@@ -3735,8 +3516,9 @@ export class AssemblyView {
 
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
-      hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8, layerOccGrid,
+      hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
       belowGeo: fastBeadGeo,
+      baseBelowGeo,
       makeCompactBeadMat,
       shellMat, interiorMat, patchMaskTex,
       shellChunks, shellCount,
@@ -4375,6 +4157,8 @@ export class AssemblyView {
         gn / Math.max(1e-3, gb[4] - gb[1]),
         gn / Math.max(1e-3, gb[5] - gb[2])
       );
+      // Tight world XZ bounding box of active patch segments so base chunks outside the patch skip all vertex texture2D fetches!
+      s.sliceCutUniforms.uPatchBox.value.set(minX - 2.0, minZ - 2.0, maxX + 2.0, maxZ + 2.0);
       s.sliceCutUniforms.uPatchUseMask.value = 1.0;
     } else {
       const [bx0, by0, bx1, by1] = phdr.box;
@@ -5261,7 +5045,7 @@ export class AssemblyView {
     for (const [id, rec] of this.partMeshes.entries()) {
       rec.mesh.visible = !set.has(id);
     }
-    this._buildModelCollisionGrid();
+    this._updateModelBounds();
     this._refreshSelectionBoxes();
     this.markDirty(2);
   }
