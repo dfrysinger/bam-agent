@@ -5402,6 +5402,7 @@ platesUI = createPlatesUI({
     return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
+  onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;

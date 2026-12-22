@@ -4,7 +4,7 @@ import { openAccordion, closeAccordion, cancelPendingClose } from '/ui_motion.js
 export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
-    onStateUpdated, onRequestSlice, onDropPinFromMenu,
+    onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
   } = ctx;
 
   const packOpts = {
@@ -676,8 +676,9 @@ export function createPlatesUI(ctx) {
       });
 
       const selectPlate = () => {
-        if (plateSelectMode) return;
+        if (plateSelectMode || dragPayload) return;
         if (!entry.isAct) requestPlateSwitch(entry.id, { expand: false });
+        onCloseDrawer?.();
       };
       main.onclick = () => {
         if (!plateSelectMode) return;
