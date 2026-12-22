@@ -430,12 +430,14 @@ export function createPrintUI(ctx) {
     openSheet($('print-drawer'), $('print-drawer-scrim'));
 
     try {
-      await refreshContext();
-      // Only run speculative background slice on open — never auto-power-on the smart plug until the user actually taps Print!
+      // Fast non-blocking bootstrap (~20ms) renders the full Print Drawer immediately,
+      // then live printer/plug status hydrates in the background without holding up the UI!
+      await refreshContext(null, { fast: true });
       const alreadyInFlight = Boolean(printCtx?.slice_job && ['running', 'queued'].includes(printCtx.slice_job.state));
       if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
       }
+      refreshContext(null, { fast: false }).catch(() => {});
     } catch (e) {
       toast(`Could not load Print Drawer: ${e.message}`, 3000);
     }
@@ -466,12 +468,16 @@ export function createPrintUI(ctx) {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   }
 
-  async function refreshContext(printerId = null) {
+  let ctxReqSeq = 0;
+  async function refreshContext(printerId = null, { fast = false } = {}) {
+    const mySeq = ++ctxReqSeq;
     const st = getState();
     const qs = new URLSearchParams();
     if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
     if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
+    if (fast) qs.set('fast', '1');
     const data = await apiGet(`/api/print/context?${qs.toString()}`);
+    if (mySeq !== ctxReqSeq) return data;
     printCtx = data;
     hydratePrinterAutomationOpts(data);
     if (data.job) activeJob = data.job;
@@ -707,10 +713,11 @@ export function createPrintUI(ctx) {
     const bKey = bootTrackKey(pr.id);
     const bInfo = printCtx.boot || {};
     const bCtrl = progMgr.get(bKey);
+    const isCheckingStatus = Boolean(st.status_pending && !wakingManual);
     const isBootCompleting = Boolean(st.connected && bCtrl && bCtrl.getStatus() === 'completing');
     const isBooting = Boolean(wakingManual || (!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out));
     const showBootBar = isBooting || isBootCompleting;
-    const isOffline = !st.connected && !isBooting;
+    const isOffline = !isCheckingStatus && !st.connected && !isBooting;
     const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
     const isBusy = Boolean(st.connected && (st.busy || st.drying));
     const amsOffline = Boolean(st.connected && !st.ams_online);
@@ -729,9 +736,11 @@ export function createPrintUI(ctx) {
       ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
       : (isSlicing || isBooting
         ? 'Starts automatically once ready'
-        : (isOffline && st.plug_state === 'OFF'
-          ? `Turns on ${pr.name} automatically`
-          : `${pr.name} ${st.state || 'Ready'}`));
+        : (isCheckingStatus
+          ? `Checking ${pr.name} — print still ready`
+          : (isOffline && st.plug_state === 'OFF'
+            ? `Turns on ${pr.name} automatically`
+            : `${pr.name} ${st.state || 'Ready'}`)));
     if (blockingErrors.length > 0) {
       ctaDisabled = true;
       ctaTitle = `Fix ${blockingErrors.length} Error${blockingErrors.length === 1 ? '' : 's'} to Print`;
@@ -754,13 +763,15 @@ export function createPrintUI(ctx) {
     }
 
     const layersTxt = sum?.layers ? ` · ${sum.layers} layers` : '';
-    const printerSubLine = isBooting
-      ? 'Booting…'
-      : (isOffline
-        ? (st.plug_state === 'OFF' ? 'Powered off' : 'Not responding')
-        : (isBusy
-          ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` ${busyPct}` : ''}`
-          : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`));
+    const printerSubLine = isCheckingStatus
+      ? `<span class="pd-mini-spin"></span> Checking…`
+      : (isBooting
+        ? 'Booting…'
+        : (isOffline
+          ? (st.plug_state === 'OFF' ? 'Powered off' : 'Not responding')
+          : (isBusy
+            ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` ${busyPct}` : ''}`
+            : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`)));
 
     el.innerHTML = `
       <div class="pd-head">
@@ -862,7 +873,7 @@ export function createPrintUI(ctx) {
             <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
               <strong>${esc(pr.name)}${amsOffline ? ' <span class="pd-ams-warn-tag">⚠ AMS</span>' : ''}</strong>
-              <span class="${isBooting || isBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok')}">${printerSubLine}</span>
+              <span class="${isCheckingStatus ? '' : (isBooting || isBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok'))}">${printerSubLine}</span>
             </div>
             ${multiPrinter ? chevronHtml(false) : '<span class="pd-card-chev" aria-hidden="true">›</span>'}
           </div>
@@ -902,7 +913,7 @@ export function createPrintUI(ctx) {
 
       <!-- Gestalt AMS-First Filament Mapping -->
       <div class="pd-sec-row">
-        <span class="pd-sec-title">AMS Filaments ${isBooting || st.ams_cached ? '<span class="pd-mini-spin"></span>' : ''}</span>
+        <span class="pd-sec-title">AMS Filaments ${isBooting || isCheckingStatus ? '<span class="pd-mini-spin"></span>' : ''}</span>
         <button class="pd-link" id="pd-edit-ams">Edit AMS</button>
       </div>
       <div class="pd-map-list">

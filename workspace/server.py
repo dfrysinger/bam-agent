@@ -3580,10 +3580,10 @@ class WorkspaceHub:
                     self.broadcast("loaded", self.snapshot_state())
         return res
 
-    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None):
+    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None, fast=False):
         """Return complete bootstrap payload for the Unified Print Drawer."""
         pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
-        status = self.printer_mgr.get_status(pr, include_plug=True)
+        status = self.printer_mgr.get_status_cached(pr) if fast else self.printer_mgr.get_status(pr, include_plug=True)
         with self.lock:
             pl = self._active_plate_record_locked(plate_id)
             f = pl["file"] if pl else None
@@ -3607,15 +3607,22 @@ class WorkspaceHub:
         viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm)
 
         if cached_sum is None and parsed is not None:
-            cached_sum = slice_summary.summarize_slice(
-                parsed, result_json=cached_cli, plate_parts=parts, source_path=cached_gcode or f, plate_num=pn,
-                bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
-            )
-            if f:
-                with self.lock:
-                    self.slice_summaries[(f, pn)] = cached_sum
+            # Skip slow multi-million segment summary on the fast bootstrap pass; full background refresh populates it.
+            seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values()) if fast else 0
+            if (not fast) or seg_est <= 250_000:
+                cached_sum = slice_summary.summarize_slice(
+                    parsed, result_json=cached_cli, plate_parts=parts, source_path=cached_gcode or f, plate_num=pn,
+                    bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
+                )
+                if f:
+                    with self.lock:
+                        self.slice_summaries[(f, pn)] = cached_sum
 
-        pre_est = slice_summary.pre_slice_estimate(f, pn) if f else {"estimated": True, "time_s": None, "total_g": None, "swaps": None}
+        pre_est = (
+            {"estimated": False, "time_s": cached_sum.get("time_s"), "total_g": cached_sum.get("total_g"), "swaps": cached_sum.get("swaps")}
+            if cached_sum is not None
+            else (slice_summary.pre_slice_estimate(f, pn) if f else {"estimated": True, "time_s": None, "total_g": None, "swaps": None})
+        )
 
         # Derive model filaments from slice summary or loaded plate mesh
         if cached_sum and cached_sum.get("by_filament"):
@@ -4617,7 +4624,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/print/context":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
-            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id))
+            fast_mode = (qs.get("fast", ["0"])[0] or "").lower() in ("1", "true", "yes")
+            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id, fast=fast_mode))
             return
         if p == "/api/print/job":
             pr_id = (qs.get("printer_id", [""])[0] or None)

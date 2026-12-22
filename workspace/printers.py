@@ -218,6 +218,7 @@ class PrinterManager:
         self.http = http_client or DefaultHttpClient()
         self._plug_on_since = {}     # printer_id -> unix ts when plug transitioned OFF->ON (blocks stale pre-boot MQTT)
         self._last_plug_state = {}   # printer_id -> last observed 'ON'/'OFF'
+        self._last_status = {}       # printer_id -> (unix ts, status_dict) for instant non-blocking Print Drawer open
 
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
@@ -349,6 +350,7 @@ class PrinterManager:
         else:
             self._plug_on_since.pop(pid, None)
             self._last_plug_state[pid] = "OFF"
+        self._last_status.pop(pid, None)
         return res
 
     def get_queue(self, printer):
@@ -495,7 +497,7 @@ class PrinterManager:
             except (TypeError, ValueError):
                 pass
 
-        return {
+        res = {
             "printer_id": printer["id"],
             "name": printer["name"],
             "model": printer.get("model") or "P1S",
@@ -542,6 +544,62 @@ class PrinterManager:
             "current_archive_id": (live or {}).get("current_archive_id") if connected else None,
             "gateway_error": gateway_error,
             "status_age_s": (live or {}).get("status_age_s"),
+            "status_pending": False,
+        }
+        if include_plug:
+            self._last_status[pid] = (time.time(), dict(res))
+        return res
+
+    def get_status_cached(self, printer, max_age_s=6.0, overrides=None):
+        """Instant non-blocking status for fast Print Drawer bootstrap (marks status_pending=True when stale/missing)."""
+        pid = printer["id"]
+        hit = self._last_status.get(pid)
+        if hit is not None:
+            ts, cached_st = hit
+            out = dict(cached_st)
+            out["status_pending"] = (time.time() - ts) > max_age_s
+            return out
+        c = self._load_ams_cache().get(str(pid)) or {}
+        raw_trays = c.get("trays") or []
+        merged_trays = filaments.apply_ams_overrides(raw_trays, pid, overrides=overrides)
+        return {
+            "printer_id": pid,
+            "name": printer["name"],
+            "model": printer.get("model") or "P1S",
+            "connected": False,
+            "state": "CHECKING",
+            "subtask_name": "",
+            "stg_cur": None,
+            "stage_label": None,
+            "progress": None,
+            "remaining_min": None,
+            "layer_num": None,
+            "total_layers": None,
+            "busy": False,
+            "drying": False,
+            "plug_state": self._last_plug_state.get(pid),
+            "plug_power_w": None,
+            "plug_backend": str(printer.get("plug_backend") or ("gateway" if printer.get("smart_plug_id") is not None else "none")),
+            "chamber_light": False,
+            "speed_level": None,
+            "speed_pct": None,
+            "tray_now": None,
+            "active_slot": None,
+            "ams_status_main": None,
+            "ams_units": [],
+            "ext_tray": None,
+            "temperatures": {"bed": None, "bed_target": None, "nozzle": None, "nozzle_target": None, "chamber": None},
+            "fans": {"part": None, "aux": None, "chamber": None},
+            "ams_online": False,
+            "ams_cached": bool(merged_trays),
+            "trays": merged_trays,
+            "hms_errors": [],
+            "print_error": 0,
+            "wifi_signal": None,
+            "current_archive_id": None,
+            "gateway_error": None,
+            "status_age_s": None,
+            "status_pending": True,
         }
 
     def control_print(self, printer, action):

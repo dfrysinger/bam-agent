@@ -3475,10 +3475,10 @@ export class AssemblyView {
             '#include <begin_vertex>',
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
-              // Only clamp truly degenerate micro-segment crossovers so normal curve steps stay 100% matched
-              float _miterSpan = 0.46 * abs(_m0 - _m1) * _segW;
-              if (_miterSpan > _segLen * 1.35) {
-                float _ms = (_segLen * 1.35) / max(1e-4, _miterSpan);
+              // Prevent bow-tie quad inversion on short/hairpin/cutaway-trimmed segments (which flips winding -> back-face culled clear beads!)
+              float _miterSpan = 0.50 * abs(_m0 - _m1) * _segW;
+              if (_miterSpan > _segLen * 0.96) {
+                float _ms = (_segLen * 0.96) / max(1e-4, _miterSpan);
                 _m0 *= _ms;
                 _m1 *= _ms;
               }
@@ -3802,8 +3802,8 @@ export class AssemblyView {
             if (!_topCulled) {
               float _remL = max(0.001, (_tu1 - _tu0) * _tLen);
               float _mSpan = 0.50 * abs(_tm0 - _tm1) * _tW;
-              if (_mSpan > _remL * 1.35) {
-                float _ms = (_remL * 1.35) / max(1e-4, _mSpan);
+              if (_mSpan > _remL * 0.96) {
+                float _ms = (_remL * 0.96) / max(1e-4, _mSpan);
                 _tm0 *= _ms;
                 _tm1 *= _ms;
               }
