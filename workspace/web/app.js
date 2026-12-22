@@ -454,8 +454,13 @@ function toast(msg, ms = 2400) {
 }
 
 let pendingPushPatch = {};
+function cancelPendingPushState() {
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  pendingPushPatch = {};
+}
 function pushStateDebounced(patch, delay = 140) {
-  if (suppressPush) return;
+  if (suppressPush || plateSwitchPending) return;
   pendingPushPatch = { ...pendingPushPatch, ...patch };
   clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
@@ -466,12 +471,16 @@ function pushStateDebounced(patch, delay = 140) {
 }
 
 async function pushState(patch) {
-  if (suppressPush) return;
+  if (suppressPush || plateSwitchPending) return;
   try {
+    const body = { ...patch, source: 'browser' };
+    if (state?.active_plate_id && !body.for_plate_id) {
+      body.for_plate_id = state.active_plate_id;
+    }
     await fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...patch, source: 'browser' }),
+      body: JSON.stringify(body),
     });
   } catch (_) {}
 }
@@ -781,6 +790,37 @@ function formatDuration(sec) {
 
 let lastHandledLoadedVersion = -1;
 
+function resetPrintPlateContext({ keepViewMode = false } = {}) {
+  cancelPendingPushState();
+  clearTimeout(rawLayerFetchTimer);
+  rawLayerFetchTimer = null;
+  rawLayerFetchSeq += 1;
+  clearTimeout(regionPatchTimer);
+  regionPatchTimer = null;
+  regionPatchSeq += 1;
+  if (regionPatchAbort) {
+    try { regionPatchAbort.abort(); } catch (_) {}
+    regionPatchAbort = null;
+  }
+  printMeta = null;
+  sliceMeta = null;
+  printHiddenParts.clear();
+  activeLayerIdx = 0;
+  activeMinLayerIdx = 0;
+  activeLayerSegMax = 0;
+  activeLayerProg = 0;
+  gcodeCurrentData = null;
+  gcodeChapters = [];
+  gcodeExpandedChapters.clear();
+  activeGcodeLineLn = null;
+  printView.clearSlice3D?.({ keepViewMode });
+  printView.clearModel?.();
+  printView.setPins([]);
+  printView.setNozzlePose?.(null);
+  printView.setHighlightedFinding?.(null);
+  printView.selectParts?.([]);
+}
+
 function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = {}) {
   const targetPl = (state?.plates || []).find((p) => p.id === pid);
   const savedPv = preferredView || targetPl?.plate_view;
@@ -793,11 +833,7 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   closePinPopover();
   closeColorMenu();
   platesUI?.setPendingPlateId?.(pid);
-  printMeta = null;
-  sliceMeta = null;
-  printView.clearSlice3D?.({ keepViewMode: targetPv === '3d_sliced' });
-  printView.clearModel?.();
-  printView.setPins([]);
+  resetPrintPlateContext({ keepViewMode: targetPv === '3d_sliced' });
   if (state) {
     if (state.world !== 'print') {
       state.world = 'print';
@@ -807,9 +843,9 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
     state.plate_view = targetPv;
     state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
   }
-  if (targetPl?.color_mode) {
-    setSliceColorMode(targetPl.color_mode, false);
-  }
+  setSliceColorMode(targetPl?.color_mode || 'feature', false);
+  setBelowLayerMode(targetPl?.below_mode === 'single' ? 'single' : 'solid', false, false);
+  setSeamsVisible(typeof targetPl?.show_seams === 'boolean' ? targetPl.show_seams : true, false);
   if (targetPl?.camera_print?.pos) {
     printView.setCameraState(targetPl.camera_print);
   }
@@ -855,9 +891,9 @@ async function ensurePrintPlateActive(plateId, { preferredView = null } = {}) {
         await handleLoaded(nextSt);
         if (preferredView === '3d_sliced' && d.state.has_slice && d.state.plate_view !== '3d_sliced') {
           fetch('/api/state', {
-            method: 'PATCH',
+            method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ plate_view: '3d_sliced' }),
+            body: JSON.stringify({ plate_view: '3d_sliced', for_plate_id: plateId, source: 'browser' }),
           }).catch(() => {});
         }
       } else {
