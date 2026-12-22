@@ -3190,11 +3190,12 @@ export class AssemblyView {
     const beadGeo = makeBeadGeometry();
     const jointGeo = makeJointCapGeometry(24);
 
-    // Classify interior-only features (buried inside solid shells when >2..3 layers away from cut planes)
+    // Classify interior-only features (buried inside solid shells when >2..3 layers away from cut planes).
+    // Note: Gap infill is intentionally excluded because slicers place it on exposed Top/Bottom surfaces too!
     const interiorFeatSet = new Set();
     (hdr.feat_names || []).forEach((nm, fi) => {
       const low = String(nm || '').toLowerCase();
-      if (low.includes('inner wall') || low.includes('sparse infill') || low.includes('internal solid') || low.includes('gap infill')) {
+      if (low.includes('inner wall') || low.includes('sparse infill') || low.includes('internal solid')) {
         interiorFeatSet.add(fi);
       }
     });

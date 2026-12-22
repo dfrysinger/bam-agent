@@ -3993,7 +3993,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       gcodeCurrentData = null;
       if (showUi) showLoading('Loading Sliced Toolpaths…', wantMeshNow ? 56 : 24, 'Reading 3D layers');
       const smKey = sliceSig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
-      const s3Key = sliceSig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
+      const s3Key = sliceSig ? `slice_3d_v5:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const [smData, ab] = await Promise.all([
         cachedJson(smKey, `/api/slice/meta${plQuery}`, sliceSig, loadSig),
         cachedBuffer(s3Key, `/api/slice/3d${plQuery}`, sliceSig, loadSig),

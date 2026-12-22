@@ -99,7 +99,6 @@ _INTERIOR_FEATS = frozenset((
     "Inner wall",
     "Sparse infill",
     "Internal solid infill",
-    "Gap infill",
 ))
 _OUTER_FEATS = frozenset((
     "Outer wall",
@@ -111,6 +110,7 @@ _SURFACE_FEATS = frozenset((
     "Top surface",
     "Bottom surface",
     "Bridge",
+    "Gap infill",
 ))
 
 
@@ -1491,7 +1491,7 @@ class WorkspaceHub:
                 ab = mesh_bbox
                 ab_sig = tuple(round(v, 1) for v in ab) if ab else None
                 if gsig:
-                    ck_raw = f"s3d_v4_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
+                    ck_raw = f"s3d_v5_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
                     ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
                     s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
                     if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
@@ -3730,7 +3730,7 @@ class WorkspaceHub:
         return None
 
     def _pack_slice_3d_for_parsed(self, p, mesh_bbox=None):
-        """Pack an arbitrary parsed G-code dict into the standard s3d_v4_i16 binary payload for the Dashboard 3D view."""
+        """Pack an arbitrary parsed G-code dict into the standard s3d_v5_i16 binary payload for the Dashboard 3D view."""
         try:
             default_lh = float(p["config"].get("layer_height") or 0.2)
         except (TypeError, ValueError):
@@ -3740,7 +3740,7 @@ class WorkspaceHub:
         ab_sig = tuple(round(v, 1) for v in mesh_bbox) if mesh_bbox else None
         s3d_disk_path = None
         if gsig:
-            ck_raw = f"s3d_v4_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
+            ck_raw = f"s3d_v5_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
             ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
             s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
             if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
