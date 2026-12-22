@@ -105,14 +105,6 @@ _OUTER_FEATS = frozenset((
     "Support",
     "Support interface",
 ))
-_SUPPORT_FEATS = frozenset((
-    "Support",
-    "Support interface",
-    "Support transition",
-    "Skirt",
-    "Brim",
-    "Prime tower",
-))
 _SURFACE_FEATS = frozenset((
     "Top surface",
     "Bottom surface",
@@ -1754,12 +1746,12 @@ class WorkspaceHub:
             inv_y = gn / max(1.0, gy1 - gy0)
             inv_z = gn / max(1.0, gz1 - gz0)
             n_bricks = gn * gn * gn
-            part_bricks = [None] * n_bricks
-            supp_bricks = [None] * n_bricks
+            shell_bricks = [None] * n_bricks
             int_bricks = [None] * n_bricks
-            part_tot = [0] * n_bricks
-            supp_tot = [0] * n_bricks
+            shell_tot = [0] * n_bricks
             int_tot = [0] * n_bricks
+            shell_len = [0.0] * n_bricks
+            int_len = [0.0] * n_bricks
             slab_li0 = [10**9] * gn
             slab_li1 = [-1] * gn
             li_to_bz = [0] * len(layer_nums)
@@ -1782,8 +1774,9 @@ class WorkspaceHub:
                     feat = s[SEG_FEAT]
                     if feat == "Custom":
                         continue
-                    mx = (s[SEG_X0] + s[SEG_X1]) * 0.5
-                    my = (s[SEG_Y0] + s[SEG_Y1]) * 0.5
+                    x0_s, y0_s, x1_s, y1_s = s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1]
+                    mx = (x0_s + x1_s) * 0.5
+                    my = (y0_s + y1_s) * 0.5
                     bx = int((mx - gx0) * inv_x)
                     if bx < 0:
                         bx = 0
@@ -1795,6 +1788,7 @@ class WorkspaceHub:
                     elif by >= gn:
                         by = gn - 1
                     bid = z_off | (by << 4) | bx
+                    slen = abs(x1_s - x0_s) + abs(y1_s - y0_s)
                     if feat in _INTERIOR_FEATS:
                         bdict = int_bricks[bid]
                         if bdict is None:
@@ -1806,40 +1800,31 @@ class WorkspaceHub:
                             else:
                                 lst.append(s)
                         int_tot[bid] += 1
-                    elif feat in _SUPPORT_FEATS:
-                        bdict = supp_bricks[bid]
-                        if bdict is None:
-                            supp_bricks[bid] = {li: [s]}
-                        else:
-                            lst = bdict.get(li)
-                            if lst is None:
-                                bdict[li] = [s]
-                            else:
-                                lst.append(s)
-                        supp_tot[bid] += 1
+                        int_len[bid] += slen
                     else:
-                        bdict = part_bricks[bid]
+                        bdict = shell_bricks[bid]
                         if bdict is None:
-                            part_bricks[bid] = {li: [s]}
+                            shell_bricks[bid] = {li: [s]}
                         else:
                             lst = bdict.get(li)
                             if lst is None:
                                 bdict[li] = [s]
                             else:
                                 lst.append(s)
-                        part_tot[bid] += 1
+                        shell_tot[bid] += 1
+                        shell_len[bid] += slen
 
             grid = {
                 "gn": gn,
                 "gx0": gx0, "gy0": gy0, "gz0": gz0,
                 "gx1": gx1, "gy1": gy1, "gz1": gz1,
                 "inv_x": inv_x, "inv_y": inv_y, "inv_z": inv_z,
-                "part": part_bricks,
-                "supp": supp_bricks,
+                "shell": shell_bricks,
                 "interior": int_bricks,
-                "part_tot": part_tot,
-                "supp_tot": supp_tot,
+                "shell_tot": shell_tot,
                 "int_tot": int_tot,
+                "shell_len": shell_len,
+                "int_len": int_len,
                 "slab_li0": slab_li0,
                 "slab_li1": slab_li1,
                 "li_to_bz": li_to_bz,
@@ -1978,12 +1963,12 @@ class WorkspaceHub:
             bw = (gx1 - gx0) / gn
             bh = (gy1 - gy0) / gn
             bd = (gz1 - gz0) / gn
-            part_bricks = grid["part"]
-            supp_bricks = grid["supp"]
+            shell_bricks = grid["shell"]
             int_bricks = grid["interior"]
-            part_tot = grid["part_tot"]
-            supp_tot = grid["supp_tot"]
+            shell_tot = grid["shell_tot"]
             int_tot = grid["int_tot"]
+            shell_len = grid["shell_len"]
+            int_len = grid["int_len"]
             slab_li0 = grid["slab_li0"]
             slab_li1 = grid["slab_li1"]
             li_to_bz = grid["li_to_bz"]
@@ -2015,39 +2000,50 @@ class WorkspaceHub:
                 and fov_deg is not None and aspect is not None
             )
 
-            # Fast per-brick active segment count helper (O(1) for interior Z-slabs, memoized for cut slabs)
-            bcount_cache = {}
+            # Universal per-brick active stats: (seg_count, plastic_len_mm, has_int_included)
+            # Zero feature-name branching: treats parts, supports, inner walls, and infill identically!
+            bstat_cache = {}
 
-            def _brick_counts(bid, bz):
+            def _brick_stats(bid, bz):
                 if slab_li1[bz] < li0 or slab_li0[bz] > li1:
-                    return (0, 0, 0)
+                    return (0, 0.0, False)
+                use_int = bool(include_interior or bz == 0)
                 if li0 <= slab_li0[bz] and slab_li1[bz] <= li1:
-                    return (part_tot[bid], supp_tot[bid], int_tot[bid])
-                cached_c = bcount_cache.get(bid)
-                if cached_c is not None:
-                    return cached_c
-                np = ns = ni = 0
-                pd = part_bricks[bid]
-                if pd is not None:
-                    for li_k, segs_k in pd.items():
-                        if li0 <= li_k <= li1:
-                            np += len(segs_k)
-                sd = supp_bricks[bid]
+                    ns = shell_tot[bid]
+                    ls = shell_len[bid]
+                    if use_int:
+                        ni = int_tot[bid]
+                        return (ns + ni, ls + int_len[bid], ni > 0)
+                    return (ns, ls, False)
+                cached_s = bstat_cache.get(bid)
+                if cached_s is not None:
+                    return cached_s
+                cnt_b = 0
+                len_b = 0.0
+                has_i = False
+                sd = shell_bricks[bid]
                 if sd is not None:
                     for li_k, segs_k in sd.items():
                         if li0 <= li_k <= li1:
-                            ns += len(segs_k)
-                id_ = int_bricks[bid]
-                if id_ is not None:
-                    for li_k, segs_k in id_.items():
-                        if li0 <= li_k <= li1:
-                            ni += len(segs_k)
-                res = (np, ns, ni)
-                bcount_cache[bid] = res
+                            cnt_b += len(segs_k)
+                            for s in segs_k:
+                                len_b += abs(s[SEG_X1] - s[SEG_X0]) + abs(s[SEG_Y1] - s[SEG_Y0])
+                if use_int:
+                    li_hi_i = li1 if include_interior else min(li1, 2)
+                    id_ = int_bricks[bid]
+                    if id_ is not None:
+                        for li_k, segs_k in id_.items():
+                            if li0 <= li_k <= li_hi_i:
+                                cnt_b += len(segs_k)
+                                has_i = True
+                                for s in segs_k:
+                                    len_b += abs(s[SEG_X1] - s[SEG_X0]) + abs(s[SEG_Y1] - s[SEG_Y0])
+                res = (cnt_b, len_b, has_i)
+                bstat_cache[bid] = res
                 return res
 
             def _brick_cam_metrics(bx, by, bz):
-                """Return (d_cam, r_ndc) for zoom-invariant screen-space foveal + proximity priority."""
+                """Fallback (d_cam, r_ndc) for hole-filled or legacy box bricks."""
                 if not has_cam:
                     return (0.0, 0.0)
                 bmx = gx0 + (bx + 0.5) * bw
@@ -2076,8 +2072,8 @@ class WorkspaceHub:
                             r_ndc = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d) / max(15.0, proj * 0.35)
                 return (d_cam, r_ndc)
 
-            hit_shell = {}  # bid -> (d_cam, r_ndc)
-            hit_int = {}    # bid -> (d_cam, r_ndc)
+            hit_bricks = {}  # bid -> (min_t_hit, min_ray_r_ndc)
+            solid_ref_mm = max(12.0, (bw + bh) * 0.85)  # ~25 mm/layer across a ~15mm brick = solid wall (opacity 1.0)
 
             if has_frustum:
                 crx, cry, crz = float(cam_right[0]), float(cam_right[1]), float(cam_right[2])
@@ -2182,68 +2178,31 @@ class WorkspaceHub:
                             tmz = 1e9
 
                         cam_inside_box = (tmin <= 1e-6)
-                        opaque_stop = 4.5 if cam_inside_box else 2.0
-                        infill_stop = 5 if cam_inside_box else 3
+                        opaque_stop = 4.2 if cam_inside_box else 2.0
                         opaque_depth = 0.0
-                        infill_depth = 0
                         t_brick = t_cur
                         for step_i in range(gn * 3 + 4):
                             bid = (bz << 8) | (by << 4) | bx
-                            np, ns, ni = _brick_counts(bid, bz)
-                            eff_int = ni if (include_interior or bz == 0) else 0
-                            if np > 0 or ns > 0 or eff_int > 0:
-                                # Track true closest ray-hit distance AND closest screen-space ray radius
-                                # (immune to close foreground bricks whose brick-center lies off-axis!)
-                                if ns > 0 or np > 0:
-                                    prev = hit_shell.get(bid)
-                                    if prev is None:
-                                        hit_shell[bid] = (t_brick, ray_r_ndc)
-                                    else:
-                                        nd = t_brick if t_brick < prev[0] else prev[0]
-                                        nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
-                                        if nd != prev[0] or nr != prev[1]:
-                                            hit_shell[bid] = (nd, nr)
-                                if ns > 0 and np == 0:
-                                    # Single support branch stays see-through so the wall behind it gets smoothed,
-                                    # while 4-5 stacked solid support trunks eventually stop the ray instead of
-                                    # pulling invisible far-away bricks 180mm behind a dense tree-support forest!
-                                    if not (cam_inside_box and step_i == 0):
-                                        act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
-                                        s_dens = ns / float(act_l)
-                                        opaque_depth += (0.45 if s_dens >= 8.0 else 0.15)
-                                        if opaque_depth >= opaque_stop:
-                                            break
-                                elif np > 0:
-                                    if eff_int > 0:
-                                        pi = hit_int.get(bid)
-                                        if pi is None:
-                                            hit_int[bid] = (t_brick, ray_r_ndc)
-                                        else:
-                                            nd = t_brick if t_brick < pi[0] else pi[0]
-                                            nr = ray_r_ndc if ray_r_ndc < pi[1] else pi[1]
-                                            if nd != pi[0] or nr != pi[1]:
-                                                hit_int[bid] = (nd, nr)
-                                    # When camera sits inside a narrow cavity brick (step 0), don't let the wall
-                                    # right beside the lens block rays from reaching the surface in front of it!
-                                    if not (cam_inside_box and step_i == 0):
-                                        act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
-                                        density = np / float(act_l)
-                                        opaque_depth += (1.0 if density >= 3.5 else 0.35)
-                                        if opaque_depth >= opaque_stop:
-                                            break
-                                elif eff_int > 0:
-                                    pi = hit_int.get(bid)
-                                    if pi is None:
-                                        hit_int[bid] = (t_brick, ray_r_ndc)
-                                    else:
-                                        nd = t_brick if t_brick < pi[0] else pi[0]
-                                        nr = ray_r_ndc if ray_r_ndc < pi[1] else pi[1]
-                                        if nd != pi[0] or nr != pi[1]:
-                                            hit_int[bid] = (nd, nr)
-                                    if not (cam_inside_box and step_i == 0):
-                                        infill_depth += 1
-                                        if infill_depth >= infill_stop:
-                                            break
+                            cnt_b, len_b, _ = _brick_stats(bid, bz)
+                            if cnt_b > 0:
+                                prev = hit_bricks.get(bid)
+                                if prev is None:
+                                    hit_bricks[bid] = (t_brick, ray_r_ndc)
+                                else:
+                                    nd = t_brick if t_brick < prev[0] else prev[0]
+                                    nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
+                                    if nd != prev[0] or nr != prev[1]:
+                                        hit_bricks[bid] = (nd, nr)
+                                # Universal physical density opacity (independent of part/support/infill labels!)
+                                if not (cam_inside_box and step_i == 0):
+                                    act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
+                                    mm_per_layer = len_b / float(act_l)
+                                    brick_op = mm_per_layer / solid_ref_mm
+                                    if brick_op > 1.0:
+                                        brick_op = 1.0
+                                    opaque_depth += brick_op
+                                    if opaque_depth >= opaque_stop:
+                                        break
 
                             if tmx <= tmy and tmx <= tmz:
                                 t_brick = tmx
@@ -2269,25 +2228,18 @@ class WorkspaceHub:
                 bx1 = max(0, min(gn - 1, int((rx1 - gx0) * inv_x)))
                 by0 = max(0, min(gn - 1, int((ry0 - gy0) * inv_y)))
                 by1 = max(0, min(gn - 1, int((ry1 - gy0) * inv_y)))
-                bz0 = bot_cut_bz
-                bz1 = top_cut_bz
-                for bz in range(bz0, bz1 + 1):
+                for bz in range(bot_cut_bz, top_cut_bz + 1):
                     for by in range(by0, by1 + 1):
                         for bx in range(bx0, bx1 + 1):
                             bid = (bz << 8) | (by << 4) | bx
-                            np, ns, ni = _brick_counts(bid, bz)
-                            bm = _brick_cam_metrics(bx, by, bz)
-                            if np > 0 or ns > 0:
-                                hit_shell[bid] = bm
-                            if ni > 0 and (include_interior or bz == 0):
-                                hit_int[bid] = bm
+                            cnt_b, _, _ = _brick_stats(bid, bz)
+                            if cnt_b > 0:
+                                hit_bricks[bid] = _brick_cam_metrics(bx, by, bz)
 
-            # Close any single-brick interior holes on the same Z-slab so grazing curved walls/cavities never drop a brick
-            def _fill_slab_holes(hit_map, check_int=False):
-                if not hit_map:
-                    return
+            # Close any single-brick interior holes on the same Z-slab so grazing curved surfaces never drop a brick
+            if hit_bricks:
                 adds = {}
-                for bid in list(hit_map.keys()):
+                for bid in list(hit_bricks.keys()):
                     bx = bid & 15
                     by = (bid >> 4) & 15
                     bz = bid >> 8
@@ -2296,32 +2248,23 @@ class WorkspaceHub:
                         if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
                             continue
                         nbid = (bz << 8) | (nby << 4) | nbx
-                        if nbid in hit_map or nbid in adds:
+                        if nbid in hit_bricks or nbid in adds:
                             continue
-                        np_n, ns_n, ni_n = _brick_counts(nbid, bz)
-                        if check_int:
-                            if ni_n <= 0 or ((not include_interior) and bz > 0):
-                                continue
-                        else:
-                            if np_n <= 0 and ns_n <= 0:
-                                continue
+                        cnt_n, _, _ = _brick_stats(nbid, bz)
+                        if cnt_n <= 0:
+                            continue
                         adj = 0
                         for d2x, d2y in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                             ax, ay = nbx + d2x, nby + d2y
                             if 0 <= ax < gn and 0 <= ay < gn:
-                                if ((bz << 8) | (ay << 4) | ax) in hit_map:
+                                if ((bz << 8) | (ay << 4) | ax) in hit_bricks:
                                     adj += 1
                         if adj >= 2:
                             adds[nbid] = _brick_cam_metrics(nbx, nby, bz)
-                hit_map.update(adds)
+                hit_bricks.update(adds)
 
-            _fill_slab_holes(hit_shell, check_int=False)
-            _fill_slab_holes(hit_int, check_int=True)
-
-            # Zoom-invariant screen-space foveal + relative-depth score!
-            # 0.0 = dead-center & closest visible surface; ~0.55 = foveal cone edge; ~1.05 = screen edge
-            all_d = [bm[0] for bm in hit_shell.values()] + [bm[0] for bm in hit_int.values()]
-            min_d_cam = min(all_d) if all_d else 0.0
+            # ONE universal zoom-invariant screen-space foveal + proximity priority queue!
+            min_d_cam = min((bm[0] for bm in hit_bricks.values()), default=0.0)
             depth_norm = max(35.0, min_d_cam * 0.45)
 
             def _foveal_score(bm):
@@ -2329,43 +2272,15 @@ class WorkspaceHub:
                 d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
                 return r_ndc * 0.80 + d_rel * 0.65
 
-            shell_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_shell.items()]
-            int_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_int.items()]
-            shell_scored.sort(key=lambda kv: kv[1])
-            int_scored.sort(key=lambda kv: kv[1])
+            ordered_bricks = sorted(((bid, _foveal_score(bm)) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
+            total_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_bricks)
+            all_fits_raw = total_raw_segs <= cap
+            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc in ordered_bricks if fsc < 0.65)
+            tight_fovea = (not all_fits_raw) and (fovea_raw > int(cap * 0.85))
 
-            # Separate actual part-wall bricks (np > 0) from pure-support bricks (np == 0, ns > 0)
-            # so a dense forest of peripheral tree supports NEVER starves the part's walls or inner walls!
-            part_scored = []
-            supp_only_scored = []
-            est_shell_raw = 0
-            for bid, fsc in shell_scored:
-                bz = bid >> 8
-                np_b, ns_b, _ = _brick_counts(bid, bz)
-                est_shell_raw += (np_b + ns_b)
-                if np_b > 0:
-                    part_scored.append((bid, fsc))
-                else:
-                    supp_only_scored.append((bid, fsc))
-
-            est_int_raw = sum(_brick_counts(bid, bid >> 8)[2] for bid, _ in int_scored)
-            all_fits_raw = (est_shell_raw + est_int_raw) <= cap
-            # Estimate foveal-center raw cost to decide if gentle tightening is needed only in extreme density
-            est_fovea_raw = sum(
-                _brick_counts(bid, bid >> 8)[0] + _brick_counts(bid, bid >> 8)[1]
-                for bid, fsc in part_scored if fsc < 0.65
-            )
-            tight_fovea = (not all_fits_raw) and (est_fovea_raw > int(cap * 0.85))
-
-            def _tol_for(fsc, is_int=False):
+            def _tol_for(fsc):
                 if all_fits_raw:
                     return 0.0
-                if is_int:
-                    if fsc < 0.65:
-                        return 0.012 if tight_fovea else 0.0
-                    if fsc < 1.15:
-                        return 0.035
-                    return 0.070
                 if fsc < 0.65:
                     return 0.012 if tight_fovea else 0.0
                 if fsc < 1.15:
@@ -2373,12 +2288,12 @@ class WorkspaceHub:
                 return 0.055
 
             mask = bytearray(gn * gn * gn)
-            accepted_shell = set()
-            accepted_int = set()
+            accepted_shell = 0
+            accepted_int = 0
             layer_buckets = {}  # li -> [segs]
             used_segs = 0
             max_tol_used = 0.0
-            raw_matched = est_shell_raw
+            raw_matched = total_raw_segs
 
             def _extract_brick_segs(bdict, li_lo, li_hi, tol):
                 out_map = {}
@@ -2388,82 +2303,49 @@ class WorkspaceHub:
                 for li_k, segs_k in bdict.items():
                     if li_k < li_lo or li_k > li_hi:
                         continue
-                    if tol > 0.0:
-                        ss = _simplify_layer_segs(segs_k, tol, 4.0)
-                    else:
-                        ss = segs_k
+                    ss = _simplify_layer_segs(segs_k, tol, 4.0) if tol > 0.0 else segs_k
                     if ss:
                         out_map[li_k] = ss
                         tot += len(ss)
                 return out_map, tot
 
-            def _fill_shell_tier(items):
-                nonlocal used_segs, max_tol_used
-                for bid, fsc in items:
-                    if used_segs >= cap:
-                        break
-                    tol = _tol_for(fsc, is_int=False)
-                    pm, pc = _extract_brick_segs(part_bricks[bid], li0, li1, tol)
-                    sm, scnt = _extract_brick_segs(supp_bricks[bid], li0, li1, tol)
-                    btot = pc + scnt
-                    if btot <= 0:
-                        continue
-                    if accepted_shell and (used_segs + btot > cap):
-                        break
-                    accepted_shell.add(bid)
-                    if mask[bid] < 128:
-                        mask[bid] = 128
-                    if tol > max_tol_used:
-                        max_tol_used = tol
-                    for li_k, ss in pm.items():
-                        dst = layer_buckets.get(li_k)
-                        if dst is None:
-                            layer_buckets[li_k] = list(ss)
-                        else:
-                            dst.extend(ss)
-                    for li_k, ss in sm.items():
-                        dst = layer_buckets.get(li_k)
-                        if dst is None:
-                            layer_buckets[li_k] = list(ss)
-                        else:
-                            dst.extend(ss)
-                    used_segs += btot
-
-            def _fill_int_tier(items):
-                nonlocal used_segs, raw_matched
-                for bid, fsc in items:
-                    if used_segs >= cap:
-                        break
-                    bz = bid >> 8
-                    np_b, ns_b, _ = _brick_counts(bid, bz)
-                    if (np_b > 0 or ns_b > 0) and (bid not in accepted_shell):
-                        continue
-                    li_hi_eff = li1 if include_interior else min(li1, 2)
-                    if li_hi_eff < li0:
-                        continue
-                    tol = _tol_for(fsc, is_int=True)
-                    im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_eff, tol)
-                    if icnt <= 0:
-                        continue
-                    if used_segs + icnt > cap:
-                        break
-                    accepted_int.add(bid)
-                    mask[bid] = 255
-                    raw_matched += icnt
-                    for li_k, ss in im.items():
-                        dst = layer_buckets.get(li_k)
-                        if dst is None:
-                            layer_buckets[li_k] = list(ss)
-                        else:
-                            dst.extend(ss)
-                    used_segs += icnt
-
-            # True concentric screen-space foveal + proximity rings:
-            # Within each ring: 1) part outer/surface walls -> 2) visible inner walls/infill -> 3) pure support bricks!
-            for r_lo, r_hi in ((0.0, 0.65), (0.65, 1.15), (1.15, 1e9)):
-                _fill_shell_tier([(b, s) for b, s in part_scored if r_lo <= s < r_hi])
-                _fill_int_tier([(b, s) for b, s in int_scored if r_lo <= s < r_hi])
-                _fill_shell_tier([(b, s) for b, s in supp_only_scored if r_lo <= s < r_hi])
+            # Single unified contiguous pass: every accepted brick upgrades ALL active features inside it together!
+            for bid, fsc in ordered_bricks:
+                if used_segs >= cap:
+                    break
+                bz = bid >> 8
+                tol = _tol_for(fsc)
+                sm, scnt = _extract_brick_segs(shell_bricks[bid], li0, li1, tol)
+                use_int = bool(include_interior or bz == 0)
+                if use_int:
+                    li_hi_i = li1 if include_interior else min(li1, 2)
+                    im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_i, tol) if li_hi_i >= li0 else ({}, 0)
+                else:
+                    im, icnt = {}, 0
+                btot = scnt + icnt
+                if btot <= 0:
+                    continue
+                if accepted_shell and (used_segs + btot > cap):
+                    break
+                accepted_shell += 1
+                if icnt > 0:
+                    accepted_int += 1
+                mask[bid] = 255 if use_int else 128
+                if tol > max_tol_used:
+                    max_tol_used = tol
+                for li_k, ss in sm.items():
+                    dst = layer_buckets.get(li_k)
+                    if dst is None:
+                        layer_buckets[li_k] = list(ss)
+                    else:
+                        dst.extend(ss)
+                for li_k, ss in im.items():
+                    dst = layer_buckets.get(li_k)
+                    if dst is None:
+                        layer_buckets[li_k] = list(ss)
+                    else:
+                        dst.extend(ss)
+                used_segs += btot
 
             per_layer = []
             for li_k in sorted(layer_buckets.keys()):
@@ -2535,9 +2417,9 @@ class WorkspaceHub:
                 "mask_grid": [gn, gn, gn],
                 "total_layers": n_layers,
                 "grid_bounds": [round(gx0, 3), round(gy0, 3), round(gz0, 3), round(gx1, 3), round(gy1, 3), round(gz1, 3)],
-                "bricks_hit": len(hit_shell) + len(hit_int),
-                "bricks_shell": len(accepted_shell),
-                "bricks_int": len(accepted_int),
+                "bricks_hit": len(hit_bricks),
+                "bricks_shell": accepted_shell,
+                "bricks_int": accepted_int,
                 "ray_mode": bool(has_frustum),
             }
             hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
