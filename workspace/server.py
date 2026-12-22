@@ -2097,6 +2097,7 @@ class WorkspaceHub:
                     sy = ny * tan_half
                     for ix in range(n_ray):
                         nx = -ndc_span + ix * ndc_step
+                        ray_r_ndc = math.sqrt(nx * nx + ny * ny)
                         sx = nx * tan_half * asp
                         rdx = cdx + crx * sx + cux * sy
                         rdy = cdy + cry * sx + cuy * sy
@@ -2185,22 +2186,33 @@ class WorkspaceHub:
                         infill_stop = 5 if cam_inside_box else 3
                         opaque_depth = 0.0
                         infill_depth = 0
+                        t_brick = t_cur
                         for step_i in range(gn * 3 + 4):
                             bid = (bz << 8) | (by << 4) | bx
                             np, ns, ni = _brick_counts(bid, bz)
                             eff_int = ni if (include_interior or bz == 0) else 0
                             if np > 0 or ns > 0 or eff_int > 0:
-                                if (bid not in hit_shell) and (bid not in hit_int):
-                                    bm = _brick_cam_metrics(bx, by, bz)
-                                else:
-                                    bm = hit_shell.get(bid) or hit_int.get(bid)
-                                if ns > 0 and bid not in hit_shell:
-                                    hit_shell[bid] = bm
+                                # Track true closest ray-hit distance AND closest screen-space ray radius
+                                # (immune to close foreground bricks whose brick-center lies off-axis!)
+                                if ns > 0 or np > 0:
+                                    prev = hit_shell.get(bid)
+                                    if prev is None:
+                                        hit_shell[bid] = (t_brick, ray_r_ndc)
+                                    else:
+                                        nd = t_brick if t_brick < prev[0] else prev[0]
+                                        nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
+                                        if nd != prev[0] or nr != prev[1]:
+                                            hit_shell[bid] = (nd, nr)
                                 if np > 0:
-                                    if bid not in hit_shell:
-                                        hit_shell[bid] = bm
-                                    if eff_int > 0 and bid not in hit_int:
-                                        hit_int[bid] = bm
+                                    if eff_int > 0:
+                                        pi = hit_int.get(bid)
+                                        if pi is None:
+                                            hit_int[bid] = (t_brick, ray_r_ndc)
+                                        else:
+                                            nd = t_brick if t_brick < pi[0] else pi[0]
+                                            nr = ray_r_ndc if ray_r_ndc < pi[1] else pi[1]
+                                            if nd != pi[0] or nr != pi[1]:
+                                                hit_int[bid] = (nd, nr)
                                     # When camera sits inside a narrow cavity brick (step 0), don't let the wall
                                     # right beside the lens block rays from reaching the surface in front of it!
                                     if not (cam_inside_box and step_i == 0):
@@ -2210,24 +2222,33 @@ class WorkspaceHub:
                                         if opaque_depth >= opaque_stop:
                                             break
                                 elif eff_int > 0:
-                                    if bid not in hit_int:
-                                        hit_int[bid] = bm
+                                    pi = hit_int.get(bid)
+                                    if pi is None:
+                                        hit_int[bid] = (t_brick, ray_r_ndc)
+                                    else:
+                                        nd = t_brick if t_brick < pi[0] else pi[0]
+                                        nr = ray_r_ndc if ray_r_ndc < pi[1] else pi[1]
+                                        if nd != pi[0] or nr != pi[1]:
+                                            hit_int[bid] = (nd, nr)
                                     if not (cam_inside_box and step_i == 0):
                                         infill_depth += 1
                                         if infill_depth >= infill_stop:
                                             break
 
                             if tmx <= tmy and tmx <= tmz:
+                                t_brick = tmx
                                 bx += step_x
                                 if bx < 0 or bx >= gn or tmx > tmax:
                                     break
                                 tmx += tdx
                             elif tmy <= tmz:
+                                t_brick = tmy
                                 by += step_y
                                 if by < 0 or by >= gn or tmy > tmax:
                                     break
                                 tmy += tdy
                             else:
+                                t_brick = tmz
                                 bz += step_z
                                 if bz < 0 or bz >= gn or tmz > tmax:
                                     break
