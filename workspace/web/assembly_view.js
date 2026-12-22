@@ -3164,7 +3164,7 @@ export class AssemblyView {
               _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
               _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
               if (min(_d0, _d1) < uCutNear) {
-                if (max(_d0, _d1) <= uCutNear + 0.005) {
+                if (max(_d0, _d1) <= uCutNear + 0.025) {
                   _bamCulled = true;
                 } else if (_d0 < uCutNear) {
                   float _tCut = clamp((uCutNear - _d0) / max(1e-4, _d1 - _d0), 0.0, 0.995);
@@ -3197,10 +3197,10 @@ export class AssemblyView {
               }
             }
             if (!_bamCulled) {
-              // Only flatten an untrimmed end if it sits literally on the cutaway boundary AND leads away from it
-              // (never flatten sideways grazing beads that aren't actually cut!).
-              if (_d0 < uCutNear + 0.03 && _d1 > _d0 + 0.02) _cut0 = true;
-              if (_d1 < uCutNear + 0.03 && _d0 > _d1 + 0.02) _cut1 = true;
+              // Flatten an untrimmed end when it sits on the cutaway cull boundary (where its neighbor was culled),
+              // while never retracting intact bends deeper behind uCutNear.
+              if (_d0 <= uCutNear + 0.028 && (_d1 > _d0 + 0.01 || _d0 <= uCutNear + 0.008)) _cut0 = true;
+              if (_d1 <= uCutNear + 0.028 && (_d0 > _d1 + 0.01 || _d1 <= uCutNear + 0.008)) _cut1 = true;
               _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
               _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
               float _viewDepth = (_d0 + _d1) * 0.5;
@@ -3256,20 +3256,21 @@ export class AssemblyView {
               // sideways beads keep 100% full rounded caps (zero close-up cracks!), while head-on joints right
               // behind a trimmed stub never poke forward through the flat cutaway face!
               float _dEnd = (aCapX < 0.0) ? _d0 : _d1;
-              float _towardCam = (aCapX < 0.0) ? max(0.0, (_d1 - _d0) / _segLen) : max(0.0, (_d0 - _d1) / _segLen);
-              float _capFade = (_towardCam > 0.05)
-                ? clamp((_dEnd - uCutNear) / max(0.03, _segW * 0.50 * _towardCam), 0.0, 1.0)
-                : 1.0;
-              float _stubFade = (_cut0 || _cut1)
-                ? clamp((_segLen - 0.02) / max(0.06, _segW * 0.70), 0.0, 1.0)
-                : 1.0;
-              // For trimmed stubs right on the cutaway plane, fade caps cleanly to 0 so tiny stubs never form
-              // octagonal blobs; for intact untrimmed bends behind uCutNear, keep a 0.28x floor (seals <=30 deg
-              // curves with zero V-notches while staying compact enough to never balloon into blobs).
-              float _dClear = max(0.0, _dEnd - uCutNear);
-              float _nearFloor = (_cut0 || _cut1) ? 0.0 : 0.28;
-              float _nearFade = mix(_nearFloor, 1.0, smoothstep(0.02, max(0.08, _segW * 0.42), _dClear));
-              float _effCapX = _isCutFace ? 0.0 : (aCapX * min(_capFade, min(_stubFade, _nearFade)));
+              // Intact untrimmed beads (!cut0 && !cut1) keep 100% full inscribed rounded caps (zero cap
+              // retraction -> zero V-cracks as the camera approaches!). Only beads actually cut at the
+              // other end compact their uncut back cap so tiny trimmed stubs never balloon into octagonal blobs.
+              float _capScale = 1.0;
+              if (_cut0 || _cut1) {
+                float _towardCam = (aCapX < 0.0) ? max(0.0, (_d1 - _d0) / _segLen) : max(0.0, (_d0 - _d1) / _segLen);
+                float _capFade = (_towardCam > 0.05)
+                  ? clamp((_dEnd - uCutNear) / max(0.03, _segW * 0.50 * _towardCam), 0.0, 1.0)
+                  : 1.0;
+                float _stubFade = clamp((_segLen - 0.02) / max(0.06, _segW * 0.70), 0.0, 1.0);
+                float _dClear = max(0.0, _dEnd - uCutNear);
+                float _nearFade = smoothstep(0.015, max(0.08, _segW * 0.42), _dClear);
+                _capScale = min(_capFade, min(_stubFade, _nearFade));
+              }
+              float _effCapX = _isCutFace ? 0.0 : (aCapX * _capScale);
               float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
@@ -3302,7 +3303,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v21' : (isInterior ? 'compact-bead-int-v21' : 'compact-bead-shell-v21'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v23' : (isInterior ? 'compact-bead-int-v23' : 'compact-bead-shell-v23'));
       return mat;
     };
 
@@ -3593,17 +3594,43 @@ export class AssemblyView {
         .replace(
           '#include <common>',
           `#include <common>
+          attribute vec4 aJointAdj;
           uniform float uCutNear;`
         )
         .replace(
           '#include <begin_vertex>',
           `#include <begin_vertex>
           bool _jointCulled = false;
+          bool _jointNearCut = false;
           #ifdef USE_INSTANCING
             vec3 _jc = instanceMatrix[3].xyz;
+            float _jw = max(0.05, length(instanceMatrix[0].xyz));
             float _jd = -(modelViewMatrix[0].z * _jc.x + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * _jc.z + modelViewMatrix[3].z);
-            if (_jd <= uCutNear + 0.01) {
+            if (_jd <= uCutNear + 0.005) {
               _jointCulled = true;
+            } else {
+              float _dPrev = -(modelViewMatrix[0].z * aJointAdj.x + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * aJointAdj.y + modelViewMatrix[3].z);
+              float _dNext = -(modelViewMatrix[0].z * aJointAdj.z + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * aJointAdj.w + modelViewMatrix[3].z);
+              if (min(_dPrev, _dNext) < uCutNear) {
+                float _minRem = 1e6;
+                if (_dPrev < uCutNear) {
+                  float _lP = length(_jc.xz - aJointAdj.xy);
+                  float _tP = clamp((_jd - uCutNear) / max(1e-4, _jd - _dPrev), 0.0, 1.0);
+                  _minRem = min(_minRem, _lP * _tP);
+                }
+                if (_dNext < uCutNear) {
+                  float _lN = length(aJointAdj.zw - _jc.xz);
+                  float _tN = clamp((_jd - uCutNear) / max(1e-4, _jd - _dNext), 0.0, 1.0);
+                  _minRem = min(_minRem, _lN * _tN);
+                }
+                if (_minRem < _jw * 0.22) {
+                  _jointCulled = true;
+                } else {
+                  _jointNearCut = true;
+                  float _jScale = clamp(_minRem / max(0.05, _jw * 0.50), 0.0, 1.0);
+                  transformed.xz *= _jScale;
+                }
+              }
             }
           #endif`
         )
@@ -3614,15 +3641,17 @@ export class AssemblyView {
             mvPosition = instanceMatrix * mvPosition;
           #endif
           mvPosition = modelViewMatrix * mvPosition;
-          // Flatten any part of a joint puck that would protrude forward past the camera cut plane (zero blobs!)
-          if (mvPosition.z > -uCutNear) {
+          // Only clamp joint vertices onto uCutNear when an adjacent bead is actually cut; intact bends never retract!
+          if (_jointNearCut && mvPosition.z > -uCutNear) {
             mvPosition.z = -uCutNear;
           }
           gl_Position = _jointCulled ? vec4(2.0, 2.0, 2.0, 1.0) : (projectionMatrix * mvPosition);`
         );
     };
-    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v4';
+    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v5';
     const maxTopJoints = Math.max(1, Math.min(maxLaySegs * 2, isMob ? 75000 : 180000));
+    const topJointAdjAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 4), 4);
+    jointGeo.setAttribute('aJointAdj', topJointAdjAttr);
     const topJointMesh = new THREE.InstancedMesh(jointGeo, topJointMat, maxTopJoints);
     topJointMesh.frustumCulled = false;
     topJointMesh.castShadow = false;
@@ -3763,7 +3792,7 @@ export class AssemblyView {
       interiorChunks, interiorCount,
       hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
-      topMesh, topJointMesh, topSegJointCount, maxTopJoints,
+      topMesh, topJointMesh, topJointAdjAttr, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
       rawActiveLayer: null, // Optional 100% raw unsimplified active layer override when hdr.simplified is true
       colorMode: 'feature',
@@ -4016,6 +4045,7 @@ export class AssemblyView {
         const topCol = s.topMesh.instanceColor.array;
         const topJMat = s.topJointMesh.instanceMatrix.array;
         const topJCol = s.topJointMesh.instanceColor.array;
+        const topJAdj = s.topJointAdjAttr ? s.topJointAdjAttr.array : null;
         const topJCap = s.maxTopJoints || 1;
         const topSegJ = s.topSegJointCount;
         const matched = this._matchedFindingSegSet(lay, src);
@@ -4023,9 +4053,10 @@ export class AssemblyView {
         const hiCol = hasMatch ? new THREE.Color('#ff1f2d') : null;
 
         let jCur = 0;
+        let prevX0 = NaN, prevZ0 = NaN;
         let prevX1 = NaN, prevZ1 = NaN;
         let prevUx = 0, prevUz = 0;
-        const pushTopJoint = (jx, jy, jz, jw, jhy, r, g, b, isHi) => {
+        const pushTopJoint = (jx, jy, jz, jw, jhy, r, g, b, isHi, ax0, az0, ax1, az1) => {
           if (jCur >= topJCap) return;
           const sc = isHi ? 1.32 : 1.0;
           const jm = jCur * 16;
@@ -4035,6 +4066,10 @@ export class AssemblyView {
           topJMat[jm + 12] = jx;      topJMat[jm + 13] = jy;      topJMat[jm + 14] = jz;      topJMat[jm + 15] = 1;
           const jc3 = jCur * 3;
           topJCol[jc3] = r; topJCol[jc3 + 1] = g; topJCol[jc3 + 2] = b;
+          if (topJAdj) {
+            const ja4 = jCur * 4;
+            topJAdj[ja4] = ax0; topJAdj[ja4 + 1] = az0; topJAdj[ja4 + 2] = ax1; topJAdj[ja4 + 3] = az1;
+          }
           jCur += 1;
         };
 
@@ -4103,14 +4138,14 @@ export class AssemblyView {
           topMat[m16 + 8] = px * w * puff; topMat[m16 + 9] = 0;   topMat[m16 + 10] = pz * w * puff; topMat[m16 + 11] = 0;
           topMat[m16 + 12] = mx;      topMat[m16 + 13] = yMid;    topMat[m16 + 14] = mz;       topMat[m16 + 15] = 1;
 
-          // Emit rounded 3D joint caps at disconnected starts, bends (>6 deg), and segment ends!
+          // Emit rounded 3D joint caps at disconnected starts, bends (>3 deg), and segment ends!
           const disconnected = Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08;
           if (disconnected) {
-            pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi);
+            pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, x0, z0, x1, z1);
           } else {
             const dot = prevUx * ux + prevUz * uz;
             if (dot < 0.9985) {
-              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi);
+              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
             }
           }
           // Check if next segment is disconnected (end of chain) so every open stroke ends with a clean rounded cap
@@ -4124,15 +4159,16 @@ export class AssemblyView {
             if (Math.hypot(nx0 - x1, nz0 - z1) > 0.08) isChainEnd = true;
           }
           if (isChainEnd) {
-            pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi);
+            pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi, x0, z0, x1, z1);
           }
-          prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
+          prevX0 = x0; prevZ0 = z0; prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
           topSegJ[si] = jCur;
         }
         s.topMesh.instanceMatrix.needsUpdate = true;
         s.topMesh.instanceColor.needsUpdate = true;
         s.topJointMesh.instanceMatrix.needsUpdate = true;
         s.topJointMesh.instanceColor.needsUpdate = true;
+        if (s.topJointAdjAttr) s.topJointAdjAttr.needsUpdate = true;
       }
       if (s.seamMesh && s.topSeamMesh && (lay.seam_count || 0) > 0) {
         const ss = lay.seam_start || 0;
