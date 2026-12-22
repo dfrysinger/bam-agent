@@ -26,6 +26,32 @@ NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheat
 TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle"})
 HOT_PREHEAT_MATERIALS = frozenset({"ASA", "ABS", "PA", "PA-CF", "PAHT-CF", "PC"})
 _HASH_CACHE_NAME_RE = re.compile(r"^[0-9a-f]{16,40}\.gcode\.3mf$", re.I)
+_TRANSIENT_SEND_TOKENS = (
+    "printer must be online",
+    "connection icon not green",
+    "failed to connect",
+    "timed out",
+    "timeout",
+    "connection refused",
+    "temporarily unavailable",
+    "remote end closed",
+    "connection reset",
+)
+
+
+def _is_ams_busy(status):
+    """Return True when the printer is online and the AMS is actively scanning RFID / loading / calibrating."""
+    if not isinstance(status, dict) or not status.get("connected"):
+        return False
+    try:
+        return int(status.get("ams_status_main") or 0) != 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_transient_send_error(exc):
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _TRANSIENT_SEND_TOKENS)
 
 
 def _stage_clean_send_file(sliced_file, slice_req):
@@ -93,7 +119,9 @@ class PrintOrchestrator:
 
     def __init__(self, printer_mgr, slice_runner, persist_cb=None, emit_cb=None, lock=None,
                  clock=time.monotonic, sleeper=time.sleep,
-                 boot_timeout_s=180.0, warmup_timeout_s=900.0, poll_interval_s=2.0):
+                 boot_timeout_s=180.0, warmup_timeout_s=900.0, poll_interval_s=2.0,
+                 ams_settle_timeout_s=60.0, send_retry_max=2, send_retry_delay_s=4.0,
+                 max_recovery_attempts=2, max_recovery_age_s=600.0):
         self.pm = printer_mgr
         self.slice_runner = slice_runner  # callable(req_dict, progress_cb) -> slice_result_dict
         self.persist_cb = persist_cb or (lambda snapshot: None)
@@ -104,6 +132,11 @@ class PrintOrchestrator:
         self.boot_timeout_s = float(boot_timeout_s)
         self.warmup_timeout_s = float(warmup_timeout_s)
         self.poll_interval_s = float(poll_interval_s)
+        self.ams_settle_timeout_s = float(ams_settle_timeout_s)
+        self.send_retry_max = int(send_retry_max)
+        self.send_retry_delay_s = float(send_retry_delay_s)
+        self.max_recovery_attempts = int(max_recovery_attempts)
+        self.max_recovery_age_s = float(max_recovery_age_s)
 
         self.selected_printer_id = self.pm.printers[0]["id"]
         self.owned_wake_printers = set()
@@ -133,10 +166,12 @@ class PrintOrchestrator:
         self.persist_cb(self.export_persisted_state())
 
     def recover_orphaned_jobs(self, saved_state):
-        """Restore owned_wake_printers and run ordered _cleanup_after_heat on crashed jobs."""
+        """Restore owned_wake_printers, reconcile already-running prints, auto-resume safe jobs,
+        and run ordered _cleanup_after_heat on crashed heated/unresumable jobs (I4)."""
         if not isinstance(saved_state, dict):
             return []
         recovered = []
+        to_resume = []
         with self.lock:
             sel = saved_state.get("selected_printer_id")
             if sel and sel in self.pm.by_id:
@@ -146,25 +181,129 @@ class PrintOrchestrator:
                     self.owned_wake_printers.add(pid)
             saved_jobs = saved_state.get("jobs") or {}
 
+        now_wall = time.time()
         for pid, job in saved_jobs.items():
             if pid not in self.pm.by_id:
                 continue
             st = str(job.get("state") or "idle")
-            if st in NON_TERMINAL_STATES:
-                pr = self.pm.get(pid)
+            if st not in NON_TERMINAL_STATES:
+                continue
+            pr = self.pm.get(pid)
+            job = dict(job)
+
+            # Invariant I4: if bed heater was commanded before crash, ALWAYS fail closed with
+            # ordered bed=0 -> queue_delete cleanup and never silently resume unattended heating.
+            if job.get("heater_commanded"):
                 self._cleanup_after_heat(pr, job, reason="server_restarted")
                 with self.lock:
-                    job = dict(job)
                     job["state"] = "failed"
                     job["error_code"] = "server_restarted"
                     job["error"] = "Host restarted while print pipeline was active"
                     job["heater_commanded"] = False
                     job["queue_hold_id"] = None
-                    job["updated_at"] = time.time()
+                    job["resume_req"] = None
+                    job["updated_at"] = now_wall
                     self.jobs[pid] = job
                     recovered.append(job)
+                continue
+
+            # Check if the print actually started on the printer before/during restart (no double-send!).
+            live_st = None
+            try:
+                live_st = self.pm.get_status(pr, include_plug=True)
+            except Exception:
+                live_st = None
+            if live_st and live_st.get("connected") and live_st.get("busy"):
+                hold_id = job.get("queue_hold_id")
+                if hold_id is not None:
+                    try:
+                        self.pm.delete_preheat_hold(pr, hold_id)
+                    except Exception:
+                        pass
+                with self.lock:
+                    self.owned_wake_printers.discard(pid)
+                    job["state"] = "printing"
+                    job["verb"] = "Printing"
+                    job["detail"] = "Recovered active print on %s" % pr["name"]
+                    job["error_code"] = None
+                    job["error"] = None
+                    job["heater_commanded"] = False
+                    job["queue_hold_id"] = None
+                    job["resume_req"] = None
+                    job["updated_at"] = now_wall
+                    self.jobs[pid] = job
+                    recovered.append(job)
+                continue
+
+            # Auto-resume non-heated jobs that saved a resumable request and are within retry/age budgets!
+            rreq = job.get("resume_req")
+            attempts = int(job.get("recovery_attempts") or 0)
+            age_s = max(0.0, now_wall - float(job.get("updated_at") or job.get("started_at") or 0.0))
+            src_hint = (rreq or {}).get("source_3mf") or (rreq or {}).get("live_source_3mf")
+            src_ok = bool(src_hint and os.path.isfile(src_hint)) if isinstance(rreq, dict) else False
+            can_resume = (
+                isinstance(rreq, dict)
+                and src_ok
+                and attempts < self.max_recovery_attempts
+                and age_s <= self.max_recovery_age_s
+            )
+            if can_resume:
+                if job.get("queue_hold_id") is not None:
+                    self._cleanup_after_heat(pr, job, reason="auto_resume")
+                cancel_ev = threading.Event()
+                slice_req = dict(rreq.get("slice_req") or {})
+                if isinstance(slice_req.get("slice_key"), list):
+                    sk = slice_req["slice_key"]
+                    slice_req["slice_key"] = build_slice_key(
+                        sk[0] if len(sk) > 0 else "",
+                        sk[1] if len(sk) > 1 else 1,
+                        sk[2] if len(sk) > 2 else "Textured PEI Plate",
+                        sk[3] if len(sk) > 3 else False,
+                        sk[4] if len(sk) > 4 else (),
+                        sk[5] if len(sk) > 5 else (),
+                    )
+                mapping = list(rreq.get("mapping") or job.get("mapping") or [])
+                with self.lock:
+                    job["recovery_attempts"] = attempts + 1
+                    job["state"] = "booting"
+                    job["verb"] = "Recovering…"
+                    job["detail"] = "Resuming after host restart"
+                    job["error_code"] = None
+                    job["error"] = None
+                    job["heater_commanded"] = False
+                    job["queue_hold_id"] = None
+                    job["updated_at"] = now_wall
+                    self.jobs[pid] = job
+                    self._cancel_events[job["job_id"]] = cancel_ev
+                    recovered.append(job)
+                to_resume.append((pr, job["job_id"], slice_req, mapping, cancel_ev, st == "sending"))
+                continue
+
+            # Fallback for non-resumable / expired / exhausted jobs
+            self._cleanup_after_heat(pr, job, reason="server_restarted")
+            with self.lock:
+                job["state"] = "failed"
+                job["error_code"] = "server_restarted"
+                job["error"] = "Host restarted while print pipeline was active"
+                job["heater_commanded"] = False
+                job["queue_hold_id"] = None
+                job["resume_req"] = None
+                job["updated_at"] = now_wall
+                self.jobs[pid] = job
+                recovered.append(job)
+
         if recovered:
             self._persist()
+        for pr, job_id, slice_req, mapping, cancel_ev, from_sending in to_resume:
+            self.start_slice(slice_req)
+            th = threading.Thread(
+                target=self._run_job,
+                args=(pr, job_id, slice_req, mapping, cancel_ev, False, from_sending),
+                daemon=True,
+            )
+            with self.lock:
+                self._workers[pr["id"]] = th
+            th.start()
         return recovered
 
     # --- Owned-Wake & Multi-Printer Selection (I3 / §5.4) ---
@@ -723,6 +862,19 @@ class PrintOrchestrator:
 
         job_id = "job_" + uuid.uuid4().hex[:10]
         cancel_ev = threading.Event()
+        is_dry = bool(req.get("dry_run", False))
+        resume_req = None if is_dry else {
+            "source_3mf": slice_req.get("source_3mf"),
+            "live_source_3mf": slice_req.get("live_source_3mf"),
+            "slice_req": {
+                **slice_req,
+                "slice_key": [
+                    pinned_key[0], pinned_key[1], pinned_key[2], pinned_key[3],
+                    list(pinned_key[4]), list(pinned_key[5]),
+                ],
+            },
+            "mapping": mapping,
+        }
         job = {
             "job_id": job_id,
             "printer_id": pr["id"],
@@ -743,6 +895,8 @@ class PrintOrchestrator:
             "timelapse": timelapse,
             "bed_leveling": bool(calib.get("bed_leveling", True)),
             "mapping": mapping,
+            "resume_req": resume_req,
+            "recovery_attempts": 0,
             "started_at": time.time(),
             "updated_at": time.time(),
         }
@@ -771,7 +925,7 @@ class PrintOrchestrator:
 
         th = threading.Thread(
             target=self._run_job,
-            args=(pr, job_id, slice_req, mapping, cancel_ev, bool(req.get("dry_run", False))),
+            args=(pr, job_id, slice_req, mapping, cancel_ev, is_dry, False),
             daemon=True,
         )
         with self.lock:
@@ -789,6 +943,20 @@ class PrintOrchestrator:
             if ev:
                 ev.set()
         return {"ok": True, "job_id": job["job_id"], "canceling": True}
+
+    def dismiss_job(self, printer_id=None):
+        """Clear a terminal (failed/canceled/finished) job banner cleanly."""
+        pr = self.pm.get(printer_id or self.selected_printer_id)
+        with self.lock:
+            job = self.jobs.get(pr["id"])
+            if not job or job.get("state") in NON_TERMINAL_STATES:
+                return {"ok": False, "error": "cannot dismiss active job"}
+            self.jobs.pop(pr["id"], None)
+            try:
+                self._persist()
+            except Exception:
+                pass
+        return {"ok": True}
 
     def get_job(self, printer_id=None):
         pr = self.pm.get(printer_id or self.selected_printer_id)
@@ -838,7 +1006,49 @@ class PrintOrchestrator:
             th.join(timeout=timeout)
         return self.get_job(pr["id"])
 
-    def _run_job(self, pr, job_id, slice_req, mapping, cancel_ev, dry_run):
+    def _poll_status_resilient(self, pr, include_plug=True, max_errors=3, cancel_ev=None):
+        """Poll printer status tolerating transient gateway/LAN hiccups (raises only after max_errors)."""
+        last_err = None
+        for attempt in range(max(1, int(max_errors))):
+            if cancel_ev and cancel_ev.is_set():
+                return None
+            try:
+                return self.pm.get_status(pr, include_plug=include_plug)
+            except Exception as e:
+                last_err = e
+                if attempt + 1 < max_errors:
+                    self.sleeper(min(self.poll_interval_s, 1.5))
+        raise last_err
+
+    def _wait_for_ams_settle(self, pr, pid, mapping, cancel_ev, allow_ams_boot_wait=False):
+        """Wait for AMS startup RFID/spool scan (ams_status_main != 0) or fresh post-wake AMS handshake."""
+        uses_ams = any(str(m.get("slot") or "").upper() != "EXT" for m in (mapping or ()))
+        if not uses_ams:
+            return True, None, None
+        settle_deadline = self.clock() + self.ams_settle_timeout_s
+        while True:
+            if cancel_ev.is_set():
+                return False, "canceled", "Canceled by user"
+            st = self._poll_status_resilient(pr, include_plug=True, max_errors=3, cancel_ev=cancel_ev)
+            if st is None:
+                return False, "canceled", "Canceled by user"
+            if not st["connected"] or st.get("plug_state") == "OFF":
+                return False, "printer_offline", "Printer is not responding"
+            if st["busy"] or st["drying"]:
+                return False, "printer_busy", "Printer is busy (%s)" % st["state"]
+            ams_busy = _is_ams_busy(st)
+            waiting_post_wake_ams = bool(allow_ams_boot_wait and not st["ams_online"])
+            if not ams_busy and not waiting_post_wake_ams:
+                return True, None, None
+            if self.clock() >= settle_deadline:
+                if not st["ams_online"]:
+                    return False, "ams_offline", "AMS did not finish initializing within %ds" % int(self.ams_settle_timeout_s)
+                return True, None, None
+            detail = "Waiting for AMS spool check" if ams_busy else "Waiting for AMS to come online"
+            self._set_job_state(pid, state="verifying_ams", verb="Checking AMS…", detail=detail)
+            self.sleeper(self.poll_interval_s)
+
+    def _run_job(self, pr, job_id, slice_req, mapping, cancel_ev, dry_run, recover_from_sending=False):
         pid = pr["id"]
 
         def _fail(code, msg):
@@ -846,27 +1056,49 @@ class PrintOrchestrator:
                 cur = dict(self.jobs.get(pid) or {})
             self._cleanup_after_heat(pr, cur, reason=code)
             self._set_job_state(pid, state="failed", verb="Failed", error_code=code, error=msg,
-                                heater_commanded=False, queue_hold_id=None)
+                                heater_commanded=False, queue_hold_id=None, resume_req=None)
 
         def _canceled():
             with self.lock:
                 cur = dict(self.jobs.get(pid) or {})
             self._cleanup_after_heat(pr, cur, reason="canceled")
             self._set_job_state(pid, state="canceled", verb="Canceled", error_code="canceled", error="Canceled by user",
-                                heater_commanded=False, queue_hold_id=None)
+                                heater_commanded=False, queue_hold_id=None, resume_req=None)
 
         try:
+            # If recovering a job that was mid-dispatch ('sending') when the host restarted, wait briefly
+            # to see if the external bsgui process finished starting the print before re-sending (no double-print!).
+            if recover_from_sending and not dry_run:
+                self._set_job_state(pid, state="sending", verb="Recovering…", detail="Checking if print started")
+                self.sleeper(min(4.0, self.poll_interval_s * 2.0))
+                if cancel_ev.is_set():
+                    return _canceled()
+                st_rec = self._poll_status_resilient(pr, include_plug=True, max_errors=3, cancel_ev=cancel_ev)
+                if st_rec and st_rec.get("connected") and st_rec.get("busy"):
+                    with self.lock:
+                        self.owned_wake_printers.discard(pid)
+                    self._set_job_state(
+                        pid, state="printing", verb="Printing",
+                        detail="Recovered active print on %s" % pr["name"],
+                        heater_commanded=False, queue_hold_id=None, resume_req=None,
+                    )
+                    return
+
             # Step 1: Ensure printer is waking / online (dry_run never actuates smart plugs)
+            woke_this_job = False
             if not dry_run:
                 try:
-                    self.wake_printer(pid)
+                    wres = self.wake_printer(pid)
+                    woke_this_job = bool(wres and wres.get("woke"))
                 except Exception:
                     pass
                 boot_deadline = self.clock() + self.boot_timeout_s
                 while True:
                     if cancel_ev.is_set():
                         return _canceled()
-                    st = self.pm.get_status(pr, include_plug=True)
+                    st = self._poll_status_resilient(pr, include_plug=True, max_errors=3, cancel_ev=cancel_ev)
+                    if st is None:
+                        return _canceled()
                     if st["connected"]:
                         break
                     if self.clock() >= boot_deadline:
@@ -894,8 +1126,14 @@ class PrintOrchestrator:
             if not sliced_file or not os.path.isfile(sliced_file):
                 return _fail("slice_failed", "Sliced .gcode.3mf artifact missing")
 
-            # Step 3: Initial Live Printer & AMS Verification (fail-closed)
+            # Step 3: Wait for AMS startup scan (if active) + Live Printer & AMS Verification (fail-closed)
             self._set_job_state(pid, state="verifying_ams", verb="Checking AMS…", detail="Verifying live spools")
+            if not dry_run:
+                ok_ams, err_ams, msg_ams = self._wait_for_ams_settle(
+                    pr, pid, mapping, cancel_ev, allow_ams_boot_wait=woke_this_job
+                )
+                if not ok_ams:
+                    return _canceled() if err_ams == "canceled" else _fail(err_ams, msg_ams)
             ok, err_code, err_msg, _ = self._verify_live_ams_and_idle(pr, mapping)
             if not ok:
                 return _fail(err_code, err_msg)
@@ -940,15 +1178,26 @@ class PrintOrchestrator:
                 except Exception as e:
                     return _fail("preheat_failed", "Failed to set bed temperature: %s" % e)
 
-                # Wait to reach target temperature (within 2 C)
+                # Wait to reach target temperature (within 2 C), tolerating brief gateway blips
                 target_c = cur_job["preheat_temp_c"]
                 warm_deadline = self.clock() + self.warmup_timeout_s
+                warm_drop_streak = 0
                 while True:
                     if cancel_ev.is_set():
                         return _canceled()
-                    st_w = self.pm.get_status(pr, include_plug=True)
-                    if not st_w["connected"] or st_w.get("plug_state") == "OFF":
+                    st_w = self._poll_status_resilient(pr, include_plug=True, max_errors=3, cancel_ev=cancel_ev)
+                    if st_w is None:
+                        return _canceled()
+                    if st_w.get("plug_state") == "OFF":
                         return _fail("printer_offline", "Printer lost power during bed warmup")
+                    if not st_w["connected"]:
+                        warm_drop_streak += 1
+                        if warm_drop_streak >= 3:
+                            return _fail("printer_offline", "Printer lost connection during bed warmup")
+                        self._set_job_state(pid, verb="Reconnecting…", detail="Checking %s during warmup" % pr["name"])
+                        self.sleeper(self.poll_interval_s)
+                        continue
+                    warm_drop_streak = 0
                     if st_w["busy"]:
                         return _fail("printer_busy", "Printer became busy during warmup")
                     bed_now = float((st_w.get("temperatures") or {}).get("bed") or 0.0)
@@ -959,16 +1208,26 @@ class PrintOrchestrator:
                     self._set_job_state(pid, verb="Heating bed…", detail="%.0f°C / %d°C" % (bed_now, target_c))
                     self.sleeper(self.poll_interval_s)
 
-                # Timed soak countdown (monitors plug + AMS mid-soak)
+                # Timed soak countdown (monitors plug + AMS mid-soak, tolerates brief gateway blips)
                 soak_s = cur_job["preheat_duration_min"] * 60.0
                 soak_end = self.clock() + soak_s
+                soak_drop_streak = 0
                 while True:
                     if cancel_ev.is_set():
                         return _canceled()
                     rem = max(0.0, soak_end - self.clock())
-                    st_s = self.pm.get_status(pr, include_plug=True)
-                    if not st_s["connected"] or st_s.get("plug_state") == "OFF":
+                    st_s = self._poll_status_resilient(pr, include_plug=True, max_errors=3, cancel_ev=cancel_ev)
+                    if st_s is None:
+                        return _canceled()
+                    if st_s.get("plug_state") == "OFF":
                         return _fail("printer_offline", "Printer lost power during preheat soak")
+                    if not st_s["connected"]:
+                        soak_drop_streak += 1
+                        if soak_drop_streak >= 3:
+                            return _fail("printer_offline", "Printer lost connection during preheat soak")
+                        self.sleeper(min(self.poll_interval_s, max(0.2, rem)))
+                        continue
+                    soak_drop_streak = 0
                     if st_s["busy"]:
                         return _fail("printer_busy", "Printer became busy during preheat soak")
                     if rem <= 0.0:
@@ -995,20 +1254,51 @@ class PrintOrchestrator:
 
             self._set_job_state(pid, state="sending", verb="Sending…", detail="Dispatching to %s" % pr["name"])
             send_file, stage_dir = _stage_clean_send_file(sliced_file, slice_req)
+            send_res = None
+            max_attempts = 1 if dry_run else (1 + max(0, self.send_retry_max))
             try:
-                send_res = self.pm.send_print(
-                    pr,
-                    file_path=send_file,
-                    plate_num=slice_req["plate_num"],
-                    mapping_slots=slots,
-                    bed_leveling=cur_job["bed_leveling"],
-                    timelapse=cur_job["timelapse"],
-                    skip_objects=slice_req["skip_objects"],
-                    pre_sliced=True,
-                    dry_run=dry_run,
-                )
-            except Exception as e:
-                return _fail("send_failed", str(e))
+                for attempt in range(1, max_attempts + 1):
+                    if cancel_ev.is_set():
+                        return _canceled()
+                    try:
+                        send_res = self.pm.send_print(
+                            pr,
+                            file_path=send_file,
+                            plate_num=slice_req["plate_num"],
+                            mapping_slots=slots,
+                            bed_leveling=cur_job["bed_leveling"],
+                            timelapse=cur_job["timelapse"],
+                            skip_objects=slice_req["skip_objects"],
+                            pre_sliced=True,
+                            dry_run=dry_run,
+                        )
+                        break
+                    except Exception as e:
+                        # Before retrying or failing, check if the print actually started on the printer!
+                        if not dry_run:
+                            try:
+                                post_err_st = self.pm.get_status(pr, include_plug=True)
+                                if post_err_st.get("connected") and post_err_st.get("busy"):
+                                    send_res = {"ok": True, "job": "Started on %s" % pr["name"]}
+                                    break
+                            except Exception:
+                                pass
+                        if attempt < max_attempts and not dry_run and _is_transient_send_error(e) and not cancel_ev.is_set():
+                            self._set_job_state(
+                                pid, state="sending", verb="Retrying send…",
+                                detail="Waiting for %s (%d/%d)" % (pr["name"], attempt + 1, max_attempts),
+                            )
+                            self.sleeper(self.send_retry_delay_s)
+                            if cancel_ev.is_set():
+                                return _canceled()
+                            ok_r, err_r, msg_r = self._wait_for_ams_settle(pr, pid, mapping, cancel_ev)
+                            if not ok_r:
+                                return _canceled() if err_r == "canceled" else _fail(err_r, msg_r)
+                            ok_v, err_v, msg_v, _ = self._verify_live_ams_and_idle(pr, mapping)
+                            if not ok_v:
+                                return _fail(err_v, msg_v)
+                            continue
+                        return _fail("send_failed", str(e))
             finally:
                 if stage_dir:
                     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1017,7 +1307,7 @@ class PrintOrchestrator:
                 self._set_job_state(
                     pid, state="dry_run_ok", verb="Dry Run OK",
                     detail="Validated dialog without printing",
-                    heater_commanded=False, queue_hold_id=None,
+                    heater_commanded=False, queue_hold_id=None, resume_req=None,
                 )
                 return
 
@@ -1032,8 +1322,8 @@ class PrintOrchestrator:
                     pass
             self._set_job_state(
                 pid, state="printing", verb="Printing",
-                detail=str(send_res.get("job") or "Started on %s" % pr["name"]),
-                heater_commanded=False, queue_hold_id=None,
+                detail=str((send_res or {}).get("job") or "Started on %s" % pr["name"]),
+                heater_commanded=False, queue_hold_id=None, resume_req=None,
             )
         except Exception as e:
             _fail("unexpected_error", str(e))

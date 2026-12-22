@@ -720,7 +720,8 @@ export function createPrintUI(ctx) {
     const isOffline = !isCheckingStatus && !st.connected && !isBooting;
     const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
     const isBusy = Boolean(st.connected && (st.busy || st.drying));
-    const amsOffline = Boolean(st.connected && !st.ams_online);
+    const isAmsBusy = Boolean(st.connected && !isBusy && Number(st.ams_status_main || 0) !== 0);
+    const amsOffline = Boolean(st.connected && !st.ams_online && !isAmsBusy);
     const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
       label: 'Textured PEI', asset: 'plate-textured-pei.png', default_temp_c: 55,
     };
@@ -771,7 +772,9 @@ export function createPrintUI(ctx) {
           ? (st.plug_state === 'OFF' ? 'Powered off' : 'Not responding')
           : (isBusy
             ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` ${busyPct}` : ''}`
-            : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`)));
+            : (isAmsBusy
+              ? `<span class="pd-mini-spin"></span> Checking AMS…`
+              : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`))));
 
     el.innerHTML = `
       <div class="pd-head">
@@ -868,12 +871,12 @@ export function createPrintUI(ctx) {
 
       <!-- 2-Up Hardware Cards (Clean 2-line layout: Printer + Build Plate) -->
       <div class="pd-hw-grid">
-        <div class="pd-hw-card ${isBooting || isBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} clickable" id="pd-printer-card" title="${multiPrinter ? 'Switch printer or open dashboard' : 'Open printer dashboard'}">
+        <div class="pd-hw-card ${isBooting || isBusy || isAmsBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} clickable" id="pd-printer-card" title="${multiPrinter ? 'Switch printer or open dashboard' : 'Open printer dashboard'}">
           <div class="pd-hw-top">
             <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
               <strong>${esc(pr.name)}${amsOffline ? ' <span class="pd-ams-warn-tag">⚠ AMS</span>' : ''}</strong>
-              <span class="${isCheckingStatus ? '' : (isBooting || isBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok'))}">${printerSubLine}</span>
+              <span class="${isCheckingStatus ? '' : (isBooting || isBusy || isAmsBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok'))}">${printerSubLine}</span>
             </div>
             ${multiPrinter ? chevronHtml(false) : '<span class="pd-card-chev" aria-hidden="true">›</span>'}
           </div>
@@ -913,7 +916,7 @@ export function createPrintUI(ctx) {
 
       <!-- Gestalt AMS-First Filament Mapping -->
       <div class="pd-sec-row">
-        <span class="pd-sec-title">AMS Filaments ${isBooting || isCheckingStatus ? '<span class="pd-mini-spin"></span>' : ''}</span>
+        <span class="pd-sec-title">AMS Filaments ${isBooting || isCheckingStatus || isAmsBusy ? '<span class="pd-mini-spin"></span>' : ''}</span>
         <button class="pd-link" id="pd-edit-ams">Edit AMS</button>
       </div>
       <div class="pd-map-list">
@@ -976,6 +979,7 @@ export function createPrintUI(ctx) {
       ${activeJob?.state === 'failed' ? `
         <div class="pd-inline-strip err">
           <span><strong>Last job failed:</strong> ${esc(activeJob.error || activeJob.error_code)}</span>
+          <button class="pd-strip-btn" id="pd-dismiss-err" title="Dismiss" aria-label="Dismiss error">✕</button>
         </div>
       ` : ''}
 
@@ -1389,6 +1393,16 @@ export function createPrintUI(ctx) {
     });
     el.querySelectorAll('[data-copt]').forEach((row) => {
       row.onclick = () => { opts.calib[row.dataset.copt] = !opts.calib[row.dataset.copt]; renderDrawer(); };
+    });
+    el.querySelector('#pd-dismiss-err')?.addEventListener('click', async () => {
+      const pid = printCtx?.printer?.id;
+      activeJob = null;
+      if (printCtx) printCtx.job = null;
+      updateTopbarPrintBtn();
+      renderDrawer();
+      try {
+        await apiPost('/api/print/dismiss', { printer_id: pid });
+      } catch (_) {}
     });
     el.querySelector('#pd-heat-tog')?.addEventListener('click', () => {
       opts.preheat.touched = true;

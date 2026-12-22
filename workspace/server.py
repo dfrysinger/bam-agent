@@ -4569,11 +4569,17 @@ class Handler(BaseHTTPRequestHandler):
                     "subtask_name": st.get("subtask_name") or "",
                 })
             hist_count = len(HUB.video_mgr.list_history(limit=200))
+            with HUB.orchestrator.lock:
+                has_active_job = any(
+                    str(j.get("state") or "") in print_pipeline.NON_TERMINAL_STATES
+                    for j in HUB.orchestrator.jobs.values()
+                )
             self._send_json(200, {
                 "ok": True,
                 "selected_printer_id": HUB.orchestrator.selected_printer_id,
                 "printers": pr_list,
                 "history_count": hist_count,
+                "has_active_job": has_active_job,
             })
             return
         if p == "/api/history":
@@ -4715,6 +4721,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/print/cancel":
                 body = self._read_json()
                 self._send_json(200, HUB.orchestrator.cancel_print(body.get("printer_id")))
+                return
+            if p == "/api/print/dismiss":
+                body = self._read_json()
+                self._send_json(200, HUB.orchestrator.dismiss_job(body.get("printer_id")))
                 return
             if p == "/api/print/manual-pick":
                 body = self._read_json()

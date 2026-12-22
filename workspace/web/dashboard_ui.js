@@ -131,6 +131,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (ps === 'FAILED') return { label: 'Failed', cls: 'error' };
     if (ps === 'FINISH') return { label: 'Finished', cls: 'done' };
     if (st.drying) return { label: 'AMS Drying', cls: 'drying' };
+    if (Number(st.ams_status_main || 0) !== 0) return { label: 'Checking AMS…', cls: 'paused' };
     return { label: 'Ready', cls: 'idle' };
   }
 

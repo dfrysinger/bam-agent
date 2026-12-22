@@ -48,12 +48,14 @@ class StubPrinterBackend:
         self.bed_target = 0.0
         self.nozzle = 24.0
         self.ams_online = True
+        self.ams_status_main = 0
         self.trays = [
             {"id": 0, "exists": True, "tray_type": "ASA", "tray_color": "E86A24FF", "remain": 80, "tray_sub_brands": "Bambu ASA", "tray_info_idx": "GFA00"},
             {"id": 1, "exists": True, "tray_type": "PLA", "tray_color": "222222FF", "remain": 60, "tray_sub_brands": "PLA Matte", "tray_info_idx": "GFA01"},
         ]
         self.fail_queue_create = False
         self.fail_send_print = False
+        self.send_print_errors = []  # optional queue of per-attempt errors (None = succeed)
         self.heat_reaches_target = True
         self.on_status_poll = None
         self._queue_seq = 0
@@ -94,6 +96,7 @@ class StubPrinterBackend:
                             "drying": backend.drying,
                             "temperatures": {"bed": backend.bed, "bed_target": backend.bed_target, "nozzle": backend.nozzle, "nozzle_target": 0, "chamber": 30},
                             "ams": ams,
+                            "ams_status_main": backend.ams_status_main,
                         })
                 self._send(404, {"error": "not found"})
 
@@ -132,6 +135,10 @@ class StubPrinterBackend:
                         args = body.get("args") or {}
                         backend.calls.append(("bsgui_" + str(cmd), dict(args)))
                         if cmd == "print":
+                            if backend.send_print_errors:
+                                err_item = backend.send_print_errors.pop(0)
+                                if err_item is not None:
+                                    return self._send(200, {"ok": False, "error": str(err_item), "exit_code": 6})
                             if backend.fail_send_print:
                                 return self._send(200, {"ok": False, "error": "send unconfirmed", "exit_code": 6})
                             backend.state = "PREPARE"
@@ -775,6 +782,114 @@ class TestPrintPipeline(unittest.TestCase):
         st_online = pm.get_status(pr, include_plug=True)
         self.assertTrue(st_online["connected"])
         self.assertEqual(st_online["state"], "IDLE")
+
+    def test_o_resilient_queue_ams_settle_send_retry_and_auto_recovery(self):
+        """Verify AMS startup scan wait, transient send retry (zero double-print), host-restart auto-resume, and dismiss."""
+        # 1. AMS startup RFID scan (ams_status_main=512 for 3 polls) -> waits cleanly and succeeds!
+        self.stub_a.ams_status_main = 512
+        ams_polls = {"n": 0}
+        def _ams_settle_poll(b):
+            ams_polls["n"] += 1
+            if ams_polls["n"] >= 4:
+                b.ams_status_main = 0
+        self.stub_a.on_status_poll = _ams_settle_poll
+        no_heat = self._base_req(options={"video": {}, "calib": {"bed_leveling": True}, "preheat": {"enabled": False}})
+        self.orch.start_print(no_heat)
+        j1 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j1["state"], "printing")
+        self.assertEqual(self.stub_a.ams_status_main, 0)
+
+        # 2. Transient bsgui offline error on attempt 1 -> retries and succeeds on attempt 2!
+        self.stub_a.on_status_poll = None
+        self.stub_a.state = "IDLE"
+        self.stub_a.calls.clear()
+        self.stub_a.send_print_errors = ["printer must be online — connection icon not green", None]
+        self.orch.start_print(no_heat)
+        j2 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j2["state"], "printing")
+        self.assertEqual(len([c for c in self.stub_a.calls if c[0] == "bsgui_print"]), 2)
+
+        # 3. Host restart auto-recovery: resumable non-heated 'sending' job while printer is IDLE auto-resumes & prints!
+        self.stub_a.state = "IDLE"
+        self.stub_a.calls.clear()
+        src_3mf = os.path.join(self.td.name, "recover_src.3mf")
+        with open(src_3mf, "wb") as f:
+            f.write(b"PK\x03\x04dummy")
+        sk = print_pipeline.build_slice_key("sig-rec", 1, "Textured PEI Plate", False, [], [])
+        rec = self.orch.recover_orphaned_jobs({
+            "selected_printer_id": "p1s-a",
+            "owned_wake_printers": ["p1s-a"],
+            "jobs": {
+                "p1s-a": {
+                    "job_id": "job_recover_1",
+                    "printer_id": "p1s-a",
+                    "printer_name": "P1S-A",
+                    "plate_num": 1,
+                    "state": "sending",
+                    "heater_commanded": False,
+                    "queue_hold_id": None,
+                    "bed_leveling": True,
+                    "timelapse": False,
+                    "video_mode": "off",
+                    "preheat_enabled": False,
+                    "preheat_temp_c": 100,
+                    "preheat_duration_min": 30,
+                    "mapping": [{"model_idx": 0, "slot": "A1", "expected_material": "ASA"}],
+                    "recovery_attempts": 0,
+                    "started_at": time.time(),
+                    "updated_at": time.time(),
+                    "resume_req": {
+                        "source_3mf": src_3mf,
+                        "live_source_3mf": src_3mf,
+                        "slice_req": {
+                            "plate_id": "pl_abc1234567",
+                            "plate_label": "Recover Plate",
+                            "slice_key": [sk[0], sk[1], sk[2], sk[3], list(sk[4]), list(sk[5])],
+                            "print_sig": "sig-rec",
+                            "plate_num": 1,
+                            "bed_type": "Textured PEI Plate",
+                            "timelapse": False,
+                            "skip_objects": [],
+                            "resolved_filament_profiles": [],
+                            "source_3mf": src_3mf,
+                            "live_source_3mf": src_3mf,
+                        },
+                        "mapping": [{"model_idx": 0, "slot": "A1", "expected_material": "ASA"}],
+                    },
+                }
+            },
+        })
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["recovery_attempts"], 1)
+        j3 = self.orch.wait_for_job("p1s-a")
+        self.assertEqual(j3["state"], "printing")
+        self.assertEqual(len([c for c in self.stub_a.calls if c[0] == "bsgui_print"]), 1)
+
+        # 4. Host restart while printer ALREADY started RUNNING -> reconciles directly to 'printing' (ZERO duplicate send!)
+        self.stub_a.state = "RUNNING"
+        self.stub_a.calls.clear()
+        rec2 = self.orch.recover_orphaned_jobs({
+            "selected_printer_id": "p1s-a",
+            "owned_wake_printers": ["p1s-a"],
+            "jobs": {
+                "p1s-a": {
+                    "job_id": "job_already_printing",
+                    "printer_id": "p1s-a",
+                    "printer_name": "P1S-A",
+                    "state": "sending",
+                    "heater_commanded": False,
+                    "updated_at": time.time(),
+                }
+            },
+        })
+        self.assertEqual(rec2[0]["state"], "printing")
+        self.assertEqual([c for c in self.stub_a.calls if c[0] == "bsgui_print"], [])
+
+        # 5. dismiss_job clears terminal job cleanly
+        self.orch.jobs["p1s-a"]["state"] = "failed"
+        d_res = self.orch.dismiss_job("p1s-a")
+        self.assertTrue(d_res["ok"])
+        self.assertIsNone(self.orch.get_job("p1s-a"))
 
 
 if __name__ == "__main__":
