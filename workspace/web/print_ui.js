@@ -1,6 +1,15 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from '/progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from '/ui_motion.js';
+import {
+  normalizeVideoMode,
+  videoSummaryLabel,
+  autoPowerSummaryLabel,
+  renderVideoOptionPanel,
+  renderAutoPowerOptionPanel,
+  renderOptionsGridHtml,
+  bindOptionsGridEvents,
+} from '/options_grid.js';
 
 const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
 const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
@@ -42,7 +51,9 @@ export function createPrintUI(ctx) {
   let featureMode = 'time'; // 'time' | 'weight'
   let warningsOpen = false;
   let openAmsDropdownIdx = null;
-  let openOptPop = null; // null | 'video' | 'calib' | 'preheat' | 'plate'
+  let openOptPop = null; // null | 'video' | 'auto_power' | 'calib' | 'preheat' | 'plate'
+  let animateOptPop = null; // tracks freshly opened tile for smooth enter animation without re-animating on inner clicks
+  let autoPowerRulesOpen = false;
   let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
   let lastRunningSliceKey = null;
   let lastRunningPlateId = null;
@@ -173,15 +184,18 @@ export function createPrintUI(ctx) {
       opts.video.fail_only = false;
     }
     if (ctx?.auto_power && typeof ctx.auto_power === 'object') {
-      opts.auto_power.enabled = Boolean(ctx.auto_power.enabled);
-      opts.auto_power.delay_min = Number(ctx.auto_power.delay_min || 60);
-      opts.auto_power.cool_nozzle_c = Number(ctx.auto_power.cool_nozzle_c || 50);
+      opts.auto_power = {
+        ...opts.auto_power,
+        ...ctx.auto_power,
+        enabled: Boolean(ctx.auto_power.enabled),
+        delay_min: Number(ctx.auto_power.delay_min || 60),
+        cool_nozzle_c: Number(ctx.auto_power.cool_nozzle_c || 50),
+      };
     }
   }
 
   function autoPowerClosedLabel() {
-    if (!opts.auto_power.enabled) return 'Off';
-    return `${opts.auto_power.delay_min}m delay`;
+    return autoPowerSummaryLabel(opts.auto_power);
   }
 
   async function apiGet(url) {
@@ -206,15 +220,11 @@ export function createPrintUI(ctx) {
 
   function videoClosedLabel() {
     const hostCap = Boolean(printCtx?.printer?.capabilities?.host_video_capture);
-    const hi = hostCap && opts.video.hifps;
-    const fo = hi && opts.video.fail_only;
-    const tl = opts.video.timelapse;
-    if (hi && fo && tl) return 'Failures + TL';
-    if (hi && tl) return 'All + TL';
-    if (hi && fo) return 'Failures Only';
-    if (hi) return 'All Prints';
-    if (tl) return 'Timelapse';
-    return 'Off';
+    return videoSummaryLabel({
+      mode: normalizeVideoMode(opts.video),
+      timelapse: opts.video.timelapse,
+      hostCap,
+    });
   }
 
   function calibClosedLabel() {
@@ -887,30 +897,58 @@ export function createPrintUI(ctx) {
         ${(printCtx.mappings || []).map((m) => renderAmsMappingCardHtml(m, amsOffline)).join('')}
       </div>
 
-      <!-- 2x2 Per-Printer Options Grid (Video | Auto Off | Calib | Preheat) -->
-      <div class="pd-opt4-grid">
-        <button class="pd-opt3-btn ${openOptPop === 'video' ? 'open' : ''}" id="pd-opt-video">
-          <strong><span>Video</span> ${chevronHtml(openOptPop === 'video')}</strong>
-          <span>${esc(videoClosedLabel())}</span>
-        </button>
-        <button class="pd-opt3-btn ${opts.auto_power.enabled ? 'auto-on' : ''} ${openOptPop === 'auto_power' ? 'open' : ''}" id="pd-opt-autopower">
-          <strong><span>Auto Off</span> ${chevronHtml(openOptPop === 'auto_power')}</strong>
-          <span>${esc(autoPowerClosedLabel())}</span>
-        </button>
-        <button class="pd-opt3-btn ${openOptPop === 'calib' ? 'open' : ''}" id="pd-opt-calib">
-          <strong><span>Calib</span> ${chevronHtml(openOptPop === 'calib')}</strong>
-          <span>${esc(calibClosedLabel())}</span>
-        </button>
-        <button class="pd-opt3-btn ${opts.preheat.enabled ? 'heat-on' : ''} ${openOptPop === 'preheat' ? 'open' : ''}" id="pd-opt-preheat">
-          <strong><span>Preheat</span> ${chevronHtml(openOptPop === 'preheat')}</strong>
-          <span>${esc(preheatClosedLabel())}</span>
-        </button>
-      </div>
-
-      ${openOptPop === 'video' ? `<div class="ui-acc" data-acc-enter="video"><div class="ui-acc-inner">${renderVideoPopoverHtml()}</div></div>` : ''}
-      ${openOptPop === 'auto_power' ? `<div class="ui-acc" data-acc-enter="auto_power"><div class="ui-acc-inner">${renderAutoPowerPopoverHtml()}</div></div>` : ''}
-      ${openOptPop === 'calib' ? `<div class="ui-acc" data-acc-enter="calib"><div class="ui-acc-inner">${renderCalibPopoverHtml()}</div></div>` : ''}
-      ${openOptPop === 'preheat' ? `<div class="ui-acc" data-acc-enter="preheat"><div class="ui-acc-inner">${renderPreheatPopoverHtml()}</div></div>` : ''}
+      <!-- Shared Animated 2x2 Options Grid (each tile expands directly beneath its own row) -->
+      ${renderOptionsGridHtml({
+        cols: 2,
+        openKey: ['video', 'auto_power', 'calib', 'preheat'].includes(openOptPop) ? openOptPop : null,
+        animateKey: animateOptPop,
+        items: [
+          {
+            key: 'video',
+            id: 'pd-opt-video',
+            title: 'Video',
+            summary: videoClosedLabel(),
+            renderPanel: () => renderVideoOptionPanel({
+              mode: normalizeVideoMode(opts.video),
+              timelapse: opts.video.timelapse,
+              hostCap: Boolean(printCtx?.printer?.capabilities?.host_video_capture),
+              includeTimelapse: true,
+              ffmpegAvailable: printCtx?.video?.ffmpeg_available !== false,
+              recording: Boolean(printCtx?.video?.recording),
+              rendering: Boolean(printCtx?.video?.rendering),
+              frameCount: Number(printCtx?.video?.frame_count || 0),
+            }),
+          },
+          {
+            key: 'auto_power',
+            id: 'pd-opt-autopower',
+            title: 'Auto Off',
+            summary: autoPowerClosedLabel(),
+            accentClass: opts.auto_power.enabled ? 'auto-on' : '',
+            renderPanel: () => renderAutoPowerOptionPanel({
+              ap: opts.auto_power,
+              printerName: pr.name,
+              showRules: true,
+              rulesExpanded: autoPowerRulesOpen,
+            }),
+          },
+          {
+            key: 'calib',
+            id: 'pd-opt-calib',
+            title: 'Calib',
+            summary: calibClosedLabel(),
+            renderPanel: () => renderCalibPopoverHtml(),
+          },
+          {
+            key: 'preheat',
+            id: 'pd-opt-preheat',
+            title: 'Preheat',
+            summary: preheatClosedLabel(),
+            accentClass: opts.preheat.enabled ? 'heat-on' : '',
+            renderPanel: () => renderPreheatPopoverHtml(),
+          },
+        ],
+      })}
 
       ${activeJob?.state === 'failed' ? `
         <div class="pd-inline-strip err">
@@ -929,6 +967,7 @@ export function createPrintUI(ctx) {
 
     bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
     animateAccordionsIn(el);
+    animateOptPop = null;
     if (showBootBar) {
       progMgr.bind(bKey, el.querySelector('#pd-boot-fill'));
     }
@@ -1068,38 +1107,6 @@ export function createPrintUI(ctx) {
             <span class="pd-grams-col">${b.default_temp_c}°C</span>
           </button>
         `).join('')}
-      </div>
-    `;
-  }
-
-  function renderVideoPopoverHtml() {
-    const hostCap = Boolean(printCtx?.printer?.capabilities?.host_video_capture);
-    return `
-      <div class="pd-chk-pop">
-        ${hostCap ? `
-          <div class="pd-chk-row" data-vopt="hifps"><span class="pl-chk ${opts.video.hifps ? 'on' : ''}">${opts.video.hifps ? '✓' : ''}</span><div><strong>High-FPS Video</strong><small>Continuous host camera capture</small></div></div>
-          <div class="pd-chk-row sub" data-vopt="fail_only"><span class="pl-chk ${opts.video.fail_only ? 'on' : ''}">${opts.video.fail_only ? '✓' : ''}</span><div><strong>Keep Only on Failure</strong><small>Auto-deletes if print succeeds</small></div></div>
-        ` : ''}
-        <div class="pd-chk-row" data-vopt="timelapse"><span class="pl-chk ${opts.video.timelapse ? 'on' : ''}">${opts.video.timelapse ? '✓' : ''}</span><div><strong>Bambu SD Timelapse</strong><small>On-printer layer timelapse</small></div></div>
-      </div>
-    `;
-  }
-
-  function renderAutoPowerPopoverHtml() {
-    const prName = printCtx?.printer?.name || 'printer';
-    return `
-      <div class="pd-chk-pop">
-        <div class="pg-row">
-          <div><strong>Auto Power-Off (${esc(prName)})</strong><small>Saved per printer · synced with Dashboard</small></div>
-          <button class="pg-tog ${opts.auto_power.enabled ? 'on' : ''}" id="pd-ap-tog"></button>
-        </div>
-        <div class="pd-heat-sec">
-          <div class="pd-sec-title">Idle Delay After Finish / Dry</div>
-          <div class="pg-chips">
-            ${[30, 60, 90, 120].map((m) => `<button class="pg-chip ${opts.auto_power.delay_min === m ? 'on' : ''}" data-apmin="${m}">${m}m</button>`).join('')}
-          </div>
-        </div>
-        <div class="pd-heat-desc">${opts.auto_power.enabled ? `Powers off <strong>${opts.auto_power.delay_min}m</strong> after print/dry once nozzle cools below ${opts.auto_power.cool_nozzle_c}°C.` : 'Auto power-off disabled for this printer.'}</div>
       </div>
     `;
   }
@@ -1292,37 +1299,15 @@ export function createPrintUI(ctx) {
       b.onclick = () => { openAmsDropdownIdx = null; subView = 'ams_list'; renderDrawer(); };
     });
 
-    // 2x2 Options Grid
-    el.querySelector('#pd-opt-video').onclick = () => { openOptPop = openOptPop === 'video' ? null : 'video'; renderDrawer(); };
-    el.querySelector('#pd-opt-autopower').onclick = () => { openOptPop = openOptPop === 'auto_power' ? null : 'auto_power'; renderDrawer(); };
-    el.querySelector('#pd-opt-calib').onclick = () => { openOptPop = openOptPop === 'calib' ? null : 'calib'; renderDrawer(); };
-    el.querySelector('#pd-opt-preheat').onclick = () => { openOptPop = openOptPop === 'preheat' ? null : 'preheat'; renderDrawer(); };
-
-    el.querySelectorAll('[data-vopt]').forEach((row) => {
-      row.onclick = async () => {
-        const k = row.dataset.vopt;
-        opts.video[k] = !opts.video[k];
-        if (k === 'hifps' && !opts.video.hifps) opts.video.fail_only = false;
-        if (k === 'fail_only' && opts.video.fail_only) opts.video.hifps = true;
-        renderDrawer();
-        if (k === 'hifps' || k === 'fail_only') {
-          const pid = printCtx?.printer?.id;
-          if (pid) {
-            const mode = !opts.video.hifps ? 'off' : (opts.video.fail_only ? 'hifps_fail' : 'hifps');
-            try {
-              const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/video/config`, { mode });
-              if (res.video && printCtx) printCtx.video = res.video;
-            } catch (e) { toast(`Video save failed: ${e.message}`, 2800); }
-          }
-        }
-        if (k === 'timelapse') triggerSpeculativeSlice({ force: true });
-      };
-    });
+    // Shared Animated 2x2 Options Grid
     const saveAutoPower = async (patch) => {
       const pid = printCtx?.printer?.id;
       if (!pid) return;
+      const body = patch.toggle ? { enabled: !opts.auto_power.enabled } : patch;
+      opts.auto_power = { ...opts.auto_power, ...body };
+      renderDrawer();
       try {
-        const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/auto-power`, patch);
+        const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/auto-power`, body);
         if (res.auto_power && printCtx) {
           printCtx.auto_power = res.auto_power;
           hydratePrinterAutomationOpts(printCtx);
@@ -1330,19 +1315,35 @@ export function createPrintUI(ctx) {
         renderDrawer();
       } catch (e) { toast(`Auto power-off save failed: ${e.message}`, 2800); }
     };
-    el.querySelector('#pd-ap-tog')?.addEventListener('click', () => {
-      opts.auto_power.enabled = !opts.auto_power.enabled;
-      renderDrawer();
-      saveAutoPower({ enabled: opts.auto_power.enabled });
-    });
-    el.querySelectorAll('[data-apmin]').forEach((b) => {
-      b.onclick = () => {
-        const mins = Number(b.dataset.apmin);
-        opts.auto_power.enabled = true;
-        opts.auto_power.delay_min = mins;
+    bindOptionsGridEvents(el, {
+      openKey: ['video', 'auto_power', 'calib', 'preheat'].includes(openOptPop) ? openOptPop : null,
+      onSetOpenKey: (nextKey, { animated } = {}) => {
+        openOptPop = nextKey;
+        animateOptPop = animated ? nextKey : null;
         renderDrawer();
-        saveAutoPower({ enabled: true, delay_min: mins });
-      };
+      },
+      onVideoMode: async (mode) => {
+        opts.video.hifps = mode !== 'off';
+        opts.video.fail_only = mode === 'hifps_fail';
+        renderDrawer();
+        const pid = printCtx?.printer?.id;
+        if (pid) {
+          try {
+            const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/video/config`, { mode });
+            if (res.video && printCtx) printCtx.video = res.video;
+          } catch (e) { toast(`Video save failed: ${e.message}`, 2800); }
+        }
+      },
+      onTimelapse: () => {
+        opts.video.timelapse = !opts.video.timelapse;
+        renderDrawer();
+        triggerSpeculativeSlice({ force: true });
+      },
+      onAutoPowerPatch: (patch) => saveAutoPower(patch),
+      onToggleApRules: () => {
+        autoPowerRulesOpen = !autoPowerRulesOpen;
+        renderDrawer();
+      },
     });
     el.querySelectorAll('[data-copt]').forEach((row) => {
       row.onclick = () => { opts.calib[row.dataset.copt] = !opts.calib[row.dataset.copt]; renderDrawer(); };

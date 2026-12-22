@@ -4,6 +4,14 @@
 
 import { AssemblyView } from './assembly_view.js';
 import { openSheet, closeSheet } from './ui_motion.js';
+import {
+  videoSummaryLabel,
+  autoPowerSummaryLabel,
+  renderVideoOptionPanel,
+  renderAutoPowerOptionPanel,
+  renderOptionsGridHtml,
+  bindOptionsGridEvents,
+} from './options_grid.js';
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -71,10 +79,12 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
   let dash = null;
   let pollTimer = null;
   let snapTimer = null;
+  let camFrameTimer = null;
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
   let camFullscreen = false;
   let camFsChromeHidden = false;
   let camUseSnapshot = false;
+  let camLoaded = false;
   let followLive = true;
   let manualLayerIdx = null;
   let sliceColorMode = 'feature';
@@ -86,6 +96,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
   let busyAction = null;
   let confirmAction = null; // { action, title, body, danger, payload }
   let tempEditor = null; // 'nozzle' | 'bed' | null
+  let openDashOpt = null; // null | 'video' | 'auto_power'
+  let animateDashOpt = null;
   let autoPowerExpanded = false;
   let activeClipUrl = null;
   let activeClipTitle = null;
@@ -309,9 +321,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     }, 3000);
   }
 
+  function stopCamFrameWatch() {
+    if (camFrameTimer) { clearInterval(camFrameTimer); camFrameTimer = null; }
+  }
+
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     stopSnapPoll();
+    stopCamFrameWatch();
   }
 
   async function open(prId = null) {
@@ -322,6 +339,10 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     activeClipUrl = null;
     activeClipTitle = null;
     camUseSnapshot = false;
+    camLoaded = false;
+    openDashOpt = null;
+    animateDashOpt = null;
+    heroMode = 'camera';
     render();
     openSheet(root(), scrim());
     await refreshDashboard();
@@ -419,30 +440,47 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     const a3 = dash?.active_3d || {};
     const cam = dash?.camera || {};
     const vid = dash?.video || {};
-    const has3DSliced = Boolean(a3.available && a3.has_gcode);
-    const has3DModel = Boolean(a3.available && a3.has_mesh);
+    const active = isPrintingState(st);
+    const has3DSliced = Boolean(active && a3.available && a3.has_gcode);
+    const has3DModel = Boolean(active && a3.available && a3.has_mesh);
+    if (!active && heroMode !== 'camera') heroMode = 'camera';
     const camSrc = cam.available
       ? (camUseSnapshot ? `${cam.snapshot_url}?t=${Date.now()}` : cam.stream_url)
       : '';
+    const printerOff = !st.connected && st.plug_state === 'OFF';
+    const camConnecting = Boolean(cam.available && !camLoaded && !printerOff);
 
     return `
       <div class="db-hero">
         <div class="db-hero-top">
           <div class="db-hero-tabs" role="tablist">
             <button class="db-htab ${heroMode === 'camera' ? 'active' : ''}" data-hero="camera">Camera</button>
-            <button class="db-htab ${heroMode === '3d_sliced' ? 'active' : ''}" data-hero="3d_sliced" ${has3DSliced ? '' : 'disabled'}>3D Sliced</button>
-            <button class="db-htab ${heroMode === '3d_model' ? 'active' : ''}" data-hero="3d_model" ${has3DModel ? '' : 'disabled'}>3D Model</button>
+            ${active ? `
+              <button class="db-htab ${heroMode === '3d_sliced' ? 'active' : ''}" data-hero="3d_sliced" ${has3DSliced ? '' : 'disabled'}>3D Sliced</button>
+              <button class="db-htab ${heroMode === '3d_model' ? 'active' : ''}" data-hero="3d_model" ${has3DModel ? '' : 'disabled'}>3D Model</button>
+            ` : ''}
           </div>
           ${vid.recording ? '<div class="db-hero-actions"><span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span></div>' : ''}
         </div>
 
         <div class="db-hero-stage">
           <div class="db-cam-wrap ${heroMode === 'camera' ? '' : 'hidden'}">
-            ${cam.available && !camFullscreen
-              ? `<img id="db-cam-img" class="db-cam-img" src="${esc(camSrc)}" alt="Printer camera" />`
-              : (!cam.available ? '<div class="db-cam-empty">Camera unavailable</div>' : '')}
+            ${cam.available && !camFullscreen && !printerOff
+              ? `<img id="db-cam-img" class="db-cam-img ${camLoaded ? 'loaded' : ''}" src="${esc(camSrc)}" alt="Printer camera" />`
+              : (printerOff
+                ? '<div class="db-cam-empty">Printer powered off</div>'
+                : (!cam.available ? '<div class="db-cam-empty">Camera unavailable</div>' : ''))}
+            ${cam.available && !printerOff ? `
+              <div id="db-cam-loading" class="db-cam-loading ${camConnecting ? '' : 'hidden'}">
+                <div class="db-cam-shimmer"></div>
+                <div class="db-cam-load-badge">
+                  <span class="pd-mini-spin white"></span>
+                  <span>Connecting to camera…</span>
+                </div>
+              </div>
+            ` : ''}
             <div id="db-cam-fallback" class="db-cam-empty hidden">Waiting for camera frame…</div>
-            ${cam.available ? `
+            ${cam.available && !printerOff ? `
               <button class="db-cam-fs-btn" data-act="cam-fullscreen" title="Fullscreen video" aria-label="Fullscreen video">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
               </button>
@@ -557,33 +595,35 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
 
             ${buildHeroHtml()}
 
-            <!-- Live Progress Card -->
-            <section class="db-card db-prog-card">
-              <div class="db-prog-head">
-                <div class="db-prog-title-wrap">
-                  <div class="db-prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
-                  <div class="db-prog-stage">${esc(sm.label)}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</div>
+            <!-- Live Progress Card (shown only when a print is active or just finished/failed) -->
+            ${(active || st?.state === 'FINISH' || st?.state === 'FAILED') ? `
+              <section class="db-card db-prog-card">
+                <div class="db-prog-head">
+                  <div class="db-prog-title-wrap">
+                    <div class="db-prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
+                    <div class="db-prog-stage">${esc(sm.label)}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</div>
+                  </div>
+                  <div class="db-prog-pct ${sm.cls}">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
                 </div>
-                <div class="db-prog-pct ${sm.cls}">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
-              </div>
-              <div class="db-prog-track">
-                <div class="db-prog-fill ${sm.cls}" style="width:${active || st?.state === 'FINISH' ? pct : 0}%"></div>
-              </div>
-              <div class="db-stat-grid">
-                <div class="db-stat">
-                  <span class="db-stat-lbl">Layer</span>
-                  <span class="db-stat-val">${esc(layerStr)}</span>
+                <div class="db-prog-track">
+                  <div class="db-prog-fill ${sm.cls}" style="width:${active || st?.state === 'FINISH' ? pct : 0}%"></div>
                 </div>
-                <div class="db-stat">
-                  <span class="db-stat-lbl">Remaining</span>
-                  <span class="db-stat-val">${esc(remStr)}</span>
+                <div class="db-stat-grid">
+                  <div class="db-stat">
+                    <span class="db-stat-lbl">Layer</span>
+                    <span class="db-stat-val">${esc(layerStr)}</span>
+                  </div>
+                  <div class="db-stat">
+                    <span class="db-stat-lbl">Remaining</span>
+                    <span class="db-stat-val">${esc(remStr)}</span>
+                  </div>
+                  <div class="db-stat">
+                    <span class="db-stat-lbl">Done at</span>
+                    <span class="db-stat-val">${esc(etaStr)}</span>
+                  </div>
                 </div>
-                <div class="db-stat">
-                  <span class="db-stat-lbl">Done at</span>
-                  <span class="db-stat-val">${esc(etaStr)}</span>
-                </div>
-              </div>
-            </section>
+              </section>
+            ` : ''}
 
             <!-- Guarded Controls -->
             ${st?.connected ? `
@@ -686,57 +726,54 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
               </div>
             </section>
 
-            <!-- Built-in Automation: Auto Power-Off + Smart Plug + Built-in Video Recording -->
+            <!-- Shared Per-Printer Automation & Power Card (same animated options grid as Print Drawer!) -->
             <section class="db-card">
               <div class="db-card-head">
                 <span class="db-sec-title">Power &amp; Recording</span>
-                <span class="db-sec-hint">Built-in · No HA required</span>
+                <span class="db-sec-hint">Saved per printer</span>
               </div>
 
-              <!-- Auto Power-Off row -->
-              <div class="db-auto-row">
-                <div class="db-auto-info">
-                  <div class="db-auto-title">Auto Power-Off</div>
-                  <div class="db-auto-sub">
-                    ${ap.armed
-                      ? `<span class="db-warn-txt">${esc(ap.hold_reason || `Shutting off in ${fmtSeconds(ap.remaining_s)}`)}</span>`
-                      : (ap.enabled
-                          ? `Off ${ap.delay_min || 60}m after print/dry (nozzle &lt; ${ap.cool_nozzle_c || 50}°C)`
-                          : 'Disabled (toggle on to manage power here)')}
-                  </div>
-                </div>
-                <div class="db-auto-right">
-                  ${ap.armed ? '<button class="db-pill-btn warn" data-act="cancel-autopower">Cancel</button>' : ''}
-                  <button class="db-switch ${ap.enabled ? 'on' : ''}" data-act="toggle-autopower" role="switch" aria-checked="${ap.enabled ? 'true' : 'false'}">
-                    <span class="db-switch-knob"></span>
-                  </button>
-                </div>
-              </div>
+              ${renderOptionsGridHtml({
+                cols: 2,
+                openKey: openDashOpt,
+                animateKey: animateDashOpt,
+                items: [
+                  {
+                    key: 'video',
+                    title: 'Video',
+                    summary: videoSummaryLabel({ mode: vid.mode, hostCap: true }),
+                    renderPanel: () => renderVideoOptionPanel({
+                      mode: vid.mode || 'off',
+                      hostCap: true,
+                      includeTimelapse: false,
+                      ffmpegAvailable: vid.ffmpeg_available !== false,
+                      recording: Boolean(vid.recording),
+                      rendering: Boolean(vid.rendering),
+                      frameCount: Number(vid.frame_count || 0),
+                    }),
+                  },
+                  {
+                    key: 'auto_power',
+                    title: 'Auto Off',
+                    summary: autoPowerSummaryLabel(ap),
+                    accentClass: ap.enabled ? 'auto-on' : '',
+                    renderPanel: () => renderAutoPowerOptionPanel({
+                      ap,
+                      printerName: pr.name,
+                      showRules: true,
+                      rulesExpanded: autoPowerExpanded,
+                    }),
+                  },
+                ],
+              })}
 
-              ${ap.enabled ? `
-                <div class="db-auto-opts">
-                  <div class="db-speed-row">
-                    <span class="db-row-lbl">Delay</span>
-                    <div class="db-seg-group">
-                      ${[30, 60, 90, 120].map((m) => `
-                        <button class="db-seg ${Number(ap.delay_min) === m ? 'active' : ''}" data-ap-delay="${m}">${m}m</button>
-                      `).join('')}
-                    </div>
-                  </div>
-                  <button class="db-link-btn" data-act="toggle-ap-rules">
-                    ${autoPowerExpanded ? 'Hide safety rules ▴' : 'Safety rules (AMS dry hold, nozzle cooldown, failure) ▾'}
-                  </button>
-                  ${autoPowerExpanded ? `
-                    <div class="db-rules-list">
-                      <label class="db-check"><input type="checkbox" data-ap-flag="on_finish" ${ap.on_finish ? 'checked' : ''} /> Power off after finished print</label>
-                      <label class="db-check"><input type="checkbox" data-ap-flag="on_dry" ${ap.on_dry ? 'checked' : ''} /> Hold during AMS dry &amp; power off after</label>
-                      <label class="db-check"><input type="checkbox" data-ap-flag="on_failure" ${ap.on_failure ? 'checked' : ''} /> Power off after uncancelled failure (waits for clip)</label>
-                    </div>
-                  ` : ''}
+              ${ap.armed ? `
+                <div class="db-armed-banner">
+                  <span class="db-warn-txt">${esc(ap.hold_reason || `Powering off in ${fmtSeconds(ap.remaining_s)}`)}</span>
+                  <button class="db-pill-btn warn" data-act="cancel-autopower">Cancel</button>
                 </div>
               ` : ''}
 
-              <!-- Smart Plug Manual Power -->
               ${pr.has_smart_plug || st?.plug_state ? `
                 <div class="db-auto-row db-divider-top">
                   <div class="db-auto-info">
@@ -751,47 +788,32 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
                   </button>
                 </div>
               ` : ''}
+            </section>
 
-              <!-- Built-in Video Recorder -->
-              <div class="db-auto-row db-divider-top">
-                <div class="db-auto-info">
-                  <div class="db-auto-title">Print Video Recorder</div>
-                  <div class="db-auto-sub">
-                    ${vid.rendering ? 'Encoding MP4 clip…'
-                      : (vid.recording ? `Recording · ${vid.frame_count || 0} frames`
-                        : (vid.ffmpeg_available ? 'Captures frames locally into MP4 clips' : 'Install ffmpeg on host to enable MP4 recording'))}
-                  </div>
-                </div>
+            <!-- Recent Recordings Thumbnail Strip + History Link -->
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Recent Recordings</span>
+                <button class="db-link-btn" data-act="open-history">History →</button>
               </div>
-              <div class="db-seg-group db-vid-seg">
-                <button class="db-seg ${vid.mode === 'hifps' ? 'active' : ''}" data-vid-mode="hifps">All Prints</button>
-                <button class="db-seg ${vid.mode === 'hifps_fail' ? 'active' : ''}" data-vid-mode="hifps_fail">Failures Only</button>
-                <button class="db-seg ${vid.mode === 'off' ? 'active' : ''}" data-vid-mode="off">Off</button>
-              </div>
-
-              ${activeClipUrl ? `
-                <div class="db-video-player">
-                  <div class="db-vp-head">
-                    <span>${esc(activeClipTitle || 'Recorded Clip')}</span>
-                    <button class="db-link-btn" data-act="close-clip">Close</button>
-                  </div>
-                  <video class="db-video-el" src="${esc(activeClipUrl)}" controls playsinline autoplay></video>
+              ${clips.length ? `
+                <div class="db-thumb-strip">
+                  ${clips.slice(0, 6).map((c) => `
+                    <button class="db-thumb-card" data-clip-id="${esc(c.clip_id)}" data-clip-url="${esc(c.url || '')}" data-clip-title="${esc(c.name || c.clip_id)}">
+                      <div class="db-thumb-media">
+                        ${c.poster_url
+                          ? `<img src="${esc(c.poster_url)}" alt="" loading="lazy" />`
+                          : '<span class="db-thumb-fallback">▶</span>'}
+                        <span class="db-thumb-dot ${c.kind === 'failure' ? 'fail' : 'ok'}"></span>
+                        <span class="db-thumb-dur">${esc(fmtSeconds(c.duration_s || 0))}</span>
+                        <span class="db-thumb-play">▶</span>
+                      </div>
+                      <div class="db-thumb-title">${esc(c.name || c.clip_id)}</div>
+                      <div class="db-thumb-sub">${esc(fmtRelTime(c.created_at))}</div>
+                    </button>
+                  `).join('')}
                 </div>
-              ` : ''}
-
-              <div class="db-clips-list">
-                <div class="db-clips-hdr-row">
-                  <div class="db-clips-hdr">Recent Recordings${clips.length ? ` (${clips.length})` : ''}</div>
-                  <button class="db-link-btn" data-act="open-history">View All History →</button>
-                </div>
-                ${clips.length ? clips.slice(0, 3).map((c) => `
-                  <button class="db-clip-row" data-clip-id="${esc(c.clip_id)}" data-clip-url="${esc(c.url || '')}" data-clip-title="${esc(c.name || c.clip_id)}">
-                    <span class="db-clip-badge ${c.kind === 'failure' ? 'fail' : 'ok'}">${c.kind === 'failure' ? 'Failure' : 'Print'}</span>
-                    <span class="db-clip-name">${esc(c.name || c.clip_id)}</span>
-                    <span class="db-clip-meta">${esc(fmtSeconds(c.duration_s || 0))} · ${esc(fmtBytes(c.size_bytes))} · ${esc(fmtRelTime(c.created_at))}</span>
-                  </button>
-                `).join('') : '<div class="db-muted" style="font-size:12px">No recordings yet — completed prints appear here.</div>'}
-              </div>
+              ` : '<div class="db-muted" style="font-size:12.5px">No recordings yet — finished prints appear here.</div>'}
             </section>
           `}
         </div>
@@ -847,6 +869,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     if (newScrollEl && prevScrollTop > 0) newScrollEl.scrollTop = prevScrollTop;
 
     wireEvents();
+    animateDashOpt = null;
     if (heroMode !== 'camera') renderHeroOverlay();
     startSnapPollIfNeeded();
   }
@@ -856,21 +879,40 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     if (!el) return;
 
     const camImg = $('db-cam-img');
+    stopCamFrameWatch();
     if (camImg) {
+      const markCamReady = () => {
+        if (camLoaded) return;
+        camLoaded = true;
+        stopCamFrameWatch();
+        camImg.classList.add('loaded');
+        $('db-cam-loading')?.classList.add('hidden');
+        $('db-cam-fallback')?.classList.add('hidden');
+      };
+      if (camImg.naturalWidth > 0) {
+        markCamReady();
+      } else {
+        // Infinite multipart/x-mixed-replace MJPEG streams don't always fire onload/complete,
+        // so poll naturalWidth lightly until frame 1 decodes!
+        camFrameTimer = setInterval(() => {
+          const cur = $('db-cam-img');
+          if (!isOpen || heroMode !== 'camera' || !cur) { stopCamFrameWatch(); return; }
+          if (cur.naturalWidth > 0) markCamReady();
+        }, 120);
+      }
       camImg.onerror = () => {
         if (!camUseSnapshot && dash?.camera?.snapshot_url) {
           camUseSnapshot = true;
           camImg.src = `${dash.camera.snapshot_url}?t=${Date.now()}`;
           startSnapPollIfNeeded();
         } else {
+          stopCamFrameWatch();
+          $('db-cam-loading')?.classList.add('hidden');
           const fb = $('db-cam-fallback');
           if (fb) fb.classList.remove('hidden');
         }
       };
-      camImg.onload = () => {
-        const fb = $('db-cam-fallback');
-        if (fb) fb.classList.add('hidden');
-      };
+      camImg.onload = markCamReady;
     }
 
     const slider = $('db-3d-layer-slider');
@@ -891,6 +933,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
           const img = $('db-cam-img');
           if (img) img.src = '';
           stopSnapPoll();
+        }
+        if (next === 'camera') {
+          camLoaded = false;
         }
         heroMode = next;
         render();
@@ -950,20 +995,27 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
       });
     });
 
-    el.querySelectorAll('[data-ap-delay]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        updateAutoPower({ delay_min: Number(btn.dataset.apDelay) }, `Auto power-off delay: ${btn.dataset.apDelay}m`);
-      });
-    });
-
-    el.querySelectorAll('[data-ap-flag]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        updateAutoPower({ [inp.dataset.apFlag]: Boolean(inp.checked) });
-      });
-    });
-
-    el.querySelectorAll('[data-vid-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => updateVideoMode(btn.dataset.vidMode));
+    bindOptionsGridEvents(el, {
+      openKey: openDashOpt,
+      onSetOpenKey: (nextKey, { animated } = {}) => {
+        openDashOpt = nextKey;
+        animateDashOpt = animated ? nextKey : null;
+        render();
+      },
+      onVideoMode: (mode) => updateVideoMode(mode),
+      onAutoPowerPatch: (patch) => {
+        if (patch.toggle) {
+          const next = !dash?.auto_power?.enabled;
+          updateAutoPower({ enabled: next }, next ? 'Auto power-off enabled' : 'Auto power-off disabled');
+        } else {
+          const lbl = patch.delay_min ? `Auto power-off delay: ${patch.delay_min}m` : '';
+          updateAutoPower(patch, lbl);
+        }
+      },
+      onToggleApRules: () => {
+        autoPowerExpanded = !autoPowerExpanded;
+        render();
+      },
     });
 
     el.querySelectorAll('[data-clip-id]').forEach((btn) => {
