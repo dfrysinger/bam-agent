@@ -2203,7 +2203,17 @@ class WorkspaceHub:
                                         nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
                                         if nd != prev[0] or nr != prev[1]:
                                             hit_shell[bid] = (nd, nr)
-                                if np > 0:
+                                if ns > 0 and np == 0:
+                                    # Single support branch stays see-through so the wall behind it gets smoothed,
+                                    # while 4-5 stacked solid support trunks eventually stop the ray instead of
+                                    # pulling invisible far-away bricks 180mm behind a dense tree-support forest!
+                                    if not (cam_inside_box and step_i == 0):
+                                        act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
+                                        s_dens = ns / float(act_l)
+                                        opaque_depth += (0.45 if s_dens >= 8.0 else 0.15)
+                                        if opaque_depth >= opaque_stop:
+                                            break
+                                elif np > 0:
                                     if eff_int > 0:
                                         pi = hit_int.get(bid)
                                         if pi is None:
@@ -2317,7 +2327,7 @@ class WorkspaceHub:
             def _foveal_score(bm):
                 d_cam, r_ndc = bm
                 d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
-                return r_ndc + d_rel * 0.45
+                return r_ndc * 0.80 + d_rel * 0.65
 
             shell_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_shell.items()]
             int_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_int.items()]
@@ -2347,14 +2357,14 @@ class WorkspaceHub:
 
             def _tol_for(fsc, is_int=False):
                 if is_int:
-                    if fsc < 0.55:
+                    if fsc < 0.65:
                         return 0.012 if tight_fovea else 0.0
-                    if fsc < 1.05:
+                    if fsc < 1.15:
                         return 0.035
                     return 0.070
-                if fsc < 0.55:
+                if fsc < 0.65:
                     return 0.012 if tight_fovea else 0.0
-                if fsc < 1.05:
+                if fsc < 1.15:
                     return 0.025
                 return 0.055
 
@@ -2444,9 +2454,9 @@ class WorkspaceHub:
                             dst.extend(ss)
                     used_segs += icnt
 
-            # True concentric screen-space foveal rings:
+            # True concentric screen-space foveal + proximity rings:
             # Within each ring: 1) part outer/surface walls -> 2) visible inner walls/infill -> 3) pure support bricks!
-            for r_lo, r_hi in ((0.0, 0.55), (0.55, 1.05), (1.05, 1e9)):
+            for r_lo, r_hi in ((0.0, 0.65), (0.65, 1.15), (1.15, 1e9)):
                 _fill_shell_tier([(b, s) for b, s in part_scored if r_lo <= s < r_hi])
                 _fill_int_tier([(b, s) for b, s in int_scored if r_lo <= s < r_hi])
                 _fill_shell_tier([(b, s) for b, s in supp_only_scored if r_lo <= s < r_hi])
