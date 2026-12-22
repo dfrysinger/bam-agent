@@ -5993,4 +5993,25 @@ export class AssemblyView {
     };
     return { top: proj(topCenter), center: proj(center) };
   }
+
+  dispose() {
+    this._anim = null;
+    this._dirtyFrames = 0;
+    this._rafScheduled = false;
+    try { this.clearSlice3D?.(); } catch (_) {}
+    try { this.clearRegionPatch?.(); } catch (_) {}
+    try {
+      for (const rec of this.partMeshes.values()) {
+        rec.mesh?.geometry?.dispose?.();
+        rec.mesh?.material?.dispose?.();
+        rec.edgesGeo?.dispose?.();
+      }
+      this.partMeshes.clear();
+    } catch (_) {}
+    try { this.controls?.dispose?.(); } catch (_) {}
+    try {
+      this.renderer?.dispose?.();
+      this.renderer?.domElement?.remove?.();
+    } catch (_) {}
+  }
 }

@@ -1,0 +1,1004 @@
+// Full-Screen Live Printing Dashboard — interactive Camera + Live-Tracking 3D Sliced/Model View,
+// guarded controls, live temperatures, AMS status, built-in video recording & clips, and standalone
+// auto power-off (zero Home Assistant dependency).
+
+import { AssemblyView } from './assembly_view.js';
+import { openSheet, closeSheet } from './ui_motion.js';
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtMinutes(mins) {
+  const m = Math.max(0, Math.round(Number(mins) || 0));
+  if (m < 1) return '<1m';
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  return h > 0 ? (r > 0 ? `${h}h ${r}m` : `${h}h`) : `${r}m`;
+}
+
+function fmtSeconds(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  return fmtMinutes(s / 60);
+}
+
+function fmtEtaClock(remMin) {
+  if (!Number.isFinite(Number(remMin)) || Number(remMin) <= 0) return '—';
+  const eta = new Date(Date.now() + Number(remMin) * 60000);
+  return eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function fmtBytes(b) {
+  const n = Number(b) || 0;
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function fmtRelTime(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts) * 1000);
+  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+async function apiGet(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+async function apiPost(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
+  let isOpen = false;
+  let printerId = 'p1s-default';
+  let dash = null;
+  let pollTimer = null;
+  let snapTimer = null;
+  let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
+  let heroExpanded = false;
+  let camUseSnapshot = false;
+  let followLive = true;
+  let manualLayerIdx = null;
+  let sliceColorMode = 'feature';
+  let dashView = null;
+  let loaded3dSig = null;
+  let loaded3dHasSlice = false;
+  let loaded3dHasMesh = false;
+  let loading3d = false;
+  let busyAction = null;
+  let confirmAction = null; // { action, title, body, danger, payload }
+  let tempEditor = null; // 'nozzle' | 'bed' | null
+  let autoPowerExpanded = false;
+  let activeClipUrl = null;
+  let activeClipTitle = null;
+
+  function root() { return $('printer-dashboard'); }
+  function scrim() { return $('printer-dashboard-scrim'); }
+
+  function isPrintingState(st) {
+    if (!st || !st.connected) return false;
+    const ps = String(st.state || '').toUpperCase();
+    return Boolean(st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED', 'SLICING'].includes(ps));
+  }
+
+  function statusMeta(st) {
+    if (!st) return { label: 'Loading…', cls: 'idle' };
+    if (!st.connected) {
+      if (st.plug_state === 'OFF') return { label: 'Powered Off', cls: 'off' };
+      return { label: 'Offline', cls: 'off' };
+    }
+    const ps = String(st.state || 'IDLE').toUpperCase();
+    if (ps === 'RUNNING') return { label: st.stage_label || 'Printing', cls: 'printing' };
+    if (ps === 'PREPARE' || ps === 'SLICING') return { label: st.stage_label || 'Preparing', cls: 'printing' };
+    if (ps === 'PAUSE' || ps === 'PAUSED') return { label: st.stage_label || 'Paused', cls: 'paused' };
+    if (ps === 'FAILED') return { label: 'Failed', cls: 'error' };
+    if (ps === 'FINISH') return { label: 'Finished', cls: 'done' };
+    if (st.drying) return { label: 'AMS Drying', cls: 'drying' };
+    return { label: 'Ready', cls: 'idle' };
+  }
+
+  // ==================== 3D LIVE VIEWER MANAGEMENT ====================
+
+  function mountDash3D() {
+    const host = $('db-3d-host');
+    if (!host) return null;
+    if (dashView && dashView.host === host) {
+      dashView.resize();
+      return dashView;
+    }
+    if (dashView) {
+      try { dashView.dispose?.(); } catch (_) {}
+      dashView = null;
+    }
+    dashView = new AssemblyView(host, {
+      onCameraChange: () => {},
+      onSelectPart: () => {},
+      onDropPin: () => {},
+      onSelectPin: () => {},
+    });
+    dashView.resize();
+    return dashView;
+  }
+
+  function sync3DToLiveProgress() {
+    if (!dashView || !dashView.slice3d) return;
+    const st = dash?.status;
+    const layers = dashView.slice3d.hdr?.layers || [];
+    if (!layers.length) return;
+    let targetIdx = layers.length - 1;
+    let segInLayer = null;
+    if (followLive && st && st.connected && Number(st.layer_num) > 0) {
+      const liveL = Number(st.layer_num);
+      // Match by exact layer number (1-based) or clamp to valid index
+      const found = layers.findIndex((l) => Number(l.layer) >= liveL);
+      targetIdx = found >= 0 ? found : Math.min(layers.length - 1, Math.max(0, liveL - 1));
+      // Estimate intra-layer segment progress smoothly when total_layers & mc_percent align
+      const lay = layers[targetIdx];
+      const totalCnt = Number(lay?.count) || 0;
+      if (totalCnt > 4 && Number(st.total_layers) > 0 && Number.isFinite(Number(st.progress))) {
+        const expectedPerLayer = 100 / Math.max(1, Number(st.total_layers));
+        const rem = Number(st.progress) - (liveL - 1) * expectedPerLayer;
+        if (rem > 0 && rem < expectedPerLayer) {
+          const frac = Math.max(0.08, Math.min(1.0, rem / expectedPerLayer));
+          segInLayer = Math.max(1, Math.round(frac * totalCnt));
+        }
+      }
+      manualLayerIdx = targetIdx;
+    } else if (manualLayerIdx !== null) {
+      targetIdx = Math.max(0, Math.min(layers.length - 1, manualLayerIdx));
+    }
+    dashView.setSlice3DLayerIndex(targetIdx, segInLayer, { avoidClipping: false });
+    dashView.setSlice3DColorMode?.(sliceColorMode);
+    update3DOverlayReadout();
+  }
+
+  function update3DOverlayReadout() {
+    const badge = $('db-3d-layer-badge');
+    const slider = $('db-3d-layer-slider');
+    const followBtn = $('db-3d-follow-btn');
+    const st = dash?.status;
+    const layers = dashView?.slice3d?.hdr?.layers || [];
+    if (badge) {
+      if (heroMode === '3d_model') {
+        badge.textContent = '3D Model';
+      } else if (layers.length) {
+        const idx = Math.max(0, Math.min(layers.length - 1, manualLayerIdx ?? (layers.length - 1)));
+        const layNum = layers[idx]?.layer || (idx + 1);
+        const tot = Number(st?.total_layers) || layers.length;
+        badge.textContent = (followLive && isPrintingState(st))
+          ? `Live · L${layNum} / ${tot}`
+          : `L${layNum} / ${tot}`;
+      } else {
+        badge.textContent = loading3d ? 'Loading 3D…' : '3D Preview';
+      }
+    }
+    if (slider && layers.length) {
+      slider.max = String(layers.length - 1);
+      slider.value = String(Math.max(0, Math.min(layers.length - 1, manualLayerIdx ?? (layers.length - 1))));
+    }
+    if (followBtn) {
+      followBtn.classList.toggle('active', followLive);
+      followBtn.textContent = followLive ? '● Live' : 'Sync';
+      followBtn.classList.toggle('hidden', heroMode !== '3d_sliced' || !isPrintingState(st));
+    }
+  }
+
+  async function ensureActive3DLoaded() {
+    const a3 = dash?.active_3d;
+    if (!a3 || !a3.available) return;
+    if (heroMode === 'camera') return;
+    const view = mountDash3D();
+    if (!view) return;
+
+    const needReload = loaded3dSig !== a3.sig;
+    if (needReload && !loading3d) {
+      loading3d = true;
+      loaded3dHasSlice = false;
+      loaded3dHasMesh = false;
+      renderHeroOverlay();
+      try {
+        // Load 3D mesh first (fast) if available
+        if (a3.has_mesh && a3.mesh_url && a3.mesh_part_base) {
+          const metaRes = await fetch(a3.mesh_url, { cache: 'no-store' });
+          if (metaRes.ok) {
+            const meta = await metaRes.json();
+            const fetchPart = async (partId) => {
+              const r = await fetch(`${a3.mesh_part_base}/${encodeURIComponent(partId)}`, { cache: 'no-store' });
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              return r.arrayBuffer();
+            };
+            await view.loadAssembly(meta, null, null, fetchPart);
+            loaded3dHasMesh = true;
+          }
+        }
+        // Load 3D sliced toolpaths if available
+        if (a3.has_gcode && a3.slice_url) {
+          const sRes = await fetch(a3.slice_url, { cache: 'no-store' });
+          if (sRes.ok) {
+            const sBuf = await sRes.arrayBuffer();
+            view.loadSlice3D(sBuf);
+            loaded3dHasSlice = true;
+          }
+        }
+        loaded3dSig = a3.sig;
+        view.fitCamera('iso', false);
+      } catch (e) {
+        toast(`3D preview load error: ${e.message}`, 3000);
+      } finally {
+        loading3d = false;
+      }
+    }
+
+    if (view) {
+      const mode = (heroMode === '3d_sliced' && loaded3dHasSlice) ? 'sliced' : 'model';
+      view.setView3DMode(mode);
+      if (mode === 'sliced') sync3DToLiveProgress();
+      view.resize();
+      renderHeroOverlay();
+    }
+  }
+
+  function renderHeroOverlay() {
+    const spin = $('db-3d-loading');
+    if (spin) spin.classList.toggle('hidden', !loading3d);
+    const bar = $('db-3d-controls');
+    if (bar) bar.classList.toggle('hidden', heroMode !== '3d_sliced' || !loaded3dHasSlice);
+    update3DOverlayReadout();
+  }
+
+  // ==================== CAMERA SNAPSHOT FALLBACK ====================
+
+  function stopSnapPoll() {
+    if (snapTimer) { clearInterval(snapTimer); snapTimer = null; }
+  }
+
+  function startSnapPollIfNeeded() {
+    stopSnapPoll();
+    if (!isOpen || heroMode !== 'camera' || !camUseSnapshot) return;
+    snapTimer = setInterval(() => {
+      const img = $('db-cam-img');
+      if (img && dash?.camera?.snapshot_url) {
+        img.src = `${dash.camera.snapshot_url}?t=${Date.now()}`;
+      }
+    }, 2000);
+  }
+
+  // ==================== DATA POLLING & LIFECYCLE ====================
+
+  async function refreshDashboard({ silent = false } = {}) {
+    try {
+      const data = await apiGet(`/api/printers/${encodeURIComponent(printerId)}/dashboard`);
+      dash = data;
+      render();
+      if (heroMode !== 'camera') {
+        ensureActive3DLoaded();
+        if (heroMode === '3d_sliced' && loaded3dHasSlice) sync3DToLiveProgress();
+      }
+    } catch (e) {
+      if (!silent) toast(`Dashboard error: ${e.message}`, 3000);
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => {
+      if (!isOpen || document.hidden) return;
+      refreshDashboard({ silent: true });
+    }, 3000);
+  }
+
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    stopSnapPoll();
+  }
+
+  async function open(prId = null) {
+    if (prId) printerId = prId;
+    isOpen = true;
+    confirmAction = null;
+    tempEditor = null;
+    activeClipUrl = null;
+    activeClipTitle = null;
+    camUseSnapshot = false;
+    render();
+    openSheet(root(), scrim());
+    await refreshDashboard();
+    startPolling();
+  }
+
+  function close() {
+    isOpen = false;
+    stopPolling();
+    // Disconnect MJPEG stream cleanly when closing dashboard
+    const img = $('db-cam-img');
+    if (img) img.src = '';
+    if (dashView) {
+      try { dashView.dispose?.(); } catch (_) {}
+      dashView = null;
+      loaded3dSig = null;
+      loaded3dHasSlice = false;
+      loaded3dHasMesh = false;
+    }
+    closeSheet(root(), scrim());
+  }
+
+  // ==================== ACTIONS ====================
+
+  async function runControl(action, payload = {}, label = '') {
+    if (busyAction) return;
+    busyAction = action;
+    confirmAction = null;
+    render();
+    try {
+      await apiPost(`/api/printers/${encodeURIComponent(printerId)}/control`, { action, ...payload });
+      if (label) toast(label, 2200);
+      await refreshDashboard({ silent: true });
+    } catch (e) {
+      toast(`${action} failed: ${e.message}`, 3500);
+    } finally {
+      busyAction = null;
+      render();
+    }
+  }
+
+  async function updateAutoPower(patch, msg = '') {
+    try {
+      const r = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/auto-power`, patch);
+      if (dash && r.auto_power) dash.auto_power = r.auto_power;
+      if (msg) toast(msg, 2200);
+      render();
+    } catch (e) {
+      toast(`Auto power-off error: ${e.message}`, 3500);
+    }
+  }
+
+  async function updateVideoMode(mode) {
+    try {
+      const r = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/video/config`, { mode });
+      if (dash && r.video) dash.video = r.video;
+      const labels = { hifps: 'Recording all prints', hifps_fail: 'Recording failures only', off: 'Video recording off' };
+      toast(labels[mode] || mode, 2000);
+      render();
+    } catch (e) {
+      toast(`Video config error: ${e.message}`, 3500);
+    }
+  }
+
+  // ==================== RENDERING ====================
+
+  function buildHeroHtml() {
+    const st = dash?.status || {};
+    const a3 = dash?.active_3d || {};
+    const cam = dash?.camera || {};
+    const vid = dash?.video || {};
+    const has3DSliced = Boolean(a3.available && a3.has_gcode);
+    const has3DModel = Boolean(a3.available && a3.has_mesh);
+    const camSrc = cam.available
+      ? (camUseSnapshot ? `${cam.snapshot_url}?t=${Date.now()}` : cam.stream_url)
+      : '';
+
+    return `
+      <div class="db-hero ${heroExpanded ? 'expanded' : ''}">
+        <div class="db-hero-top">
+          <div class="db-hero-tabs" role="tablist">
+            <button class="db-htab ${heroMode === 'camera' ? 'active' : ''}" data-hero="camera">Camera</button>
+            <button class="db-htab ${heroMode === '3d_sliced' ? 'active' : ''}" data-hero="3d_sliced" ${has3DSliced ? '' : 'disabled'}>3D Sliced</button>
+            <button class="db-htab ${heroMode === '3d_model' ? 'active' : ''}" data-hero="3d_model" ${has3DModel ? '' : 'disabled'}>3D Model</button>
+          </div>
+          <div class="db-hero-actions">
+            ${vid.recording ? '<span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span>' : ''}
+            ${heroMode === 'camera' && st.connected ? `
+              <button class="db-icon-pill ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" title="Chamber light">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
+              </button>
+            ` : ''}
+            <button class="db-icon-pill" data-act="expand-hero" title="${heroExpanded ? 'Collapse view' : 'Expand view'}">
+              ${heroExpanded
+                ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>'
+                : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>'}
+            </button>
+          </div>
+        </div>
+
+        <div class="db-hero-stage">
+          <div class="db-cam-wrap ${heroMode === 'camera' ? '' : 'hidden'}">
+            ${cam.available
+              ? `<img id="db-cam-img" class="db-cam-img" src="${esc(camSrc)}" alt="Printer camera" />`
+              : '<div class="db-cam-empty">Camera unavailable</div>'}
+            <div id="db-cam-fallback" class="db-cam-empty hidden">Waiting for camera frame…</div>
+          </div>
+
+          <div class="db-3d-wrap ${heroMode !== 'camera' ? '' : 'hidden'}">
+            <div id="db-3d-host" class="db-3d-host"></div>
+            <div id="db-3d-loading" class="db-3d-loading ${loading3d ? '' : 'hidden'}">
+              <span class="pd-mini-spin white"></span><span>Loading 3D view…</span>
+            </div>
+            <div class="db-3d-badges">
+              <span id="db-3d-layer-badge" class="db-3d-badge">3D Preview</span>
+              <button id="db-3d-follow-btn" class="db-3d-pill ${followLive ? 'active' : ''} ${isPrintingState(st) && heroMode === '3d_sliced' ? '' : 'hidden'}" data-act="toggle-follow">
+                ${followLive ? '● Live' : 'Sync'}
+              </button>
+            </div>
+            <div class="db-3d-presets">
+              <button class="db-3d-chip" data-preset="iso">Iso</button>
+              <button class="db-3d-chip" data-preset="top">Top</button>
+              <button class="db-3d-chip" data-preset="front">Front</button>
+              ${heroMode === '3d_sliced' ? `
+                <button class="db-3d-chip ${sliceColorMode === 'filament' ? 'active' : ''}" data-act="toggle-slice-color">
+                  ${sliceColorMode === 'filament' ? 'Filament' : 'Feature'}
+                </button>
+              ` : ''}
+            </div>
+            <div id="db-3d-controls" class="db-3d-slider-bar ${heroMode === '3d_sliced' && loaded3dHasSlice ? '' : 'hidden'}">
+              <input id="db-3d-layer-slider" class="db-3d-slider" type="range" min="0" max="1" value="0" aria-label="Inspect layer" />
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const el = root();
+    if (!el || !isOpen) return;
+
+    // Preserve scroll position, active WebGL 3D host, AND live MJPEG camera element across 3s polls!
+    const prevScrollEl = el.querySelector('.db-scroll');
+    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+    const existing3dHost = $('db-3d-host');
+    const preserve3d = Boolean(dashView && existing3dHost);
+    if (preserve3d) existing3dHost.remove();
+    const existingCamImg = $('db-cam-img');
+    const preserveCam = Boolean(heroMode === 'camera' && !camUseSnapshot && existingCamImg && existingCamImg.getAttribute('src'));
+    if (preserveCam) existingCamImg.remove();
+
+    const pr = dash?.printer || { id: printerId, name: 'Printer', model: 'P1S' };
+    const st = dash?.status || null;
+    const sm = statusMeta(st);
+    const active = isPrintingState(st);
+    const paused = st && ['PAUSE', 'PAUSED'].includes(String(st.state || '').toUpperCase());
+    const pct = (st && st.connected && Number.isFinite(Number(st.progress))) ? Math.max(0, Math.min(100, Math.round(Number(st.progress)))) : 0;
+    const taskName = st?.subtask_name || dash?.active_3d?.name || dash?.job?.plate_name || 'No active print';
+    const layerStr = (st?.total_layers > 0) ? `${st.layer_num || 0} / ${st.total_layers}` : '—';
+    const remStr = (active && st?.remaining_min != null) ? fmtMinutes(st.remaining_min) : '—';
+    const etaStr = (active && st?.remaining_min != null) ? fmtEtaClock(st.remaining_min) : '—';
+    const temps = st?.temperatures || {};
+    const hms = st?.hms_errors || [];
+    const hasErr = hms.length > 0 || Number(st?.print_error || 0) !== 0;
+    const ap = dash?.auto_power || {};
+    const vid = dash?.video || {};
+    const clips = dash?.clips || [];
+    const ams0 = (st?.ams_units && st.ams_units[0]) || null;
+    const rawTrays = st?.trays || [];
+    const extTray = st?.ext_tray || null;
+    // Deduplicate EXT slot: prefer live printer vt_tray when connected
+    const trays = extTray
+      ? [...rawTrays.filter((t) => String(t.slot || '').toUpperCase() !== 'EXT'), extTray]
+      : rawTrays;
+    const speeds = dash?.speed_levels || [
+      { level: 1, label: 'Silent', pct: 50 },
+      { level: 2, label: 'Standard', pct: 100 },
+      { level: 3, label: 'Sport', pct: 124 },
+      { level: 4, label: 'Ludicrous', pct: 166 },
+    ];
+    const multiPrinter = (dash?.printers || []).length > 1;
+
+    el.innerHTML = `
+      <div class="db-shell">
+        <header class="db-header">
+          <div class="db-head-left">
+            <span class="db-status-dot ${sm.cls}"></span>
+            <div class="db-head-titles">
+              <div class="db-head-name">${esc(pr.name)}${multiPrinter ? ' ▾' : ''}</div>
+              <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${esc(st.wifi_signal)}` : ''}</div>
+            </div>
+          </div>
+          <div class="db-head-right">
+            <button class="db-head-btn" data-act="open-print-drawer" title="Open Print Drawer">Print New</button>
+            <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
+          </div>
+        </header>
+
+        <div class="db-scroll">
+          ${!dash ? `
+            <div class="db-card db-skel-card">
+              <div class="shimmer-block" style="height:210px;border-radius:14px"></div>
+              <div class="shimmer-block" style="height:72px;border-radius:12px;margin-top:12px"></div>
+              <div class="shimmer-block" style="height:64px;border-radius:12px;margin-top:10px"></div>
+            </div>
+          ` : `
+            ${hasErr ? `
+              <div class="db-alert-card">
+                <div class="db-alert-title">⚠ Printer Alert</div>
+                <div class="db-alert-body">
+                  ${hms.map((e) => `<div><code>${esc(e.code || e.attr || 'HMS')}</code> ${esc(e.msg || e.error || 'Check printer')}</div>`).join('')}
+                  ${Number(st?.print_error || 0) !== 0 && !hms.length ? `<div>Error code <code>${esc(st.print_error)}</code> — inspect the printer before resuming.</div>` : ''}
+                </div>
+              </div>
+            ` : ''}
+
+            ${buildHeroHtml()}
+
+            <!-- Live Progress Card -->
+            <section class="db-card db-prog-card">
+              <div class="db-prog-head">
+                <div class="db-prog-title-wrap">
+                  <div class="db-prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
+                  <div class="db-prog-stage">${esc(sm.label)}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</div>
+                </div>
+                <div class="db-prog-pct ${sm.cls}">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
+              </div>
+              <div class="db-prog-track">
+                <div class="db-prog-fill ${sm.cls}" style="width:${active || st?.state === 'FINISH' ? pct : 0}%"></div>
+              </div>
+              <div class="db-stat-grid">
+                <div class="db-stat">
+                  <span class="db-stat-lbl">Layer</span>
+                  <span class="db-stat-val">${esc(layerStr)}</span>
+                </div>
+                <div class="db-stat">
+                  <span class="db-stat-lbl">Remaining</span>
+                  <span class="db-stat-val">${esc(remStr)}</span>
+                </div>
+                <div class="db-stat">
+                  <span class="db-stat-lbl">Done at</span>
+                  <span class="db-stat-val">${esc(etaStr)}</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- Guarded Controls -->
+            ${st?.connected ? `
+              <section class="db-card db-ctrl-card">
+                ${active ? `
+                  <div class="db-ctrl-row">
+                    ${paused
+                      ? `<button class="db-btn db-btn-go" data-confirm="resume" ${busyAction ? 'disabled' : ''}>▶ Resume</button>`
+                      : `<button class="db-btn db-btn-warn" data-confirm="pause" ${busyAction ? 'disabled' : ''}>⏸ Pause</button>`}
+                    <button class="db-btn db-btn-danger" data-confirm="stop" ${busyAction ? 'disabled' : ''}>■ Stop</button>
+                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" ${busyAction ? 'disabled' : ''}>
+                      ${st.chamber_light ? '💡 On' : '💡 Off'}
+                    </button>
+                  </div>
+                  <div class="db-speed-row">
+                    <span class="db-row-lbl">Speed</span>
+                    <div class="db-seg-group">
+                      ${speeds.map((sp) => `
+                        <button class="db-seg ${Number(st.speed_level) === sp.level ? 'active' : ''}" data-speed="${sp.level}" ${busyAction ? 'disabled' : ''}>
+                          ${esc(sp.label)}
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                ` : `
+                  <div class="db-ctrl-row">
+                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" ${busyAction ? 'disabled' : ''}>
+                      ${st.chamber_light ? '💡 Light On' : '💡 Light Off'}
+                    </button>
+                    <button class="db-btn db-btn-primary" data-act="open-print-drawer">Start New Print</button>
+                  </div>
+                `}
+              </section>
+            ` : ''}
+
+            <!-- Temperatures -->
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Temperatures</span>
+                ${st?.connected && (!active || paused) ? '<span class="db-sec-hint">Tap Nozzle or Bed to set</span>' : ''}
+              </div>
+              <div class="db-temp-grid">
+                <button class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
+                  <span class="db-temp-lbl">Nozzle</span>
+                  <span class="db-temp-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
+                  <span class="db-temp-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
+                </button>
+                <button class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
+                  <span class="db-temp-lbl">Bed</span>
+                  <span class="db-temp-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
+                  <span class="db-temp-tgt">${temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off'}</span>
+                </button>
+                <div class="db-temp-tile static">
+                  <span class="db-temp-lbl">Chamber</span>
+                  <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
+                  <span class="db-temp-tgt">Ambient</span>
+                </div>
+              </div>
+              ${tempEditor ? `
+                <div class="db-temp-editor">
+                  <span class="db-row-lbl">${tempEditor === 'nozzle' ? 'Nozzle target' : 'Bed target'}</span>
+                  <div class="db-preset-pills">
+                    ${(tempEditor === 'nozzle' ? [0, 140, 200, 220, 250] : [0, 55, 65, 80, 100]).map((c) => `
+                      <button class="db-pill-btn" data-set-temp="${tempEditor}:${c}">${c === 0 ? 'Off' : `${c}°C`}</button>
+                    `).join('')}
+                  </div>
+                </div>
+              ` : ''}
+            </section>
+
+            <!-- AMS & Filaments -->
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">AMS &amp; Filaments</span>
+                <div class="db-ams-meta">
+                  ${st?.drying ? `<span class="db-dry-pill">Drying${ams0?.dry_time ? ` · ${fmtMinutes(ams0.dry_time)}` : ''}</span>` : ''}
+                  ${ams0?.temp != null ? `<span>${Math.round(ams0.temp)}°C</span>` : ''}
+                  ${ams0?.humidity_pct != null ? `<span>${Math.round(ams0.humidity_pct)}% RH</span>` : ''}
+                  ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
+                </div>
+              </div>
+              <div class="db-ams-grid">
+                ${trays.map((tr) => {
+                  const isAct = st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase();
+                  const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
+                  const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
+                  return `
+                    <div class="db-tray ${isAct ? 'active' : ''}">
+                      <div class="db-tray-top">
+                        <span class="db-swatch" style="background:${esc(tr.color_hex || '#888')}"></span>
+                        <span class="db-tray-slot">${esc(tr.slot)}</span>
+                        ${isAct ? '<span class="db-tray-live">●</span>' : ''}
+                      </div>
+                      <div class="db-tray-mat">${esc(tr.material || 'PLA')}</div>
+                      <div class="db-tray-sub">${isExt ? 'External' : (rem != null ? `${rem}%` : esc((tr.name || '').slice(0, 12) || 'Loaded'))}</div>
+                    </div>
+                  `;
+                }).join('')}
+                ${!trays.length ? '<div class="db-muted">No AMS slots reported</div>' : ''}
+              </div>
+            </section>
+
+            <!-- Built-in Automation: Auto Power-Off + Smart Plug + Built-in Video Recording -->
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Power &amp; Recording</span>
+                <span class="db-sec-hint">Built-in · No HA required</span>
+              </div>
+
+              <!-- Auto Power-Off row -->
+              <div class="db-auto-row">
+                <div class="db-auto-info">
+                  <div class="db-auto-title">Auto Power-Off</div>
+                  <div class="db-auto-sub">
+                    ${ap.armed
+                      ? `<span class="db-warn-txt">${esc(ap.hold_reason || `Shutting off in ${fmtSeconds(ap.remaining_s)}`)}</span>`
+                      : (ap.enabled
+                          ? `Off ${ap.delay_min || 60}m after print/dry (nozzle &lt; ${ap.cool_nozzle_c || 50}°C)`
+                          : 'Disabled (toggle on to manage power here)')}
+                  </div>
+                </div>
+                <div class="db-auto-right">
+                  ${ap.armed ? '<button class="db-pill-btn warn" data-act="cancel-autopower">Cancel</button>' : ''}
+                  <button class="db-switch ${ap.enabled ? 'on' : ''}" data-act="toggle-autopower" role="switch" aria-checked="${ap.enabled ? 'true' : 'false'}">
+                    <span class="db-switch-knob"></span>
+                  </button>
+                </div>
+              </div>
+
+              ${ap.enabled ? `
+                <div class="db-auto-opts">
+                  <div class="db-speed-row">
+                    <span class="db-row-lbl">Delay</span>
+                    <div class="db-seg-group">
+                      ${[30, 60, 90, 120].map((m) => `
+                        <button class="db-seg ${Number(ap.delay_min) === m ? 'active' : ''}" data-ap-delay="${m}">${m}m</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <button class="db-link-btn" data-act="toggle-ap-rules">
+                    ${autoPowerExpanded ? 'Hide safety rules ▴' : 'Safety rules (AMS dry hold, nozzle cooldown, failure) ▾'}
+                  </button>
+                  ${autoPowerExpanded ? `
+                    <div class="db-rules-list">
+                      <label class="db-check"><input type="checkbox" data-ap-flag="on_finish" ${ap.on_finish ? 'checked' : ''} /> Power off after finished print</label>
+                      <label class="db-check"><input type="checkbox" data-ap-flag="on_dry" ${ap.on_dry ? 'checked' : ''} /> Hold during AMS dry &amp; power off after</label>
+                      <label class="db-check"><input type="checkbox" data-ap-flag="on_failure" ${ap.on_failure ? 'checked' : ''} /> Power off after uncancelled failure (waits for clip)</label>
+                    </div>
+                  ` : ''}
+                </div>
+              ` : ''}
+
+              <!-- Smart Plug Manual Power -->
+              ${pr.has_smart_plug || st?.plug_state ? `
+                <div class="db-auto-row db-divider-top">
+                  <div class="db-auto-info">
+                    <div class="db-auto-title">Printer Mains Power</div>
+                    <div class="db-auto-sub">
+                      ${st?.plug_state ? `Plug ${esc(st.plug_state)}` : 'Plug status unknown'}
+                      ${st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}
+                    </div>
+                  </div>
+                  <button class="db-pill-btn ${st?.plug_state === 'ON' ? 'danger' : 'go'}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction ? 'disabled' : ''}>
+                    ${st?.plug_state === 'ON' ? 'Power Off' : 'Power On'}
+                  </button>
+                </div>
+              ` : ''}
+
+              <!-- Built-in Video Recorder -->
+              <div class="db-auto-row db-divider-top">
+                <div class="db-auto-info">
+                  <div class="db-auto-title">Print Video Recorder</div>
+                  <div class="db-auto-sub">
+                    ${vid.rendering ? 'Encoding MP4 clip…'
+                      : (vid.recording ? `Recording · ${vid.frame_count || 0} frames`
+                        : (vid.ffmpeg_available ? 'Captures frames locally into MP4 clips' : 'Install ffmpeg on host to enable MP4 recording'))}
+                  </div>
+                </div>
+              </div>
+              <div class="db-seg-group db-vid-seg">
+                <button class="db-seg ${vid.mode === 'hifps' ? 'active' : ''}" data-vid-mode="hifps">All Prints</button>
+                <button class="db-seg ${vid.mode === 'hifps_fail' ? 'active' : ''}" data-vid-mode="hifps_fail">Failures Only</button>
+                <button class="db-seg ${vid.mode === 'off' ? 'active' : ''}" data-vid-mode="off">Off</button>
+              </div>
+
+              ${activeClipUrl ? `
+                <div class="db-video-player">
+                  <div class="db-vp-head">
+                    <span>${esc(activeClipTitle || 'Recorded Clip')}</span>
+                    <button class="db-link-btn" data-act="close-clip">Close</button>
+                  </div>
+                  <video class="db-video-el" src="${esc(activeClipUrl)}" controls playsinline autoplay></video>
+                </div>
+              ` : ''}
+
+              ${clips.length ? `
+                <div class="db-clips-list">
+                  <div class="db-clips-hdr">Recent Clips (${clips.length})</div>
+                  ${clips.slice(0, 5).map((c) => `
+                    <button class="db-clip-row" data-clip-url="${esc(c.url)}" data-clip-title="${esc(c.name || c.clip_id)}">
+                      <span class="db-clip-badge ${c.kind === 'failure' ? 'fail' : 'ok'}">${c.kind === 'failure' ? 'Failure' : 'Print'}</span>
+                      <span class="db-clip-name">${esc(c.name || c.clip_id)}</span>
+                      <span class="db-clip-meta">${esc(fmtSeconds(c.duration_s || 0))} · ${esc(fmtBytes(c.size_bytes))} · ${esc(fmtRelTime(c.created_at))}</span>
+                    </button>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </section>
+          `}
+        </div>
+
+        ${confirmAction ? `
+          <div class="db-confirm-scrim">
+            <div class="db-confirm-card">
+              <div class="db-confirm-title">${esc(confirmAction.title)}</div>
+              <div class="db-confirm-body">${esc(confirmAction.body)}</div>
+              <div class="db-confirm-btns">
+                <button class="db-btn db-btn-ghost" data-act="cancel-confirm">Cancel</button>
+                <button class="db-btn ${confirmAction.danger ? 'db-btn-danger' : 'db-btn-go'}" data-act="do-confirm">
+                  ${esc(confirmAction.confirmLabel || 'Confirm')}
+                </button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    // Re-attach preserved WebGL 3D host & live MJPEG stream smoothly without losing context or flickering!
+    if (preserve3d) {
+      const placeholder = $('db-3d-host');
+      if (placeholder && placeholder.parentNode) {
+        placeholder.parentNode.replaceChild(existing3dHost, placeholder);
+        dashView.resize();
+      }
+    }
+    if (preserveCam) {
+      const camPh = $('db-cam-img');
+      if (camPh && camPh.parentNode) {
+        camPh.parentNode.replaceChild(existingCamImg, camPh);
+      }
+    }
+    const newScrollEl = el.querySelector('.db-scroll');
+    if (newScrollEl && prevScrollTop > 0) newScrollEl.scrollTop = prevScrollTop;
+
+    wireEvents();
+    if (heroMode !== 'camera') renderHeroOverlay();
+    startSnapPollIfNeeded();
+  }
+
+  function wireEvents() {
+    const el = root();
+    if (!el) return;
+
+    const camImg = $('db-cam-img');
+    if (camImg) {
+      camImg.onerror = () => {
+        if (!camUseSnapshot && dash?.camera?.snapshot_url) {
+          camUseSnapshot = true;
+          camImg.src = `${dash.camera.snapshot_url}?t=${Date.now()}`;
+          startSnapPollIfNeeded();
+        } else {
+          const fb = $('db-cam-fallback');
+          if (fb) fb.classList.remove('hidden');
+        }
+      };
+      camImg.onload = () => {
+        const fb = $('db-cam-fallback');
+        if (fb) fb.classList.add('hidden');
+      };
+    }
+
+    const slider = $('db-3d-layer-slider');
+    if (slider) {
+      slider.addEventListener('input', () => {
+        followLive = false;
+        manualLayerIdx = Number(slider.value);
+        sync3DToLiveProgress();
+      });
+    }
+
+    el.querySelectorAll('[data-hero]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.hero;
+        if (!next || next === heroMode) return;
+        // Stop MJPEG stream cleanly when leaving camera tab
+        if (heroMode === 'camera') {
+          const img = $('db-cam-img');
+          if (img) img.src = '';
+          stopSnapPoll();
+        }
+        heroMode = next;
+        render();
+        if (heroMode !== 'camera') {
+          ensureActive3DLoaded();
+        }
+      });
+    });
+
+    el.querySelectorAll('[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!dashView) return;
+        const p = btn.dataset.preset;
+        if (p === 'iso' || p === 'top' || p === 'front') dashView.fitCamera?.(p, true);
+      });
+    });
+
+    el.querySelectorAll('[data-speed]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lvl = Number(btn.dataset.speed);
+        runControl('speed', { level: lvl }, `Speed set to ${btn.textContent.trim()}`);
+      });
+    });
+
+    el.querySelectorAll('[data-temp-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.tempEdit;
+        tempEditor = (tempEditor === k) ? null : k;
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-set-temp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [which, val] = btn.dataset.setTemp.split(':');
+        const c = Number(val);
+        tempEditor = null;
+        runControl(which === 'nozzle' ? 'temp_nozzle' : 'temp_bed', { target: c },
+          `${which === 'nozzle' ? 'Nozzle' : 'Bed'} ${c === 0 ? 'turned off' : `set to ${c}°C`}`);
+      });
+    });
+
+    el.querySelectorAll('[data-confirm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.confirm;
+        if (act === 'pause') {
+          confirmAction = { action: 'pause', payload: {}, title: 'Pause Print?', body: 'The printer will park the toolhead and wait until you resume.', confirmLabel: 'Pause Print', danger: false };
+        } else if (act === 'resume') {
+          confirmAction = { action: 'resume', payload: {}, title: 'Resume Print?', body: 'Make sure the build plate and nozzle are clear before resuming.', confirmLabel: 'Resume Print', danger: false };
+        } else if (act === 'stop') {
+          confirmAction = { action: 'stop', payload: {}, title: 'Stop Print Permanently?', body: 'This cancels the active job immediately and cannot be resumed.', confirmLabel: 'Stop Print', danger: true };
+        } else if (act === 'plug_off') {
+          const active = isPrintingState(dash?.status);
+          confirmAction = {
+            action: 'plug', payload: { on: false },
+            title: active ? 'Cut Mains Power While Printing?' : 'Power Off Printer?',
+            body: active ? 'WARNING: A print is currently running! Cutting mains power will abort it mid-layer.' : 'Turns off the printer smart plug.',
+            confirmLabel: 'Power Off', danger: true,
+          };
+        } else if (act === 'plug_on') {
+          runControl('plug', { on: true }, 'Powering on printer…');
+          return;
+        }
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-ap-delay]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        updateAutoPower({ delay_min: Number(btn.dataset.apDelay) }, `Auto power-off delay: ${btn.dataset.apDelay}m`);
+      });
+    });
+
+    el.querySelectorAll('[data-ap-flag]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        updateAutoPower({ [inp.dataset.apFlag]: Boolean(inp.checked) });
+      });
+    });
+
+    el.querySelectorAll('[data-vid-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => updateVideoMode(btn.dataset.vidMode));
+    });
+
+    el.querySelectorAll('[data-clip-url]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeClipUrl = btn.dataset.clipUrl;
+        activeClipTitle = btn.dataset.clipTitle;
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a = btn.dataset.act;
+        if (a === 'close') close();
+        else if (a === 'open-print-drawer') {
+          close();
+          onOpenPrintDrawer?.();
+        } else if (a === 'expand-hero') {
+          heroExpanded = !heroExpanded;
+          render();
+          if (dashView) dashView.resize();
+        } else if (a === 'toggle-light') {
+          const next = !dash?.status?.chamber_light;
+          runControl('light', { on: next }, next ? 'Chamber light on' : 'Chamber light off');
+        } else if (a === 'toggle-follow') {
+          followLive = !followLive;
+          sync3DToLiveProgress();
+        } else if (a === 'toggle-slice-color') {
+          sliceColorMode = sliceColorMode === 'feature' ? 'filament' : 'feature';
+          render();
+          sync3DToLiveProgress();
+        } else if (a === 'toggle-autopower') {
+          const next = !dash?.auto_power?.enabled;
+          updateAutoPower({ enabled: next }, next ? 'Auto power-off enabled' : 'Auto power-off disabled');
+        } else if (a === 'cancel-autopower') {
+          updateAutoPower({ cancel_countdown: true }, 'Auto power-off countdown cancelled');
+        } else if (a === 'toggle-ap-rules') {
+          autoPowerExpanded = !autoPowerExpanded;
+          render();
+        } else if (a === 'close-clip') {
+          activeClipUrl = null;
+          activeClipTitle = null;
+          render();
+        } else if (a === 'cancel-confirm') {
+          confirmAction = null;
+          render();
+        } else if (a === 'do-confirm' && confirmAction) {
+          const ca = confirmAction;
+          runControl(ca.action, ca.payload, `${ca.confirmLabel} sent`);
+        }
+      });
+    });
+  }
+
+  // Close on scrim click or Escape
+  const sc = scrim();
+  if (sc) sc.addEventListener('click', () => close());
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isOpen) close();
+  });
+
+  return {
+    open,
+    close,
+    isOpen: () => isOpen,
+    refresh: () => isOpen && refreshDashboard({ silent: true }),
+  };
+}

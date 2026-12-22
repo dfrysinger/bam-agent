@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,7 +55,7 @@ from gcode_inspect.parser import (
     SEG_Y1,
     SEG_ZTOP,
 )
-from workspace import assembly, filaments, layout, plate_ops, print_pipeline, printers, slice_summary
+from workspace import assembly, auto_power, filaments, layout, plate_ops, print_pipeline, printers, slice_summary, video_recorder
 from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
@@ -296,6 +297,10 @@ class WorkspaceHub:
         self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
         self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
         self.printer_mgr = printers.PrinterManager()
+        self.video_mgr = video_recorder.VideoRecorderManager(self.printer_mgr)
+        self.auto_power = auto_power.AutoPowerManager(self.printer_mgr, video_mgr=self.video_mgr)
+        self._active_3d_cache = {}      # (sig, plate_num) -> {"mesh": ..., "mesh_meta": ..., "slice3d": ...}
+        self._active_3d_lock = threading.Lock()
         self.orchestrator = print_pipeline.PrintOrchestrator(
             self.printer_mgr,
             slice_runner=self._execute_slice_request,
@@ -3552,6 +3557,383 @@ class WorkspaceHub:
             "can_redo": can_redo,
         }
 
+    def _resolve_active_print_source(self, pr, status, job):
+        """Locate both gcode_path (for 3D Sliced) and mesh_path (for 3D Model) for the printer's current print.
+
+        Order:
+        1. Best-scoring workspace plate matching subtask_name / job detail (preferring plates with cached gcode)
+        2. Active print_pipeline job's sliced_file (exact file sent from BamStudio)
+        3. Gateway archive source download (for prints started outside BamStudio)
+        4. Fallback to active workspace plate when idle
+        """
+        def _norm(s):
+            t = re.sub(r"\bplate[\s_-]*\d+\b", "", str(s or ""), flags=re.I)
+            t = re.sub(r"\.gcode(\.3mf)?$|\.3mf$", "", t, flags=re.I)
+            return "".join(ch for ch in t.lower() if ch.isalnum())
+
+        subtask = str((status or {}).get("subtask_name") or (job or {}).get("detail") or "").strip()
+        sub_norm = _norm(subtask)
+
+        with self.lock:
+            plates_snap = list(self.plates)
+            active_pl_id = self.state.get("active_plate_id")
+
+        # 1. Score workspace plates by longest non-generic name match + gcode presence
+        best_pl = None
+        best_score = 0
+        if sub_norm:
+            for pl in plates_snap:
+                pnm = _norm(pl.get("name"))
+                fstem = _norm(os.path.basename(pl.get("file") or ""))
+                score = 0
+                if pnm and len(pnm) >= 3 and (pnm in sub_norm or sub_norm in pnm):
+                    score = max(score, len(pnm) * 10)
+                if fstem and len(fstem) >= 3 and (fstem in sub_norm or sub_norm in fstem):
+                    score = max(score, len(fstem) * 8)
+                if score > 0:
+                    if pl.get("_cached_gcode_path") and os.path.isfile(pl["_cached_gcode_path"]):
+                        score += 50
+                    elif pl.get("has_gcode"):
+                        score += 30
+                    if score > best_score:
+                        best_score = score
+                        best_pl = pl
+
+        if best_pl is not None:
+            pn = int(best_pl.get("plate_num") or 1)
+            f_path = best_pl.get("file")
+            g_cand = best_pl.get("_cached_gcode_path")
+            if not (g_cand and os.path.isfile(g_cand)):
+                g_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[0]) else None
+            m_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[1]) else None
+            return {
+                "gcode_path": g_cand,
+                "mesh_path": m_cand,
+                "plate_num": pn,
+                "name": subtask or best_pl.get("name") or ("Plate %d" % pn),
+                "source": "workspace",
+                "plate_id": best_pl.get("id"),
+            }
+
+        # 2. Gateway archive source (prints started outside BamStudio)
+        aid = (status or {}).get("current_archive_id")
+        if aid is not None:
+            cache_dir = os.path.expanduser("~/.bam-agent/active_print_cache")
+            arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
+            if arch_path and os.path.isfile(arch_path):
+                hg, hm = _detect_capabilities(arch_path)
+                return {
+                    "gcode_path": arch_path if hg else None,
+                    "mesh_path": arch_path if hm else None,
+                    "plate_num": 1,
+                    "name": subtask or ("Archive %s" % aid),
+                    "source": "archive",
+                    "plate_id": None,
+                }
+
+        # 3. Fallback to active workspace plate (idle preview or unmatched name)
+        act_pl = next((x for x in plates_snap if x["id"] == active_pl_id), None) if active_pl_id else (plates_snap[0] if plates_snap else None)
+        if act_pl:
+            pn = int(act_pl.get("plate_num") or 1)
+            f_path = act_pl.get("file")
+            g_cand = act_pl.get("_cached_gcode_path")
+            if not (g_cand and os.path.isfile(g_cand)):
+                g_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[0]) else None
+            m_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[1]) else None
+            return {
+                "gcode_path": g_cand,
+                "mesh_path": m_cand,
+                "plate_num": pn,
+                "name": subtask or act_pl.get("name") or ("Plate %d" % pn),
+                "source": "active_plate",
+                "plate_id": act_pl.get("id"),
+            }
+        return None
+
+    def get_active_print_3d(self, printer_id, kind="slice3d", part_id=None):
+        """Load & cache 3D slice binary or 3D mesh for the printer's active print without altering workspace state."""
+        pr = self.printer_mgr.get(printer_id)
+        status = self.printer_mgr.get_status(pr, include_plug=False)
+        job = self.orchestrator.reconcile_job_with_status(pr["id"], status)
+        src = self._resolve_active_print_source(pr, status, job)
+        if not src:
+            return None
+        g_path = src.get("gcode_path")
+        m_path = src.get("mesh_path")
+        pn = int(src.get("plate_num") or 1)
+
+        # Fast-path: if it matches the currently active workspace plate, reuse live workspace cache directly!
+        with self.lock:
+            act_pl_id = self.state.get("active_plate_id")
+            act_pl = next((x for x in self.plates if x["id"] == act_pl_id), None) if act_pl_id else None
+        if act_pl and src.get("plate_id") == act_pl_id:
+            if kind == "slice3d":
+                cached = self.slice_3d_payload(plate_id=act_pl_id)
+                if cached is not None:
+                    return cached
+            if kind == "mesh_meta" and self.print_loaded_mesh:
+                return self._format_mesh_meta(self.print_loaded_mesh)
+            if kind == "mesh_part" and self.print_loaded_mesh and part_id:
+                return (self.print_loaded_mesh.get("buffers") or {}).get(part_id)
+
+        sig = "%s|%s" % (self._file_sig(g_path or ""), self._file_sig(m_path or ""))
+        ck = (sig, pn)
+        with self._active_3d_lock:
+            entry = self._active_3d_cache.get(ck)
+            if entry is None:
+                entry = {}
+                if len(self._active_3d_cache) >= 4:
+                    self._active_3d_cache.clear()
+                self._active_3d_cache[ck] = entry
+
+        if kind in ("mesh_meta", "mesh_part"):
+            if "mesh" not in entry:
+                loaded = None
+                if m_path and os.path.isfile(m_path):
+                    try:
+                        loaded = assembly.load(m_path, plate_num=pn)
+                    except Exception:
+                        loaded = None
+                with self._active_3d_lock:
+                    entry["mesh"] = loaded
+                    entry["mesh_meta"] = self._format_mesh_meta(loaded) if loaded else None
+            if kind == "mesh_meta":
+                return entry.get("mesh_meta")
+            m = entry.get("mesh")
+            return ((m.get("buffers") or {}).get(part_id)) if (m and part_id) else None
+
+        if kind == "slice3d":
+            if "slice3d" not in entry:
+                blob = None
+                if g_path and os.path.isfile(g_path):
+                    try:
+                        parsed = gc_parser.parse(g_path, plate=pn)
+                        if parsed and parsed.get("layer_nums"):
+                            mesh_bbox = None
+                            if "mesh" not in entry and m_path and os.path.isfile(m_path):
+                                try:
+                                    loaded = assembly.load(m_path, plate_num=pn)
+                                    with self._active_3d_lock:
+                                        entry["mesh"] = loaded
+                                        entry["mesh_meta"] = self._format_mesh_meta(loaded) if loaded else None
+                                except Exception:
+                                    pass
+                            m = entry.get("mesh")
+                            if m and m.get("bbox"):
+                                mesh_bbox = list(m["bbox"])
+                            blob = self._pack_slice_3d_for_parsed(parsed, mesh_bbox=mesh_bbox)
+                    except Exception:
+                        blob = None
+                with self._active_3d_lock:
+                    entry["slice3d"] = blob
+            return entry.get("slice3d")
+        return None
+
+    def _pack_slice_3d_for_parsed(self, p, mesh_bbox=None):
+        """Pack an arbitrary parsed G-code dict into the standard s3d_v4_i16 binary payload for the Dashboard 3D view."""
+        try:
+            default_lh = float(p["config"].get("layer_height") or 0.2)
+        except (TypeError, ValueError):
+            default_lh = 0.2
+        gfile = p.get("file") or ""
+        gsig = self._file_sig(gfile)
+        ab_sig = tuple(round(v, 1) for v in mesh_bbox) if mesh_bbox else None
+        s3d_disk_path = None
+        if gsig:
+            ck_raw = f"s3d_v4_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
+            ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
+            s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
+            if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
+                try:
+                    with open(s3d_disk_path, "rb") as f:
+                        return f.read()
+                except OSError:
+                    pass
+        raw_seg_total = sum(
+            sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
+            for ln in p["layer_nums"]
+        )
+        # Keep dashboard 3D view snappy on mobile by capping simplified tolerance reasonably
+        if raw_seg_total > 1_500_000:
+            tol_mm, max_len = 0.12, 6.0
+        elif raw_seg_total > 350_000:
+            tol_mm, max_len = 0.06, 5.0
+        else:
+            tol_mm, max_len = 0.0, 5.0
+        layers_meta = []
+        filtered_layers = []
+        seg_total = 0
+        sp_lo, sp_hi = 1e9, 0.0
+        fl_lo, fl_hi = 1e9, 0.0
+        t_lo, t_hi = 1e9, 0.0
+        f_lo, f_hi = 1e9, 0.0
+        h_lo, h_hi = 1e9, 0.0
+        w_lo, w_hi = 1e9, 0.0
+        for ln in p["layer_nums"]:
+            ld = p["layers"][ln]
+            raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
+            segs = _simplify_layer_segs(raw_segs, tol_mm, max_len) if tol_mm > 0.0 else raw_segs
+            layers_meta.append({
+                "layer": ln,
+                "z": round(ld["z"], 3),
+                "height": round(ld["height"] or default_lh, 3),
+                "start": seg_total,
+                "count": len(segs),
+                "seam_start": 0,
+                "seam_count": 0,
+            })
+            filtered_layers.append((ld, segs))
+            seg_total += len(segs)
+            for s in segs:
+                sp, fl, tp, fn_v, w_v = s[SEG_SPEED], s[SEG_FLOW], s[SEG_TEMP], s[SEG_FAN], s[SEG_W] or 0.42
+                if sp > 0.01:
+                    sp_lo = min(sp_lo, sp); sp_hi = max(sp_hi, sp)
+                if fl > 0.01:
+                    fl_lo = min(fl_lo, fl); fl_hi = max(fl_hi, fl)
+                if tp > 0.1:
+                    t_lo = min(t_lo, tp); t_hi = max(t_hi, tp)
+                f_lo = min(f_lo, fn_v); f_hi = max(f_hi, fn_v)
+                w_lo = min(w_lo, w_v); w_hi = max(w_hi, w_v)
+        if sp_lo > sp_hi:
+            sp_lo, sp_hi = 10.0, 200.0
+        if fl_lo > fl_hi:
+            fl_lo, fl_hi = 1.0, 18.0
+        if t_lo > t_hi:
+            t_lo, t_hi = 190.0, 240.0
+        if f_lo > f_hi:
+            f_lo, f_hi = 0.0, 100.0
+        if w_lo > w_hi:
+            w_lo, w_hi = 0.35, 0.55
+        sp_span = max(1e-3, sp_hi - sp_lo)
+        fl_span = max(1e-3, fl_hi - fl_lo)
+        bb = p["bbox"]
+        coord_ox = round((bb[0] + bb[2]) * 0.5, 2)
+        coord_oy = round((bb[1] + bb[3]) * 0.5, 2)
+        coords = bytearray(seg_total * 8)
+        attrs = bytearray(seg_total * 4)
+        dims = bytearray(seg_total * 4)
+        env = bytearray(seg_total * 4)
+        pack_h4 = struct.Struct("<hhhh").pack_into
+        pack_u2u2 = struct.Struct("<HH").pack_into
+        idx = 0
+        for ld, segs in filtered_layers:
+            lh_fb = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+            for s in segs:
+                qx0 = max(-32767, min(32767, int(round((s[SEG_X0] - coord_ox) * 100.0))))
+                qy0 = max(-32767, min(32767, int(round((s[SEG_Y0] - coord_oy) * 100.0))))
+                qx1 = max(-32767, min(32767, int(round((s[SEG_X1] - coord_ox) * 100.0))))
+                qy1 = max(-32767, min(32767, int(round((s[SEG_Y1] - coord_oy) * 100.0))))
+                pack_h4(coords, idx * 8, qx0, qy0, qx1, qy1)
+                aoff = idx * 4
+                attrs[aoff] = FEAT_INDEX.get(s[SEG_FEAT], 255)
+                attrs[aoff + 1] = max(0, min(255, int(s[SEG_FIL])))
+                attrs[aoff + 2] = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
+                attrs[aoff + 3] = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
+                w_mm = s[SEG_W] or 0.42
+                w_code = max(1, min(16383, int(round(w_mm * 100.0))))
+                denom = w_mm * s[SEG_SPEED]
+                phys_h = max(0.06, min(0.80, s[SEG_FLOW] / denom / 0.90)) if (denom > 1e-4 and s[SEG_FLOW] > 1e-4) else max(0.06, min(0.80, lh_fb))
+                h_lo = min(h_lo, phys_h); h_hi = max(h_hi, phys_h)
+                h_code = max(1, min(255, int(round(phys_h * 200.0))))
+                pack_u2u2(dims, idx * 4, w_code, h_code)
+                pack_u2u2(env, idx * 4, max(0, min(65535, int(round(s[SEG_TEMP] * 10.0)))), max(0, min(1000, int(round(s[SEG_FAN] * 10.0)))))
+                idx += 1
+        if h_lo > h_hi:
+            h_lo, h_hi = 0.08, 0.24
+        hdr = {
+            "layers": layers_meta,
+            "seg_total": seg_total,
+            "raw_seg_total": raw_seg_total,
+            "simplified": tol_mm > 0.0,
+            "simplify_tol_mm": tol_mm,
+            "coords_fmt": "i16_001",
+            "coord_origin": [coord_ox, coord_oy],
+            "has_open_shell": _has_open_shell_config(p.get("config")),
+            "seam_total": 0,
+            "bbox": [round(v, 2) for v in bb],
+            "align_offset": [0.0, 0.0],
+            "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
+            "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
+            "temp_range": [round(t_lo, 1), round(t_hi, 1)],
+            "fan_range": [round(f_lo, 1), round(f_hi, 1)],
+            "height_range": [round(h_lo, 3), round(h_hi, 3)],
+            "width_range": [round(w_lo, 2), round(w_hi, 2)],
+            "feat_names": FEAT_LIST,
+            "feat_colors": FEAT_HEX,
+            "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
+            "filament_types": p["config"].get("filament_type") or [],
+            "filament_vendors": p["config"].get("filament_vendor") or [],
+        }
+        hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) & 3
+        hdr_padded = hdr_bytes + (b" " * pad)
+        return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
+
+    def get_printer_dashboard(self, printer_id=None):
+        pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
+        pid = pr["id"]
+        status = self.printer_mgr.get_status(pr, include_plug=True)
+        job = self.orchestrator.reconcile_job_with_status(pid, status)
+        src = self._resolve_active_print_source(pr, status, job)
+        active_3d = {"available": False}
+        if src and (src.get("gcode_path") or src.get("mesh_path")):
+            has_gc = bool(src.get("gcode_path") and os.path.isfile(src["gcode_path"]))
+            has_m = bool(src.get("mesh_path") and os.path.isfile(src["mesh_path"]))
+            sig = "%s|%s" % (self._file_sig(src.get("gcode_path") or ""), self._file_sig(src.get("mesh_path") or ""))
+            enc_pid = urllib.parse.quote(pid, safe="")
+            active_3d = {
+                "available": bool(has_gc or has_m),
+                "has_gcode": has_gc,
+                "has_mesh": has_m,
+                "source": src["source"],
+                "name": src["name"],
+                "plate_num": src["plate_num"],
+                "plate_id": src.get("plate_id"),
+                "sig": f"{sig}:p{src['plate_num']}",
+                "slice_url": f"/api/printers/{enc_pid}/active-slice3d?sig={urllib.parse.quote(sig, safe='')}",
+                "mesh_url": f"/api/printers/{enc_pid}/active-mesh?sig={urllib.parse.quote(sig, safe='')}",
+                "mesh_part_base": f"/api/printers/{enc_pid}/active-mesh-part",
+            }
+        return {
+            "ok": True,
+            "printer": next((x for x in self.printer_mgr.list_public() if x["id"] == pid), None),
+            "printers": self.printer_mgr.list_public(),
+            "status": status,
+            "job": job,
+            "active_3d": active_3d,
+            "camera": {
+                "snapshot_url": f"/api/printers/{urllib.parse.quote(pid, safe='')}/camera/snapshot",
+                "stream_url": f"/api/printers/{urllib.parse.quote(pid, safe='')}/camera/stream",
+                "available": bool(pr.get("gateway_url")),
+            },
+            "auto_power": self.auto_power.get_state(pid),
+            "video": self.video_mgr.get_status(pid),
+            "clips": self.video_mgr.list_clips(pid, limit=12),
+            "queue": self.printer_mgr.get_queue(pr),
+            "speed_levels": [
+                {"level": k, "label": v[0], "pct": v[1]} for k, v in sorted(printers.SPEED_LEVEL_LABELS.items())
+            ],
+        }
+
+    def control_printer(self, printer_id, body):
+        pr = self.printer_mgr.get(printer_id)
+        action = str((body or {}).get("action") or "").strip().lower()
+        if action in ("pause", "resume", "stop"):
+            res = self.printer_mgr.control_print(pr, action)
+        elif action == "light":
+            res = self.printer_mgr.set_light(pr, bool(body.get("on")))
+        elif action == "speed":
+            res = self.printer_mgr.set_speed(pr, int(body.get("level", 2)))
+        elif action == "temp_bed":
+            res = self.printer_mgr.set_bed_temp(pr, float(body.get("target", 0)))
+        elif action == "temp_nozzle":
+            res = self.printer_mgr.set_nozzle_temp(pr, float(body.get("target", 0)))
+        elif action == "plug":
+            res = self.printer_mgr.set_plug(pr, bool(body.get("on")))
+        else:
+            raise ValueError("unsupported control action: %r" % action)
+        return {"ok": True, "action": action, "result": res, "status": self.printer_mgr.get_status(pr, include_plug=True)}
+
     def start_print_job(self, body):
         with self.lock:
             pl = self._active_plate_record_locked(body.get("plate_id"))
@@ -3654,6 +4036,78 @@ class Handler(BaseHTTPRequestHandler):
     def _read_json(self):
         raw = self._read_body()
         return json.loads(raw) if raw else {}
+
+    def _serve_video_range(self, file_path):
+        size = os.path.getsize(file_path)
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        code = 200
+        if rng and rng.startswith("bytes="):
+            part = rng[6:].split(",")[0].strip()
+            s_str, _, e_str = part.partition("-")
+            try:
+                if s_str:
+                    start = int(s_str)
+                    end = int(e_str) if e_str else (size - 1)
+                elif e_str:
+                    length = int(e_str)
+                    start = max(0, size - length)
+                    end = size - 1
+                start = max(0, min(start, size - 1))
+                end = max(start, min(end, size - 1))
+                code = 206
+            except ValueError:
+                start, end, code = 0, size - 1, 200
+        length = (end - start) + 1
+        self.send_response(code)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with open(file_path, "rb") as fh:
+            fh.seek(start)
+            rem = length
+            while rem > 0:
+                chunk = fh.read(min(65536, rem))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                rem -= len(chunk)
+
+    def _proxy_camera_stream(self, pr):
+        url = HUB.printer_mgr.camera_stream_url(pr)
+        if not url:
+            self._send_json(404, {"ok": False, "error": "camera stream unavailable"})
+            return
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                ctype = resp.headers.get("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                while True:
+                    chunk = resp.read(16384)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                self._send_json(502, {"ok": False, "error": str(e)[:160]})
+            except Exception:
+                pass
+        self.close_connection = True
 
     def _serve_static(self, rel_path):
         rel = rel_path.lstrip("/") or "index.html"
@@ -3894,6 +4348,79 @@ class Handler(BaseHTTPRequestHandler):
             job = HUB.orchestrator.reconcile_job_with_status(pr["id"], st)
             self._send_json(200, {"ok": True, "status": st, "job": job})
             return
+        if p.startswith("/api/printers/") and p.endswith("/dashboard"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/dashboard")])
+            self._send_json(200, HUB.get_printer_dashboard(pr_id))
+            return
+        if p.startswith("/api/printers/") and p.endswith("/camera/snapshot"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/snapshot")])
+            pr = HUB.printer_mgr.get(pr_id)
+            jpg, stamp = HUB.printer_mgr.fetch_camera_snapshot(pr)
+            if not jpg:
+                self._send_json(404, {"ok": False, "error": "no camera frame"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpg)))
+            if stamp:
+                self.send_header("X-Camera-Timestamp", str(stamp))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(jpg)
+            return
+        if p.startswith("/api/printers/") and p.endswith("/camera/stream"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/stream")])
+            pr = HUB.printer_mgr.get(pr_id)
+            self._proxy_camera_stream(pr)
+            return
+        if p.startswith("/api/printers/") and p.endswith("/active-slice3d"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-slice3d")])
+            blob = HUB.get_active_print_3d(pr_id, kind="slice3d")
+            if blob is None:
+                self._send_json(404, {"ok": False, "error": "no active print slice3d"})
+                return
+            self._send_bytes(200, blob, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(blob))
+            return
+        if p.startswith("/api/printers/") and p.endswith("/active-mesh"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-mesh")])
+            meta = HUB.get_active_print_3d(pr_id, kind="mesh_meta")
+            if meta is None:
+                self._send_json(404, {"ok": False, "error": "no active print mesh"})
+                return
+            self._send_json(200, meta)
+            return
+        if p.startswith("/api/printers/") and "/active-mesh-part/" in p:
+            head, pid_enc = p.split("/active-mesh-part/", 1)
+            pr_id = urllib.parse.unquote(head[len("/api/printers/"):])
+            part_id = urllib.parse.unquote(pid_enc)
+            buf = HUB.get_active_print_3d(pr_id, kind="mesh_part", part_id=part_id)
+            if buf is None:
+                self._send_json(404, {"ok": False, "error": "no active print mesh part"})
+                return
+            self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf))
+            return
+        if p.startswith("/api/printers/") and p.endswith("/auto-power"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
+            self._send_json(200, {"ok": True, "auto_power": HUB.auto_power.get_state(pr_id)})
+            return
+        if p.startswith("/api/printers/") and p.endswith("/videos"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/videos")])
+            self._send_json(200, {
+                "ok": True,
+                "video": HUB.video_mgr.get_status(pr_id),
+                "clips": HUB.video_mgr.list_clips(pr_id, limit=20),
+            })
+            return
+        if p.startswith("/api/videos/") and p.endswith(".mp4"):
+            rel = p[len("/api/videos/"):-len(".mp4")]
+            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
+            if len(parts_v) == 2:
+                fpath = HUB.video_mgr.resolve_clip_path(parts_v[0], parts_v[1])
+                if fpath:
+                    self._serve_video_range(fpath)
+                    return
+            self._send_json(404, {"ok": False, "error": "video clip not found"})
+            return
         if p == "/api/print/context":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
@@ -4007,6 +4534,19 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/cycle-plug")])
                 self._send_json(200, HUB.orchestrator.cycle_plug(pr_id))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/control"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/control")])
+                self._send_json(200, HUB.control_printer(pr_id, self._read_json()))
+                return
+            if p.startswith("/api/printers/") and p.endswith("/auto-power"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
+                self._send_json(200, {"ok": True, "auto_power": HUB.auto_power.configure(pr_id, self._read_json())})
+                return
+            if p.startswith("/api/printers/") and p.endswith("/video/config"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/video/config")])
+                body = self._read_json()
+                self._send_json(200, {"ok": True, "video": HUB.video_mgr.set_mode(pr_id, body.get("mode"))})
                 return
             if p.startswith("/api/printers/") and p.endswith("/ams/override"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
@@ -4197,12 +4737,16 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
                 HUB.broadcast("loaded", HUB.snapshot_state())
 
         threading.Thread(target=_bg_restore, daemon=True).start()
+    HUB.video_mgr.start()
+    HUB.auto_power.start()
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        HUB.auto_power.stop()
+        HUB.video_mgr.stop()
         srv.server_close()
 
 

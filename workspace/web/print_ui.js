@@ -29,7 +29,7 @@ function esc(s) {
 export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
-    onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate,
+    onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
   } = ctx;
 
   let drawerOpen = false;
@@ -1553,6 +1553,11 @@ export function createPrintUI(ctx) {
   // ==================== SSE EVENT HANDLERS & INIT ====================
 
   $('btn-top-print')?.addEventListener('click', () => {
+    if (isPrinterActivelyPrinting() && onOpenDashboard) {
+      if (drawerOpen) closeDrawer();
+      onOpenDashboard(printCtx?.printer?.id || 'p1s-default');
+      return;
+    }
     if (drawerOpen) closeDrawer();
     else openDrawer({ speculative: true });
   });

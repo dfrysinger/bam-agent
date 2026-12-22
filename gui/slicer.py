@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -179,6 +180,17 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
 
     if cancel_event is not None and cancel_event.is_set():
         raise SliceCancelledError("Slice cancelled before start")
+    # Prevent macOS AppKit from blocking headless BambuStudio CLI inside glfwCreateWindow with an
+    # invisible "Reopen windows?" crash-history NSAlert after any previously cancelled/killed slice.
+    if sys.platform == "darwin" and not getattr(slice_file, "_mac_persist_disabled", False):
+        try:
+            subprocess.run(
+                ["defaults", "write", "com.bambulab.bambu-studio", "ApplePersistenceIgnoreState", "-bool", "true"],
+                capture_output=True, timeout=3.0,
+            )
+            slice_file._mac_persist_disabled = True
+        except Exception:
+            pass
     if progress_cb:
         progress_cb(10, "Preparing slicer")
     out_log = os.path.join(out_dir, "cli_stdout.log")

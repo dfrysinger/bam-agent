@@ -5,6 +5,7 @@
 import { AssemblyView } from './assembly_view.js';
 import { createPlatesUI } from './plates_ui.js';
 import { createPrintUI } from './print_ui.js';
+import { createDashboardUI } from './dashboard_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 
@@ -5402,10 +5403,18 @@ platesUI = createPlatesUI({
   },
 });
 
+const dashboardUI = createDashboardUI({
+  $,
+  toast,
+  onOpenPrintDrawer: () => printUI?.openDrawer({ speculative: true }),
+});
+window.__bamDashboard = dashboardUI;
+
 printUI = createPrintUI({
   $,
   getState: () => state,
   toast,
+  onOpenDashboard: (prId) => dashboardUI.open(prId),
   onStateUpdated: (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;

@@ -6,17 +6,66 @@ defaults). Never hardcodes personal hostnames, entity IDs, paths, or secrets.
 """
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from workspace import filaments
+from workspace.auto_power import DirectPlugAdapter
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bam-agent/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bam-agent/ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
+
+STAGE_NAMES = {
+    0: "Printing",
+    1: "Auto bed leveling",
+    2: "Heatbed preheating",
+    3: "Sweeping XY mech",
+    4: "Changing filament",
+    5: "Paused (M400)",
+    6: "Paused (filament runout)",
+    7: "Heating hotend",
+    8: "Calibrating extrusion",
+    9: "Scanning bed surface",
+    10: "Inspecting first layer",
+    11: "Identifying build plate",
+    12: "Calibrating micro lidar",
+    13: "Homing toolhead",
+    14: "Cleaning nozzle tip",
+    15: "Checking extruder temp",
+    16: "Paused by user",
+    17: "Paused (front cover fell)",
+    18: "Calibrating micro lidar",
+    19: "Calibrating extrusion flow",
+    20: "Paused (nozzle temp malfunction)",
+    21: "Paused (bed temp malfunction)",
+    22: "Filament unloading",
+    23: "Paused (skipped step)",
+    24: "Filament loading",
+    25: "Calibrating motor noise",
+    26: "Paused (AMS lost)",
+    27: "Paused (low fan speed)",
+    28: "Paused (chamber temp)",
+    29: "Cooling chamber",
+    30: "Paused by G-code",
+    31: "Motor noise showoff",
+    32: "Paused (nozzle filament covered)",
+    33: "Paused (cutter error)",
+    34: "Paused (first layer error)",
+    35: "Paused (nozzle clog)",
+    255: "Idle",
+}
+
+SPEED_LEVEL_LABELS = {
+    1: ("Silent", 50),
+    2: ("Standard", 100),
+    3: ("Sport", 124),
+    4: ("Ludicrous", 166),
+}
 
 
 class PrinterConfigError(ValueError):
@@ -202,13 +251,18 @@ class PrinterManager:
             return {}
 
     def _save_ams_cache(self, printer_id, trays):
-        cache = self._load_ams_cache()
-        cache[str(printer_id)] = {"trays": trays, "updated_at": time.time()}
-        os.makedirs(os.path.dirname(os.path.abspath(self.ams_cache_path)) or ".", exist_ok=True)
-        tmp = self.ams_cache_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(cache, fh, indent=2)
-        os.replace(tmp, self.ams_cache_path)
+        lock = getattr(self, "_ams_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._ams_cache_lock = lock
+        with lock:
+            cache = self._load_ams_cache()
+            cache[str(printer_id)] = {"trays": trays, "updated_at": time.time()}
+            os.makedirs(os.path.dirname(os.path.abspath(self.ams_cache_path)) or ".", exist_ok=True)
+            tmp = "%s.tmp.%d.%d" % (self.ams_cache_path, os.getpid(), threading.get_ident())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh, indent=2)
+            os.replace(tmp, self.ams_cache_path)
 
     def _parse_trays(self, status_payload):
         trays = []
@@ -245,22 +299,33 @@ class PrinterManager:
                 })
         return trays
 
-    def get_plug_state(self, printer):
+    def get_plug_info(self, printer):
         plug_id = printer.get("smart_plug_id")
         if plug_id is None or not printer.get("gateway_url"):
-            return None
+            return {"state": None, "power_w": None, "reachable": False}
         try:
             code, data = self.http.request_json(
                 "GET", "%s/api/v1/smart-plugs/%s/status" % (printer["gateway_url"], plug_id), timeout=5.0
             )
             if 200 <= code < 300 and isinstance(data, dict):
                 st = data.get("state")
-                return str(st).upper() if st else None
+                pw = data.get("power_w") if data.get("power_w") is not None else data.get("power")
+                return {
+                    "state": str(st).upper() if st else None,
+                    "power_w": float(pw) if isinstance(pw, (int, float)) else None,
+                    "reachable": bool(data.get("reachable", st is not None)),
+                }
         except AdapterError:
             pass
-        return None
+        return {"state": None, "power_w": None, "reachable": False}
+
+    def get_plug_state(self, printer):
+        info = DirectPlugAdapter.status(printer, gateway_plug_fn=self.get_plug_info)
+        return info.get("state")
 
     def set_plug(self, printer, on):
+        if str(printer.get("plug_backend") or "").strip().lower() in ("shelly_gen2", "shelly_gen1"):
+            return DirectPlugAdapter.set_power(printer, on)
         plug_id = printer.get("smart_plug_id")
         if plug_id is None or not printer.get("gateway_url"):
             raise AdapterError("printer %r has no smart plug configured" % printer["id"])
@@ -274,6 +339,17 @@ class PrinterManager:
         if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
             raise AdapterError("smart plug %s failed (%s): %s" % (action, code, data))
         return {"ok": True, "action": action, "response": data}
+
+    def get_queue(self, printer):
+        if not printer.get("gateway_url"):
+            return []
+        try:
+            code, data = self.http.request_json("GET", "%s/api/v1/queue" % printer["gateway_url"], timeout=5.0)
+            if 200 <= code < 300 and isinstance(data, list):
+                return data
+        except AdapterError:
+            pass
+        return []
 
     def get_status(self, printer, include_plug=True, overrides=None):
         """Fetch live printer status + AMS trays (falling back to cached AMS when offline)."""
@@ -293,19 +369,37 @@ class PrinterManager:
                 gateway_error = str(e)
 
         connected = bool(live and live.get("connected"))
-        # Skip redundant smart-plug roundtrip when the printer is already online & connected!
-        if not include_plug or printer.get("smart_plug_id") is None:
+        has_direct_plug = str(printer.get("plug_backend") or "").strip().lower() in ("shelly_gen2", "shelly_gen1")
+        has_plug = has_direct_plug or (printer.get("smart_plug_id") is not None)
+        plug_power_w = None
+        plug_backend = str(printer.get("plug_backend") or ("gateway" if printer.get("smart_plug_id") is not None else "none"))
+        # Skip redundant gateway smart-plug roundtrip when printer is already online (unless direct Shelly gives live watts)
+        if not include_plug or not has_plug:
             plug_state = None
+        elif has_direct_plug:
+            pinfo = DirectPlugAdapter.status(printer, gateway_plug_fn=self.get_plug_info)
+            plug_state = pinfo.get("state") or ("ON" if connected else None)
+            plug_power_w = pinfo.get("power_w")
         elif connected:
             plug_state = "ON"
         else:
-            plug_state = self.get_plug_state(printer)
+            pinfo = self.get_plug_info(printer)
+            plug_state = pinfo.get("state")
+            plug_power_w = pinfo.get("power_w")
         state = str((live or {}).get("state") or ("OFFLINE" if not connected else "IDLE")).upper()
         temps = (live or {}).get("temperatures") or {}
         busy = state in BUSY_STATES
-        drying = bool((live or {}).get("drying") or any(
-            int(u.get("dry_time") or 0) > 0 for u in ((live or {}).get("ams") or [])
-        ))
+        ams_units_raw = (live or {}).get("ams") or []
+        ams_units = []
+        for u in ams_units_raw:
+            ams_units.append({
+                "id": int(u.get("id") or 0),
+                "humidity_pct": u.get("humidity_pct"),
+                "humidity_level": u.get("humidity_level"),
+                "temp": u.get("temp"),
+                "dry_time": int(u.get("dry_time") or 0),
+            })
+        drying = bool((live or {}).get("drying") or any(u["dry_time"] > 0 for u in ams_units))
 
         raw_trays = self._parse_trays(live) if (live and connected) else []
         raw_live_by_slot = {str(t["slot"]).upper(): str(t.get("material") or "").strip().upper() for t in raw_trays}
@@ -324,11 +418,50 @@ class PrinterManager:
             sl = str(mt.get("slot") or "").upper()
             if sl in raw_live_by_slot:
                 mt["raw_live_material"] = raw_live_by_slot[sl]
+
+        vt_raw = (live or {}).get("vt_tray") if connected else None
+        ext_tray = None
+        if isinstance(vt_raw, dict) and (vt_raw.get("tray_type") or vt_raw.get("tray_color")):
+            ext_tray = {
+                "slot": "EXT",
+                "name": str(vt_raw.get("tray_sub_brands") or vt_raw.get("tray_type") or "External").strip(),
+                "material": str(vt_raw.get("tray_type") or "PLA").strip(),
+                "color_hex": filaments.normalize_hex(str(vt_raw.get("tray_color") or "888888")[:6]),
+            }
+
         def _opt_float(val):
             try:
                 return float(val) if val is not None else None
             except (TypeError, ValueError):
                 return None
+
+        stg_cur = (live or {}).get("stg_cur") if connected else None
+        stage_label = None
+        if stg_cur is not None:
+            try:
+                stage_label = STAGE_NAMES.get(int(stg_cur))
+            except (TypeError, ValueError):
+                stage_label = None
+        if state == "RUNNING" and (stage_label in (None, "Idle")):
+            stage_label = "Printing"
+        elif state in ("PAUSE", "PAUSED") and not stage_label:
+            stage_label = "Paused"
+        elif state == "FINISH":
+            stage_label = "Finished"
+        elif state == "FAILED":
+            stage_label = "Failed"
+
+        tray_now = (live or {}).get("tray_now") if connected else None
+        active_slot = None
+        if tray_now is not None:
+            try:
+                tn = int(tray_now)
+                if 0 <= tn < 16:
+                    active_slot = "A%d" % (tn + 1)
+                elif tn == 254:
+                    active_slot = "EXT"
+            except (TypeError, ValueError):
+                pass
 
         return {
             "printer_id": printer["id"],
@@ -336,6 +469,9 @@ class PrinterManager:
             "model": printer.get("model") or "P1S",
             "connected": connected,
             "state": state,
+            "subtask_name": str((live or {}).get("subtask_name") or "").strip() if connected else "",
+            "stg_cur": stg_cur,
+            "stage_label": stage_label,
             "progress": _opt_float((live or {}).get("progress")) if connected else None,
             "remaining_min": _opt_float((live or {}).get("remaining_time")) if connected else None,
             "layer_num": (live or {}).get("layer_num") if connected else None,
@@ -343,6 +479,16 @@ class PrinterManager:
             "busy": busy,
             "drying": drying,
             "plug_state": plug_state,
+            "plug_power_w": plug_power_w,
+            "plug_backend": plug_backend,
+            "chamber_light": bool((live or {}).get("chamber_light")) if connected else False,
+            "speed_level": (live or {}).get("speed_level") if connected else None,
+            "speed_pct": (live or {}).get("speed_pct") if connected else None,
+            "tray_now": tray_now,
+            "active_slot": active_slot,
+            "ams_status_main": (live or {}).get("ams_status_main") if connected else None,
+            "ams_units": ams_units,
+            "ext_tray": ext_tray,
             "temperatures": {
                 "bed": _opt_float(temps.get("bed")) if connected else None,
                 "bed_target": _opt_float(temps.get("bed_target")) if connected else None,
@@ -354,9 +500,120 @@ class PrinterManager:
             "ams_cached": cached,
             "trays": merged_trays,
             "hms_errors": (live or {}).get("hms_errors") or [],
+            "print_error": (live or {}).get("print_error") or 0,
+            "wifi_signal": (live or {}).get("wifi_signal") if connected else None,
+            "current_archive_id": (live or {}).get("current_archive_id") if connected else None,
             "gateway_error": gateway_error,
             "status_age_s": (live or {}).get("status_age_s"),
         }
+
+    def control_print(self, printer, action):
+        act = str(action or "").strip().lower()
+        if act not in ("pause", "resume", "stop"):
+            raise ValueError("invalid print action: %r" % action)
+        pnum = int(printer.get("printer_num") or 1)
+        code, data = self.http.request_json(
+            "POST", "%s/api/v1/printers/%d/print/%s" % (printer["gateway_url"], pnum, act), body={}, timeout=30.0
+        )
+        if not (200 <= code < 300):
+            raise AdapterError("print %s failed (%s): %s" % (act, code, data))
+        return {"ok": True, "action": act, "response": data}
+
+    def set_light(self, printer, on):
+        pnum = int(printer.get("printer_num") or 1)
+        code, data = self.http.request_json(
+            "POST", "%s/api/v1/printers/%d/light" % (printer["gateway_url"], pnum), body={"on": bool(on)}, timeout=20.0
+        )
+        if not (200 <= code < 300):
+            raise AdapterError("set_light failed (%s): %s" % (code, data))
+        return {"ok": True, "on": bool(on), "response": data}
+
+    def set_nozzle_temp(self, printer, target_c):
+        t = int(round(float(target_c)))
+        if t != 0:
+            t = max(40, min(300, t))
+        pnum = int(printer.get("printer_num") or 1)
+        code, data = self.http.request_json(
+            "POST",
+            "%s/api/v1/printers/%d/temperature/nozzle" % (printer["gateway_url"], pnum),
+            body={"target": t},
+            timeout=30.0,
+        )
+        if not (200 <= code < 300):
+            raise AdapterError("set_nozzle_temp(%d) failed (%s): %s" % (t, code, data))
+        return {"ok": True, "target": t, "response": data}
+
+    def set_speed(self, printer, level):
+        lvl = int(level)
+        if lvl not in (1, 2, 3, 4):
+            raise ValueError("invalid speed level %r (expected 1..4)" % level)
+        if not printer.get("bsgui_url"):
+            raise AdapterError("bsgui_url not configured for speed control")
+        name = SPEED_LEVEL_LABELS[lvl][0].lower()
+        code, data = self.http.request_json(
+            "POST",
+            "%s/action" % printer["bsgui_url"],
+            body={"cmd": "speed", "args": {"level": name}},
+            timeout=30.0,
+        )
+        if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
+            raise AdapterError("set_speed(%s) failed (%s): %s" % (name, code, data))
+        return {"ok": True, "level": lvl, "name": name, "response": data}
+
+    def camera_stream_url(self, printer):
+        if not printer.get("gateway_url"):
+            return None
+        pnum = int(printer.get("printer_num") or 1)
+        return "%s/api/v1/printers/%d/camera/stream" % (printer["gateway_url"], pnum)
+
+    def fetch_camera_snapshot(self, printer, timeout=5.0):
+        """Return (jpeg_bytes, timestamp_str) from gateway's memory-cached snapshot (single-client safe)."""
+        if not printer.get("gateway_url"):
+            return None, None
+        pnum = int(printer.get("printer_num") or 1)
+        url = "%s/api/v1/printers/%d/camera/snapshot" % (printer["gateway_url"], pnum)
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.getcode() == 200:
+                    jpg = resp.read()
+                    stamp = resp.headers.get("X-Bambuddy-Frame-Timestamp")
+                    return jpg, stamp
+        except Exception:
+            pass
+        return None, None
+
+    def fetch_archive_source(self, printer, archive_id, cache_dir):
+        """Download and cache a gateway archive's .gcode.3mf source file locally."""
+        if not printer.get("gateway_url") or archive_id is None:
+            return None
+        os.makedirs(cache_dir, exist_ok=True)
+        dest = os.path.join(cache_dir, "archive_%s.gcode.3mf" % str(archive_id))
+        if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
+            return dest
+        url = "%s/api/v1/archives/%s/source" % (printer["gateway_url"], urllib.parse.quote(str(archive_id)))
+        tmp = dest + ".tmp.%d" % os.getpid()
+        try:
+            with urllib.request.urlopen(url, timeout=30.0) as resp:
+                if resp.getcode() != 200:
+                    return None
+                with open(tmp, "wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+            if os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
+                os.replace(tmp, dest)
+                return dest
+        except Exception:
+            pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return None
 
     def set_bed_temp(self, printer, target_c):
         max_c = int((printer.get("capabilities") or {}).get("max_bed_temp_c") or 110)
