@@ -72,7 +72,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
   let pollTimer = null;
   let snapTimer = null;
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
-  let heroExpanded = false;
+  let camFullscreen = false;
+  let camFsChromeHidden = false;
   let camUseSnapshot = false;
   let followLive = true;
   let manualLayerIdx = null;
@@ -226,6 +227,10 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
             };
             await view.loadAssembly(meta, null, null, fetchPart);
             loaded3dHasMesh = true;
+            if (heroMode === '3d_model') {
+              view.setView3DMode('model');
+              view.fitCamera('iso', false);
+            }
           }
         }
         // Load 3D sliced toolpaths if available
@@ -323,8 +328,34 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
     startPolling();
   }
 
+  function exitCamFullscreen() {
+    if (!camFullscreen) return;
+    camFullscreen = false;
+    camFsChromeHidden = false;
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+    render();
+  }
+
+  function enterCamFullscreen() {
+    if (!dash?.camera?.available) return;
+    camFullscreen = true;
+    camFsChromeHidden = false;
+    render();
+    const ov = $('db-cam-fs-overlay');
+    if (ov && ov.requestFullscreen) {
+      ov.requestFullscreen().catch(() => {});
+    }
+  }
+
   function close() {
     isOpen = false;
+    camFullscreen = false;
+    camFsChromeHidden = false;
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
     stopPolling();
     // Disconnect MJPEG stream cleanly when closing dashboard
     const img = $('db-cam-img');
@@ -395,34 +426,27 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
       : '';
 
     return `
-      <div class="db-hero ${heroExpanded ? 'expanded' : ''}">
+      <div class="db-hero">
         <div class="db-hero-top">
           <div class="db-hero-tabs" role="tablist">
             <button class="db-htab ${heroMode === 'camera' ? 'active' : ''}" data-hero="camera">Camera</button>
             <button class="db-htab ${heroMode === '3d_sliced' ? 'active' : ''}" data-hero="3d_sliced" ${has3DSliced ? '' : 'disabled'}>3D Sliced</button>
             <button class="db-htab ${heroMode === '3d_model' ? 'active' : ''}" data-hero="3d_model" ${has3DModel ? '' : 'disabled'}>3D Model</button>
           </div>
-          <div class="db-hero-actions">
-            ${vid.recording ? '<span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span>' : ''}
-            ${heroMode === 'camera' && st.connected ? `
-              <button class="db-icon-pill ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" title="Chamber light">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
-              </button>
-            ` : ''}
-            <button class="db-icon-pill" data-act="expand-hero" title="${heroExpanded ? 'Collapse view' : 'Expand view'}">
-              ${heroExpanded
-                ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>'
-                : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>'}
-            </button>
-          </div>
+          ${vid.recording ? '<div class="db-hero-actions"><span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span></div>' : ''}
         </div>
 
         <div class="db-hero-stage">
           <div class="db-cam-wrap ${heroMode === 'camera' ? '' : 'hidden'}">
-            ${cam.available
+            ${cam.available && !camFullscreen
               ? `<img id="db-cam-img" class="db-cam-img" src="${esc(camSrc)}" alt="Printer camera" />`
-              : '<div class="db-cam-empty">Camera unavailable</div>'}
+              : (!cam.available ? '<div class="db-cam-empty">Camera unavailable</div>' : '')}
             <div id="db-cam-fallback" class="db-cam-empty hidden">Waiting for camera frame…</div>
+            ${cam.available ? `
+              <button class="db-cam-fs-btn" data-act="cam-fullscreen" title="Fullscreen video" aria-label="Fullscreen video">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              </button>
+            ` : ''}
           </div>
 
           <div class="db-3d-wrap ${heroMode !== 'camera' ? '' : 'hidden'}">
@@ -436,16 +460,13 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
                 ${followLive ? '● Live' : 'Sync'}
               </button>
             </div>
-            <div class="db-3d-presets">
-              <button class="db-3d-chip" data-preset="iso">Iso</button>
-              <button class="db-3d-chip" data-preset="top">Top</button>
-              <button class="db-3d-chip" data-preset="front">Front</button>
-              ${heroMode === '3d_sliced' ? `
+            ${heroMode === '3d_sliced' ? `
+              <div class="db-3d-presets">
                 <button class="db-3d-chip ${sliceColorMode === 'filament' ? 'active' : ''}" data-act="toggle-slice-color">
                   ${sliceColorMode === 'filament' ? 'Filament' : 'Feature'}
                 </button>
-              ` : ''}
-            </div>
+              </div>
+            ` : ''}
             <div id="db-3d-controls" class="db-3d-slider-bar ${heroMode === '3d_sliced' && loaded3dHasSlice ? '' : 'hidden'}">
               <input id="db-3d-layer-slider" class="db-3d-slider" type="range" min="0" max="1" value="0" aria-label="Inspect layer" />
             </div>
@@ -511,7 +532,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
             </div>
           </div>
           <div class="db-head-right">
-            <button class="db-head-btn" data-act="open-print-drawer" title="Open Print Drawer">Print New</button>
+            ${multiPrinter ? '<button class="db-head-btn" data-act="open-print-drawer" title="Open Print Drawer">Print New</button>' : ''}
             <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
           </div>
         </header>
@@ -789,6 +810,21 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
           </div>
         ` : ''}
       </div>
+      ${camFullscreen ? `
+        <div id="db-cam-fs-overlay" class="db-cam-fs-overlay ${camFsChromeHidden ? 'chrome-hidden' : ''}">
+          <div class="db-cam-fs-top">
+            <div class="db-cam-fs-meta">
+              <span class="db-status-dot ${sm.cls}"></span>
+              <span>${esc(pr.name)}${active ? ` · ${pct}% · L${st?.layer_num || 0}/${st?.total_layers || '?'}` : ''}</span>
+              ${vid.recording ? '<span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span>' : ''}
+            </div>
+            <button class="db-cam-fs-close" data-act="exit-cam-fullscreen" aria-label="Exit fullscreen">✕</button>
+          </div>
+          <div class="db-cam-fs-stage" data-act="toggle-fs-chrome">
+            <img id="db-cam-img" class="db-cam-fs-img" src="${esc(dash?.camera?.available ? (camUseSnapshot ? `${dash.camera.snapshot_url}?t=${Date.now()}` : dash.camera.stream_url) : '')}" alt="Printer camera fullscreen" />
+          </div>
+        </div>
+      ` : ''}
     `;
 
     // Re-attach preserved WebGL 3D host & live MJPEG stream smoothly without losing context or flickering!
@@ -802,6 +838,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
     if (preserveCam) {
       const camPh = $('db-cam-img');
       if (camPh && camPh.parentNode) {
+        existingCamImg.className = camPh.className;
         camPh.parentNode.replaceChild(existingCamImg, camPh);
       }
     }
@@ -859,14 +896,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
         if (heroMode !== 'camera') {
           ensureActive3DLoaded();
         }
-      });
-    });
-
-    el.querySelectorAll('[data-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (!dashView) return;
-        const p = btn.dataset.preset;
-        if (p === 'iso' || p === 'top' || p === 'front') dashView.fitCamera?.(p, true);
       });
     });
 
@@ -951,10 +980,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
         else if (a === 'open-print-drawer') {
           close();
           onOpenPrintDrawer?.();
-        } else if (a === 'expand-hero') {
-          heroExpanded = !heroExpanded;
-          render();
-          if (dashView) dashView.resize();
+        } else if (a === 'cam-fullscreen') {
+          enterCamFullscreen();
+        } else if (a === 'exit-cam-fullscreen') {
+          exitCamFullscreen();
+        } else if (a === 'toggle-fs-chrome') {
+          camFsChromeHidden = !camFsChromeHidden;
+          const ov = $('db-cam-fs-overlay');
+          if (ov) ov.classList.toggle('chrome-hidden', camFsChromeHidden);
         } else if (a === 'toggle-light') {
           const next = !dash?.status?.chamber_light;
           runControl('light', { on: next }, next ? 'Chamber light on' : 'Chamber light off');
@@ -992,7 +1025,17 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
   const sc = scrim();
   if (sc) sc.addEventListener('click', () => close());
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isOpen) close();
+    if (e.key === 'Escape' && isOpen) {
+      if (camFullscreen) exitCamFullscreen();
+      else close();
+    }
+  });
+  document.addEventListener('fullscreenchange', () => {
+    if (camFullscreen && !document.fullscreenElement) {
+      camFullscreen = false;
+      camFsChromeHidden = false;
+      render();
+    }
   });
 
   return {

@@ -2799,10 +2799,48 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   height: 245px;
   background: radial-gradient(circle at 50% 40%, #1b2230 0%, #0c1018 100%);
 }
-.db-hero.expanded .db-hero-stage { height: min(56vh, 460px); }
 .db-cam-wrap, .db-3d-wrap { position: absolute; inset: 0; }
 .db-cam-wrap.hidden, .db-3d-wrap.hidden { display: none !important; }
 .db-cam-img { width: 100%; height: 100%; object-fit: cover; display: block; background: #090d14; }
+.db-cam-fs-btn {
+  position: absolute; right: 10px; bottom: 10px; z-index: 4;
+  width: 34px; height: 34px; border-radius: 10px;
+  background: rgba(11, 15, 22, 0.72); border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #f1f5f9; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+.db-cam-fs-btn:hover { background: rgba(11, 15, 22, 0.9); color: #fff; }
+.db-cam-fs-overlay {
+  position: fixed; inset: 0; width: 100dvw; height: 100dvh; z-index: 120;
+  background: #000; display: flex; flex-direction: column;
+}
+.db-cam-fs-top {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 3;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 16px calc(14px + env(safe-area-inset-left, 0px));
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0) 100%);
+  transition: opacity 0.2s ease;
+}
+.db-cam-fs-overlay.chrome-hidden .db-cam-fs-top { opacity: 0; pointer-events: none; }
+.db-cam-fs-meta {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 600; color: #f8fafc;
+}
+.db-cam-fs-close {
+  width: 38px; height: 38px; border-radius: 12px; font-size: 16px;
+  background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.db-cam-fs-stage {
+  flex: 1; width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+.db-cam-fs-img {
+  width: 100%; height: 100%; object-fit: contain; display: block;
+}
 .db-cam-empty {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   font-size: 13px; color: #64748b; background: rgba(9, 13, 20, 0.72);
