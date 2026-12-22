@@ -1184,8 +1184,9 @@ export function createPrintUI(ctx) {
         subView = 'printers';
         renderDrawer();
       } else {
+        const pid = printCtx?.printer?.id || 'p1s-default';
         closeDrawer();
-        onOpenDashboard?.(pr.id);
+        onOpenDashboard?.(pid);
       }
     };
     el.querySelector('#pd-plate-card').onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
