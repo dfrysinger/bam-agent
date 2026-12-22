@@ -3291,9 +3291,6 @@ export class AssemblyView {
             vec2 _p0 = aSeg0.xy * _seg0Scale;
             vec2 _p1 = aSeg0.zw * _seg0Scale;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
-            vec2 _origP0 = _p0;
-            vec2 _origP1 = _p1;
-            vec2 _origMidXZ = _midXZ;
             float _yMid = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
@@ -3308,6 +3305,48 @@ export class AssemblyView {
             float _d1 = 0.0;
             bool _cut0 = false;
             bool _cut1 = false;
+            if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
+              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
+                if (uPatchUseMask > 0.5) {
+                  // Evaluate 3D brick mask BEFORE cutaway trimming (matching server midpoint indexing):
+                  //  - All 3 points patched -> cull completely.
+                  //  - Midpoint unpatched -> hiResPatch does not own this segment -> keep intact (no floating top layers!).
+                  //  - Midpoint patched, one endpoint in unpatched brick -> clip away the patched half right at
+                  //    the brick boundary (5-step bisection) so coarse base chords NEVER poke through smooth
+                  //    hiResPatch curves while unpatched boundary stubs stay 100% hole-free!
+                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
+                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
+                  bool _mpMid = (_bamMaskAt(_midXZ, _bz) > _thr);
+                  if (_mpMid) {
+                    bool _mp0 = (_bamMaskAt(_p0, _bz) > _thr);
+                    bool _mp1 = (_bamMaskAt(_p1, _bz) > _thr);
+                    if (_mp0 && _mp1) {
+                      _bamCulled = true;
+                    } else if (_mp0 && !_mp1) {
+                      float _lo = 0.5, _hi = 1.0;
+                      for (int _bi = 0; _bi < 5; _bi++) {
+                        float _tm = 0.5 * (_lo + _hi);
+                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _lo = _tm; else _hi = _tm;
+                      }
+                      _p0 = mix(_p0, _p1, _hi);
+                      _midXZ = (_p0 + _p1) * 0.5;
+                      _open0 = true; _m0 = 0.0;
+                    } else if (!_mp0 && _mp1) {
+                      float _lo = 0.0, _hi = 0.5;
+                      for (int _bi = 0; _bi < 5; _bi++) {
+                        float _tm = 0.5 * (_lo + _hi);
+                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _hi = _tm; else _lo = _tm;
+                      }
+                      _p1 = mix(_p0, _p1, _lo);
+                      _midXZ = (_p0 + _p1) * 0.5;
+                      _open1 = true; _m1 = 0.0;
+                    }
+                  }
+                } else {
+                  _bamCulled = true;
+                }
+              }
+            }
             if (!_bamCulled) {
               // 1. Exact synchronized shared-vertex cutaway handoff:
               //    Both neighbors sharing vertex V evaluate the EXACT SAME depth threshold
@@ -3352,21 +3391,6 @@ export class AssemblyView {
                   vec2 _uNext = ((1.0 - _m1 * _m1) * _inv) * _du - ((2.0 * _m1) * _inv) * _dp;
                   vec2 _camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
                   if (dot(_uNext, _camFwdXZ) <= 0.0) _cut1 = true;
-                }
-              }
-            }
-            if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (_origMidXZ.x >= uPatchBox.x && _origMidXZ.x <= uPatchBox.z && _origMidXZ.y >= uPatchBox.y && _origMidXZ.y <= uPatchBox.w) {
-                if (uPatchUseMask > 0.5) {
-                  // Match server brick indexing using ORIGINAL untrimmed endpoints/midpoint so long segments
-                  // whose midpoint sits in an unpatched foreground brick are never wrongly culled after cutaway trim!
-                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
-                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
-                  if (_bamMaskAt(_origP0, _bz) > _thr && _bamMaskAt(_origMidXZ, _bz) > _thr && _bamMaskAt(_origP1, _bz) > _thr) {
-                    _bamCulled = true;
-                  }
-                } else {
-                  _bamCulled = true;
                 }
               }
             }
