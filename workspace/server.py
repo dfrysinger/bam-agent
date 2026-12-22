@@ -4022,6 +4022,20 @@ class WorkspaceHub:
             has_m = bool(src.get("mesh_path") and os.path.isfile(src["mesh_path"]))
             sig = "%s|%s" % (self._file_sig(src.get("gcode_path") or ""), self._file_sig(src.get("mesh_path") or ""))
             enc_pid = urllib.parse.quote(pid, safe="")
+            gcode_bed_type = None
+            gcode_bed_temp = None
+            if has_gc:
+                try:
+                    gcode_bed_type, gcode_bed_temp = _read_gcode_bed_type(src["gcode_path"], src["plate_num"])
+                except Exception:
+                    gcode_bed_type, gcode_bed_temp = None, None
+            bed_info = plate_ops.BED_TYPES.get(gcode_bed_type) if gcode_bed_type else None
+            bed_label = (bed_info or {}).get("label") or gcode_bed_type
+            live_bed_target = (status.get("temperatures") or {}).get("bed_target")
+            temp_mismatch = bool(
+                gcode_bed_temp and live_bed_target and float(live_bed_target) > 0
+                and abs(float(live_bed_target) - float(gcode_bed_temp)) > 5.0
+            )
             active_3d = {
                 "available": bool(has_gc or has_m),
                 "has_gcode": has_gc,
@@ -4030,6 +4044,11 @@ class WorkspaceHub:
                 "name": src["name"],
                 "plate_num": src["plate_num"],
                 "plate_id": src.get("plate_id"),
+                "bed_type": gcode_bed_type,
+                "bed_label": bed_label,
+                "gcode_bed_temp_c": gcode_bed_temp,
+                "live_bed_target_c": live_bed_target,
+                "bed_temp_mismatch": temp_mismatch,
                 "sig": f"{sig}:p{src['plate_num']}",
                 "slice_url": f"/api/printers/{enc_pid}/active-slice3d?sig={urllib.parse.quote(sig, safe='')}",
                 "mesh_url": f"/api/printers/{enc_pid}/active-mesh?sig={urllib.parse.quote(sig, safe='')}",

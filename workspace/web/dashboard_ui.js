@@ -865,7 +865,13 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
                 <div class="db-prog-head">
                   <div class="db-prog-title-wrap">
                     <div class="db-prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
-                    <div class="db-prog-stage">${esc(sm.label)}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</div>
+                    <div class="db-prog-stage">
+                      ${esc(sm.label)}${dash?.active_3d?.bed_label
+                        ? (dash.active_3d.bed_temp_mismatch
+                          ? ` · <span class="db-warn-txt">⚠ ${esc(dash.active_3d.bed_label)} (${dash.active_3d.gcode_bed_temp_c}°C ≠ ${Math.round(dash.active_3d.live_bed_target_c)}°C)</span>`
+                          : ` · ${esc(dash.active_3d.bed_label)}`)
+                        : ''}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}
+                    </div>
                   </div>
                   <div class="db-prog-pct ${sm.cls}">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
                 </div>
