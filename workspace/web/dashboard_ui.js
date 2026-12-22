@@ -73,11 +73,13 @@ async function apiPost(url, body) {
   return data;
 }
 
-export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }) {
+export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, onStatusChange }) {
   let isOpen = false;
   let printerId = 'p1s-default';
   let dash = null;
   let pollTimer = null;
+  let powerMonitorTimer = null;
+  let powerTransition = null; // null | { target: 'off'|'on', startedAt: number }
   let snapTimer = null;
   let camFrameTimer = null;
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
@@ -112,6 +114,11 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
   }
 
   function statusMeta(st) {
+    if (powerTransition) {
+      if (powerTransition.target === 'off') return { label: 'Powering off…', cls: 'paused' };
+      if (st?.plug_state === 'ON' && !st?.connected) return { label: 'Booting printer…', cls: 'paused' };
+      return { label: 'Powering on…', cls: 'paused' };
+    }
     if (!st) return { label: 'Loading…', cls: 'idle' };
     if (!st.connected) {
       if (st.plug_state === 'OFF') return { label: 'Powered Off', cls: 'off' };
@@ -299,10 +306,56 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
 
   // ==================== DATA POLLING & LIFECYCLE ====================
 
+  function stopPowerMonitor() {
+    if (powerMonitorTimer) { clearInterval(powerMonitorTimer); powerMonitorTimer = null; }
+  }
+
+  function settlePowerTransitionIfReady(st) {
+    if (!powerTransition || !st) return;
+    const elapsed = Date.now() - powerTransition.startedAt;
+    if (powerTransition.target === 'off') {
+      if (st.plug_state === 'OFF' && !st.connected) {
+        powerTransition = null;
+        stopPowerMonitor();
+        camLoaded = false;
+        const img = $('db-cam-img');
+        if (img) img.src = '';
+        toast('Printer powered off', 2200);
+      } else if (elapsed > 20000) {
+        powerTransition = null;
+        stopPowerMonitor();
+      }
+    } else if (powerTransition.target === 'on') {
+      if (st.connected) {
+        powerTransition = null;
+        stopPowerMonitor();
+        toast('Printer online', 2200);
+      } else if (elapsed > 90000) {
+        powerTransition = null;
+        stopPowerMonitor();
+      }
+    }
+  }
+
+  function startPowerMonitor(target) {
+    stopPowerMonitor();
+    powerTransition = { target, startedAt: Date.now() };
+    const intervalMs = target === 'off' ? 750 : 1500;
+    powerMonitorTimer = setInterval(() => {
+      if (!isOpen || !powerTransition) {
+        stopPowerMonitor();
+        return;
+      }
+      refreshDashboard({ silent: true });
+    }, intervalMs);
+  }
+
   async function refreshDashboard({ silent = false } = {}) {
     try {
       const data = await apiGet(`/api/printers/${encodeURIComponent(printerId)}/dashboard`);
       dash = data;
+      settlePowerTransitionIfReady(data?.status);
+      onStatusChange?.(data?.status);
       render();
       if (heroMode !== 'camera') {
         ensureActive3DLoaded();
@@ -327,6 +380,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
 
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    stopPowerMonitor();
     stopSnapPoll();
     stopCamFrameWatch();
   }
@@ -340,6 +394,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     activeClipTitle = null;
     camUseSnapshot = false;
     camLoaded = false;
+    powerTransition = null;
+    stopPowerMonitor();
     openDashOpt = null;
     animateDashOpt = null;
     heroMode = 'camera';
@@ -397,12 +453,25 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
     if (busyAction) return;
     busyAction = action;
     confirmAction = null;
+    if (action === 'plug') {
+      startPowerMonitor(payload.on ? 'on' : 'off');
+    }
     render();
     try {
-      await apiPost(`/api/printers/${encodeURIComponent(printerId)}/control`, { action, ...payload });
+      const res = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/control`, { action, ...payload });
       if (label) toast(label, 2200);
+      if (dash && res?.status) {
+        dash.status = res.status;
+        settlePowerTransitionIfReady(res.status);
+        onStatusChange?.(res.status);
+        render();
+      }
       await refreshDashboard({ silent: true });
     } catch (e) {
+      if (action === 'plug') {
+        powerTransition = null;
+        stopPowerMonitor();
+      }
       toast(`${action} failed: ${e.message}`, 3500);
     } finally {
       busyAction = null;
@@ -779,12 +848,18 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }
                   <div class="db-auto-info">
                     <div class="db-auto-title">Printer Mains Power</div>
                     <div class="db-auto-sub">
-                      ${st?.plug_state ? `Plug ${esc(st.plug_state)}` : 'Plug status unknown'}
-                      ${st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}
+                      ${powerTransition
+                        ? (powerTransition.target === 'off'
+                          ? 'Powering off…'
+                          : (st?.plug_state === 'ON' && !st?.connected ? 'Plug ON · Booting printer…' : 'Powering on…'))
+                        : (st?.plug_state ? `Plug ${esc(st.plug_state)}` : 'Plug status unknown')}
+                      ${!powerTransition && st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}
                     </div>
                   </div>
-                  <button class="db-pill-btn ${st?.plug_state === 'ON' ? 'danger' : 'go'}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction ? 'disabled' : ''}>
-                    ${st?.plug_state === 'ON' ? 'Power Off' : 'Power On'}
+                  <button class="db-pill-btn ${powerTransition ? 'warn' : (st?.plug_state === 'ON' ? 'danger' : 'go')}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction || powerTransition ? 'disabled' : ''}>
+                    ${powerTransition
+                      ? (powerTransition.target === 'off' ? 'Powering Off…' : 'Powering On…')
+                      : (st?.plug_state === 'ON' ? 'Power Off' : 'Power On')}
                   </button>
                 </div>
               ` : ''}

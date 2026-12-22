@@ -373,20 +373,21 @@ class PrinterManager:
         has_plug = has_direct_plug or (printer.get("smart_plug_id") is not None)
         plug_power_w = None
         plug_backend = str(printer.get("plug_backend") or ("gateway" if printer.get("smart_plug_id") is not None else "none"))
-        # Skip redundant gateway smart-plug roundtrip when printer is already online (unless direct Shelly gives live watts)
+        # Always check live smart-plug state when include_plug=True: Bambu Cloud MQTT retains
+        # the last "connected: true / IDLE" report for several minutes after mains power is cut.
         if not include_plug or not has_plug:
             plug_state = None
         elif has_direct_plug:
             pinfo = DirectPlugAdapter.status(printer, gateway_plug_fn=self.get_plug_info)
             plug_state = pinfo.get("state") or ("ON" if connected else None)
             plug_power_w = pinfo.get("power_w")
-        elif connected:
-            plug_state = "ON"
         else:
             pinfo = self.get_plug_info(printer)
-            plug_state = pinfo.get("state")
+            plug_state = pinfo.get("state") or ("ON" if connected else None)
             plug_power_w = pinfo.get("power_w")
-        state = str((live or {}).get("state") or ("OFFLINE" if not connected else "IDLE")).upper()
+        if plug_state == "OFF":
+            connected = False
+        state = "OFFLINE" if not connected else str((live or {}).get("state") or "IDLE").upper()
         temps = (live or {}).get("temperatures") or {}
         busy = state in BUSY_STATES
         ams_units_raw = (live or {}).get("ams") or []

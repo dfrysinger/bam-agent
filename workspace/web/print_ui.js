@@ -430,11 +430,7 @@ export function createPrintUI(ctx) {
 
     try {
       await refreshContext();
-      // Parallel auto-wake if printer is OFF on smart plug + speculative background slice!
-      const pr = printCtx?.printer;
-      if (pr && !printCtx.status?.connected && printCtx.status?.plug_state === 'OFF') {
-        apiPost(`/api/printers/${encodeURIComponent(pr.id)}/wake`, {}).then(() => refreshContext()).catch(() => {});
-      }
+      // Only run speculative background slice on open — never auto-power-on the smart plug until the user actually taps Print!
       const alreadyInFlight = Boolean(printCtx?.slice_job && ['running', 'queued'].includes(printCtx.slice_job.state));
       if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
@@ -728,7 +724,11 @@ export function createPrintUI(ctx) {
     let ctaTitle = amsOffline ? 'Print via External Spool' : `Print on ${pr.name}`;
     let ctaSub = opts.preheat.enabled
       ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
-      : (isSlicing || isBooting ? 'Starts automatically once ready' : `${pr.name} ${st.state || 'Ready'}`);
+      : (isSlicing || isBooting
+        ? 'Starts automatically once ready'
+        : (isOffline && st.plug_state === 'OFF'
+          ? `Wakes ${pr.name} → Print`
+          : `${pr.name} ${st.state || 'Ready'}`));
     if (blockingErrors.length > 0) {
       ctaDisabled = true;
       ctaTitle = `Fix ${blockingErrors.length} Error${blockingErrors.length === 1 ? '' : 's'} to Print`;

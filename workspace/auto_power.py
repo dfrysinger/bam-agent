@@ -444,7 +444,7 @@ class AutoPowerManager:
             w = self._ensure_watcher_locked(pid)
 
         def read_status():
-            return self.printer_mgr.get_status(pr, include_plug=False)
+            return self.printer_mgr.get_status(pr, include_plug=True)
 
         def read_plug():
             return DirectPlugAdapter.status(pr, gateway_plug_fn=self.printer_mgr.get_plug_info)
