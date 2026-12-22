@@ -1343,9 +1343,24 @@ export class AssemblyView {
 
   _syncClipPlanes() {
     const dist = Math.max(4, this.camera.position.distanceTo(this.controls.target));
-    const near = THREE.MathUtils.clamp(dist * 0.004, 0.15, 25);
-    const far = Math.max(8000, dist * 6);
-    if (Math.abs(this.camera.near - near) > 0.05 || Math.abs(this.camera.far - far) > 50) {
+    // Anchor near clip plane to camera's ACTUAL distance to model/slice geometry (NOT controls.target!),
+    // so a far-behind target can never push `near` up to 25mm and cross-section walls right in front of the lens!
+    let distToContent = dist;
+    const cp = this.camera.position;
+    if (this.view3dMode === 'sliced' && this.slice3d?.bboxBox && !this.slice3d.bboxBox.isEmpty()) {
+      distToContent = this.slice3d.bboxBox.distanceToPoint(cp);
+    } else if (this._modelVox) {
+      const v = this._modelVox;
+      const dx = cp.x < v.minX ? (v.minX - cp.x) : (cp.x > v.maxX ? (cp.x - v.maxX) : 0);
+      const dy = cp.y < v.minY ? (v.minY - cp.y) : (cp.y > v.maxY ? (cp.y - v.maxY) : 0);
+      const dz = cp.z < v.minZ ? (v.minZ - cp.z) : (cp.z > v.maxZ ? (cp.z - v.maxZ) : 0);
+      distToContent = Math.hypot(dx, dy, dz);
+    } else if (this.slice3d?.bboxBox && !this.slice3d.bboxBox.isEmpty()) {
+      distToContent = this.slice3d.bboxBox.distanceToPoint(cp);
+    }
+    const near = THREE.MathUtils.clamp(Math.max(0.2, distToContent * 0.04), 0.2, 4.0);
+    const far = Math.max(8000, dist * 4, distToContent * 8);
+    if (Math.abs(this.camera.near - near) > 0.02 || Math.abs(this.camera.far - far) > 50) {
       this.camera.near = near;
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
@@ -1755,7 +1770,16 @@ export class AssemblyView {
     if (safeK < 1.0) {
       this._resolveCameraWallCollision(prevCam, prevTgt, 'zoom');
     }
-    if (this.camera.position.distanceTo(this.controls.target) < 4) {
+    // Keep controls.target anchored at the pivot's depth along the exact look ray so repeated zoom-outs
+    // never send target drifting thousands of mm behind the model (keeps pan speed & clip planes rock solid!)
+    const fwd = this.controls.target.clone().sub(this.camera.position);
+    const fwdLen = fwd.length();
+    if (fwdLen > 1e-4) {
+      fwd.divideScalar(fwdLen);
+      const proj = pt.clone().sub(this.camera.position).dot(fwd);
+      const anchorDist = THREE.MathUtils.clamp(proj > 4 ? proj : fwdLen, 6, 1200);
+      this.controls.target.copy(this.camera.position).addScaledVector(fwd, anchorDist);
+    } else {
       this.controls.target.copy(pt);
     }
     this._syncClipPlanes();
