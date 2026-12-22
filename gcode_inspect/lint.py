@@ -131,12 +131,77 @@ def _seg_support_ratio(s, mask_px, w_px, h_px, x0, y0, scale):
     return hits / n
 
 
+CATEGORY_META = {
+    "AIR_PRINT": {
+        "title": "Printing Over Air",
+        "hint": "Plastic is extruded with nothing underneath it — add supports, lower overhang angle, or re-orient the part.",
+    },
+    "UNCLOSED_LOOP": {
+        "title": "Open Outer Wall",
+        "hint": "An early-layer outer wall didn't close into a complete loop — inspect the gap on that layer for thin walls or mesh holes.",
+    },
+    "SPEED_JUMP": {
+        "title": "Sudden Speed Jump",
+        "hint": "Print speed spikes abruptly right after a slow overhang/bridge, which can leave a glossy band or ripple — slow outer walls or enable overhang slowdown.",
+    },
+    "THERMAL_MUSHROOM": {
+        "title": "Overheating Risk (Small Tip)",
+        "hint": "A tiny cross-section prints back-to-back without enough time to cool, which can soften and blob — increase Minimum Layer Time or add a second part/prime tower.",
+    },
+    "FIRST_LAYER_ISLAND": {
+        "title": "Tiny First-Layer Footprint",
+        "hint": "A very small isolated footprint touches the bed without a brim and could detach mid-print — enable a brim or re-orient the part.",
+    },
+    "MULTICOLOUR_ORDER": {
+        "title": "Color Print Order",
+        "hint": "The larger surrounding color prints before an enclosed inlay on early layers, which can smear into the inlay — print the inlay color first.",
+    },
+    "SEAM_KEEPOUT": {
+        "title": "Seam in Keep-Out Zone",
+        "hint": "A vertical Z-seam column lands inside a keep-out region — change seam position or paint the seam elsewhere.",
+    },
+    "PLATE_TYPE_MISMATCH": {
+        "title": "Build Plate Mismatch",
+        "hint": "The file was sliced for a different build plate than selected — re-slice for the plate installed on the printer.",
+    },
+    "LAYER_COUNT_MISMATCH": {
+        "title": "Incomplete Slice",
+        "hint": "The sliced layer count doesn't match the model height — re-slice and check that all objects are on the plate.",
+    },
+    "SCARF_NOOP": {
+        "title": "Scarf Seam Not Active",
+        "hint": "Scarf seams were enabled on the model, but filament settings overrode them — enable 'Override filament scarf seam setting' if you want scarf seams.",
+    },
+    "MATERIAL_SUPPORT_CONFLICT": {
+        "title": "Support Material Conflict",
+        "hint": "Support settings conflict with the main filament material (risk of welded supports or softening at high bed temps).",
+    },
+    "FLUSH_MATRIX_STALE": {
+        "title": "Low Dark-to-Light Flush",
+        "hint": "Flush volume from a dark filament to a light filament looks low — recalculate flush volumes in Bambu Studio to prevent color bleed.",
+    },
+    "OUTSIDE_BUILD_PLATE": {
+        "title": "Outside Build Plate",
+        "hint": "Part of the print extends outside the printable area — move or scale parts back onto the bed.",
+    },
+    "SLICER_WARNING": {
+        "title": "Slicer Warning",
+        "hint": "Reported directly by Bambu Studio during slicing.",
+    },
+    "BASELINE_DRIFT": {
+        "title": "Setting Differs from Baseline",
+        "hint": "A sliced setting differs from your baseline profile.",
+    },
+}
+
+
 def _extract_wall_chains(segs, feature="Outer wall", gap_tol=0.08):
-    """Group contiguous segments of `feature` into polyline chains."""
+    """Group contiguous segments of `feature` (string or set/tuple of feature names) into polyline chains."""
+    feats = {feature} if isinstance(feature, str) else set(feature)
     chains = []
     cur = []
     for s in segs:
-        if s[SEG_FEAT] != feature:
+        if s[SEG_FEAT] not in feats:
             if cur:
                 chains.append(cur)
                 cur = []
@@ -549,7 +614,12 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
 
 
 def _check_unclosed_loops(parsed, max_layer=5):
-    """Detect Outer wall perimeter loops on early layers (1..max_layer) that fail to close."""
+    """Detect Outer/Overhang perimeter loops on early layers (1..max_layer) that genuinely fail to close.
+
+    Bambu Studio classifies overhanging/chamfered segments of an outer perimeter as 'Overhang wall';
+    chaining ('Outer wall', 'Overhang wall') together prevents splitting a 100%-closed perimeter into
+    false-positive open fragments.
+    """
     findings = []
     for ln in parsed["layer_nums"]:
         if ln > max_layer:
@@ -558,7 +628,9 @@ def _check_unclosed_loops(parsed, max_layer=5):
         segs = ld["segs"]
         vmap = _layer_view_index_map(segs)
         id_to_vidx = {id(s): vmap[i] for i, s in enumerate(segs) if i in vmap}
-        for ch in _extract_wall_chains(segs, "Outer wall"):
+        for ch in _extract_wall_chains(segs, ("Outer wall", "Overhang wall")):
+            if not any(s[SEG_FEAT] == "Outer wall" for s in ch):
+                continue
             total_len = sum(_seg_len(s) for s in ch)
             if total_len < 3.0:
                 continue
@@ -577,7 +649,7 @@ def _check_unclosed_loops(parsed, max_layer=5):
                     "bbox": _chain_bbox(ch),
                     "seg_indices": [id_to_vidx[id(s)] for s in ch if id(s) in id_to_vidx],
                     "gap_mm": round(gap, 2),
-                    "summary": "Layer %d (z=%.2f) outer-wall loop has %.2f mm open gap (perimeter %.1f mm)"
+                    "summary": "Layer %d (z=%.2f mm) outer wall has a %.2f mm open gap (perimeter %.1f mm)"
                                % (ln, ld["z"], gap, total_len),
                 })
     return findings
@@ -627,14 +699,24 @@ def _check_speed_jumps(parsed, min_ratio=4.0, min_high_speed=120.0):
 
 
 def _check_thermal_mushroom(parsed):
-    """Flag tiny per-object cross-sections printed fast with short layer time (<3.5s, >40 mm/s)."""
-    hits = defaultdict(list)    # obj -> [(layer, z, time_s, mean_spd, bbox)]
+    """Flag tiny cross-sections printed fast across >=3 consecutive layers with short whole-layer cooling (<3.5s, >40 mm/s).
+
+    Measures full-plate layer duration (not just the single object) so multi-part plates where other parts
+    give the small feature plenty of cooling time do not trigger false positives.
+    """
+    hits = defaultdict(list)    # obj -> [(layer, z, whole_layer_t_s, mean_spd, bbox)]
     for ln in parsed["layer_nums"]:
         ld = parsed["layers"][ln]
+        model_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in NON_MODEL_FEATURES]
+        if not model_segs:
+            continue
+        whole_layer_t = sum(_seg_len(s) / max(s[SEG_SPEED], 1.0) for s in model_segs)
+        if whole_layer_t >= 3.5:
+            # Other parts or larger geometry on this layer provide >=3.5s of cooling before the nozzle returns!
+            continue
         by_obj = defaultdict(list)
-        for s in ld["segs"]:
-            if s[SEG_FEAT] not in NON_MODEL_FEATURES:
-                by_obj[s[SEG_OBJ]].append(s)
+        for s in model_segs:
+            by_obj[s[SEG_OBJ]].append(s)
         for obj, osegs in by_obj.items():
             xs = [s[SEG_X0] for s in osegs] + [s[SEG_X1] for s in osegs]
             ys = [s[SEG_Y0] for s in osegs] + [s[SEG_Y1] for s in osegs]
@@ -642,32 +724,42 @@ def _check_thermal_mushroom(parsed):
             area = dx * dy
             if max(dx, dy) >= 8.0 and area >= 25.0:
                 continue
-            t_s = sum(_seg_len(s) / max(s[SEG_SPEED], 1.0) for s in osegs)
             walls = [s for s in osegs if s[SEG_FEAT] == "Outer wall"]
             if not walls:
                 continue
             mean_spd = sum(s[SEG_SPEED] * _seg_len(s) for s in walls) / max(sum(_seg_len(s) for s in walls), 1e-6)
-            if t_s < 3.5 and mean_spd > 40.0:
-                hits[obj].append((ln, ld["z"], t_s, mean_spd, (round(min(xs), 2), round(min(ys), 2),
-                                                                round(max(xs), 2), round(max(ys), 2))))
+            if mean_spd > 40.0:
+                hits[obj].append((ln, ld["z"], whole_layer_t, mean_spd, (round(min(xs), 2), round(min(ys), 2),
+                                                                         round(max(xs), 2), round(max(ys), 2))))
     findings = []
     for obj, rows in hits.items():
-        if len(rows) < 3:
-            continue
-        first, last = rows[0], rows[-1]
-        min_t = min(r[2] for r in rows)
-        max_spd = max(r[3] for r in rows)
-        findings.append({
-            "severity": "warn",
-            "category": "THERMAL_MUSHROOM",
-            "object": obj,
-            "layer": first[0],
-            "z": first[1],
-            "bbox": first[4],
-            "layer_range": [first[0], last[0]],
-            "summary": "Small feature (%d layers, L%d..L%d) prints as fast as %.1fs/layer at %.0f mm/s (mushroom risk)"
-                       % (len(rows), first[0], last[0], min_t, max_spd),
-        })
+        # Group into contiguous layer runs (gap <= 1 layer) and require >= 3 consecutive hot layers
+        runs = []
+        cur = []
+        for r in rows:
+            if cur and r[0] > cur[-1][0] + 1:
+                if len(cur) >= 3:
+                    runs.append(cur)
+                cur = [r]
+            else:
+                cur.append(r)
+        if len(cur) >= 3:
+            runs.append(cur)
+        for run in runs:
+            first, last = run[0], run[-1]
+            min_t = min(r[2] for r in run)
+            max_spd = max(r[3] for r in run)
+            findings.append({
+                "severity": "warn",
+                "category": "THERMAL_MUSHROOM",
+                "object": obj,
+                "layer": first[0],
+                "z": first[1],
+                "bbox": first[4],
+                "layer_range": [first[0], last[0]],
+                "summary": "%d consecutive layers (L%d–L%d) finish in as little as %.1fs/layer at %.0f mm/s — too fast to cool cleanly"
+                           % (len(run), first[0], last[0], min_t, max_spd),
+            })
     return findings
 
 
@@ -855,10 +947,31 @@ def lint(parsed, expect_plate=None, keepouts=None, baseline=None):
     fl_f, fl_info = _check_first_layer(parsed)
     findings.extend(fl_f)
 
+    # Resolve numeric object identify_ids (e.g. "5004") to real part names from slice_info / model_settings,
+    # and attach plain-English titles & actionable fix hints to every finding!
+    obj_name_map = {}
+    for oid, nm in ((parsed.get("model_settings") or {}).get("object_names") or {}).items():
+        if oid and nm:
+            obj_name_map[str(oid)] = str(nm)
+    for o in ((parsed.get("slice_info") or {}).get("objects") or ()):
+        oid = str(o.get("id") or "")
+        nm = str(o.get("name") or "")
+        if oid and nm:
+            obj_name_map[oid] = nm
+
     # Assign stable sequential finding IDs (errors first, then warnings)
     findings.sort(key=lambda f: (0 if f["severity"] == "error" else 1, f["layer"], f["category"]))
     for i, f in enumerate(findings, 1):
         f["id"] = "F%03d" % i
+        raw_obj = str(f.get("object") or "")
+        if raw_obj and raw_obj in obj_name_map:
+            f["object_id"] = raw_obj
+            f["object"] = obj_name_map[raw_obj]
+        meta = CATEGORY_META.get(f.get("category") or "", {})
+        if meta.get("title") and not f.get("title"):
+            f["title"] = meta["title"]
+        if meta.get("hint") and not f.get("hint"):
+            f["hint"] = meta["hint"]
 
     # Peak speed / flow stats (computed from real E volumetric flow, filtering micro-priming blips)
     max_speed = 0.0

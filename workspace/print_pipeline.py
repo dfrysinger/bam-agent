@@ -13,6 +13,9 @@ Enforces Critical-lane invariants:
       non-printing exit and startup crash recovery).
 """
 import os
+import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -20,8 +23,35 @@ import uuid
 from workspace import filaments, printers, slice_summary
 
 NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheating", "sending"})
-TERMINAL_STATES = frozenset({"printing", "failed", "canceled", "idle"})
+TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle"})
 HOT_PREHEAT_MATERIALS = frozenset({"ASA", "ABS", "PA", "PA-CF", "PAHT-CF", "PC"})
+_HASH_CACHE_NAME_RE = re.compile(r"^[0-9a-f]{16,40}\.gcode\.3mf$", re.I)
+
+
+def _stage_clean_send_file(sliced_file, slice_req):
+    """If `sliced_file` is a hash-named cache file, stage a clean human-named hardlink/copy so
+    Bambu Studio & the printer display a readable job name instead of a SHA prefix.
+    Returns (path_to_send, cleanup_dir_or_None).
+    """
+    base = os.path.basename(sliced_file or "")
+    if not _HASH_CACHE_NAME_RE.match(base) or not os.path.isfile(sliced_file):
+        return sliced_file, None
+    raw_name = str(slice_req.get("plate_label") or "").strip()
+    if not raw_name or re.match(r"^plate\s*\d+$", raw_name, re.I):
+        src_hint = slice_req.get("live_source_3mf") or slice_req.get("source_3mf") or ""
+        src_stem = re.sub(r"(\.gcode)?\.3mf$", "", os.path.basename(src_hint), flags=re.I)
+        if src_stem and src_stem.lower() != "working":
+            raw_name = src_stem
+    if not raw_name:
+        raw_name = "Plate_%d" % int(slice_req.get("plate_num") or 1)
+    safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_name).strip(" ._")[:64] or ("Plate_%d" % int(slice_req.get("plate_num") or 1))
+    tmp_dir = tempfile.mkdtemp(prefix="bam-send-")
+    staged = os.path.join(tmp_dir, "%s.gcode.3mf" % safe)
+    try:
+        os.link(sliced_file, staged)
+    except OSError:
+        shutil.copy2(sliced_file, staged)
+    return staged, tmp_dir
 
 
 def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_filament_profiles):
@@ -766,6 +796,39 @@ class PrintOrchestrator:
             j = self.jobs.get(pr["id"])
             return dict(j) if j else None
 
+    def reconcile_job_with_status(self, printer_id, status):
+        """Auto-clear a completed 'printing' job once live printer status confirms it finished/idle."""
+        if not isinstance(status, dict) or not status.get("connected"):
+            return self.get_job(printer_id)
+        pr = self.pm.get(printer_id or self.selected_printer_id)
+        pid = pr["id"]
+        changed_job = None
+        with self.lock:
+            j = self.jobs.get(pid)
+            if j and j.get("state") == "printing":
+                age_s = time.time() - float(j.get("updated_at") or j.get("started_at") or 0.0)
+                if not status.get("busy") and age_s > 30.0:
+                    p_state = str(status.get("state") or "").upper()
+                    if p_state == "FINISH":
+                        j["state"] = "finished"
+                        j["verb"] = "Finished"
+                    elif p_state == "FAILED":
+                        j["state"] = "failed"
+                        j["verb"] = "Failed"
+                    else:
+                        j["state"] = "idle"
+                        j["verb"] = "Idle"
+                    j["updated_at"] = time.time()
+                    changed_job = dict(j)
+                    try:
+                        self._persist()
+                    except Exception:
+                        pass
+            ret = dict(j) if j else None
+        if changed_job is not None:
+            self._emit_job(changed_job)
+        return ret
+
     def wait_for_job(self, printer_id=None, timeout=15.0):
         """Test helper: wait for active background worker on printer_id to finish."""
         pr = self.pm.get(printer_id or self.selected_printer_id)
@@ -931,10 +994,11 @@ class PrintOrchestrator:
                     return _fail("video_mode_failed", "Failed writing video mode file: %s" % e)
 
             self._set_job_state(pid, state="sending", verb="Sending…", detail="Dispatching to %s" % pr["name"])
+            send_file, stage_dir = _stage_clean_send_file(sliced_file, slice_req)
             try:
                 send_res = self.pm.send_print(
                     pr,
-                    file_path=sliced_file,
+                    file_path=send_file,
                     plate_num=slice_req["plate_num"],
                     mapping_slots=slots,
                     bed_leveling=cur_job["bed_leveling"],
@@ -945,6 +1009,9 @@ class PrintOrchestrator:
                 )
             except Exception as e:
                 return _fail("send_failed", str(e))
+            finally:
+                if stage_dir:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
 
             if dry_run:
                 self._set_job_state(

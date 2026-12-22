@@ -1661,6 +1661,26 @@ html.pwa-standalone body {
   border-color: rgba(61, 165, 255, 0.85);
   background: linear-gradient(180deg, #1f5ca3 0%, #17447a 100%);
 }
+.tb-print-btn.print-printing {
+  border-color: rgba(245, 166, 35, 0.85);
+  background: linear-gradient(180deg, #c77b16 0%, #995a0b 100%);
+  box-shadow: 0 2px 12px rgba(245, 166, 35, 0.35);
+}
+.tb-print-btn.print-printing:hover { background: linear-gradient(180deg, #d9891e 0%, #ad6810 100%); }
+.pd-live-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: #fff3c4; flex: none;
+  box-shadow: 0 0 0 0 rgba(255, 243, 196, 0.75);
+  animation: pdLivePulse 1.6s ease-out infinite;
+}
+@keyframes pdLivePulse {
+  0% { box-shadow: 0 0 0 0 rgba(255, 243, 196, 0.75); }
+  70% { box-shadow: 0 0 0 6px rgba(255, 243, 196, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(255, 243, 196, 0); }
+}
+.finding-hint, .pd-issue-hint {
+  display: block; margin-top: 3px; font-size: 11px; line-height: 1.35;
+  color: rgba(215, 224, 240, 0.72);
+}
 .tb-print-btn.print-err {
   border-color: rgba(255, 84, 84, 0.85);
   background: linear-gradient(180deg, #b83232 0%, #8a2222 100%);

@@ -25,12 +25,39 @@ ZIP_RATIO_CHECK_MIN_BYTES = 50 * 1024 * 1024
 MAX_UNDO_DEPTH = 20
 PLATE_STRIDE_MM = 307.2  # 256 mm bed * 1.2 Bambu Studio plate spacing
 
+# Keys MUST match Bambu Studio's exact internal C++ BedType enum serialization strings
+# ("Textured PEI Plate", "High Temp Plate", "Supertack Plate", "Engineering Plate").
+# Using UI display labels like "Smooth PEI Plate / High Temp Plate" causes Bambu Studio CLI
+# to silently fall back to "Cool Plate" (35 C bed)!
 BED_TYPES = {
     "Textured PEI Plate": {"label": "Textured PEI", "default_temp_c": 55, "asset": "plate-textured-pei.png"},
-    "Smooth PEI Plate / High Temp Plate": {"label": "Smooth PEI", "default_temp_c": 55, "asset": "plate-smooth-pei.png"},
-    "Cool Plate SuperTack": {"label": "SuperTack", "default_temp_c": 45, "asset": "plate-supertack.png"},
+    "High Temp Plate": {"label": "Smooth PEI", "default_temp_c": 55, "asset": "plate-smooth-pei.png"},
+    "Supertack Plate": {"label": "SuperTack", "default_temp_c": 45, "asset": "plate-supertack.png"},
     "Engineering Plate": {"label": "Engineering", "default_temp_c": 100, "asset": "plate-engineering.png"},
 }
+
+BED_TYPE_ALIASES = {
+    "Smooth PEI Plate / High Temp Plate": "High Temp Plate",
+    "Smooth PEI Plate": "High Temp Plate",
+    "Smooth PEI": "High Temp Plate",
+    "Cool Plate SuperTack": "Supertack Plate",
+    "SuperTack": "Supertack Plate",
+    "Textured PEI": "Textured PEI Plate",
+    "Engineering": "Engineering Plate",
+}
+
+
+def normalize_bed_type(bed_type):
+    raw = str(bed_type or "").strip()
+    if raw in BED_TYPES:
+        return raw
+    if raw in BED_TYPE_ALIASES:
+        return BED_TYPE_ALIASES[raw]
+    low = raw.lower()
+    for alias, canonical in BED_TYPE_ALIASES.items():
+        if low == alias.lower():
+            return canonical
+    return raw or "Textured PEI Plate"
 
 NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -923,12 +950,13 @@ class PlateWorkingSession:
             with zipfile.ZipFile(self.working_path, "r") as z:
                 if "Metadata/project_settings.config" in z.namelist():
                     cfg = json.loads(z.read("Metadata/project_settings.config"))
-                    return str(cfg.get("curr_bed_type") or "Textured PEI Plate")
+                    return normalize_bed_type(cfg.get("curr_bed_type") or "Textured PEI Plate")
         except (OSError, zipfile.BadZipFile, ValueError, KeyError):
             pass
         return "Textured PEI Plate"
 
     def set_bed_type(self, bed_type):
+        bed_type = normalize_bed_type(bed_type)
         if bed_type not in BED_TYPES:
             raise ValueError("unsupported bed_type: %s" % bed_type)
         _, _, _, ms_root, cfg = self._read_xml_state()

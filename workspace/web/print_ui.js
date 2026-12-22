@@ -48,7 +48,9 @@ export function createPrintUI(ctx) {
   let lastRunningPlateId = null;
   let loading3DPlateId = null;
   let activeJob = null;
+  let livePrinterStatus = null;
   let pollTimer = null;
+  let bgStatusTimer = null;
   const progMgr = createProgressBarManager();
 
   function sliceTimeoutMs(job = null) {
@@ -206,6 +208,36 @@ export function createPrintUI(ctx) {
 
   // ==================== TOPBAR PRINT BUTTON & AUTO-SLICE PILL ====================
 
+  function isPrinterActivelyPrinting() {
+    const st = livePrinterStatus || printCtx?.status || null;
+    if (st && st.connected) {
+      const ps = String(st.state || '').toUpperCase();
+      if (st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED'].includes(ps)) return true;
+      // Live printer confirms it is idle/finished -> don't show stale "Printing"
+      return false;
+    }
+    return Boolean(activeJob && activeJob.state === 'printing');
+  }
+
+  async function pollBackgroundPrinterStatus() {
+    if (drawerOpen || document.hidden) return;
+    try {
+      const prId = printCtx?.printer?.id || 'p1s-default';
+      const data = await apiGet(`/api/printers/${encodeURIComponent(prId)}/status`);
+      if (data.status) livePrinterStatus = data.status;
+      if (data.job !== undefined) activeJob = data.job;
+      updateTopbarPrintBtn();
+    } catch (_) {
+      // Quietly ignore transient offline/gateway errors during background poll
+    }
+  }
+
+  function ensureBgStatusPoll() {
+    if (bgStatusTimer) return;
+    pollBackgroundPrinterStatus();
+    bgStatusTimer = setInterval(pollBackgroundPrinterStatus, 12000);
+  }
+
   function updateTopbarPrintBtn() {
     const btn = $('btn-top-print');
     if (!btn) return;
@@ -213,20 +245,33 @@ export function createPrintUI(ctx) {
     const inPrint = Boolean(st && st.world === 'print');
     btn.classList.toggle('hidden', !inPrint);
     if (!inPrint) return;
+    ensureBgStatusPoll();
 
-    btn.classList.remove('print-active', 'print-err', 'print-ready');
+    btn.classList.remove('print-active', 'print-printing', 'print-err', 'print-ready');
     const j = activeJob;
+    const pSt = livePrinterStatus || printCtx?.status || null;
     if (j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state)) {
       btn.classList.add('print-active');
       btn.innerHTML = `<span class="pd-mini-spin white"></span><span>${esc(j.verb || 'Starting…')}</span>`;
+      btn.title = 'Print pipeline active — click to view progress';
+    } else if (isPrinterActivelyPrinting()) {
+      btn.classList.add('print-printing');
+      const pct = (pSt && pSt.connected && Number.isFinite(Number(pSt.progress)) && Number(pSt.progress) > 0 && Number(pSt.progress) < 100)
+        ? ` ${Math.round(Number(pSt.progress))}%`
+        : '';
+      btn.innerHTML = `<span class="pd-live-dot"></span><span>Printing${pct}</span>`;
+      btn.title = 'Printer is printing — click to view status & dashboard';
     } else if (j && j.state === 'failed') {
       btn.classList.add('print-err');
       btn.innerHTML = `<span>Print</span><span class="pd-err-badge">!</span>`;
+      btn.title = 'Last print failed — click for details';
     } else if (st.has_slice && st.plate_view === '3d_sliced') {
       btn.classList.add('print-ready');
       btn.innerHTML = `<span>Print</span>`;
+      btn.title = 'Open Print & AMS Drawer';
     } else {
       btn.innerHTML = `<span>Print</span>`;
+      btn.title = 'Open Print & AMS Drawer';
     }
     updateAutoSlicePill();
   }
@@ -432,6 +477,7 @@ export function createPrintUI(ctx) {
         });
       }
     }
+    if (data.status) livePrinterStatus = data.status;
     updateTopbarPrintBtn();
     if (drawerOpen) renderDrawer();
   }
@@ -710,7 +756,11 @@ export function createPrintUI(ctx) {
           <div class="pd-issue-body">
             ${blockingErrors.map((err, i) => `
               <div class="pd-issue-row">
-                <div class="pd-issue-txt"><strong>${esc(err.title)}</strong><span>${esc(err.detail)}</span></div>
+                <div class="pd-issue-txt">
+                  <strong>${esc(err.title)}</strong>
+                  <span>${esc(err.detail)}</span>
+                  ${err.hint ? `<span class="pd-issue-hint">${esc(err.hint)}</span>` : ''}
+                </div>
                 <div class="pd-issue-acts">
                   ${err.clip_bbox || err.bbox ? `<button class="pd-strip-btn" data-show-err="${i}">Show</button>` : ''}
                   ${err.autofix_kind === 'move_inside' ? `<button class="pd-strip-btn primary" data-fix-err="${i}">Auto-Fix</button>` : ''}
@@ -742,7 +792,11 @@ export function createPrintUI(ctx) {
               <div class="pd-issue-body">
                 ${lintWarnings.map((w, i) => `
                   <div class="pd-issue-row">
-                    <div class="pd-issue-txt"><strong>${esc(w.title)}</strong><span>${esc(w.detail)}</span></div>
+                    <div class="pd-issue-txt">
+                      <strong>${esc(w.title)}</strong>
+                      <span>${esc(w.detail)}</span>
+                      ${w.hint ? `<span class="pd-issue-hint">${esc(w.hint)}</span>` : ''}
+                    </div>
                     <div class="pd-issue-acts">
                       ${w.swapIdx != null ? `<button class="pd-strip-btn" data-swap-warn="${w.swapIdx}">Swap</button>` : (w.bbox ? `<button class="pd-strip-btn" data-show-warn="${i}">Show</button>` : '')}
                     </div>

@@ -3547,7 +3547,7 @@ class WorkspaceHub:
             "violations": viols,
             "mappings": mappings,
             "preheat_default": preheat_def,
-            "job": self.orchestrator.get_job(pr["id"]),
+            "job": self.orchestrator.reconcile_job_with_status(pr["id"], st),
             "can_undo": can_undo,
             "can_redo": can_redo,
         }
@@ -3891,7 +3891,8 @@ class Handler(BaseHTTPRequestHandler):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/status")])
             pr = HUB.printer_mgr.get(pr_id)
             st = HUB.printer_mgr.get_status(pr, include_plug=True)
-            self._send_json(200, {"ok": True, "status": st, "job": HUB.orchestrator.get_job(pr["id"])})
+            job = HUB.orchestrator.reconcile_job_with_status(pr["id"], st)
+            self._send_json(200, {"ok": True, "status": st, "job": job})
             return
         if p == "/api/print/context":
             pl_id = (qs.get("plate_id", [""])[0] or None)

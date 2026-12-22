@@ -306,20 +306,24 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
     rep = lint_report if lint_report is not None else gc_lint.lint(parsed)
     for idx, f in enumerate(rep.get("findings") or (), 1):
         sev = str(f.get("severity") or "warn").lower()
+        cat = str(f.get("category") or "LINT")
+        cat_title = str(f.get("title") or (gc_lint.CATEGORY_META.get(cat) or {}).get("title") or cat.replace("_", " ").title())
+        hint = str(f.get("hint") or (gc_lint.CATEGORY_META.get(cat) or {}).get("hint") or "")
+        part_nm = str(f.get("object") or "")
         item = {
-            "id": "lint_%d_%s" % (idx, f.get("category") or "item"),
+            "id": "lint_%d_%s" % (idx, cat),
             "finding_id": f.get("id"),
             "severity": "error" if sev == "error" else "warn",
             "blocking": sev == "error",
-            "kind": str(f.get("category") or "LINT"),
-            "category": str(f.get("category") or "LINT"),
+            "kind": cat,
+            "category": cat,
             "autofix_kind": None,
-            "part_name": str(f.get("object") or ""),
+            "part_name": part_nm,
             "layer": f.get("layer"),
             "z": f.get("z"),
-            "title": ("%s · %s" % (f["object"], f["category"].replace("_", " ").title()))
-                     if f.get("object") else str(f.get("category") or "Lint").replace("_", " ").title(),
+            "title": ("%s · %s" % (part_nm, cat_title)) if part_nm else cat_title,
             "detail": str(f.get("summary") or ""),
+            "hint": hint,
             "bbox": f.get("bbox"),
         }
         if sev == "error":
@@ -328,7 +332,17 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
             warnings.append(item)
 
     bed_type = str(cfg.get("curr_bed_type") or "Textured PEI Plate")
-    bed_temps = cfg.get("textured_plate_temp") if "textured" in bed_type.lower() else cfg.get("hot_plate_temp")
+    bt_low = bed_type.lower()
+    if "textured" in bt_low:
+        bed_temps = cfg.get("textured_plate_temp")
+    elif "supertack" in bt_low:
+        bed_temps = cfg.get("supertack_plate_temp")
+    elif "engineering" in bt_low:
+        bed_temps = cfg.get("eng_plate_temp")
+    elif "cool" in bt_low:
+        bed_temps = cfg.get("cool_plate_temp")
+    else:
+        bed_temps = cfg.get("hot_plate_temp")
     bed_temp_c = None
     if isinstance(bed_temps, list) and bed_temps:
         try:

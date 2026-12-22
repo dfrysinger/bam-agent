@@ -3250,15 +3250,15 @@ export class AssemblyView {
             if (!_bamCulled) {
               float _segW = max(0.05, aSeg1.y * 0.005);
               float _dEnd = (aCapX < 0.0) ? _d0 : _d1;
-              // Intact untrimmed beads (!cut0 && !cut1) keep 100% full inscribed rounded caps (zero cap
-              // retraction -> zero V-cracks as the camera approaches!). Only beads actually cut at the
-              // other end compact their uncut back cap so tiny trimmed stubs never balloon into octagonal blobs.
-              float _capScale = 1.0;
+              float _towardCam = (aCapX < 0.0) ? max(0.0, (_d1 - _d0) / _segLen) : max(0.0, (_d0 - _d1) / _segLen);
+              // Taper rounded caps that point head-on toward the camera right behind uCutNear so the next
+              // segment behind a flat cut face never pokes a rounded dome forward through the cut. Sideways
+              // intact bends (_towardCam <= 0.25) keep 100% full caps (zero retraction -> zero V-cracks!).
+              float _capFade = (_towardCam > 0.25)
+                ? clamp((_dEnd - uCutNear) / max(0.04, _segW * 0.50 * _towardCam), 0.0, 1.0)
+                : 1.0;
+              float _capScale = _capFade;
               if (_cut0 || _cut1) {
-                float _towardCam = (aCapX < 0.0) ? max(0.0, (_d1 - _d0) / _segLen) : max(0.0, (_d0 - _d1) / _segLen);
-                float _capFade = (_towardCam > 0.05)
-                  ? clamp((_dEnd - uCutNear) / max(0.03, _segW * 0.50 * _towardCam), 0.0, 1.0)
-                  : 1.0;
                 float _stubFade = clamp((_segLen - 0.02) / max(0.06, _segW * 0.70), 0.0, 1.0);
                 float _dClear = max(0.0, _dEnd - uCutNear);
                 float _nearFade = smoothstep(0.015, max(0.08, _segW * 0.42), _dClear);
@@ -3281,7 +3281,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v24' : (isInterior ? 'compact-bead-int-v24' : 'compact-bead-shell-v24'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v25' : (isInterior ? 'compact-bead-int-v25' : 'compact-bead-shell-v25'));
       return mat;
     };
 

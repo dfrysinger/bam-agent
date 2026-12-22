@@ -1870,7 +1870,10 @@ function renderFindingList() {
     const el = document.createElement('div');
     el.className = `finding-card ${f.severity}`;
     if (state?.selection?.finding_id === f.id) el.classList.add('selected');
-    el.innerHTML = `<div class="finding-meta">${f.id} · ${f.category} · L${f.layer} (z=${f.z})</div><div>${f.summary}</div>`;
+    const heading = f.title || String(f.category || 'Lint').replace(/_/g, ' ');
+    const objTag = f.object ? `${f.object} · ` : '';
+    const hintHtml = f.hint ? `<div class="finding-hint">${f.hint}</div>` : '';
+    el.innerHTML = `<div class="finding-meta">${objTag}${heading} · L${f.layer} (z=${f.z}mm)</div><div>${f.summary}</div>${hintHtml}`;
     el.onclick = async () => {
       if (isMobileViewport()) setMobDrawer(null);
       if (state?.selection?.finding_id === f.id) {
