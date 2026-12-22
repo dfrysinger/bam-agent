@@ -567,20 +567,35 @@ def apply_ams_overrides(trays, printer_id, overrides=None):
     return out
 
 
-def _rgb_dist(h1, h2):
-    c1 = normalize_hex(h1)[1:]
-    c2 = normalize_hex(h2)[1:]
-    r1, g1, b1 = int(c1[0:2], 16), int(c1[2:4], 16), int(c1[4:6], 16)
-    r2, g2, b2 = int(c2[0:2], 16), int(c2[2:4], 16), int(c2[4:6], 16)
-    return ((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) ** 0.5
+def _hex_to_lab(h):
+    c = normalize_hex(h)[1:]
+    r = int(c[0:2], 16) / 255.0
+    g = int(c[2:4], 16) / 255.0
+    b = int(c[4:6], 16) / 255.0
+    r = ((r + 0.055) / 1.055) ** 2.4 if r > 0.04045 else r / 12.92
+    g = ((g + 0.055) / 1.055) ** 2.4 if g > 0.04045 else g / 12.92
+    b = ((b + 0.055) / 1.055) ** 2.4 if b > 0.04045 else b / 12.92
+    x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047
+    y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000
+    z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883
+    f = lambda t: (t ** (1.0 / 3.0)) if t > 0.008856 else (7.787 * t + 16.0 / 116.0)
+    fx, fy, fz = f(x), f(y), f(z)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def _color_delta_e(h1, h2):
+    l1, a1, b1 = _hex_to_lab(h1)
+    l2, a2, b2 = _hex_to_lab(h2)
+    return ((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2) ** 0.5
 
 
 def auto_match_filaments(model_filaments, trays, manual_picks=None):
     """Map each model filament to its best AMS/EXT tray with Gestalt warning flags.
 
     - Matching-material trays rank above incompatible-material trays.
-    - Color mismatch `!` flag appears ONLY for unconfirmed auto-picks with RGB dist > 65
-      (suppressed when user manually picked the slot, unless material mismatches).
+    - Color mismatch `!` flag appears ONLY for unconfirmed auto-picks with perceptual
+      CIELAB delta-E > 34 (so close neutral shades like white vs light-grey do not warn,
+      while distinct colors or white vs black do; suppressed on manual slot pick).
     - Low-weight red `⚠` appears ONLY when remain_g is known (not None) and remain_g < needed_g.
     """
     manual = manual_picks or {}
@@ -598,7 +613,7 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
         for t in trays:
             t_mat = str(t.get("material") or "PLA").upper()
             mat_match = t_mat.startswith(m_mat) or m_mat.startswith(t_mat)
-            dist = _rgb_dist(m_hex, t.get("color_hex") or "#888888")
+            dist = _color_delta_e(m_hex, t.get("color_hex") or "#888888")
             ranked.append((0 if mat_match else 1, 0 if t.get("slot") != "EXT" else 1, dist, t, mat_match))
         ranked.sort(key=lambda x: (x[0], x[1], x[2]))
 
@@ -616,7 +631,7 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
 
         remain_g = chosen.get("remain_g") if chosen else None
         low_weight = (remain_g is not None) and (needed_g > 0.0) and (remain_g < needed_g)
-        color_mismatch_warn = (not is_manual) and (color_dist > 65.0)
+        color_mismatch_warn = (not is_manual) and (color_dist > 34.0)
         material_mismatch_warn = not mat_match
 
         results.append({

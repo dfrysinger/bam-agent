@@ -582,7 +582,10 @@ class PrinterManager:
             if stale:
                 self.refresh_status_async(printer)
             out = dict(cached_st)
-            out["status_pending"] = stale
+            # Warm cache already has a real printer reading; never blank the UI back to "Checking…"
+            # during quiet background refreshes — use status_refreshing instead.
+            out["status_pending"] = False
+            out["status_refreshing"] = bool(stale or (pid in self._refreshing))
             return out
         self.refresh_status_async(printer)
         c = self._load_ams_cache().get(str(pid)) or {}

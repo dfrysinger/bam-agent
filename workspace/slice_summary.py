@@ -121,6 +121,52 @@ def pre_slice_estimate(path, plate_num=1):
     return {"estimated": True, "time_s": time_s, "total_g": total_g, "swaps": swaps}
 
 
+def fast_slice_filaments(parsed, result_json=None, source_path=None, plate_num=1):
+    """Derive the authoritative used-filament list in <1ms from slice metadata/header (no segment scan)."""
+    if not parsed:
+        return []
+    hdr = parsed.get("header") or {}
+    cfg = parsed.get("config") or {}
+    fil_cols = cfg.get("filament_colour") or hdr.get("filament_colours") or []
+    fil_types = cfg.get("filament_type") or hdr.get("filament_types") or []
+    fil_ids = cfg.get("filament_settings_id") or []
+    extras = _parse_gcode_header_extras(source_path, plate_num) if source_path else {}
+
+    per_fil_total = {}
+    if result_json and result_json.get("filaments"):
+        for fl in result_json["filaments"]:
+            try:
+                idx = int(fl.get("id", 1)) - 1
+            except (TypeError, ValueError):
+                idx = 0
+            if fl.get("used_g") is not None and float(fl["used_g"]) > 0:
+                per_fil_total[idx] = float(fl["used_g"])
+    elif extras.get("per_fil_g"):
+        for idx, g in enumerate(extras["per_fil_g"]):
+            if g > 0:
+                per_fil_total[idx] = float(g)
+
+    out = []
+    for fi in sorted(per_fil_total.keys()):
+        ftot = round(per_fil_total[fi], 2)
+        if ftot <= 0.0:
+            continue
+        mat = str(fil_types[fi] if fi < len(fil_types) else "PLA")
+        name = str(fil_ids[fi] if fi < len(fil_ids) else mat)
+        hx = str(fil_cols[fi] if fi < len(fil_cols) else "#888888")
+        if not hx.startswith("#"):
+            hx = "#" + hx[:6]
+        out.append({
+            "model_idx": fi,
+            "extruder": fi + 1,
+            "name": name,
+            "material": mat,
+            "hex": hx[:7].upper(),
+            "total_g": ftot,
+        })
+    return out
+
+
 def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None, plate_num=1,
                     bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM,
                     lint_report=None):

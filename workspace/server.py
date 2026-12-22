@@ -3677,17 +3677,29 @@ class WorkspaceHub:
                     with self.lock:
                         self.slice_summaries[(f, pn)] = cached_sum
             elif f:
-                def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep):
-                    try:
-                        s_out = slice_summary.summarize_slice(
-                            p_obj, result_json=cli_obj, plate_parts=pts, source_path=sp, plate_num=pnum,
-                            bed_mm=bm, exclude_mm=em, lint_report=lr,
-                        )
-                        with self.lock:
-                            self.slice_summaries[(fp, pnum)] = s_out
-                    except Exception:
-                        pass
-                threading.Thread(target=_bg_summarize, daemon=True).start()
+                sum_key = (f, pn)
+                if not hasattr(self, "_summarizing_keys"):
+                    self._summarizing_keys = set()
+                should_spawn = False
+                with self.lock:
+                    if sum_key not in self._summarizing_keys:
+                        self._summarizing_keys.add(sum_key)
+                        should_spawn = True
+                if should_spawn:
+                    def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep, sk=sum_key):
+                        try:
+                            s_out = slice_summary.summarize_slice(
+                                p_obj, result_json=cli_obj, plate_parts=pts, source_path=sp, plate_num=pnum,
+                                bed_mm=bm, exclude_mm=em, lint_report=lr,
+                            )
+                            with self.lock:
+                                self.slice_summaries[(fp, pnum)] = s_out
+                        except Exception:
+                            pass
+                        finally:
+                            with self.lock:
+                                self._summarizing_keys.discard(sk)
+                    threading.Thread(target=_bg_summarize, daemon=True).start()
 
         pre_est = (
             {"estimated": False, "time_s": cached_sum.get("time_s"), "total_g": cached_sum.get("total_g"), "swaps": cached_sum.get("swaps")}
@@ -3695,24 +3707,31 @@ class WorkspaceHub:
             else (slice_summary.pre_slice_estimate(f, pn) if f else {"estimated": True, "time_s": None, "total_g": None, "swaps": None})
         )
 
-        # Derive model filaments from slice summary or loaded plate mesh
+        # Derive model filaments from slice summary, fast G-code header (so large slices never
+        # briefly hide support-interface filaments while _bg_summarize runs), or loaded plate mesh.
         if cached_sum and cached_sum.get("by_filament"):
             model_fils = cached_sum["by_filament"]
         else:
-            seen_ext = {}
-            for p in parts:
-                if p.get("hidden") or p.get("parked"):
-                    continue
-                ext = int(p.get("extruder") or 1)
-                if ext not in seen_ext:
-                    seen_ext[ext] = {
-                        "model_idx": ext - 1,
-                        "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
-                        "material": p.get("material") or "PLA",
-                        "hex": p.get("color_hex") or "#888888",
-                        "total_g": 0.0,
-                    }
-            model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
+            fast_fils = slice_summary.fast_slice_filaments(
+                parsed, result_json=cached_cli, source_path=cached_gcode or f, plate_num=pn
+            ) if parsed is not None else []
+            if fast_fils:
+                model_fils = fast_fils
+            else:
+                seen_ext = {}
+                for p in parts:
+                    if p.get("hidden") or p.get("parked"):
+                        continue
+                    ext = int(p.get("extruder") or 1)
+                    if ext not in seen_ext:
+                        seen_ext[ext] = {
+                            "model_idx": ext - 1,
+                            "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
+                            "material": p.get("material") or "PLA",
+                            "hex": p.get("color_hex") or "#888888",
+                            "total_g": 0.0,
+                        }
+                model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
 
         mappings = filaments.auto_match_filaments(model_fils, status["trays"], manual_picks=picks)
         mats = [m["model_material"] for m in mappings]
@@ -3745,6 +3764,7 @@ class WorkspaceHub:
             "video": self.video_mgr.get_status(pr["id"]),
             "auto_power": self.auto_power.get_state(pr["id"]),
             "slice_summary": cached_sum,
+            "summary_pending": bool(cached_sum is None and parsed is not None),
             "lint_status": (lint_rep or {}).get("status", "ready") if parsed is not None else None,
             "slice_job": sq["by_plate"].get(pl_id) if pl_id else None,
             "slice_queue": sq,

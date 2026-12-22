@@ -476,21 +476,18 @@ export function createPrintUI(ctx) {
 
   let ctxReqSeq = 0;
   let pendingRetryTimer = null;
-  async function refreshContext(printerId = null) {
-    const mySeq = ++ctxReqSeq;
-    const st = getState();
-    const qs = new URLSearchParams();
-    if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
-    if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
-    const data = await apiGet(`/api/print/context?${qs.toString()}`);
-    if (mySeq !== ctxReqSeq) return data;
+  function applyPrintContext(data, printerId = null) {
     printCtx = data;
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
-    if (drawerOpen && data?.status?.status_pending) {
+    const needsQuickRetry = Boolean(
+      data?.status?.status_pending || data?.status?.status_refreshing || data?.summary_pending
+    );
+    if (drawerOpen && needsQuickRetry) {
+      const delayMs = data?.status?.status_pending ? 350 : 900;
       pendingRetryTimer = setTimeout(() => {
         pendingRetryTimer = null;
-        if (drawerOpen) refreshContext(printerId).catch(() => {});
-      }, 350);
+        if (drawerOpen) refreshContext(printerId || data?.printer?.id || null).catch(() => {});
+      }, delayMs);
     }
     hydratePrinterAutomationOpts(data);
     if (data.job) activeJob = data.job;
@@ -538,9 +535,21 @@ export function createPrintUI(ctx) {
         });
       }
     }
-    if (data.status) livePrinterStatus = data.status;
+    if (data.status && !data.status.status_pending) livePrinterStatus = data.status;
     updateTopbarPrintBtn();
     if (drawerOpen) renderDrawer();
+  }
+
+  async function refreshContext(printerId = null) {
+    const mySeq = ++ctxReqSeq;
+    const st = getState();
+    const qs = new URLSearchParams();
+    if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
+    if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
+    const data = await apiGet(`/api/print/context?${qs.toString()}`);
+    if (mySeq !== ctxReqSeq) return data;
+    applyPrintContext(data, printerId);
+    return data;
   }
 
   function buildMappingPayload() {
@@ -1347,8 +1356,7 @@ export function createPrintUI(ctx) {
             model_idx: midx,
             slot,
           });
-          printCtx = data;
-          renderDrawer();
+          applyPrintContext(data, printCtx?.printer?.id || null);
           const m = (data.mappings || []).find((x) => x.model_idx === midx);
           if (m && m.material_mismatch_warn) triggerSpeculativeSlice({ force: true });
         } catch (e) { toast(`Tray pick failed: ${e.message}`, 2800); }

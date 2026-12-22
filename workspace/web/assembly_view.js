@@ -289,6 +289,15 @@ function _packMiterI8(m) {
   const q = Math.round((m / _MITER_MAX) * _MITER_I8_MAX);
   return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
 }
+// Visual-priority height bias (5-micron Int16 steps matching hy*200 packing) so coplanar overlapping
+// Outer Wall > Inner Wall > Floating Shell/Bridge > Infill cleanly win depth tests with zero Z-fighting!
+function _featHyBias(featIdx) {
+  if (featIdx === 0) return 0.0;
+  if (featIdx === 1 || featIdx === 2 || featIdx === 4 || featIdx === 5) return -0.005;
+  if (featIdx === 3 || featIdx === 6 || featIdx === 9 || featIdx === 10) return -0.010;
+  return -0.015;
+}
+
 function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
   const sin = u0x * u1z - u0z * u1x;
@@ -3651,14 +3660,14 @@ export class AssemblyView {
         const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-        const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
+        const fi = attrs[c4];
+        const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + _featHyBias(fi));
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
         if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
 
-        const fi = attrs[c4];
         const isInt = interiorFeatSet.has(fi);
         const cell = cellOf(mx, mz, gz);
         const bucket = isInt ? intCells[cell] : shellCells[cell];
@@ -4391,7 +4400,8 @@ export class AssemblyView {
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
           const yMid = tyM[si];
-          const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
+          const fiTop = src.attrs ? src.attrs[i * 4] : 0;
+          const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + _featHyBias(fiTop));
           const puff = isHi ? 1.32 : 1.0;
           const mx = (x0 + x1) * 0.5;
           const mz = (z0 + z1) * 0.5;
@@ -4614,7 +4624,8 @@ export class AssemblyView {
       const segZTop = lay.z - zOff;
       const layH = lay.height || 0.2;
       const yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-      const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
+      const fiP = attrs[c4];
+      const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + _featHyBias(fiP));
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
       seg1[c4 + 0] = clampI16(Math.round(yMid * 100));
       seg1[c4 + 1] = clampI16(Math.round(w * 200));
