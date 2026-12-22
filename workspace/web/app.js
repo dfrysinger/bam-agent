@@ -3416,6 +3416,7 @@ function scheduleRegionPatchFetch(delayMs = 180) {
     const camQs = (q.camPos && q.camDir)
       ? `&cx=${q.camPos[0]}&cy=${q.camPos[1]}&cz=${q.camPos[2]}&dx=${q.camDir[0]}&dy=${q.camDir[1]}&dz=${q.camDir[2]}`
         + ((q.camRight && q.camUp) ? `&rx=${q.camRight[0]}&ry=${q.camRight[1]}&rz=${q.camRight[2]}&ux=${q.camUp[0]}&uy=${q.camUp[1]}&uz=${q.camUp[2]}&fov=${q.fov}&asp=${q.aspect}` : '')
+        + (q.near > 0 ? `&near=${q.near}` : '')
       : '';
     const url = `/api/slice/region?x0=${q.x0}&y0=${q.y0}&x1=${q.x1}&y1=${q.y1}&lmin=${q.lmin}&lmax=${q.lmax}&interior=${q.includeInterior ? 1 : 0}&max_segs=${maxSegs}${camQs}`;
     const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;

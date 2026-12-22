@@ -2045,7 +2045,7 @@ class WorkspaceHub:
     def slice_region_3d_payload(
         self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=240000,
         include_interior=True, cam_pos=None, cam_dir=None, overlap_mm=3.2,
-        cam_right=None, cam_up=None, fov_deg=None, aspect=None,
+        cam_right=None, cam_up=None, fov_deg=None, aspect=None, cam_near=0.0,
     ):
         """Pack per-ray surface-hugging high-detail segments into a 16x16x16 masked patch.
 
@@ -2237,8 +2237,10 @@ class WorkspaceHub:
                         rdy /= rl
                         rdz /= rl
 
-                        # Intersect ray with active 3D AABB
-                        tmin = 0.0
+                        # Intersect ray with active 3D AABB, starting at the camera cutaway plane so
+                        # clipped foreground bricks never waste high-res budget or block rays into the cutaway!
+                        near_start = max(0.0, float(cam_near or 0.0) - 2.0)
+                        tmin = near_start
                         tmax = 1e9
                         if abs(rdx) > 1e-8:
                             t1 = (gx0 - cpx) / rdx
@@ -2309,7 +2311,7 @@ class WorkspaceHub:
                         else:
                             tmz = 1e9
 
-                        cam_inside_box = (tmin <= 8.0)
+                        cam_inside_box = (tmin <= near_start + 8.0)
                         opaque_stop = 4.2 if cam_inside_box else 2.0
                         deep_stop = 5.5
                         opaque_depth = 0.0
@@ -3757,6 +3759,7 @@ class Handler(BaseHTTPRequestHandler):
                     fov_deg = float(qs["fov"][0])
                 if "asp" in qs:
                     aspect = float(qs["asp"][0])
+                cam_near = float(qs.get("near", ["0"])[0])
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid region parameters"})
                 return
@@ -3765,7 +3768,7 @@ class Handler(BaseHTTPRequestHandler):
                 max_segs=max_segs, include_interior=inc_int,
                 cam_pos=cam_pos, cam_dir=cam_dir,
                 cam_right=cam_right, cam_up=cam_up,
-                fov_deg=fov_deg, aspect=aspect,
+                fov_deg=fov_deg, aspect=aspect, cam_near=cam_near,
             )
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
