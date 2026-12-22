@@ -307,6 +307,22 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
 
         html = urllib.request.urlopen(base + "/", timeout=5).read().decode()
         assert "bam-agent Workspace" in html
+
+        # 7. HTTP/1.1 keep-alive regression: POST with body to a route that doesn't read JSON (e.g. 404 or /wake)
+        #    must drain unread bytes so the next GET on the same keep-alive socket returns 200 (never 501 '{}GET')!
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("POST", "/api/nonexistent-keepalive-probe", body=b"{}", headers={"Content-Type": "application/json"})
+            r1 = conn.getresponse()
+            r1.read()
+            assert r1.status == 404
+            conn.request("GET", "/api/state")
+            r2 = conn.getresponse()
+            r2.read()
+            assert r2.status == 200, f"Keep-alive poisoned after POST: HTTP {r2.status}"
+        finally:
+            conn.close()
     finally:
         srv.shutdown()
         srv.server_close()

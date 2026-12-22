@@ -4181,8 +4181,26 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_body(self):
+        self._body_read = True
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n > 0 else b""
+
+    def _drain_unread_body(self):
+        if getattr(self, "_body_read", False):
+            return
+        self._body_read = True
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            if n <= 65536:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
 
     def _read_json(self):
         raw = self._read_body()
@@ -4651,6 +4669,7 @@ class Handler(BaseHTTPRequestHandler):
         self._serve_static(p)
 
     def do_POST(self):
+        self._body_read = False
         u = urllib.parse.urlsplit(self.path)
         p = u.path
         qs = urllib.parse.parse_qs(u.query)
@@ -4745,6 +4764,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=body.get("printer_id")))
                 return
             if p.startswith("/api/printers/") and p.endswith("/wake"):
+                self._read_json()
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/wake")])
                 self._send_json(200, HUB.orchestrator.wake_printer(pr_id))
                 return
@@ -4754,6 +4774,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, HUB.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True))))
                 return
             if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):
+                self._read_json()
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/cycle-plug")])
                 self._send_json(200, HUB.orchestrator.cycle_plug(pr_id))
                 return
@@ -4916,20 +4937,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": str(e)})
         except Exception as e:  # noqa: BLE001
             self._send_json(500, {"ok": False, "error": str(e)})
+        finally:
+            self._drain_unread_body()
 
     def do_DELETE(self):
-        u = urllib.parse.urlsplit(self.path)
-        if u.path.startswith("/api/pins/"):
-            pid = u.path.rsplit("/", 1)[-1]
-            st = HUB.delete_pin(pid)
-            self._send_json(200, {"ok": True, "state": st})
-            return
-        if u.path.startswith("/api/plates/"):
-            pl_id = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
-            st = HUB.remove_plate(pl_id)
-            self._send_json(200, {"ok": True, "state": st})
-            return
-        self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+        self._body_read = False
+        try:
+            u = urllib.parse.urlsplit(self.path)
+            if u.path.startswith("/api/pins/"):
+                pid = u.path.rsplit("/", 1)[-1]
+                st = HUB.delete_pin(pid)
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if u.path.startswith("/api/plates/"):
+                pl_id = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
+                st = HUB.remove_plate(pl_id)
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+        finally:
+            self._drain_unread_body()
 
 
 class WorkspaceHTTPServer(ThreadingHTTPServer):
