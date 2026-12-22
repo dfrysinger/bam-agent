@@ -171,16 +171,16 @@ function makeFastBeadGeometry() {
     const yB = -0.492;
     const s = sign;
     const topPts = [
-      { cx: 0.00,      z: -0.38 * s, n: [0.00, 0.88, -0.47 * s], ao: 0.90 },
-      { cx: 0.36 * s,  z: -0.25 * s, n: [0.36 * s, 0.88, -0.31 * s], ao: 0.90 },
-      { cx: 0.36 * s,  z:  0.25 * s, n: [0.36 * s, 0.88,  0.31 * s], ao: 0.90 },
-      { cx: 0.00,      z:  0.38 * s, n: [0.00, 0.88,  0.47 * s], ao: 0.90 },
+      { cx: 0.0001 * s, z: -0.38 * s, n: [0.00, 0.88, -0.47 * s], ao: 0.90 },
+      { cx: 0.36 * s,   z: -0.25 * s, n: [0.36 * s, 0.88, -0.31 * s], ao: 0.90 },
+      { cx: 0.36 * s,   z:  0.25 * s, n: [0.36 * s, 0.88,  0.31 * s], ao: 0.90 },
+      { cx: 0.0001 * s, z:  0.38 * s, n: [0.00, 0.88,  0.47 * s], ao: 0.90 },
     ];
     const botPts = [
-      { cx: 0.00,      z: -0.46 * s, n: [0.00, 0.00, -1.00 * s], ao: 0.24 },
-      { cx: 0.42 * s,  z: -0.30 * s, n: [0.76 * s, 0.00, -0.65 * s], ao: 0.24 },
-      { cx: 0.42 * s,  z:  0.30 * s, n: [0.76 * s, 0.00,  0.65 * s], ao: 0.24 },
-      { cx: 0.00,      z:  0.46 * s, n: [0.00, 0.00,  1.00 * s], ao: 0.24 },
+      { cx: 0.0001 * s, z: -0.46 * s, n: [0.00, 0.00, -1.00 * s], ao: 0.24 },
+      { cx: 0.42 * s,   z: -0.30 * s, n: [0.76 * s, 0.00, -0.65 * s], ao: 0.24 },
+      { cx: 0.42 * s,   z:  0.30 * s, n: [0.76 * s, 0.00,  0.65 * s], ao: 0.24 },
+      { cx: 0.0001 * s, z:  0.46 * s, n: [0.00, 0.00,  1.00 * s], ao: 0.24 },
     ];
     const upN = [0, 1, 0];
     const dnN = [0, -1, 0];
@@ -256,11 +256,15 @@ function makeLeanBeadGeometry() {
     // -X cap
     16, 18, 17,  16, 19, 18,
   ];
+  const capXArr = new Float32Array(20);
+  // Tag +X (verts 12..15) and -X (verts 16..19) flat end caps with tiny sign sentinel for cut-face shading
+  capXArr.fill( 0.0001, 12, 16);
+  capXArr.fill(-0.0001, 16, 20);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  geo.setAttribute('aCapX', new THREE.Float32BufferAttribute(new Float32Array(20), 1));
+  geo.setAttribute('aCapX', new THREE.Float32BufferAttribute(capXArr, 1));
   geo.setIndex(idx);
   return geo;
 }
@@ -3154,9 +3158,11 @@ export class AssemblyView {
               }
             }
             float _beadFade = 1.0;
+            float _cutSide = 0.0;
+            bool _isCutFace = false;
             if (!_bamCulled) {
               // Solid-plastic camera cutaway: cleanly trim any bead crossing the near cutaway plane back to
-              // its solid closed end-cap (and cull beads completely inside the cutaway) — ZERO hollow broken glass!
+              // a razor-flat solid cross-section cut face (leaving real uncut bead ends rounded!)
               float _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
               float _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
               if (min(_d0, _d1) < uCutNear) {
@@ -3167,20 +3173,29 @@ export class AssemblyView {
                   _p0 = mix(_p0, _p1, _tCut);
                   _d0 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
+                  _cutSide = -1.0;
                 } else {
                   float _tCut = clamp((uCutNear - _d1) / max(1e-4, _d0 - _d1), 0.0, 0.995);
                   _p1 = mix(_p1, _p0, _tCut);
                   _d1 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
+                  _cutSide = 1.0;
                 }
+              } else if (_d0 < uCutNear + 0.55) {
+                _cutSide = -1.0;
+              } else if (_d1 < uCutNear + 0.55) {
+                _cutSide = 1.0;
               }
               if (!_bamCulled) {
+                _isCutFace = (_cutSide * aCapX > 0.0);
                 float _viewDepth = (_d0 + _d1) * 0.5;
                 float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
                 // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
                 // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
                 _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
-                vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;
+                vColor.rgb = _isCutFace
+                  ? (aCol.rgb * 0.72)
+                  : (mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb);
               }
             }`
           )
@@ -3201,6 +3216,9 @@ export class AssemblyView {
               float _isSide = (1.0 - _isTop) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
               _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isTop);
               _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
+              if (_isCutFace) {
+                _softN = vec3(_cutSide, 0.0, 0.0);
+              }
               objectNormal = normalize(vec3(
                 _u.x * _softN.x + _perp.x * _softN.z,
                 _softN.y,
@@ -3213,7 +3231,8 @@ export class AssemblyView {
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
               float _segW = max(0.05, aSeg1.y * 0.005);
-              float _lx = position.x * _segLen + aCapX * _segW;
+              float _effCapX = _isCutFace ? 0.0 : aCapX;
+              float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
               transformed = vec3(
@@ -3229,7 +3248,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v11' : (isInterior ? 'compact-bead-int-v11' : 'compact-bead-shell-v11'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v12' : (isInterior ? 'compact-bead-int-v12' : 'compact-bead-shell-v12'));
       return mat;
     };
 
