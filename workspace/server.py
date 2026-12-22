@@ -223,6 +223,67 @@ def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_
     return out
 
 
+def _ensure_3mf_bed_type(src_path, bed_type, work_dir):
+    """Ensure `Metadata/project_settings.config` inside `src_path` has canonical `curr_bed_type == bed_type`.
+
+    If already matching (or not a .3mf zip with project_settings.config), returns `src_path` directly.
+    Otherwise writes a patched copy into `work_dir` so BambuStudio CLI never silently falls back to
+    Cool Plate (35C) on legacy display aliases like 'Smooth PEI Plate / High Temp Plate'.
+    """
+    want = plate_ops.normalize_bed_type(bed_type or "Textured PEI Plate")
+    if not src_path or not os.path.isfile(src_path) or not zipfile.is_zipfile(src_path):
+        return src_path
+    try:
+        with zipfile.ZipFile(src_path, "r") as zin:
+            if "Metadata/project_settings.config" not in zin.namelist():
+                return src_path
+            raw_cfg = zin.read("Metadata/project_settings.config").decode("utf-8", "replace")
+            cfg = json.loads(raw_cfg)
+            if not isinstance(cfg, dict) or cfg.get("curr_bed_type") == want:
+                return src_path
+            cfg["curr_bed_type"] = want
+            patched_cfg = json.dumps(cfg, indent=4).encode("utf-8")
+            os.makedirs(work_dir, exist_ok=True)
+            out_path = os.path.join(work_dir, "patched_bed_src.3mf")
+            with zipfile.ZipFile(out_path, "w") as zout:
+                for info in zin.infolist():
+                    data = patched_cfg if info.filename == "Metadata/project_settings.config" else zin.read(info.filename)
+                    zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    zi.compress_type = info.compress_type
+                    zi.external_attr = info.external_attr
+                    zout.writestr(zi, data)
+            return out_path
+    except Exception:
+        return src_path
+
+
+def _read_gcode_bed_type(gcode_3mf_path, plate_num=1):
+    """Read `(curr_bed_type, first_m140_temp_c)` emitted inside a sliced `.gcode.3mf`."""
+    if not gcode_3mf_path or not os.path.isfile(gcode_3mf_path) or not zipfile.is_zipfile(gcode_3mf_path):
+        return None, None
+    try:
+        with zipfile.ZipFile(gcode_3mf_path, "r") as z:
+            names = z.namelist()
+            target = "Metadata/plate_%d.gcode" % int(plate_num or 1)
+            if target not in names:
+                gcs = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode")]
+                target = gcs[0] if gcs else None
+            if not target:
+                return None, None
+            raw = z.read(target)
+            # Check header (first 128KB) and footer/config block (last 64KB) where BambuStudio writes curr_bed_type & M140
+            head = raw[:131072].decode("utf-8", "ignore")
+            tail = raw[-65536:].decode("utf-8", "ignore") if len(raw) > 131072 else ""
+            combined = head + "\n" + tail
+            m_bed = re.search(r"^;\s*curr_bed_type\s*=\s*(.+?)\s*$", combined, re.M)
+            bed = m_bed.group(1).strip() if m_bed else None
+            m_tmp = re.search(r"^M1[49]0\s+S(\d+(?:\.\d+)?)\b", head, re.M)
+            temp_c = int(round(float(m_tmp.group(1)))) if m_tmp else None
+            return bed, temp_c
+    except Exception:
+        return None, None
+
+
 class WorkspaceHub:
     """Thread-safe shared state, loaded slice/assembly cache, SSE broadcaster, and capture coordinator."""
 
@@ -721,6 +782,12 @@ class WorkspaceHub:
         if not (os.path.isfile(dst_g) and os.path.getsize(dst_g) > 0 and os.path.isfile(dst_j)):
             return None
         try:
+            # Guard against stale/poisoned cached gcode whose emitted curr_bed_type disagrees with skey!
+            if isinstance(skey, tuple) and len(skey) >= 3 and skey[2]:
+                want_bed = plate_ops.normalize_bed_type(skey[2])
+                actual_bed, _ = _read_gcode_bed_type(dst_g, int(skey[1] or 1))
+                if actual_bed and actual_bed != want_bed:
+                    return None
             with open(dst_j, "r", encoding="utf-8") as f:
                 meta = json.load(f)
             now = time.time()
@@ -3258,9 +3325,11 @@ class WorkspaceHub:
             run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
             os.makedirs(run_dir, exist_ok=True)
             out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
+            want_bed = plate_ops.normalize_bed_type(slice_req.get("bed_type") or "Textured PEI Plate")
+            slice_src = _ensure_3mf_bed_type(src, want_bed, run_dir)
 
             cli_res = gui_slicer.slice_file(
-                src,
+                slice_src,
                 plate=plate_num,
                 out_path=out_path,
                 timelapse=bool(slice_req.get("timelapse", False)),
@@ -3270,6 +3339,11 @@ class WorkspaceHub:
                 progress_cb=progress_cb,
                 cancel_event=slice_req.get("cancel_event"),
             )
+            actual_bed, actual_temp = _read_gcode_bed_type(out_path, plate_num)
+            if actual_bed and actual_bed != want_bed:
+                raise ValueError(
+                    "Slicer emitted %s (%sC) instead of requested %s" % (actual_bed, actual_temp, want_bed)
+                )
             saved_g = self._save_disk_slice_cache(req_key, out_path, cli_res, plate_num)
             if saved_g:
                 out_path = saved_g

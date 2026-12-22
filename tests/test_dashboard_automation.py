@@ -126,7 +126,50 @@ def test_video_recorder_dedup_and_clip_safety():
     print("PASS test_video_recorder_dedup_and_clip_safety")
 
 
+def test_slice_bed_type_enforcement_and_gcode_verify():
+    import json
+    import shutil
+    import zipfile
+    from workspace import server
+
+    tmp = tempfile.mkdtemp(prefix="bam_bed_test_")
+    try:
+        src = os.path.join(tmp, "legacy.3mf")
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("Metadata/project_settings.config", json.dumps({
+                "curr_bed_type": "Smooth PEI Plate / High Temp Plate",
+                "hot_plate_temp": ["65"],
+            }))
+            z.writestr("3D/3dmodel.model", "<model/>")
+
+        patched = server._ensure_3mf_bed_type(src, "High Temp Plate", os.path.join(tmp, "run"))
+        assert patched != src
+        with zipfile.ZipFile(patched, "r") as z:
+            cfg = json.loads(z.read("Metadata/project_settings.config"))
+            assert cfg["curr_bed_type"] == "High Temp Plate"
+            assert z.read("3D/3dmodel.model") == b"<model/>"
+
+        # Already canonical returns original path without rewriting
+        same = server._ensure_3mf_bed_type(patched, "High Temp Plate", os.path.join(tmp, "run2"))
+        assert same == patched
+
+        # Verify gcode bed-type reader detects Cool Plate fallback vs High Temp Plate
+        bad_g = os.path.join(tmp, "bad.gcode.3mf")
+        with zipfile.ZipFile(bad_g, "w") as z:
+            z.writestr("Metadata/plate_1.gcode", "M140 S35 ;set bed temp\n; curr_bed_type = Cool Plate\n")
+        assert server._read_gcode_bed_type(bad_g, 1) == ("Cool Plate", 35)
+
+        good_g = os.path.join(tmp, "good.gcode.3mf")
+        with zipfile.ZipFile(good_g, "w") as z:
+            z.writestr("Metadata/plate_1.gcode", "M140 S65 ;set bed temp\n; curr_bed_type = High Temp Plate\n")
+        assert server._read_gcode_bed_type(good_g, 1) == ("High Temp Plate", 65)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS test_slice_bed_type_enforcement_and_gcode_verify")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
     test_video_recorder_dedup_and_clip_safety()
+    test_slice_bed_type_enforcement_and_gcode_verify()
