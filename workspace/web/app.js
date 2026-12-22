@@ -23,7 +23,7 @@ let activeLayerIdx = 0;
 let activeMinLayerIdx = 0;
 let activeLayerSegMax = 0;
 let activeLayerProg = 0;
-let rawLayerCache = new Map(); // `${sliceKey}|${layerNum}` -> ArrayBuffer (LRU capped at 8)
+let rawLayerCache = new Map(); // `${sliceKey}|${layerNum}` -> ArrayBuffer (LRU capped at 48)
 let rawLayerCacheKey = '';
 let rawLayerFetchTimer = null;
 let rawLayerFetchSeq = 0;
@@ -3442,8 +3442,31 @@ function scheduleRawActiveLayerFetch(lay, immediate = false) {
       renderContextChip();
     }
   };
+  const prefetchNeighbors = (centerIdx) => {
+    const list = getLayerList();
+    const myKey = rawLayerCacheKey;
+    for (const delta of [-1, -2, 1]) {
+      const ni = centerIdx + delta;
+      if (ni < 0 || ni >= list.length) continue;
+      const nlay = list[ni];
+      const nck = `${myKey}|${nlay.layer}`;
+      if (rawLayerCache.has(nck)) continue;
+      fetch(`/api/slice/layer/${encodeURIComponent(nlay.layer)}/3d`)
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((ab) => {
+          if (!ab || myKey !== rawLayerCacheKey) return;
+          if (rawLayerCache.size >= 48) {
+            const oldest = rawLayerCache.keys().next().value;
+            if (oldest != null) rawLayerCache.delete(oldest);
+          }
+          rawLayerCache.set(nck, ab);
+        })
+        .catch(() => {});
+    }
+  };
   if (rawLayerCache.has(cacheKey)) {
     applyBuf(rawLayerCache.get(cacheKey));
+    prefetchNeighbors(activeLayerIdx);
     return;
   }
   const mySeq = ++rawLayerFetchSeq;
@@ -3453,16 +3476,17 @@ function scheduleRawActiveLayerFetch(lay, immediate = false) {
       if (!r.ok || mySeq !== rawLayerFetchSeq) return;
       const ab = await r.arrayBuffer();
       if (mySeq !== rawLayerFetchSeq) return;
-      if (rawLayerCache.size >= 8) {
+      if (rawLayerCache.size >= 48) {
         const oldest = rawLayerCache.keys().next().value;
         if (oldest != null) rawLayerCache.delete(oldest);
       }
       rawLayerCache.set(cacheKey, ab);
       applyBuf(ab);
+      prefetchNeighbors(activeLayerIdx);
     } catch (_) {}
   };
   if (immediate) run();
-  else rawLayerFetchTimer = setTimeout(run, 120);
+  else rawLayerFetchTimer = setTimeout(run, 90);
 }
 
 async function setActiveLayerIndex(idx, opts = {}) {

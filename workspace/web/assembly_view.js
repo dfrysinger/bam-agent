@@ -2843,6 +2843,7 @@ export class AssemblyView {
     const sliceCutUniforms = {
       uMinLayer: { value: 0.0 },
       uMaxLayer: { value: Math.max(0, (hdr.layers?.length || 1) - 1) },
+      uPatchTopInclusive: { value: 0.0 },
       uIsCut: { value: hdr.has_open_shell ? 1.0 : 0.0 },
       uPatchActive: { value: 0.0 },
       uPatchUseMask: { value: 0.0 },
@@ -2860,6 +2861,7 @@ export class AssemblyView {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uMinLayer = sliceCutUniforms.uMinLayer;
         shader.uniforms.uMaxLayer = sliceCutUniforms.uMaxLayer;
+        shader.uniforms.uPatchTopInclusive = sliceCutUniforms.uPatchTopInclusive;
         shader.uniforms.uIsCut = sliceCutUniforms.uIsCut;
         shader.uniforms.uInteriorBand = { value: isInterior ? 1.0 : 0.0 };
         shader.uniforms.uUsePatchMask = { value: isPatch ? 0.0 : 1.0 };
@@ -2882,6 +2884,7 @@ export class AssemblyView {
             attribute float aCapX;
             uniform float uMinLayer;
             uniform float uMaxLayer;
+            uniform float uPatchTopInclusive;
             uniform float uIsCut;
             uniform float uInteriorBand;
             uniform float uUsePatchMask;
@@ -2925,7 +2928,7 @@ export class AssemblyView {
           .replace(
             '#include <begin_vertex>',
             `float _li = aSeg1.w;
-            bool _bamCulled = (_li < uMinLayer) || (_li >= uMaxLayer);
+            bool _bamCulled = (_li < uMinLayer) || (_li >= (uMaxLayer + uPatchTopInclusive));
             if (!_bamCulled && uInteriorBand > 0.5 && uIsCut < 0.5) {
               // Uncut full model: cull buried interior > 2 layers (keep bottom 0..2 for underside inspection).
               // Whenever sliced open or 0-shell (uIsCut > 0.5), ALL interior layers render cleanly!
@@ -2969,7 +2972,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v4' : (isInterior ? 'compact-bead-int-v4' : 'compact-bead-shell-v4'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v5' : (isInterior ? 'compact-bead-int-v5' : 'compact-bead-shell-v5'));
       return mat;
     };
 
@@ -3445,6 +3448,7 @@ export class AssemblyView {
     this._syncTopLayerBuffers(true);
     const nextSeg = wasAtEnd ? cnt : Math.max(0, Math.min(cnt, Math.round(frac * cnt)));
     s.segInLayer = nextSeg;
+    this._refreshBelowLayerVisibility();
     s.topMesh.count = nextSeg;
     if (s.topJointMesh && s.topSegJointCount) {
       s.topJointMesh.count = nextSeg > 0 ? (s.topSegJointCount[Math.min(cnt - 1, nextSeg - 1)] || 0) : 0;
@@ -3781,7 +3785,8 @@ export class AssemblyView {
     const p = this.slice3d?.hiResPatch;
     if (!p || !q || !p.hdr || p.hdr.truncated) return false;
     if (Boolean(p.hdr.include_interior) !== Boolean(q.includeInterior)) return false;
-    if (p.hdr.lmin !== q.lmin || p.hdr.lmax !== q.lmax) return false;
+    // Allow scrubbing down up to 45 layers inside an already-loaded patch with ZERO re-fetch!
+    if (q.lmin < p.hdr.lmin || q.lmax > p.hdr.lmax || (p.hdr.lmax - q.lmax) > 45) return false;
     if (p.camPos && q.camPos) {
       const moved = Math.hypot(q.camPos[0] - p.camPos[0], q.camPos[1] - p.camPos[1], q.camPos[2] - p.camPos[2]);
       if (moved > 10.0) return false;
@@ -3957,6 +3962,7 @@ export class AssemblyView {
     }
     s.sliceCutUniforms.uPatchLayers.value.set(phdr.lmin, phdr.lmax);
     s.sliceCutUniforms.uPatchActive.value = 1.0;
+    this._refreshBelowLayerVisibility();
     this.markDirty(2);
     return true;
   }
@@ -3969,12 +3975,27 @@ export class AssemblyView {
     const lastIdx = Math.max(0, (s.hdr.layers?.length || 1) - 1);
     const showBelow = s.belowMode !== 'single' && curIdx > minIdx;
     const isCut = Boolean(s.hdr.has_open_shell) || (curIdx < lastIdx) || (minIdx > 0);
+    const curLay = s.hdr.layers?.[curIdx];
+    const hasRawTop = Boolean(curLay && s.rawActiveLayer && s.rawActiveLayer.layer === curLay.layer);
+    const segTotal = curLay ? (hasRawTop ? s.rawActiveLayer.count : (curLay.count || 0)) : 0;
+    const atFullLayer = (s.segInLayer == null || s.segInLayer >= segTotal);
+    const pHdr = s.hiResPatch?.hdr;
+    const hasFindingOnCur = Boolean(this.highlightedFinding && curLay && this.highlightedFinding.layer === curLay.layer);
+    // When scrolling down into a layer ALREADY smoothed inside hiResPatch (before /api/slice/layer/<N>/3d arrives),
+    // let hiResPatch + masked base draw curIdx smoothly at 60fps instead of flashing coarse base topMesh!
+    const patchCoversTop = Boolean(
+      showBelow && s.hdr.simplified && !hasRawTop && atFullLayer && !hasFindingOnCur
+      && pHdr && !pHdr.truncated && curIdx >= pHdr.lmin && curIdx <= pHdr.lmax
+    );
     if (s.sliceCutUniforms) {
       s.sliceCutUniforms.uMinLayer.value = minIdx;
       s.sliceCutUniforms.uMaxLayer.value = curIdx;
+      s.sliceCutUniforms.uPatchTopInclusive.value = patchCoversTop ? 1.0 : 0.0;
       s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
     }
-    const maxBelow = curIdx - 1;
+    if (s.topMesh) s.topMesh.visible = !patchCoversTop;
+    if (s.topJointMesh) s.topJointMesh.visible = !patchCoversTop;
+    const maxBelow = patchCoversTop ? curIdx : (curIdx - 1);
     const applyChunks = (chunks) => {
       for (const ch of (chunks || [])) {
         if (!showBelow || maxBelow < ch.minLi || minIdx > ch.maxLi) {
