@@ -3863,6 +3863,8 @@ function resetSlicerRailDisplay() {
     if (ctx) ctx.clearRect(0, 0, mm.width, mm.height);
   }
   $('slice-legend')?.classList.add('hidden');
+  $('v-layer-badge')?.classList.add('hidden');
+  $('v-layer-tether')?.classList.add('hidden');
 }
 
 function updatePlateViewControls() {

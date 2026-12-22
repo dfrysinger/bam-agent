@@ -771,6 +771,7 @@ export class AssemblyView {
     this.ground.rotation.x = -Math.PI / 2;
     this.ground.position.y = -0.15;
     this.ground.receiveShadow = true;
+    this.ground.visible = false;
     this.scene.add(this.ground);
 
     this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
@@ -2843,6 +2844,15 @@ export class AssemblyView {
     return false;
   }
 
+  _syncGroundShadowVisibility() {
+    const show = Boolean(this.view3dMode === 'model' && this.partMeshes.size > 0);
+    if (this.ground) this.ground.visible = show;
+    if (this.renderer?.shadowMap) {
+      this.renderer.shadowMap.enabled = show;
+      if (show) this.renderer.shadowMap.needsUpdate = true;
+    }
+  }
+
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
     this._modelBox = null;
@@ -2856,6 +2866,7 @@ export class AssemblyView {
     this.selectionHelpers.clear();
     this.selectedPartId = null;
     this.selectedIds.clear();
+    this._syncGroundShadowVisibility();
     this.markDirty(2);
   }
 
@@ -2999,6 +3010,7 @@ export class AssemblyView {
     await Promise.all(workers);
     if (myGen !== this._loadGen) return;
     this._updateModelBounds();
+    this._syncGroundShadowVisibility();
     if (!skipFit) this.fitCamera('iso');
   }
 
@@ -3037,6 +3049,7 @@ export class AssemblyView {
     });
     this.meta.parts = discovered;
     this.cb.onPartsDiscovered(discovered);
+    this._syncGroundShadowVisibility();
     this.fitCamera('iso');
     this._syncClipPlanes();
     this.markDirty(3);
@@ -5279,8 +5292,9 @@ export class AssemblyView {
     this.modelRoot.visible = (next === 'model' || next === 'overlay');
     this.selectionHelpers.visible = (next === 'model');
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
-    // Skip expensive 2048x2048 shadow-map render pass in Sliced mode (beads never cast shadows!)
-    this.renderer.shadowMap.enabled = (next !== 'sliced');
+    // Hide ground shadow catcher & skip 2048x2048 shadow-map pass in Sliced/Overlay/empty-plate states
+    // so frozen shadowMap textures from a previous plate can never bleed onto the build plate!
+    this._syncGroundShadowVisibility();
     if (next === 'model') {
       this.nozzleGroup.visible = false;
       if (this._transitionTrail) this._transitionTrail.visible = false;
