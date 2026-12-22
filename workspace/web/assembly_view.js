@@ -3165,6 +3165,8 @@ export class AssemblyView {
               // a razor-flat solid cross-section cut face (leaving real uncut bead ends rounded!)
               float _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
               float _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
+              bool _cut0 = false;
+              bool _cut1 = false;
               if (min(_d0, _d1) < uCutNear) {
                 if (max(_d0, _d1) <= uCutNear + 0.05) {
                   _bamCulled = true;
@@ -3173,21 +3175,20 @@ export class AssemblyView {
                   _p0 = mix(_p0, _p1, _tCut);
                   _d0 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
-                  _cutSide = -1.0;
+                  _cut0 = true;
                 } else {
                   float _tCut = clamp((uCutNear - _d1) / max(1e-4, _d0 - _d1), 0.0, 0.995);
                   _p1 = mix(_p1, _p0, _tCut);
                   _d1 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
-                  _cutSide = 1.0;
+                  _cut1 = true;
                 }
-              } else if (_d0 < uCutNear + 0.55) {
-                _cutSide = -1.0;
-              } else if (_d1 < uCutNear + 0.55) {
-                _cutSide = 1.0;
               }
               if (!_bamCulled) {
-                _isCutFace = (_cutSide * aCapX > 0.0);
+                if (_d0 < uCutNear + 0.60) _cut0 = true;
+                if (_d1 < uCutNear + 0.60) _cut1 = true;
+                _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
+                _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
                 float _viewDepth = (_d0 + _d1) * 0.5;
                 float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
                 // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
@@ -3248,7 +3249,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v12' : (isInterior ? 'compact-bead-int-v12' : 'compact-bead-shell-v12'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v13' : (isInterior ? 'compact-bead-int-v13' : 'compact-bead-shell-v13'));
       return mat;
     };
 
