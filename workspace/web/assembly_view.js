@@ -3218,26 +3218,33 @@ export class AssemblyView {
             `vec2 _u = vec2(1.0, 0.0);
             vec2 _perp = vec2(0.0, 1.0);
             float _segLen = 0.001;
+            vec3 _camFwd = -vec3(modelViewMatrix[0].z, modelViewMatrix[1].z, modelViewMatrix[2].z);
+            float _uDot = 1.0;
+            float _shearWeight = 0.0;
             vec3 objectNormal = vec3(0.0, 1.0, 0.0);
             if (!_bamCulled) {
               vec2 _d = _p1 - _p0;
               _segLen = max(0.001, length(_d));
               _u = _d / _segLen;
               _perp = vec2(-_u.y, _u.x);
-              // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
-              vec3 _softN = normal;
-              float _isTop = step(0.5, normal.y);
-              float _isSide = (1.0 - _isTop) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
-              _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isTop);
-              _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
+              _uDot = _u.x * _camFwd.x + _u.y * _camFwd.z;
+              _shearWeight = smoothstep(0.40, 0.70, abs(_uDot));
               if (_isCutFace) {
-                _softN = vec3(_cutSide, 0.0, 0.0);
+                vec3 _beadEndN = vec3(_u.x * _cutSide, 0.0, _u.y * _cutSide);
+                objectNormal = normalize(mix(_beadEndN, -_camFwd, _shearWeight));
+              } else {
+                // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
+                vec3 _softN = normal;
+                float _isTop = step(0.5, normal.y);
+                float _isSide = (1.0 - _isTop) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
+                _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isTop);
+                _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
+                objectNormal = normalize(vec3(
+                  _u.x * _softN.x + _perp.x * _softN.z,
+                  _softN.y,
+                  _u.y * _softN.x + _perp.y * _softN.z
+                ));
               }
-              objectNormal = normalize(vec3(
-                _u.x * _softN.x + _perp.x * _softN.z,
-                _softN.y,
-                _u.y * _softN.x + _perp.y * _softN.z
-              ));
             }`
           )
           .replace(
@@ -3257,6 +3264,22 @@ export class AssemblyView {
               float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
+              // Camera view-plane oblique cut: slide BOTH shaft-end and cut-cap vertices along the bead axis
+              // so the cut face lies flat on the camera's view plane (viewDepth == uCutNear)!
+              bool _onCutEnd = (_cut0 && position.x < -0.45) || (_cut1 && position.x > 0.45);
+              if (_onCutEnd && _shearWeight > 0.001) {
+                float _pDot = _perp.x * _camFwd.x + _perp.y * _camFwd.z;
+                float _yDot = _camFwd.y;
+                float _denom = (_uDot >= 0.0 ? 1.0 : -1.0) * max(0.45, abs(_uDot));
+                float _rawDx = -(_lz * _pDot + _ly * _yDot) / _denom;
+                float _maxSlide = min(_segLen * 0.48, _segW * 0.85);
+                float _dx = clamp(_rawDx * _shearWeight, -_maxSlide, _maxSlide);
+                if (_cut0 && position.x < -0.45) {
+                  _lx = -0.5 * _segLen + _dx;
+                } else {
+                  _lx = 0.5 * _segLen + _dx;
+                }
+              }
               transformed = vec3(
                 _midXZ.x + _u.x * _lx + _perp.x * _lz,
                 _yMid + _ly,
@@ -3270,7 +3293,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v18' : (isInterior ? 'compact-bead-int-v18' : 'compact-bead-shell-v18'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v20' : (isInterior ? 'compact-bead-int-v20' : 'compact-bead-shell-v20'));
       return mat;
     };
 
@@ -3490,18 +3513,48 @@ export class AssemblyView {
           bool _topCulled = false;
           #ifdef USE_INSTANCING
             vec3 _tc = instanceMatrix[3].xyz;
-            vec3 _thx = instanceMatrix[0].xyz * 0.5;
+            vec3 _tvx = instanceMatrix[0].xyz;
+            vec3 _tvy = instanceMatrix[1].xyz;
+            vec3 _tvz = instanceMatrix[2].xyz;
+            vec3 _thx = _tvx * 0.5;
             vec3 _tp0 = _tc - _thx;
             vec3 _tp1 = _tc + _thx;
+            vec3 _tCamFwd = -vec3(modelViewMatrix[0].z, modelViewMatrix[1].z, modelViewMatrix[2].z);
             float _td0 = -(modelViewMatrix[0].z * _tp0.x + modelViewMatrix[1].z * _tp0.y + modelViewMatrix[2].z * _tp0.z + modelViewMatrix[3].z);
             float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
+            bool _tCut0 = false;
+            bool _tCut1 = false;
+            float _tu0 = 0.0;
+            float _tu1 = 1.0;
             if (min(_td0, _td1) < uCutNear) {
-              if (max(_td0, _td1) <= uCutNear + 0.05) {
+              if (max(_td0, _td1) <= uCutNear + 0.005) {
                 _topCulled = true;
               } else {
-                float _tu0 = _td0 < uCutNear ? clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995) : 0.0;
-                float _tu1 = _td1 < uCutNear ? (1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995)) : 1.0;
+                if (_td0 < uCutNear) {
+                  _tu0 = clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995);
+                  _tCut0 = true;
+                }
+                if (_td1 < uCutNear) {
+                  _tu1 = 1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995);
+                  _tCut1 = true;
+                }
                 transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5);
+              }
+            }
+            if (!_topCulled && ((_tCut0 && position.x < -0.45) || (_tCut1 && position.x > 0.45))) {
+              float _tLen = max(0.001, length(_tvx));
+              float _tUDot = dot(_tvx / _tLen, _tCamFwd);
+              float _tSW = smoothstep(0.40, 0.70, abs(_tUDot));
+              if (_tSW > 0.001) {
+                float _tOffD = dot(_tvy * position.y + _tvz * position.z, _tCamFwd);
+                float _tDen = (_tUDot >= 0.0 ? 1.0 : -1.0) * max(0.45, abs(_tUDot));
+                float _tMaxS = min(_tLen * 0.45, length(_tvz) * 0.85);
+                float _tDxNorm = clamp((-_tOffD / _tDen) * _tSW, -_tMaxS, _tMaxS) / _tLen;
+                if (_tCut0 && position.x < -0.45) {
+                  transformed.x = clamp((_tu0 - 0.5) + _tDxNorm, -0.5 - _tMaxS / _tLen, (_tu1 - 0.5) - 0.005);
+                } else {
+                  transformed.x = clamp((_tu1 - 0.5) + _tDxNorm, (_tu0 - 0.5) + 0.005, 0.5 + _tMaxS / _tLen);
+                }
               }
             }
           #endif`
@@ -3512,7 +3565,7 @@ export class AssemblyView {
           if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-trimcut-v2';
+    topMat.customProgramCacheKey = () => 'top-bead-trimcut-v4';
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
     topMesh.castShadow = false;
@@ -3540,18 +3593,26 @@ export class AssemblyView {
           #ifdef USE_INSTANCING
             vec3 _jc = instanceMatrix[3].xyz;
             float _jd = -(modelViewMatrix[0].z * _jc.x + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * _jc.z + modelViewMatrix[3].z);
-            if (_jd < uCutNear + 0.005) {
+            if (_jd <= uCutNear + 0.01) {
               _jointCulled = true;
             }
           #endif`
         )
         .replace(
           '#include <project_vertex>',
-          `#include <project_vertex>
-          if (_jointCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+          `vec4 mvPosition = vec4( transformed, 1.0 );
+          #ifdef USE_INSTANCING
+            mvPosition = instanceMatrix * mvPosition;
+          #endif
+          mvPosition = modelViewMatrix * mvPosition;
+          // Flatten any part of a joint puck that would protrude forward past the camera cut plane (zero blobs!)
+          if (mvPosition.z > -uCutNear) {
+            mvPosition.z = -uCutNear;
+          }
+          gl_Position = _jointCulled ? vec4(2.0, 2.0, 2.0, 1.0) : (projectionMatrix * mvPosition);`
         );
     };
-    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v3';
+    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v4';
     const maxTopJoints = Math.max(1, Math.min(maxLaySegs * 2, isMob ? 75000 : 180000));
     const topJointMesh = new THREE.InstancedMesh(jointGeo, topJointMat, maxTopJoints);
     topJointMesh.frustumCulled = false;
