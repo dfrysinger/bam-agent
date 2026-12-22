@@ -219,6 +219,8 @@ class PrinterManager:
         self._plug_on_since = {}     # printer_id -> unix ts when plug transitioned OFF->ON (blocks stale pre-boot MQTT)
         self._last_plug_state = {}   # printer_id -> last observed 'ON'/'OFF'
         self._last_status = {}       # printer_id -> (unix ts, status_dict) for instant non-blocking Print Drawer open
+        self._refresh_lock = threading.Lock()
+        self._refreshing = set()     # printer_ids with an in-flight background status refresh
 
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
@@ -550,15 +552,39 @@ class PrinterManager:
             self._last_status[pid] = (time.time(), dict(res))
         return res
 
-    def get_status_cached(self, printer, max_age_s=6.0, overrides=None):
-        """Instant non-blocking status for fast Print Drawer bootstrap (marks status_pending=True when stale/missing)."""
+    def refresh_status_async(self, printer):
+        """Kick off a deduped background live status + plug refresh so UI endpoints never block on gateway I/O."""
+        pid = printer["id"]
+        with self._refresh_lock:
+            if pid in self._refreshing:
+                return False
+            self._refreshing.add(pid)
+
+        def _bg():
+            try:
+                self.get_status(printer, include_plug=True)
+            except Exception:
+                pass
+            finally:
+                with self._refresh_lock:
+                    self._refreshing.discard(pid)
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return True
+
+    def get_status_cached(self, printer, max_age_s=4.0, overrides=None):
+        """Instant non-blocking status: returns cached status immediately and triggers async refresh when stale."""
         pid = printer["id"]
         hit = self._last_status.get(pid)
         if hit is not None:
             ts, cached_st = hit
+            stale = (time.time() - ts) > max_age_s
+            if stale:
+                self.refresh_status_async(printer)
             out = dict(cached_st)
-            out["status_pending"] = (time.time() - ts) > max_age_s
+            out["status_pending"] = stale
             return out
+        self.refresh_status_async(printer)
         c = self._load_ams_cache().get(str(pid)) or {}
         raw_trays = c.get("trays") or []
         merged_trays = filaments.apply_ams_overrides(raw_trays, pid, overrides=overrides)

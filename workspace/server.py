@@ -3580,10 +3580,10 @@ class WorkspaceHub:
                     self.broadcast("loaded", self.snapshot_state())
         return res
 
-    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None, fast=False):
-        """Return complete bootstrap payload for the Unified Print Drawer."""
+    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None):
+        """Return complete bootstrap payload for the Unified Print Drawer (always non-blocking)."""
         pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
-        status = self.printer_mgr.get_status_cached(pr) if fast else self.printer_mgr.get_status(pr, include_plug=True)
+        status = self.printer_mgr.get_status_cached(pr)
         with self.lock:
             pl = self._active_plate_record_locked(plate_id)
             f = pl["file"] if pl else None
@@ -3607,9 +3607,9 @@ class WorkspaceHub:
         viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm)
 
         if cached_sum is None and parsed is not None:
-            # Skip slow multi-million segment summary on the fast bootstrap pass; full background refresh populates it.
-            seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values()) if fast else 0
-            if (not fast) or seg_est <= 250_000:
+            # Compute small slice summaries inline; run giant (>250k seg) summaries asynchronously so the drawer stays instant.
+            seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values())
+            if seg_est <= 250_000:
                 cached_sum = slice_summary.summarize_slice(
                     parsed, result_json=cached_cli, plate_parts=parts, source_path=cached_gcode or f, plate_num=pn,
                     bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
@@ -3617,6 +3617,18 @@ class WorkspaceHub:
                 if f:
                     with self.lock:
                         self.slice_summaries[(f, pn)] = cached_sum
+            elif f:
+                def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep):
+                    try:
+                        s_out = slice_summary.summarize_slice(
+                            p_obj, result_json=cli_obj, plate_parts=pts, source_path=sp, plate_num=pnum,
+                            bed_mm=bm, exclude_mm=em, lint_report=lr,
+                        )
+                        with self.lock:
+                            self.slice_summaries[(fp, pnum)] = s_out
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_summarize, daemon=True).start()
 
         pre_est = (
             {"estimated": False, "time_s": cached_sum.get("time_s"), "total_g": cached_sum.get("total_g"), "swaps": cached_sum.get("swaps")}
@@ -4630,8 +4642,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/print/context":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
-            fast_mode = (qs.get("fast", ["0"])[0] or "").lower() in ("1", "true", "yes")
-            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id, fast=fast_mode))
+            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id))
             return
         if p == "/api/print/job":
             pr_id = (qs.get("printer_id", [""])[0] or None)

@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import time
 
+from PIL import Image
+
 import bsapp
 import cloud
 import device
@@ -91,15 +93,38 @@ def _toggle_state(im, coords):
     return "on" if green(coords["on"]) > green(coords["off"]) else "off"
 
 
+def _read_filament_chips(im, fallback_words=()):
+    """Read AMS slot chips (A1..A4 / Ext) from a 3x upscaled crop of the filament strip.
+
+    Full-dialog Vision OCR (700x692) frequently drops tiny ~12px slot labels next to the
+    spool icon and dropdown caret; cropping & upscaling the strip reads them reliably.
+    """
+    chips = []
+    x0, y0, x1, y1 = 24, 365, min(im.width, 676), min(im.height, 445)
+    if x1 > x0 and y1 > y0:
+        scale = 3
+        strip = im.crop((x0, y0, x1, y1)).resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.Resampling.LANCZOS)
+        for t, b in screen_status.ocr(strip):
+            m = re.match(r"\s*(A[1-4]|Ext)", t, re.I)
+            cy = y0 + (b[1] + b[3]) / (2.0 * scale)
+            if m and 395 < cy < 435:
+                lbl = "Ext" if m.group(1).lower() == "ext" else m.group(1).upper()
+                cx = x0 + (b[0] + b[2]) / (2.0 * scale)
+                chips.append((x0 + b[0] / scale, lbl, (cx, cy)))
+    if not chips:
+        for t, b in fallback_words:
+            m = re.match(r"\s*(A[1-4]|Ext)", t, re.I)
+            if m and 395 < (b[1] + b[3]) / 2 < 435:
+                lbl = "Ext" if m.group(1).lower() == "ext" else m.group(1).upper()
+                chips.append((b[0], lbl, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)))
+    chips.sort()
+    return chips
+
+
 def read_send_dialog(w):
     im, words = _ocr_window(w["id"])
     text = " ".join(t for t, _ in words)
-    chips = []
-    for t, b in words:
-        m = re.match(r"\s*(A[1-4]|Ext)", t)
-        if m and 395 < (b[1] + b[3]) / 2 < 430:
-            chips.append((b[0], m.group(1), ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)))
-    chips.sort()
+    chips = _read_filament_chips(im, fallback_words=words)
     tl_xy = _toggle_coords(words, "timelapse")
     bl_xy = _toggle_coords(words, "bed_leveling")
     job = next((t for t, b in words if 95 < b[1] < 125 and b[0] > 200), None)
@@ -308,6 +333,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             for i, slot in enumerate(mapping or []):
                 if slot not in MAP_POPUP:
                     raise bsapp.GuiError("mapping entries must be A1..A4 or Ext", exit_code=64)
+                if i < len(state["mapping"]) and state["mapping"][i] == slot:
+                    continue
                 chip_xy = state["chip_xy"][i] if i < len(state["chip_xy"]) else (SEND["chip0"][0] + 75 * i, SEND["chip0"][1])
                 bsapp.click(*chip_xy, origin=(w["x"], w["y"]))
                 time.sleep(1.0)

@@ -430,14 +430,11 @@ export function createPrintUI(ctx) {
     openSheet($('print-drawer'), $('print-drawer-scrim'));
 
     try {
-      // Fast non-blocking bootstrap (~20ms) renders the full Print Drawer immediately,
-      // then live printer/plug status hydrates in the background without holding up the UI!
-      await refreshContext(null, { fast: true });
+      await refreshContext();
       const alreadyInFlight = Boolean(printCtx?.slice_job && ['running', 'queued'].includes(printCtx.slice_job.state));
       if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
       }
-      refreshContext(null, { fast: false }).catch(() => {});
     } catch (e) {
       toast(`Could not load Print Drawer: ${e.message}`, 3000);
     }
@@ -469,16 +466,23 @@ export function createPrintUI(ctx) {
   }
 
   let ctxReqSeq = 0;
-  async function refreshContext(printerId = null, { fast = false } = {}) {
+  let pendingRetryTimer = null;
+  async function refreshContext(printerId = null) {
     const mySeq = ++ctxReqSeq;
     const st = getState();
     const qs = new URLSearchParams();
     if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
     if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
-    if (fast) qs.set('fast', '1');
     const data = await apiGet(`/api/print/context?${qs.toString()}`);
     if (mySeq !== ctxReqSeq) return data;
     printCtx = data;
+    if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
+    if (drawerOpen && data?.status?.status_pending) {
+      pendingRetryTimer = setTimeout(() => {
+        pendingRetryTimer = null;
+        if (drawerOpen) refreshContext(printerId).catch(() => {});
+      }, 350);
+    }
     hydratePrinterAutomationOpts(data);
     if (data.job) activeJob = data.job;
     if (!opts.preheat.touched && data.preheat_default) {
