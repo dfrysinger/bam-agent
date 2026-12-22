@@ -301,12 +301,15 @@ function makeJointCapGeometry(radialSegs = 12) {
     [0.30, -0.495, 0.50, -0.86, 0.72], // bottom shoulder
   ];
 
+  // Circumscribe polygon slightly (1 / cos(pi / radialSegs)) so even facet midpoints match or exceed
+  // makeBeadGeometry()'s full radius R, eliminating undersized corner step-ins & exposed end-cap slivers up close.
+  const circumScale = 1 / Math.cos(Math.PI / Math.max(8, radialSegs));
   const cosA = new Float32Array(radialSegs + 1);
   const sinA = new Float32Array(radialSegs + 1);
   for (let s = 0; s <= radialSegs; s++) {
     const a = (s / radialSegs) * Math.PI * 2;
-    cosA[s] = Math.cos(a);
-    sinA[s] = Math.sin(a);
+    cosA[s] = Math.cos(a) * circumScale;
+    sinA[s] = Math.sin(a) * circumScale;
   }
 
   // Crown fan from apex prof[0] to prof[1]
@@ -3041,7 +3044,7 @@ export class AssemblyView {
     const fastBeadGeo = makeFastBeadGeometry();
     const baseBelowGeo = n > 200000 ? makeLeanBeadGeometry() : fastBeadGeo;
     const beadGeo = makeBeadGeometry();
-    const jointGeo = makeJointCapGeometry(10);
+    const jointGeo = makeJointCapGeometry(24);
 
     // Classify interior-only features (buried inside solid shells when >2..3 layers away from cut planes)
     const interiorFeatSet = new Set();
@@ -3218,20 +3221,14 @@ export class AssemblyView {
             `vec2 _u = vec2(1.0, 0.0);
             vec2 _perp = vec2(0.0, 1.0);
             float _segLen = 0.001;
-            vec3 _camFwd = -vec3(modelViewMatrix[0].z, modelViewMatrix[1].z, modelViewMatrix[2].z);
-            float _uDot = 1.0;
-            float _shearWeight = 0.0;
             vec3 objectNormal = vec3(0.0, 1.0, 0.0);
             if (!_bamCulled) {
               vec2 _d = _p1 - _p0;
               _segLen = max(0.001, length(_d));
               _u = _d / _segLen;
               _perp = vec2(-_u.y, _u.x);
-              _uDot = _u.x * _camFwd.x + _u.y * _camFwd.z;
-              _shearWeight = smoothstep(0.40, 0.70, abs(_uDot));
               if (_isCutFace) {
-                vec3 _beadEndN = vec3(_u.x * _cutSide, 0.0, _u.y * _cutSide);
-                objectNormal = normalize(mix(_beadEndN, -_camFwd, _shearWeight));
+                objectNormal = vec3(_u.x * _cutSide, 0.0, _u.y * _cutSide);
               } else {
                 // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
                 vec3 _softN = normal;
@@ -3252,9 +3249,6 @@ export class AssemblyView {
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
               float _segW = max(0.05, aSeg1.y * 0.005);
-              // Taper rounded cap protrusion ONLY when the cap actually points toward the camera near uCutNear:
-              // sideways beads keep 100% full rounded caps (zero close-up cracks!), while head-on joints right
-              // behind a trimmed stub never poke forward through the flat cutaway face!
               float _dEnd = (aCapX < 0.0) ? _d0 : _d1;
               // Intact untrimmed beads (!cut0 && !cut1) keep 100% full inscribed rounded caps (zero cap
               // retraction -> zero V-cracks as the camera approaches!). Only beads actually cut at the
@@ -3274,22 +3268,6 @@ export class AssemblyView {
               float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
-              // Camera view-plane oblique cut: slide BOTH shaft-end and cut-cap vertices along the bead axis
-              // so the cut face lies flat on the camera's view plane (viewDepth == uCutNear)!
-              bool _onCutEnd = (_cut0 && position.x < -0.45) || (_cut1 && position.x > 0.45);
-              if (_onCutEnd && _shearWeight > 0.001) {
-                float _pDot = _perp.x * _camFwd.x + _perp.y * _camFwd.z;
-                float _yDot = _camFwd.y;
-                float _denom = (_uDot >= 0.0 ? 1.0 : -1.0) * max(0.45, abs(_uDot));
-                float _rawDx = -(_lz * _pDot + _ly * _yDot) / _denom;
-                float _maxSlide = min(_segLen * 0.48, _segW * 0.85);
-                float _dx = clamp(_rawDx * _shearWeight, -_maxSlide, _maxSlide);
-                if (_cut0 && position.x < -0.45) {
-                  _lx = -0.5 * _segLen + _dx;
-                } else {
-                  _lx = 0.5 * _segLen + _dx;
-                }
-              }
               transformed = vec3(
                 _midXZ.x + _u.x * _lx + _perp.x * _lz,
                 _yMid + _ly,
@@ -3303,7 +3281,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v23' : (isInterior ? 'compact-bead-int-v23' : 'compact-bead-shell-v23'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v24' : (isInterior ? 'compact-bead-int-v24' : 'compact-bead-shell-v24'));
       return mat;
     };
 
@@ -3523,48 +3501,24 @@ export class AssemblyView {
           bool _topCulled = false;
           #ifdef USE_INSTANCING
             vec3 _tc = instanceMatrix[3].xyz;
-            vec3 _tvx = instanceMatrix[0].xyz;
-            vec3 _tvy = instanceMatrix[1].xyz;
-            vec3 _tvz = instanceMatrix[2].xyz;
-            vec3 _thx = _tvx * 0.5;
+            vec3 _thx = instanceMatrix[0].xyz * 0.5;
             vec3 _tp0 = _tc - _thx;
             vec3 _tp1 = _tc + _thx;
-            vec3 _tCamFwd = -vec3(modelViewMatrix[0].z, modelViewMatrix[1].z, modelViewMatrix[2].z);
             float _td0 = -(modelViewMatrix[0].z * _tp0.x + modelViewMatrix[1].z * _tp0.y + modelViewMatrix[2].z * _tp0.z + modelViewMatrix[3].z);
             float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
-            bool _tCut0 = false;
-            bool _tCut1 = false;
-            float _tu0 = 0.0;
-            float _tu1 = 1.0;
             if (min(_td0, _td1) < uCutNear) {
               if (max(_td0, _td1) <= uCutNear + 0.005) {
                 _topCulled = true;
               } else {
+                float _tu0 = 0.0;
+                float _tu1 = 1.0;
                 if (_td0 < uCutNear) {
                   _tu0 = clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995);
-                  _tCut0 = true;
                 }
                 if (_td1 < uCutNear) {
                   _tu1 = 1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995);
-                  _tCut1 = true;
                 }
                 transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5);
-              }
-            }
-            if (!_topCulled && ((_tCut0 && position.x < -0.45) || (_tCut1 && position.x > 0.45))) {
-              float _tLen = max(0.001, length(_tvx));
-              float _tUDot = dot(_tvx / _tLen, _tCamFwd);
-              float _tSW = smoothstep(0.40, 0.70, abs(_tUDot));
-              if (_tSW > 0.001) {
-                float _tOffD = dot(_tvy * position.y + _tvz * position.z, _tCamFwd);
-                float _tDen = (_tUDot >= 0.0 ? 1.0 : -1.0) * max(0.45, abs(_tUDot));
-                float _tMaxS = min(_tLen * 0.45, length(_tvz) * 0.85);
-                float _tDxNorm = clamp((-_tOffD / _tDen) * _tSW, -_tMaxS, _tMaxS) / _tLen;
-                if (_tCut0 && position.x < -0.45) {
-                  transformed.x = clamp((_tu0 - 0.5) + _tDxNorm, -0.5 - _tMaxS / _tLen, (_tu1 - 0.5) - 0.005);
-                } else {
-                  transformed.x = clamp((_tu1 - 0.5) + _tDxNorm, (_tu0 - 0.5) + 0.005, 0.5 + _tMaxS / _tLen);
-                }
               }
             }
           #endif`
@@ -3575,7 +3529,7 @@ export class AssemblyView {
           if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-trimcut-v4';
+    topMat.customProgramCacheKey = () => 'top-bead-trimcut-v5';
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
     topMesh.castShadow = false;
@@ -4144,7 +4098,7 @@ export class AssemblyView {
             pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, x0, z0, x1, z1);
           } else {
             const dot = prevUx * ux + prevUz * uz;
-            if (dot < 0.9985) {
+            if (dot < 0.9992) {
               pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
             }
           }
