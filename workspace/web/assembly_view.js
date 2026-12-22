@@ -163,37 +163,43 @@ function makeFastBeadGeometry() {
     [-0.50, -0.46, -1.00,  0.00, 0.26],
   ]);
 
-  // Width-invariant 3-segment circular rounded end caps at x = +0.5 and x = -0.5
-  // Inset vertically by 0.008 (yTop = 0.472, yBot = -0.492) so overlapping caps at corners never Z-fight!
+  // Width-invariant 4-segment exact-inscribed semicircular end caps at x = +0.5 and x = -0.5:
+  // Every arc vertex satisfies cx^2 + z^2 == R^2 (R_top = 0.38, R_bot = 0.46) so caps NEVER bulge
+  // outside the shaft on concave curves while seamlessly closing outer-bend cracks between short G-code steps!
   const addEndCap = (sign) => {
     const xBase = sign * 0.5;
-    const yT = 0.472;
-    const yB = -0.492;
+    const yT = 0.476;
+    const yB = -0.496;
     const s = sign;
+    const c45 = 0.70710678;
+    const rT = 0.38, rB = 0.46;
+    // Angles from -90 deg (z=-R) -> -45 -> 0 (apex +R) -> +45 -> +90 (z=+R)
     const topPts = [
-      { cx: 0.0001 * s, z: -0.38 * s, n: [0.00, 0.88, -0.47 * s], ao: 0.90 },
-      { cx: 0.36 * s,   z: -0.25 * s, n: [0.36 * s, 0.88, -0.31 * s], ao: 0.90 },
-      { cx: 0.36 * s,   z:  0.25 * s, n: [0.36 * s, 0.88,  0.31 * s], ao: 0.90 },
-      { cx: 0.0001 * s, z:  0.38 * s, n: [0.00, 0.88,  0.47 * s], ao: 0.90 },
+      { cx: 0.0001 * s,     z: -rT * s,       n: [0.00,       0.88, -0.47 * s],      ao: 0.92 },
+      { cx: rT * c45 * s,   z: -rT * c45 * s, n: [0.33 * s,   0.88, -0.33 * s],      ao: 0.92 },
+      { cx: rT * s,         z:  0.00,         n: [0.47 * s,   0.88,  0.00],          ao: 0.92 },
+      { cx: rT * c45 * s,   z:  rT * c45 * s, n: [0.33 * s,   0.88,  0.33 * s],      ao: 0.92 },
+      { cx: 0.0001 * s,     z:  rT * s,       n: [0.00,       0.88,  0.47 * s],      ao: 0.92 },
     ];
     const botPts = [
-      { cx: 0.0001 * s, z: -0.46 * s, n: [0.00, 0.00, -1.00 * s], ao: 0.24 },
-      { cx: 0.42 * s,   z: -0.30 * s, n: [0.76 * s, 0.00, -0.65 * s], ao: 0.24 },
-      { cx: 0.42 * s,   z:  0.30 * s, n: [0.76 * s, 0.00,  0.65 * s], ao: 0.24 },
-      { cx: 0.0001 * s, z:  0.46 * s, n: [0.00, 0.00,  1.00 * s], ao: 0.24 },
+      { cx: 0.0001 * s,     z: -rB * s,       n: [0.00,       0.00, -1.00 * s],      ao: 0.24 },
+      { cx: rB * c45 * s,   z: -rB * c45 * s, n: [c45 * s,    0.00, -c45 * s],       ao: 0.24 },
+      { cx: rB * s,         z:  0.00,         n: [1.00 * s,   0.00,  0.00],          ao: 0.24 },
+      { cx: rB * c45 * s,   z:  rB * c45 * s, n: [c45 * s,    0.00,  c45 * s],       ao: 0.24 },
+      { cx: 0.0001 * s,     z:  rB * s,       n: [0.00,       0.00,  1.00 * s],      ao: 0.24 },
     ];
     const upN = [0, 1, 0];
     const dnN = [0, -1, 0];
-    // Top cap (4 verts, 2 tris, +Y outward)
-    const tc = topPts.map((pt) => addVert([xBase, yT, pt.z], upN, 0.90, pt.cx));
-    idx.push(tc[0], tc[3], tc[2], tc[0], tc[2], tc[1]);
-    // Bottom cap (4 verts, 2 tris, -Y outward)
+    // Top cap fan (5 verts, 3 tris, +Y outward)
+    const tc = topPts.map((pt) => addVert([xBase, yT, pt.z], upN, 0.92, pt.cx));
+    idx.push(tc[0], tc[4], tc[3], tc[0], tc[3], tc[2], tc[0], tc[2], tc[1]);
+    // Bottom cap fan (5 verts, 3 tris, -Y outward)
     const bc = botPts.map((pt) => addVert([xBase, yB, pt.z], dnN, 0.72, pt.cx));
-    idx.push(bc[0], bc[2], bc[3], bc[0], bc[1], bc[2]);
-    // 3 outer rounded side-wall quads (8 verts, 6 tris)
+    idx.push(bc[0], bc[3], bc[4], bc[0], bc[2], bc[3], bc[0], bc[1], bc[2]);
+    // 4 outer rounded side-wall quads (10 verts, 8 tris)
     const ts = topPts.map((pt) => addVert([xBase, yT, pt.z], pt.n, pt.ao, pt.cx));
     const bs = botPts.map((pt) => addVert([xBase, yB, pt.z], pt.n, pt.ao, pt.cx));
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < 4; k++) {
       idx.push(ts[k], ts[k + 1], bs[k], ts[k + 1], bs[k + 1], bs[k]);
     }
   };
@@ -3190,8 +3196,10 @@ export class AssemblyView {
               }
             }
             if (!_bamCulled) {
-              if (_d0 < uCutNear + 0.60) _cut0 = true;
-              if (_d1 < uCutNear + 0.60) _cut1 = true;
+              // Only flatten ends sitting directly on the cut boundary (<= uCutNear + 0.10mm, just past
+              // the +0.05mm cull threshold) so connected joints behind the cut keep their rounded caps and never crack!
+              if (_d0 < uCutNear + 0.10) _cut0 = true;
+              if (_d1 < uCutNear + 0.10) _cut1 = true;
               _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
               _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
               float _viewDepth = (_d0 + _d1) * 0.5;
@@ -3236,7 +3244,11 @@ export class AssemblyView {
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
               float _segW = max(0.05, aSeg1.y * 0.005);
-              float _effCapX = _isCutFace ? 0.0 : aCapX;
+              // Taper rounded cap protrusion smoothly near uCutNear so a joint just behind a trimmed stub
+              // still seals its corner cleanly without poking forward through the flat cutaway face!
+              float _dEnd = (aCapX < 0.0) ? _d0 : _d1;
+              float _capFade = clamp((_dEnd - uCutNear) / max(0.05, _segW * 0.55), 0.0, 1.0);
+              float _effCapX = _isCutFace ? 0.0 : (aCapX * _capFade);
               float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
@@ -3253,7 +3265,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v14' : (isInterior ? 'compact-bead-int-v14' : 'compact-bead-shell-v14'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v16' : (isInterior ? 'compact-bead-int-v16' : 'compact-bead-shell-v16'));
       return mat;
     };
 
