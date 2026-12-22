@@ -24,15 +24,11 @@
   </script>
 </head>
 <body>
+  <!-- Initial Boot Launch Curtain (dismissed as soon as state metadata arrives; all model/slice progress happens in-canvas!) -->
   <div id="loading-overlay" class="loading-overlay">
     <div class="loading-spinner-view">
       <div class="loading-ring" aria-hidden="true"></div>
-      <div id="loading-spin-label" class="loading-spin-label">Loading…</div>
-    </div>
-    <div class="loading-card">
-      <div id="loading-title" class="loading-title">Connecting…</div>
-      <div class="loading-bar"><div id="loading-bar-fill" class="loading-bar-fill"></div></div>
-      <div id="loading-sub" class="loading-sub muted mono">Starting workspace</div>
+      <div id="loading-spin-label" class="loading-spin-label">Connecting…</div>
     </div>
   </div>
   <header id="topbar">
@@ -373,17 +369,24 @@
           <span id="as-q-badge" class="as-q-badge hidden">+0</span>
           <button id="btn-autoslice-cancel" class="as-x" type="button" title="Cancel slice" aria-label="Cancel slice">×</button>
         </div>
-        <div id="slice-wait-card" class="slice-wait-card hidden" role="status" aria-live="polite">
-          <div class="swc-head">
-            <strong id="swc-title">Slicing plate…</strong>
-            <span id="swc-pct" class="swc-pct mono">0%</span>
+        <!-- Unified In-Canvas Progress (shared by plate/model loading AND foreground slicing over the live 3D build plate!) -->
+        <div id="canvas-progress" class="canvas-progress hidden" role="status" aria-live="polite">
+          <div class="cp-spinner-pill">
+            <div class="loading-ring" aria-hidden="true"></div>
+            <span id="cp-spin-label" class="cp-spin-label">Loading…</span>
           </div>
-          <div class="swc-track"><div id="swc-fill" class="swc-fill" data-scale-fill="1"></div></div>
-          <div class="swc-foot">
-            <span id="swc-sub" class="swc-sub">Generating toolpaths</span>
-            <div class="swc-acts">
-              <button id="btn-swc-prioritize" class="pd-link hidden" type="button">Slice Now</button>
-              <button id="btn-swc-cancel" class="pd-link danger" type="button">Cancel</button>
+          <div class="cp-card">
+            <div class="cp-head">
+              <strong id="cp-title">Loading…</strong>
+              <span id="cp-pct" class="cp-pct mono">0%</span>
+            </div>
+            <div class="cp-track"><div id="cp-fill" class="cp-fill" data-scale-fill="1"></div></div>
+            <div class="cp-foot">
+              <span id="cp-sub" class="cp-sub">Preparing plate</span>
+              <div id="cp-acts" class="cp-acts hidden">
+                <button id="btn-cp-prioritize" class="pd-link hidden" type="button">Slice Now</button>
+                <button id="btn-cp-cancel" class="pd-link danger" type="button">Cancel</button>
+              </div>
             </div>
           </div>
         </div>

@@ -371,49 +371,74 @@ function loadingStepFromHint(pctOrStage) {
 
 let workspaceBooted = false;
 
+function dismissLaunchCurtain() {
+  workspaceBooted = true;
+  $('loading-overlay')?.classList.add('hidden');
+}
+
 function showLoading(title, pct = null, sub = '') {
-  const ov = $('loading-overlay');
-  if (!ov) return;
-  loadingHideSeq += 1;
   $('empty-state')?.classList.add('hidden');
-  const wasHidden = ov.classList.contains('hidden');
-  ov.classList.toggle('in-canvas', workspaceBooted);
-  ov.classList.remove('hidden');
+  if (!workspaceBooted) {
+    const ov = $('loading-overlay');
+    if (ov) {
+      ov.classList.remove('hidden');
+      const sp = $('loading-spin-label');
+      if (sp && title != null) sp.textContent = title;
+    }
+    return;
+  }
+  const cp = $('canvas-progress');
+  if (!cp) return;
+  // Never stomp on foreground slicing card when it owns #canvas-progress
+  if (cp.dataset.owner === 'slice' && !cp.classList.contains('hidden')) return;
+  loadingHideSeq += 1;
+  const wasHidden = cp.classList.contains('hidden') || cp.dataset.owner !== 'load';
+  cp.dataset.owner = 'load';
+  $('cp-acts')?.classList.add('hidden');
+  cp.classList.remove('hidden');
   if (wasHidden) {
-    ov.classList.remove('show-progress');
+    cp.classList.remove('show-progress');
     loadProgMgr.clear(APP_LOAD_KEY);
   }
   const ctrl = loadProgMgr.ensure(APP_LOAD_KEY, { steps: APP_LOAD_STEPS });
   if (pct != null) {
     ctrl.setActiveStep(loadingStepFromHint(pct));
   }
-  loadProgMgr.bind(APP_LOAD_KEY, $('loading-bar-fill'));
-  if (!loadingProgressTimer && !ov.classList.contains('show-progress')) {
+  loadProgMgr.bind(APP_LOAD_KEY, $('cp-fill'), $('cp-pct'));
+  if (!loadingProgressTimer && !cp.classList.contains('show-progress')) {
     loadingProgressTimer = setTimeout(() => {
       loadingProgressTimer = null;
-      if (!ov.classList.contains('hidden')) ov.classList.add('show-progress');
-    }, workspaceBooted ? 850 : 1400);
+      if (!cp.classList.contains('hidden') && cp.dataset.owner === 'load') {
+        cp.classList.add('show-progress');
+      }
+    }, 850);
   }
   if (title != null) {
-    $('loading-title').textContent = title;
-    const sp = $('loading-spin-label');
+    const tEl = $('cp-title');
+    if (tEl) tEl.textContent = title;
+    const sp = $('cp-spin-label');
     if (sp) sp.textContent = title;
   }
-  if (sub != null) $('loading-sub').textContent = sub;
+  if (sub != null) {
+    const subEl = $('cp-sub');
+    if (subEl) subEl.textContent = sub;
+  }
 }
 
 function hideLoading() {
-  workspaceBooted = true;
+  dismissLaunchCurtain();
   clearTimeout(loadingProgressTimer);
   loadingProgressTimer = null;
-  const ov = $('loading-overlay');
-  if (!ov) return;
+  const cp = $('canvas-progress');
+  if (!cp || cp.dataset.owner !== 'load') return;
   const hideNow = () => {
-    ov.classList.add('hidden');
-    ov.classList.remove('show-progress');
+    if (cp.dataset.owner !== 'load') return;
+    cp.classList.add('hidden');
+    cp.classList.remove('show-progress');
+    delete cp.dataset.owner;
     loadProgMgr.clear(APP_LOAD_KEY);
   };
-  if (ov.classList.contains('hidden') || !ov.classList.contains('show-progress')) {
+  if (cp.classList.contains('hidden') || !cp.classList.contains('show-progress')) {
     hideNow();
     return;
   }
@@ -3790,23 +3815,25 @@ async function setPlateView(pv, sync = true) {
   if (sync) pushState({ world: state.world, plate_view: nextPv });
 }
 
-async function switchWorld(world, sync = true) {
+async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   if (!state) return;
-  if (bgWorldPromise && bgWorldName === world) {
-    showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
-    try { await bgWorldPromise; } catch (_) {}
-    hideLoading();
-  } else if (world === 'assembly' && state.has_assembly_world && state.assembly_file !== loadedAsmFile) {
-    showLoading('Loading Assembly…', 10, 'Restoring workspace');
-    await loadAssemblyWorld(state, { showUi: true });
-    hideLoading();
-  } else if (world === 'print' && state.has_print_world) {
-    const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|${state.has_slice ? 1 : 0}|${state.slice_version || 0}`;
-    if (pk !== loadedPlateKey) {
-      showLoading('Loading Print Plate…', 10, 'Restoring workspace');
-      await loadPrintWorld(state, pk, { showUi: true });
-      renderPlateList();
+  if (!skipLoad) {
+    if (bgWorldPromise && bgWorldName === world) {
+      showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
+      try { await bgWorldPromise; } catch (_) {}
       hideLoading();
+    } else if (world === 'assembly' && state.has_assembly_world && state.assembly_file !== loadedAsmFile) {
+      showLoading('Loading Assembly…', 10, 'Restoring workspace');
+      await loadAssemblyWorld(state, { showUi: true });
+      hideLoading();
+    } else if (world === 'print' && state.has_print_world) {
+      const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|${state.has_slice ? 1 : 0}|${state.slice_version || 0}`;
+      if (pk !== loadedPlateKey) {
+        showLoading('Loading Print Plate…', 10, 'Restoring workspace');
+        await loadPrintWorld(state, pk, { showUi: true });
+        renderPlateList();
+        hideLoading();
+      }
     }
   }
   if (state.world === 'assembly' && world === 'print' && asmMeta) {
@@ -4167,6 +4194,18 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     printMeta = null;
     printView.clearSlice3D();
     renderFindingList();
+  }
+
+  // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
+  // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
+  if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
+    const bootCam = targetWorld === 'print'
+      ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
+      : (st.camera_assembly?.pos ? st.camera_assembly : null);
+    if (targetWorld === 'print' && bootCam) printView.setCameraState(bootCam);
+    if (targetWorld === 'assembly' && bootCam) asmView.setCameraState(bootCam);
+    await switchWorld(targetWorld, false, { skipLoad: true });
+    dismissLaunchCurtain();
   }
 
   // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,

@@ -313,7 +313,7 @@ export function createPrintUI(ctx) {
 
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
-    const waitCard = $('slice-wait-card');
+    const cp = $('canvas-progress');
     const st = getState();
     const run = sliceQueue.running;
     const activePid = st?.active_plate_id || null;
@@ -323,21 +323,24 @@ export function createPrintUI(ctx) {
     const sCtrl = skey ? progMgr.get(skey) : null;
     const activeAnim = Boolean(sCtrl && sCtrl.isActive());
 
-    // Show prominent centered slicing card over the empty plate while slicing OR finishing 3D load on Sliced tab!
+    // Show unified in-canvas progress card over the empty plate while slicing OR finishing 3D load on Sliced tab!
     const activePlateLoading3D = Boolean(activePid && loading3DPlateId === activePid);
     const activePlateAnim = Boolean(activePid && progMgr.get(sliceTrackKey(activePid))?.isActive());
     const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
     const activePlateRunning = Boolean(run && runPid === activePid);
     const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
-    if (waitCard) {
-      waitCard.classList.toggle('hidden', !showCenterCard);
+    if (cp) {
       if (showCenterCard) {
-        const titleEl = $('swc-title');
-        const subEl = $('swc-sub');
-        const fillEl = $('swc-fill');
-        const pctEl = $('swc-pct');
-        const prioBtn = $('btn-swc-prioritize');
-        const cancelBtn = $('btn-swc-cancel');
+        cp.dataset.owner = 'slice';
+        cp.classList.remove('hidden');
+        cp.classList.add('show-progress');
+        const titleEl = $('cp-title');
+        const subEl = $('cp-sub');
+        const fillEl = $('cp-fill');
+        const pctEl = $('cp-pct');
+        const actsEl = $('cp-acts');
+        const prioBtn = $('btn-cp-prioritize');
+        const cancelBtn = $('btn-cp-cancel');
         const actKey = activePid ? sliceTrackKey(activePid) : skey;
         const actCtrl = actKey ? progMgr.get(actKey) : null;
         // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
@@ -349,6 +352,7 @@ export function createPrintUI(ctx) {
           if (subEl) subEl.textContent = `Behind ${otherLbl} (${Math.round(run.pct || 0)}%)`;
           if (pctEl) pctEl.textContent = 'Queued';
           if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
+          if (actsEl) actsEl.classList.remove('hidden');
           if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
           if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = activePid || ''; }
         } else {
@@ -357,10 +361,12 @@ export function createPrintUI(ctx) {
           if (titleEl) titleEl.textContent = lbl;
           if (subEl) subEl.textContent = activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
           if (prioBtn) prioBtn.classList.add('hidden');
+          const hideCancel = activePlateLoading3D || (actCtrl?.getStatus() === 'completing');
           if (cancelBtn) {
-            cancelBtn.classList.toggle('hidden', activePlateLoading3D || (actCtrl?.getStatus() === 'completing'));
+            cancelBtn.classList.toggle('hidden', hideCancel);
             cancelBtn.dataset.plateId = activePid || runPid || '';
           }
+          if (actsEl) actsEl.classList.toggle('hidden', hideCancel);
           const bindKey = actCtrl ? actKey : skey;
           const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
           if (bindCtrl && bindKey) {
@@ -371,6 +377,10 @@ export function createPrintUI(ctx) {
             if (pctEl) pctEl.textContent = `${Math.round(run?.pct || 5)}%`;
           }
         }
+      } else if (cp.dataset.owner === 'slice') {
+        cp.classList.add('hidden');
+        cp.classList.remove('show-progress');
+        delete cp.dataset.owner;
       }
     }
 
@@ -1674,12 +1684,12 @@ export function createPrintUI(ctx) {
   $('btn-autoslice-cancel')?.addEventListener('click', () => {
     cancelPlateSlice(sliceQueue.running?.plate_id || getState()?.active_plate_id || null);
   });
-  $('btn-swc-prioritize')?.addEventListener('click', () => {
-    const pid = $('btn-swc-prioritize')?.dataset?.plateId || getState()?.active_plate_id;
+  $('btn-cp-prioritize')?.addEventListener('click', () => {
+    const pid = $('btn-cp-prioritize')?.dataset?.plateId || getState()?.active_plate_id;
     if (pid) prioritizePlateSlice(pid);
   });
-  $('btn-swc-cancel')?.addEventListener('click', async () => {
-    const pid = $('btn-swc-cancel')?.dataset?.plateId || getState()?.active_plate_id || null;
+  $('btn-cp-cancel')?.addEventListener('click', async () => {
+    const pid = $('btn-cp-cancel')?.dataset?.plateId || getState()?.active_plate_id || null;
     await cancelPlateSlice(pid);
     if (onSwitchToModel) onSwitchToModel();
   });
