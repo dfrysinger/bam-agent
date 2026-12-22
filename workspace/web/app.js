@@ -3988,6 +3988,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
     }
 
+    const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
+    if (targetSavedCam && (!samePlateReload || (!reuseMesh && wantMeshNow))) {
+      printView.setCameraState(targetSavedCam);
+    }
+
     if (wantMeshNow && !reuseMesh && pm) {
       if (showUi) showLoading(plTitle, 20, 'Loading 3D model mesh');
       const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
@@ -4001,7 +4006,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
           const span = wantSliceNow ? 30 : 74;
           showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
         }
-      }, fetchPart);
+      }, fetchPart, { skipFit: Boolean(targetSavedCam) });
       if (mySeq !== printLoadSeq) return false;
       loadedPrintSig = sig || null;
       if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
@@ -4030,7 +4035,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         rawLayerCache.clear();
         rawLayerCacheKey = sliceSig || plateKey || '';
         clearTimeout(rawLayerFetchTimer);
-        const hdr = printView.loadSlice3D(ab);
+        const hdr = printView.loadSlice3D(ab, { skipFit: Boolean(targetSavedCam) });
         loadedSliceCacheKey = sliceSig || null;
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
         const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
@@ -5407,11 +5412,15 @@ platesUI = createPlatesUI({
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
-  onBeforePlateSwitch: (_pid, label) => {
+  onBeforePlateSwitch: (pid, label) => {
     closePinPopover();
     printView.clearSlice3D?.({ keepViewMode: true });
     printView.clearModel?.();
     printView.setPins([]);
+    const targetPl = (state?.plates || []).find((p) => p.id === pid);
+    if (targetPl?.camera_print?.pos) {
+      printView.setCameraState(targetPl.camera_print);
+    }
     loadedPlateKey = null;
     showLoading(label || 'Loading Print Plate…', 10, 'Preparing plate');
   },

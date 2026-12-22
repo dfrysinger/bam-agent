@@ -616,6 +616,7 @@ class WorkspaceHub:
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
+                "camera_print": (pl.get("view_state") or {}).get("camera_print"),
             }
             for pl in self.plates
         ]

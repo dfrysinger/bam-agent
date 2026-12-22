@@ -2873,7 +2873,7 @@ export class AssemblyView {
     return mat;
   }
 
-  async loadAssembly(meta, palette, onProgress = null, fetchPartBuffer = null) {
+  async loadAssembly(meta, palette, onProgress = null, fetchPartBuffer = null, { skipFit = false } = {}) {
     this._clearModel();
     const myGen = this._loadGen;
     this.meta = meta;
@@ -2990,7 +2990,7 @@ export class AssemblyView {
     await Promise.all(workers);
     if (myGen !== this._loadGen) return;
     this._updateModelBounds();
-    this.fitCamera('iso');
+    if (!skipFit) this.fitCamera('iso');
   }
 
   async _loadGltf(palette) {
@@ -3128,7 +3128,7 @@ export class AssemblyView {
     }
   }
 
-  loadSlice3D(arrayBuffer) {
+  loadSlice3D(arrayBuffer, { skipFit = false } = {}) {
     const _loadT0 = performance.now();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
@@ -4059,7 +4059,7 @@ export class AssemblyView {
     this.setSlice3DLayerIndex(topIdx);
     this.setView3DMode(this.view3dMode);
     this._syncSliceCutawayState();
-    if (this.partMeshes.size === 0 && bboxBox) {
+    if (!skipFit && this.partMeshes.size === 0 && bboxBox) {
       this.fitCamera('iso', false);
     }
 
