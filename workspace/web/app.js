@@ -782,8 +782,6 @@ function formatDuration(sec) {
 let lastHandledLoadedVersion = -1;
 
 function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = {}) {
-  closePinPopover();
-  closeColorMenu();
   const targetPl = (state?.plates || []).find((p) => p.id === pid);
   const savedPv = preferredView || targetPl?.plate_view;
   const targetPv = savedPv === '3d_model'
@@ -791,6 +789,9 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
     : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
   plateSwitchPending = true;
   pendingSwitchTargetId = pid || null;
+  loadedPlateKey = null;
+  closePinPopover();
+  closeColorMenu();
   platesUI?.setPendingPlateId?.(pid);
   printMeta = null;
   sliceMeta = null;
@@ -812,7 +813,6 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   if (targetPl?.camera_print?.pos) {
     printView.setCameraState(targetPl.camera_print);
   }
-  loadedPlateKey = null;
   updatePlateViewControls();
   const autoLbl = label || (
     targetPl?.name && !/^plate\s+\d+$/i.test(targetPl.name)
@@ -1996,7 +1996,15 @@ function renderPins() {
   const pins = state?.pins || [];
   $('pin-badge').textContent = String(pins.length);
   asmView.setPins(pins.filter((p) => p.mode === 'assembly'));
-  printView.setPins(pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id)));
+  const printCanvasReady = Boolean(
+    !plateSwitchPending && !inFlightPrintLoad && loadedPlateKey &&
+    (!state?.active_plate_id || loadedPlateKey.split('|')[0] === state.active_plate_id)
+  );
+  printView.setPins(
+    printCanvasReady
+      ? pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id))
+      : []
+  );
   renderVLayerPinTicks();
   list.innerHTML = '';
   for (const pin of pins) {
@@ -4081,8 +4089,9 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       printMeta = null;
       loadedPrintSig = null;
       printHiddenParts.clear();
-      // Immediately clear previous plate's 3D model so an earlier heavy plate never lingers or races with this one
+      // Immediately clear previous plate's 3D model and pins so an earlier heavy plate never lingers or races with this one
       printView.clearModel?.();
+      printView.setPins([]);
       if (showUi && !samePlateReload) showLoading(plTitle, 14, wantSlicedTab ? 'Fetching plate info' : 'Fetching plate geometry');
       const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
       pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, sig, loadSig);
@@ -4270,9 +4279,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   }
   suppressPush = true;
   closePopover();
-  closePinPopover();
   closeColorMenu();
   state = st;
+  closePinPopover();
   // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
   renderPlateList();
 
