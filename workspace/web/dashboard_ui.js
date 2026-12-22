@@ -85,10 +85,13 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
   let camFullscreen = false;
   let camFsChromeHidden = false;
-  let camUseSnapshot = false;
   let camLoaded = false;
-  let camStreamNonce = 1;
+  let camAbort = null;
+  let camStreamUrlActive = null;
+  let camCanvasEl = null;
   let camRetryTimer = null;
+  let camFrameBusy = false;
+  let camPendingFrame = null;
   let followLive = true;
   let manualLayerIdx = null;
   let sliceColorMode = 'feature';
@@ -290,21 +293,207 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     update3DOverlayReadout();
   }
 
-  // ==================== CAMERA SNAPSHOT FALLBACK ====================
+  // ==================== DOUBLE-BUFFERED ZERO-FLICKER CAMERA STREAM ====================
+
+  function ensureCamCanvas() {
+    if (!camCanvasEl) {
+      camCanvasEl = document.createElement('canvas');
+      camCanvasEl.id = 'db-cam-img';
+      camCanvasEl.setAttribute('aria-label', 'Printer camera');
+    }
+    return camCanvasEl;
+  }
+
+  function stopCameraStream({ clearCanvas = false } = {}) {
+    if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
+    if (camAbort) {
+      try { camAbort.abort(); } catch (_) {}
+      camAbort = null;
+    }
+    camStreamUrlActive = null;
+    camPendingFrame = null;
+    if (clearCanvas && camCanvasEl) {
+      const ctx = camCanvasEl.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, camCanvasEl.width, camCanvasEl.height);
+      camLoaded = false;
+    }
+  }
+
+  async function paintJpegFrame(jpegBytes) {
+    if (!isOpen || heroMode !== 'camera') return;
+    if (camFrameBusy) {
+      // Drop intermediate frames if decoding is slower than network so live view stays zero-lag
+      camPendingFrame = jpegBytes;
+      return;
+    }
+    camFrameBusy = true;
+    try {
+      const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+      const canvas = ensureCamCanvas();
+      let bmp = null;
+      if (typeof createImageBitmap === 'function') {
+        bmp = await createImageBitmap(blob);
+      }
+      if (!isOpen || heroMode !== 'camera') {
+        if (bmp) bmp.close();
+        return;
+      }
+      if (bmp) {
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+      } else {
+        const objUrl = URL.createObjectURL(blob);
+        try {
+          const img = new Image();
+          img.src = objUrl;
+          await img.decode();
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) ctx.drawImage(img, 0, 0);
+        } finally {
+          URL.revokeObjectURL(objUrl);
+        }
+      }
+      if (!camLoaded) {
+        camLoaded = true;
+        canvas.classList.add('loaded');
+        $('db-cam-loading')?.classList.add('hidden');
+        $('db-cam-fallback')?.classList.add('hidden');
+      }
+    } catch (_) {
+      // Skip malformed frame silently; keep last good frame visible!
+    } finally {
+      camFrameBusy = false;
+      if (camPendingFrame && isOpen && heroMode === 'camera') {
+        const next = camPendingFrame;
+        camPendingFrame = null;
+        paintJpegFrame(next);
+      }
+    }
+  }
+
+  function findHeaderEnd(buf) {
+    for (let i = 0; i <= buf.length - 4; i++) {
+      if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+    }
+    return -1;
+  }
+
+  function findMarker(buf, b0, b1, from = 0) {
+    for (let i = from; i <= buf.length - 2; i++) {
+      if (buf[i] === b0 && buf[i + 1] === b1) return i;
+    }
+    return -1;
+  }
+
+  function concatU8(a, b) {
+    if (!a.length) return b;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function startCameraStream(forceRestart = false) {
+    const cam = dash?.camera;
+    const st = dash?.status || {};
+    const printerOff = !st.connected && st.plug_state === 'OFF';
+    if (!isOpen || heroMode !== 'camera' || !cam?.available || printerOff || document.hidden) {
+      stopCameraStream({ clearCanvas: printerOff });
+      return;
+    }
+    const baseUrl = cam.stream_url;
+    if (!baseUrl) return;
+    if (!forceRestart && camAbort && camStreamUrlActive === baseUrl) return;
+
+    stopCameraStream({ clearCanvas: false });
+    const ac = new AbortController();
+    camAbort = ac;
+    camStreamUrlActive = baseUrl;
+    const streamUrl = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+
+    (async () => {
+      try {
+        const resp = await fetch(streamUrl, { signal: ac.signal, cache: 'no-store' });
+        if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder('ascii');
+        let buf = new Uint8Array(0);
+        while (!ac.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || !value.length) continue;
+          buf = concatU8(buf, value);
+          if (buf.length > 4 * 1024 * 1024) {
+            buf = new Uint8Array(0);
+            continue;
+          }
+          let latestFrame = null;
+          while (buf.length > 8) {
+            const hdrEnd = findHeaderEnd(buf);
+            if (hdrEnd < 0) break;
+            const hdrText = dec.decode(buf.subarray(0, hdrEnd));
+            const mLen = /content-length:\s*(\d+)/i.exec(hdrText);
+            const bodyStart = hdrEnd + 4;
+            if (mLen) {
+              const clen = Number(mLen[1]);
+              if (!Number.isFinite(clen) || clen <= 0 || clen > 3 * 1024 * 1024) {
+                buf = buf.slice(bodyStart);
+                continue;
+              }
+              if (buf.length < bodyStart + clen) break;
+              latestFrame = buf.slice(bodyStart, bodyStart + clen);
+              buf = buf.slice(bodyStart + clen);
+            } else {
+              const soi = findMarker(buf, 0xFF, 0xD8, bodyStart);
+              if (soi < 0) break;
+              const eoi = findMarker(buf, 0xFF, 0xD9, soi + 2);
+              if (eoi < 0) break;
+              latestFrame = buf.slice(soi, eoi + 2);
+              buf = buf.slice(eoi + 2);
+            }
+          }
+          if (latestFrame && !ac.signal.aborted) {
+            paintJpegFrame(latestFrame);
+          }
+        }
+      } catch (e) {
+        if (ac.signal.aborted) return;
+      } finally {
+        if (camAbort === ac) {
+          camAbort = null;
+          camStreamUrlActive = null;
+        }
+      }
+      // Stream ended or failed: keep last good frame visible and reconnect cleanly in 1.5s
+      if (!ac.signal.aborted && isOpen && heroMode === 'camera' && !document.hidden) {
+        if (!camLoaded) {
+          $('db-cam-loading')?.classList.add('hidden');
+          $('db-cam-fallback')?.classList.remove('hidden');
+        }
+        camRetryTimer = setTimeout(() => {
+          camRetryTimer = null;
+          startCameraStream(true);
+        }, 1500);
+      }
+    })();
+  }
 
   function stopSnapPoll() {
     if (snapTimer) { clearInterval(snapTimer); snapTimer = null; }
   }
 
   function startSnapPollIfNeeded() {
+    // Double-buffered fetch stream handles live frames directly without progressive flashes
     stopSnapPoll();
-    if (!isOpen || heroMode !== 'camera' || !camUseSnapshot) return;
-    snapTimer = setInterval(() => {
-      const img = $('db-cam-img');
-      if (img && dash?.camera?.snapshot_url) {
-        img.src = `${dash.camera.snapshot_url}?t=${Date.now()}`;
-      }
-    }, 2000);
   }
 
   // ==================== DATA POLLING & LIFECYCLE ====================
@@ -320,9 +509,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       if (st.plug_state === 'OFF' && !st.connected) {
         powerTransition = null;
         stopPowerMonitor();
-        camLoaded = false;
-        const img = $('db-cam-img');
-        if (img) img.src = '';
+        stopCameraStream({ clearCanvas: true });
         toast('Printer powered off', 2200);
       } else if (elapsed > 20000) {
         powerTransition = null;
@@ -379,24 +566,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
 
   function stopCamFrameWatch() {
     if (camFrameTimer) { clearInterval(camFrameTimer); camFrameTimer = null; }
-    if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
   }
 
-  function reconnectCamera() {
-    stopSnapPoll();
-    stopCamFrameWatch();
-    camUseSnapshot = false;
-    camLoaded = false;
-    camStreamNonce += 1;
-    const img = $('db-cam-img');
-    if (img) img.src = '';
-    if (isOpen) render();
-  }
-
-  // Reconnect live MJPEG camera automatically when returning from iOS background / app switch
+  // Reconnect double-buffered MJPEG camera cleanly when returning from iOS background / app switch
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && isOpen) {
-      if (heroMode === 'camera') reconnectCamera();
+    if (document.hidden) {
+      if (isOpen) stopCameraStream({ clearCanvas: false });
+    } else if (isOpen) {
+      if (heroMode === 'camera') startCameraStream(true);
       refreshDashboard({ silent: true });
     }
   });
@@ -406,6 +583,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     stopPowerMonitor();
     stopSnapPoll();
     stopCamFrameWatch();
+    stopCameraStream({ clearCanvas: false });
   }
 
   async function open(prId = null) {
@@ -415,9 +593,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     tempEditor = null;
     activeClipUrl = null;
     activeClipTitle = null;
-    camUseSnapshot = false;
-    camLoaded = false;
-    camStreamNonce += 1;
+    stopCameraStream({ clearCanvas: true });
     powerTransition = null;
     stopPowerMonitor();
     openDashOpt = null;
@@ -426,6 +602,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     render();
     openSheet(root(), scrim());
     await refreshDashboard();
+    startCameraStream(true);
     startPolling();
   }
 
@@ -433,8 +610,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (!camFullscreen) return;
     camFullscreen = false;
     camFsChromeHidden = false;
-    camLoaded = false;
-    camStreamNonce += 1;
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -445,7 +620,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (!dash?.camera?.available) return;
     camFullscreen = true;
     camFsChromeHidden = false;
-    camStreamNonce += 1;
     render();
     const ov = $('db-cam-fs-overlay');
     if (ov && ov.requestFullscreen) {
@@ -461,9 +635,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       document.exitFullscreen?.().catch(() => {});
     }
     stopPolling();
-    // Disconnect MJPEG stream cleanly when closing dashboard
-    const img = $('db-cam-img');
-    if (img) img.src = '';
+    stopCameraStream({ clearCanvas: true });
     if (dashView) {
       try { dashView.dispose?.(); } catch (_) {}
       dashView = null;
@@ -541,11 +713,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     const has3DSliced = Boolean(active && a3.available && a3.has_gcode);
     const has3DModel = Boolean(active && a3.available && a3.has_mesh);
     if (!active && heroMode !== 'camera') heroMode = 'camera';
-    const camSrc = cam.available
-      ? (camUseSnapshot
-        ? `${cam.snapshot_url}${cam.snapshot_url.includes('?') ? '&' : '?'}t=${Date.now()}`
-        : `${cam.stream_url}${cam.stream_url.includes('?') ? '&' : '?'}t=${camStreamNonce}`)
-      : '';
     const printerOff = !st.connected && st.plug_state === 'OFF';
     const camConnecting = Boolean(cam.available && !camLoaded && !printerOff);
 
@@ -565,7 +732,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         <div class="db-hero-stage">
           <div class="db-cam-wrap ${heroMode === 'camera' ? '' : 'hidden'}">
             ${cam.available && !camFullscreen && !printerOff
-              ? `<img id="db-cam-img" class="db-cam-img ${camLoaded ? 'loaded' : ''}" data-stream-nonce="${camStreamNonce}" src="${esc(camSrc)}" alt="" aria-label="Printer camera" />`
+              ? `<div id="db-cam-slot" class="db-cam-img ${camLoaded ? 'loaded' : ''}"></div>`
               : (printerOff
                 ? '<div class="db-cam-empty">Printer powered off</div>'
                 : (!cam.available ? '<div class="db-cam-empty">Camera unavailable</div>' : ''))}
@@ -623,14 +790,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     const existing3dHost = $('db-3d-host');
     const preserve3d = Boolean(dashView && existing3dHost);
     if (preserve3d) existing3dHost.remove();
-    const existingCamImg = $('db-cam-img');
-    const camBroken = Boolean(existingCamImg && existingCamImg.complete && existingCamImg.naturalWidth === 0);
-    const sameStreamNonce = Boolean(existingCamImg && existingCamImg.dataset.streamNonce === String(camStreamNonce));
-    const preserveCam = Boolean(
-      heroMode === 'camera' && !camUseSnapshot && existingCamImg
-      && existingCamImg.getAttribute('src') && sameStreamNonce && !camBroken
-    );
-    if (preserveCam) existingCamImg.remove();
+    if (camCanvasEl && camCanvasEl.parentNode) camCanvasEl.remove();
 
     const pr = dash?.printer || { id: printerId, name: 'Printer', model: 'P1S' };
     const st = dash?.status || null;
@@ -954,13 +1114,13 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             <button class="db-cam-fs-close" data-act="exit-cam-fullscreen" aria-label="Exit fullscreen">✕</button>
           </div>
           <div class="db-cam-fs-stage" data-act="toggle-fs-chrome">
-            <img id="db-cam-img" class="db-cam-fs-img" src="${esc(dash?.camera?.available ? (camUseSnapshot ? `${dash.camera.snapshot_url}?t=${Date.now()}` : dash.camera.stream_url) : '')}" alt="Printer camera fullscreen" />
+            <div id="db-cam-slot" class="db-cam-fs-img"></div>
           </div>
         </div>
       ` : ''}
     `;
 
-    // Re-attach preserved WebGL 3D host & live MJPEG stream smoothly without losing context or flickering!
+    // Re-attach preserved WebGL 3D host & double-buffered live camera canvas seamlessly (zero flicker / zero flash)!
     if (preserve3d) {
       const placeholder = $('db-3d-host');
       if (placeholder && placeholder.parentNode) {
@@ -968,12 +1128,11 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         dashView.resize();
       }
     }
-    if (preserveCam) {
-      const camPh = $('db-cam-img');
-      if (camPh && camPh.parentNode) {
-        existingCamImg.className = camPh.className;
-        camPh.parentNode.replaceChild(existingCamImg, camPh);
-      }
+    const camSlot = $('db-cam-slot');
+    if (camSlot && camSlot.parentNode) {
+      const canvas = ensureCamCanvas();
+      canvas.className = camFullscreen ? 'db-cam-fs-img' : `db-cam-img ${camLoaded ? 'loaded' : ''}`;
+      camSlot.parentNode.replaceChild(canvas, camSlot);
     }
     const newScrollEl = el.querySelector('.db-scroll');
     if (newScrollEl && prevScrollTop > 0) newScrollEl.scrollTop = prevScrollTop;
@@ -981,56 +1140,15 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     wireEvents();
     animateDashOpt = null;
     if (heroMode !== 'camera') renderHeroOverlay();
-    startSnapPollIfNeeded();
+    if (heroMode === 'camera') startCameraStream(false);
+    else stopCameraStream({ clearCanvas: false });
   }
 
   function wireEvents() {
     const el = root();
     if (!el) return;
 
-    const camImg = $('db-cam-img');
     stopCamFrameWatch();
-    if (camImg) {
-      const markCamReady = () => {
-        if (camLoaded) return;
-        camLoaded = true;
-        stopCamFrameWatch();
-        camImg.classList.add('loaded');
-        $('db-cam-loading')?.classList.add('hidden');
-        $('db-cam-fallback')?.classList.add('hidden');
-      };
-      if (camImg.naturalWidth > 0) {
-        markCamReady();
-      } else {
-        // Infinite multipart/x-mixed-replace MJPEG streams don't always fire onload/complete,
-        // so poll naturalWidth lightly until frame 1 decodes!
-        camFrameTimer = setInterval(() => {
-          const cur = $('db-cam-img');
-          if (!isOpen || heroMode !== 'camera' || !cur) { stopCamFrameWatch(); return; }
-          if (cur.naturalWidth > 0) markCamReady();
-        }, 120);
-      }
-      camImg.onerror = () => {
-        camLoaded = false;
-        camImg.classList.remove('loaded');
-        if (!camUseSnapshot && dash?.camera?.snapshot_url) {
-          camUseSnapshot = true;
-          camImg.src = `${dash.camera.snapshot_url}${dash.camera.snapshot_url.includes('?') ? '&' : '?'}t=${Date.now()}`;
-          startSnapPollIfNeeded();
-        } else {
-          stopCamFrameWatch();
-          $('db-cam-loading')?.classList.add('hidden');
-          const fb = $('db-cam-fallback');
-          if (fb) fb.classList.remove('hidden');
-          // Auto-retry MJPEG stream in 3s so transient drops recover without a manual refresh
-          camRetryTimer = setTimeout(() => {
-            camRetryTimer = null;
-            if (isOpen && heroMode === 'camera' && !document.hidden) reconnectCamera();
-          }, 3000);
-        }
-      };
-      camImg.onload = markCamReady;
-    }
 
     const slider = $('db-3d-layer-slider');
     if (slider) {
@@ -1045,20 +1163,15 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       btn.addEventListener('click', () => {
         const next = btn.dataset.hero;
         if (!next || next === heroMode) return;
-        // Stop MJPEG stream cleanly when leaving camera tab
+        // Stop double-buffered MJPEG stream cleanly when leaving camera tab
         if (heroMode === 'camera') {
-          const img = $('db-cam-img');
-          if (img) img.src = '';
-          stopSnapPoll();
-        }
-        if (next === 'camera') {
-          camUseSnapshot = false;
-          camLoaded = false;
-          camStreamNonce += 1;
+          stopCameraStream({ clearCanvas: false });
         }
         heroMode = next;
         render();
-        if (heroMode !== 'camera') {
+        if (heroMode === 'camera') {
+          startCameraStream(true);
+        } else {
           ensureActive3DLoaded();
         }
       });
