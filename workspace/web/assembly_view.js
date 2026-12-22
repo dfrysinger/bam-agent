@@ -278,12 +278,16 @@ function makeLeanBeadGeometry() {
 // Compute packed signed-int8 miter slopes (m0, m1) in [-1.25, +1.25] for a layer's XZ segments so
 // adjacent beads weld vertex-for-vertex along their exact half-angle bisector (tan(theta/2)):
 //   - Fast sequential check handles >96% of extrusion steps in O(1) without allocations
-//   - Per-layer quantized spatial endpoint map welds closed-loop seams & brick-boundary joins too!
-//   - Encodes m0 = +t at start (x=-0.5) and m1 = -t at end (x=+0.5) so lx = pos.x * len + m * (pos.z * w).
+//   - Per-layer 0.14mm spatial grid (3x3 lookup) welds closed-loop Z-seams & brick boundaries,
+//     snapping <=0.12mm forward Z-seam coast/wipe gaps to their midpoint so loops close watertight!
+//   - Encodes m0 = +t at start (x=-0.5) and m1 = -t at end (x=+0.5) in [-125..+125], and reserves
+//     +127 (_MITER_OPEN_I8) to mark true unmatched open extrusion ends (so internal end-caps stay hidden).
 const _MITER_MAX = 1.25;
+const _MITER_I8_MAX = 125;
+const _MITER_OPEN_I8 = 127;
 function _packMiterI8(m) {
-  const q = Math.round((m / _MITER_MAX) * 127);
-  return q < -127 ? -127 : (q > 127 ? 127 : q);
+  const q = Math.round((m / _MITER_MAX) * _MITER_I8_MAX);
+  return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
 }
 function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
@@ -295,7 +299,7 @@ function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
   return sin >= 0 ? 1.15 : -1.15;
 }
 function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null) {
-  outI8.fill(0, 0, cnt * 2);
+  outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
   if (outMatchedStart) outMatchedStart.fill(0, 0, cnt);
   if (outMatchedEnd) outMatchedEnd.fill(0, 0, cnt);
   if (cnt <= 1) return;
@@ -321,7 +325,14 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
     if (yArr && Math.abs(yArr[i] - yArr[i - 1]) > 0.04) continue;
     const dx = x0Arr[i] - x1Arr[i - 1];
     const dz = z0Arr[i] - z1Arr[i - 1];
-    if (dx * dx + dz * dz <= tolSq) {
+    const d2 = dx * dx + dz * dz;
+    if (d2 <= tolSq) {
+      if (d2 > 0.004 * 0.004) {
+        const mx = 0.5 * (x1Arr[i - 1] + x0Arr[i]);
+        const mz = 0.5 * (z1Arr[i - 1] + z0Arr[i]);
+        x1Arr[i - 1] = mx; z1Arr[i - 1] = mz;
+        x0Arr[i] = mx;     z0Arr[i] = mz;
+      }
       const t = _miterTanFromDirs(ux[i - 1], uz[i - 1], ux[i], uz[i]);
       outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
       outI8[i * 2] = _packMiterI8(t);
@@ -329,14 +340,16 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
       matchedStart[i] = 1;
     }
   }
-  // Pass 2: spatial endpoint hash with 3x3 neighbor lookup for remaining open ends
-  // (welds closed-loop seams & brick boundaries with zero grid-straddle misses or bucket collisions!)
+  // Pass 2: spatial endpoint hash with 0.14mm grid & 3x3 lookup for remaining open ends
+  // (guarantees finding every closed-loop Z-seam & brick-boundary join within 0.12mm!)
+  const seamTolSq = 0.12 * 0.12;
+  const invCell = 1.0 / 0.14;
   const startsMap = new Map();
   const cellKey = (gx, gz) => (gx + 65536) * 131072 + (gz + 65536);
   for (let i = 0; i < cnt; i++) {
     if (!valid[i] || matchedStart[i]) continue;
-    const gx = Math.round(x0Arr[i] * 25);
-    const gz = Math.round(z0Arr[i] * 25);
+    const gx = Math.floor(x0Arr[i] * invCell);
+    const gz = Math.floor(z0Arr[i] * invCell);
     const k = cellKey(gx, gz);
     const cur = startsMap.get(k);
     if (cur === undefined) startsMap.set(k, i);
@@ -348,10 +361,10 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
     if (!valid[i] || matchedEnd[i]) continue;
     const ex = x1Arr[i];
     const ez = z1Arr[i];
-    const gx = Math.round(ex * 25);
-    const gz = Math.round(ez * 25);
+    const gx = Math.floor(ex * invCell);
+    const gz = Math.floor(ez * invCell);
     let bestJ = -1;
-    let bestD2 = tolSq;
+    let bestD2 = seamTolSq;
     for (let ox = -1; ox <= 1; ox++) {
       for (let oz = -1; oz <= 1; oz++) {
         const cur = startsMap.get(cellKey(gx + ox, gz + oz));
@@ -361,7 +374,10 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
             const dx = x0Arr[cur] - ex;
             const dz = z0Arr[cur] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) { bestD2 = d2; bestJ = cur; }
+            if (d2 <= bestD2) {
+              const cos = ux[i] * ux[cur] + uz[i] * uz[cur];
+              if (d2 <= tolSq || cos > -0.26) { bestD2 = d2; bestJ = cur; }
+            }
           }
         } else {
           for (let b = 0; b < cur.length; b++) {
@@ -371,12 +387,21 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
             const dx = x0Arr[j] - ex;
             const dz = z0Arr[j] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) { bestD2 = d2; bestJ = j; }
+            if (d2 <= bestD2) {
+              const cos = ux[i] * ux[j] + uz[i] * uz[j];
+              if (d2 <= tolSq || cos > -0.26) { bestD2 = d2; bestJ = j; }
+            }
           }
         }
       }
     }
     if (bestJ >= 0) {
+      if (bestD2 > 0.004 * 0.004) {
+        const mx = 0.5 * (x1Arr[i] + x0Arr[bestJ]);
+        const mz = 0.5 * (z1Arr[i] + z0Arr[bestJ]);
+        x1Arr[i] = mx;     z1Arr[i] = mz;
+        x0Arr[bestJ] = mx; z0Arr[bestJ] = mz;
+      }
       const t = _miterTanFromDirs(ux[i], uz[i], ux[bestJ], uz[bestJ]);
       outI8[i * 2 + 1] = _packMiterI8(-t);
       outI8[bestJ * 2] = _packMiterI8(t);
@@ -3262,14 +3287,17 @@ export class AssemblyView {
               // Whenever sliced open or 0-shell (uIsCut > 0.5), ALL interior layers render cleanly!
               _bamCulled = (_li > 2.0);
             }
-            vec2 _p0 = aSeg0.xy * 0.01;
-            vec2 _p1 = aSeg0.zw * 0.01;
+            float _seg0Scale = (uUsePatchMask < 0.5) ? 1.0 : 0.01;
+            vec2 _p0 = aSeg0.xy * _seg0Scale;
+            vec2 _p1 = aSeg0.zw * _seg0Scale;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
             float _yMid = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
-            float _m0 = aMiter.x * 1.25;
-            float _m1 = aMiter.y * 1.25;
+            bool _open0 = (aMiter.x > 0.992);
+            bool _open1 = (aMiter.y > 0.992);
+            float _m0 = _open0 ? 0.0 : (aMiter.x * 1.27);
+            float _m1 = _open1 ? 0.0 : (aMiter.y * 1.27);
             float _beadFade = 1.0;
             float _cutSide = 0.0;
             bool _isCutFace = false;
@@ -3278,15 +3306,18 @@ export class AssemblyView {
             bool _cut0 = false;
             bool _cut1 = false;
             if (!_bamCulled) {
-              // 1. Trim bead against camera cutaway plane FIRST (exact angle-based wafer drop):
-              //    - While a trimmed segment is longer than its back miter wedge (0.5*|mBack|*w + 0.025),
-              //      its front end is a crisp flat cut (m=0) and its back end stays 100% miter-welded!
-              //    - The exact instant the flat cut reaches the neighbor's miter wedge, we drop the wafer
-              //      cleanly and the next segment takes over as a fresh flat cut (zero slivers & zero cracks!).
+              // 1. Exact synchronized shared-vertex cutaway handoff:
+              //    Both neighbors sharing vertex V evaluate the EXACT SAME depth threshold
+              //    T(V) = uCutNear + 0.5*|m_V|*w + 0.025 (zero angle mismatch -> zero seam cracks!).
+              //    The front neighbor drops iff its far end V satisfies d(V) <= T(V), and the back
+              //    neighbor reconstructs the front neighbor's exact direction from (u, perp, m_V)
+              //    to flip to a crisp flat cut at the exact same float instant (while keeping crests welded!).
               _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
               _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
-              if (min(_d0, _d1) < uCutNear) {
-                if (max(_d0, _d1) <= uCutNear + 0.020) {
+              float _t0 = uCutNear + (_open0 ? 0.020 : (0.50 * abs(_m0) * _segW + 0.025));
+              float _t1 = uCutNear + (_open1 ? 0.020 : (0.50 * abs(_m1) * _segW + 0.025));
+              if (_d0 <= _d1) {
+                if (_d1 <= _t1) {
                   _bamCulled = true;
                 } else if (_d0 < uCutNear) {
                   float _tCut = clamp((uCutNear - _d0) / max(1e-4, _d1 - _d0), 0.0, 0.995);
@@ -3294,16 +3325,30 @@ export class AssemblyView {
                   _d0 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
                   _cut0 = true;
-                  float _remL = length(_p1 - _p0);
-                  if (_remL <= 0.50 * abs(_m1) * _segW + 0.025) _bamCulled = true;
-                } else {
+                } else if (_d0 <= _t0 && !_open0) {
+                  vec2 _du = normalize(_p1 - _p0);
+                  vec2 _dp = vec2(-_du.y, _du.x);
+                  float _inv = 1.0 / (1.0 + _m0 * _m0);
+                  vec2 _uPrev = ((1.0 - _m0 * _m0) * _inv) * _du - ((2.0 * _m0) * _inv) * _dp;
+                  vec2 _camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
+                  if (dot(-_uPrev, _camFwdXZ) <= 0.0) _cut0 = true;
+                }
+              } else {
+                if (_d0 <= _t0) {
+                  _bamCulled = true;
+                } else if (_d1 < uCutNear) {
                   float _tCut = clamp((uCutNear - _d1) / max(1e-4, _d0 - _d1), 0.0, 0.995);
                   _p1 = mix(_p1, _p0, _tCut);
                   _d1 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
                   _cut1 = true;
-                  float _remL = length(_p1 - _p0);
-                  if (_remL <= 0.50 * abs(_m0) * _segW + 0.025) _bamCulled = true;
+                } else if (_d1 <= _t1 && !_open1) {
+                  vec2 _du = normalize(_p1 - _p0);
+                  vec2 _dp = vec2(-_du.y, _du.x);
+                  float _inv = 1.0 / (1.0 + _m1 * _m1);
+                  vec2 _uNext = ((1.0 - _m1 * _m1) * _inv) * _du - ((2.0 * _m1) * _inv) * _dp;
+                  vec2 _camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
+                  if (dot(_uNext, _camFwdXZ) <= 0.0) _cut1 = true;
                 }
               }
             }
@@ -3323,16 +3368,14 @@ export class AssemblyView {
               }
             }
             if (!_bamCulled) {
-              // Hand off cleanly to the next segment the exact moment the previous wafer drops:
-              // its shared endpoint sits <= uCutNear + (0.5*|m|*w + 0.025)*|uDot| and flips to a flat cut!
-              float _curLen = max(0.001, length(_p1 - _p0));
-              float _uDotAbs = abs(_d1 - _d0) / _curLen;
-              float _drop0 = (0.50 * abs(_m0) * _segW + 0.028) * max(0.15, _uDotAbs) + 0.008;
-              float _drop1 = (0.50 * abs(_m1) * _segW + 0.028) * max(0.15, _uDotAbs) + 0.008;
-              if (!_cut0 && _d0 <= uCutNear + _drop0 && (_d1 > _d0 + 0.004 || _d0 <= uCutNear + 0.022)) _cut0 = true;
-              if (!_cut1 && _d1 <= uCutNear + _drop1 && (_d0 > _d1 + 0.004 || _d1 <= uCutNear + 0.022)) _cut1 = true;
               if (_cut0) _m0 = 0.0;
               if (_cut1) _m1 = 0.0;
+              // Hide internal end-cap triangles at intact welded joints so they never poke through concave seams!
+              if ((aCapX < 0.0 && !_cut0 && !_open0) || (aCapX > 0.0 && !_cut1 && !_open1)) {
+                _bamCulled = true;
+              }
+            }
+            if (!_bamCulled) {
               _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
               _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
               float _viewDepth = (_d0 + _d1) * 0.5;
@@ -3377,17 +3420,21 @@ export class AssemblyView {
             '#include <begin_vertex>',
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
-              // Prevent micro-segment inner-side crossover on extreme hairpins
+              // Only clamp truly degenerate micro-segment crossovers so normal curve steps stay 100% matched
               float _miterSpan = 0.46 * abs(_m0 - _m1) * _segW;
-              if (_miterSpan > _segLen * 0.92) {
-                float _ms = (_segLen * 0.92) / max(1e-4, _miterSpan);
+              if (_miterSpan > _segLen * 1.35) {
+                float _ms = (_segLen * 1.35) / max(1e-4, _miterSpan);
                 _m0 *= _ms;
                 _m1 *= _ms;
               }
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
               float _m = (position.x < 0.0) ? _m0 : _m1;
-              float _lx = position.x * _segLen + _m * _lz;
+              float _weldOv = (uUsePatchMask < 0.5) ? 0.003 : 0.009;
+              float _ov = (position.x < 0.0)
+                ? ((!_cut0 && !_open0) ? -_weldOv : 0.0)
+                : ((!_cut1 && !_open1) ?  _weldOv : 0.0);
+              float _lx = position.x * _segLen + _m * _lz + _ov;
               transformed = vec3(
                 _midXZ.x + _u.x * _lx + _perp.x * _lz,
                 _yMid + _ly,
@@ -3401,7 +3448,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v27' : (isInterior ? 'compact-bead-int-v27' : 'compact-bead-shell-v27'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v28' : (isInterior ? 'compact-bead-int-v28' : 'compact-bead-shell-v28'));
       return mat;
     };
 
@@ -3653,48 +3700,63 @@ export class AssemblyView {
             vec3 _tp1 = _tc + _thx;
             float _td0 = -(modelViewMatrix[0].z * _tp0.x + modelViewMatrix[1].z * _tp0.y + modelViewMatrix[2].z * _tp0.z + modelViewMatrix[3].z);
             float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
-            float _tm0 = aMiter.x * 1.25;
-            float _tm1 = aMiter.y * 1.25;
+            bool _tOpen0 = (aMiter.x > 0.992);
+            bool _tOpen1 = (aMiter.y > 0.992);
+            float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * 1.27);
+            float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * 1.27);
             bool _tCut0 = false;
             bool _tCut1 = false;
             float _tu0 = 0.0;
             float _tu1 = 1.0;
-            if (min(_td0, _td1) < uCutNear) {
-              if (max(_td0, _td1) <= uCutNear + 0.020) {
+            float _tt0 = uCutNear + (_tOpen0 ? 0.020 : (0.50 * abs(_tm0) * _tW + 0.025));
+            float _tt1 = uCutNear + (_tOpen1 ? 0.020 : (0.50 * abs(_tm1) * _tW + 0.025));
+            vec2 _tdu = _tvx.xz / _tLen;
+            vec2 _tdp = vec2(-_tdu.y, _tdu.x);
+            vec2 _tCamFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
+            if (_td0 <= _td1) {
+              if (_td1 <= _tt1) {
                 _topCulled = true;
-              } else {
-                if (_td0 < uCutNear) {
-                  _tu0 = clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995);
-                  _tCut0 = true;
-                }
-                if (_td1 < uCutNear) {
-                  _tu1 = 1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995);
-                  _tCut1 = true;
-                }
-                float _remL = (_tu1 - _tu0) * _tLen;
-                if ((_tCut0 && _remL <= 0.50 * abs(_tm1) * _tW + 0.025) ||
-                    (_tCut1 && _remL <= 0.50 * abs(_tm0) * _tW + 0.025)) {
-                  _topCulled = true;
-                }
+              } else if (_td0 < uCutNear) {
+                _tu0 = clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995);
+                _tCut0 = true;
+              } else if (_td0 <= _tt0 && !_tOpen0) {
+                float _inv = 1.0 / (1.0 + _tm0 * _tm0);
+                vec2 _uPrev = ((1.0 - _tm0 * _tm0) * _inv) * _tdu - ((2.0 * _tm0) * _inv) * _tdp;
+                if (dot(-_uPrev, _tCamFwdXZ) <= 0.0) _tCut0 = true;
+              }
+            } else {
+              if (_td0 <= _tt0) {
+                _topCulled = true;
+              } else if (_td1 < uCutNear) {
+                _tu1 = 1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995);
+                _tCut1 = true;
+              } else if (_td1 <= _tt1 && !_tOpen1) {
+                float _inv = 1.0 / (1.0 + _tm1 * _tm1);
+                vec2 _uNext = ((1.0 - _tm1 * _tm1) * _inv) * _tdu - ((2.0 * _tm1) * _inv) * _tdp;
+                if (dot(_uNext, _tCamFwdXZ) <= 0.0) _tCut1 = true;
               }
             }
             if (!_topCulled) {
-              float _uDotAbs = abs(_td1 - _td0) / _tLen;
-              float _drop0 = (0.50 * abs(_tm0) * _tW + 0.028) * max(0.15, _uDotAbs) + 0.008;
-              float _drop1 = (0.50 * abs(_tm1) * _tW + 0.028) * max(0.15, _uDotAbs) + 0.008;
-              if (!_tCut0 && _td0 <= uCutNear + _drop0 && (_td1 > _td0 + 0.004 || _td0 <= uCutNear + 0.022)) _tCut0 = true;
-              if (!_tCut1 && _td1 <= uCutNear + _drop1 && (_td0 > _td1 + 0.004 || _td1 <= uCutNear + 0.022)) _tCut1 = true;
               if (_tCut0) _tm0 = 0.0;
               if (_tCut1) _tm1 = 0.0;
+              // Hide internal end-cap triangles (normal.x = +-1) at intact welded joints on topMesh too!
+              if ((normal.x < -0.5 && !_tCut0 && !_tOpen0) || (normal.x > 0.5 && !_tCut1 && !_tOpen1)) {
+                _topCulled = true;
+              }
+            }
+            if (!_topCulled) {
               float _remL = max(0.001, (_tu1 - _tu0) * _tLen);
               float _mSpan = 0.50 * abs(_tm0 - _tm1) * _tW;
-              if (_mSpan > _remL * 0.92) {
-                float _ms = (_remL * 0.92) / max(1e-4, _mSpan);
+              if (_mSpan > _remL * 1.35) {
+                float _ms = (_remL * 1.35) / max(1e-4, _mSpan);
                 _tm0 *= _ms;
                 _tm1 *= _ms;
               }
               float _tm = (position.x < 0.0) ? _tm0 : _tm1;
-              transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5) + (_tm * position.z * _tW) / _tLen;
+              float _tOv = (position.x < 0.0)
+                ? ((!_tCut0 && !_tOpen0) ? -0.003 : 0.0)
+                : ((!_tCut1 && !_tOpen1) ?  0.003 : 0.0);
+              transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5) + (_tm * position.z * _tW + _tOv) / _tLen;
             }
           #endif`
         )
@@ -3704,7 +3766,7 @@ export class AssemblyView {
           if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v1';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v2';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
@@ -4465,7 +4527,7 @@ export class AssemblyView {
     const layers = s.hdr.layers || [];
     const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
 
-    const seg0 = new Int16Array(cnt * 4);
+    const seg0 = new Float32Array(cnt * 4);
     const seg1 = new Int16Array(cnt * 4);
     const miter = new Int8Array(cnt * 2);
     const col = new Uint8Array(cnt * 4);
@@ -4497,10 +4559,6 @@ export class AssemblyView {
       const yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
       const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
-      seg0[c4 + 0] = clampI16(Math.round(x0 * 100));
-      seg0[c4 + 1] = clampI16(Math.round(z0 * 100));
-      seg0[c4 + 2] = clampI16(Math.round(x1 * 100));
-      seg0[c4 + 3] = clampI16(Math.round(z1 * 100));
       seg1[c4 + 0] = clampI16(Math.round(yMid * 100));
       seg1[c4 + 1] = clampI16(Math.round(w * 200));
       seg1[c4 + 2] = clampI16(Math.round(hy * 200));
@@ -4519,7 +4577,7 @@ export class AssemblyView {
       if (z1 < minZ) minZ = z1; if (z1 > maxZ) maxZ = z1;
     }
 
-    // Compute exact per-layer miters across the hiResPatch (segments are sorted by layIdx ascending)
+    // Compute exact per-layer miters (and snap closed-loop Z-seams) BEFORE packing Float32 seg0
     let pStart = 0;
     while (pStart < cnt) {
       const li = layIdx[pStart];
@@ -4536,8 +4594,18 @@ export class AssemblyView {
           pLen,
           miter.subarray(pStart * 2, pEnd * 2)
         );
+      } else {
+        miter[pStart * 2] = _MITER_OPEN_I8;
+        miter[pStart * 2 + 1] = _MITER_OPEN_I8;
       }
       pStart = pEnd;
+    }
+    for (let k = 0; k < cnt; k++) {
+      const c4 = k * 4;
+      seg0[c4 + 0] = px0[k];
+      seg0[c4 + 1] = pz0[k];
+      seg0[c4 + 2] = px1[k];
+      seg0[c4 + 3] = pz1[k];
     }
 
     this.clearRegionPatch();
