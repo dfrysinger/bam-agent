@@ -333,7 +333,6 @@ export function createPrintUI(ctx) {
       if (showCenterCard) {
         cp.dataset.owner = 'slice';
         cp.classList.remove('hidden');
-        cp.classList.add('show-progress');
         const titleEl = $('cp-title');
         const subEl = $('cp-sub');
         const fillEl = $('cp-fill');
@@ -379,7 +378,6 @@ export function createPrintUI(ctx) {
         }
       } else if (cp.dataset.owner === 'slice') {
         cp.classList.add('hidden');
-        cp.classList.remove('show-progress');
         delete cp.dataset.owner;
       }
     }

@@ -397,7 +397,6 @@ function showLoading(title, pct = null, sub = '') {
   $('cp-acts')?.classList.add('hidden');
   cp.classList.remove('hidden');
   if (wasHidden) {
-    cp.classList.remove('show-progress');
     loadProgMgr.clear(APP_LOAD_KEY);
   }
   const ctrl = loadProgMgr.ensure(APP_LOAD_KEY, { steps: APP_LOAD_STEPS });
@@ -405,19 +404,9 @@ function showLoading(title, pct = null, sub = '') {
     ctrl.setActiveStep(loadingStepFromHint(pct));
   }
   loadProgMgr.bind(APP_LOAD_KEY, $('cp-fill'), $('cp-pct'));
-  if (!loadingProgressTimer && !cp.classList.contains('show-progress')) {
-    loadingProgressTimer = setTimeout(() => {
-      loadingProgressTimer = null;
-      if (!cp.classList.contains('hidden') && cp.dataset.owner === 'load') {
-        cp.classList.add('show-progress');
-      }
-    }, 850);
-  }
   if (title != null) {
     const tEl = $('cp-title');
     if (tEl) tEl.textContent = title;
-    const sp = $('cp-spin-label');
-    if (sp) sp.textContent = title;
   }
   if (sub != null) {
     const subEl = $('cp-sub');
@@ -434,11 +423,10 @@ function hideLoading() {
   const hideNow = () => {
     if (cp.dataset.owner !== 'load') return;
     cp.classList.add('hidden');
-    cp.classList.remove('show-progress');
     delete cp.dataset.owner;
     loadProgMgr.clear(APP_LOAD_KEY);
   };
-  if (cp.classList.contains('hidden') || !cp.classList.contains('show-progress')) {
+  if (cp.classList.contains('hidden')) {
     hideNow();
     return;
   }
