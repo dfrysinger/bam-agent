@@ -833,6 +833,8 @@ body.hud-hidden .canvas-hud {
 }
 .slice-v-rail.is-pending .v-layer-fill,
 .slice-v-rail.is-pending .v-layer-thumb,
+.slice-v-rail.is-pending .v-layer-badge,
+.slice-v-rail.is-pending .v-layer-tether,
 .slice-prog-bar.is-pending .prog-thumb,
 .slice-prog-bar.is-pending .prog-fill {
   opacity: 0 !important;
@@ -1723,6 +1725,16 @@ html.pwa-standalone body {
   flex: none;
 }
 .tb-print-btn:hover { background: linear-gradient(180deg, #327ac8 0%, #235fa3 100%); }
+.tb-print-btn:disabled,
+.tb-print-btn.is-pending {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(215, 224, 240, 0.52);
+  box-shadow: none;
+  opacity: 0.55;
+  pointer-events: none;
+  cursor: default;
+}
 .tb-print-btn.print-ready {
   border-color: rgba(56, 211, 123, 0.65);
   background: linear-gradient(180deg, #228e58 0%, #186b41 100%);

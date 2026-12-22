@@ -4259,10 +4259,12 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     return true;
   })();
   inFlightPrintLoad = { key: dedupKey, promise: runPromise };
+  printUI?.updateTopbarPrintBtn();
   try {
     return await runPromise;
   } finally {
     if (inFlightPrintLoad?.promise === runPromise) inFlightPrintLoad = null;
+    printUI?.updateTopbarPrintBtn();
   }
 }
 
@@ -5705,6 +5707,7 @@ setInterval(() => {
 printUI = createPrintUI({
   $,
   getState: () => state,
+  isPlateLoading: () => Boolean(plateSwitchPending || inFlightPrintLoad || !loadedPlateKey),
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onStateUpdated: (st, opts) => {

@@ -39,6 +39,7 @@ export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
+    isPlateLoading,
   } = ctx;
 
   let drawerOpen = false;
@@ -283,14 +284,22 @@ export function createPrintUI(ctx) {
     if (!inPrint) return;
     ensureBgStatusPoll();
 
-    btn.classList.remove('print-active', 'print-printing', 'print-err', 'print-ready');
+    btn.classList.remove('print-active', 'print-printing', 'print-err', 'print-ready', 'is-pending');
     const j = activeJob;
     const pSt = livePrinterStatus || printCtx?.status || null;
-    if (j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state)) {
+    const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
+    const isActivelyPrinting = isPrinterActivelyPrinting();
+    const plateBusy = Boolean(isPlateLoading?.() && !isPipelineActive && !isActivelyPrinting);
+    btn.disabled = plateBusy;
+    if (plateBusy) {
+      btn.classList.add('is-pending');
+      btn.innerHTML = `<span>Print</span>`;
+      btn.title = 'Loading plate…';
+    } else if (isPipelineActive) {
       btn.classList.add('print-active');
       btn.innerHTML = `<span class="pd-mini-spin white"></span><span>${esc(j.verb || 'Starting…')}</span>`;
       btn.title = 'Print pipeline active — click to view progress';
-    } else if (isPrinterActivelyPrinting()) {
+    } else if (isActivelyPrinting) {
       btn.classList.add('print-printing');
       const pct = (pSt && pSt.connected && Number.isFinite(Number(pSt.progress)) && Number(pSt.progress) > 0 && Number(pSt.progress) < 100)
         ? ` ${Math.round(Number(pSt.progress))}%`
@@ -1717,11 +1726,14 @@ export function createPrintUI(ctx) {
   // ==================== SSE EVENT HANDLERS & INIT ====================
 
   $('btn-top-print')?.addEventListener('click', () => {
+    const j = activeJob;
+    const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     if (isPrinterActivelyPrinting() && onOpenDashboard) {
       if (drawerOpen) closeDrawer();
       onOpenDashboard(printCtx?.printer?.id || 'p1s-default');
       return;
     }
+    if (!isPipelineActive && isPlateLoading?.()) return;
     if (drawerOpen) closeDrawer();
     else openDrawer({ speculative: true });
   });
