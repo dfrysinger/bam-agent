@@ -291,10 +291,22 @@ function makeJointCapGeometry(radialSegs = 12) {
 // CAD & 3MF use Z-up; Three.js uses Y-up -> map (x, y, z)_cad -> (x, z, -y)_three
 const Z_UP_TO_Y_UP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
 
+// IEC 61966-2-1 sRGB [0..255] -> Linear [0..255] LUT so normalized Uint8 vertex colors match
+// Three.js r163 linear working color space (identical to THREE.Color(hex) under ACES tone mapping).
+const SRGB_TO_LINEAR_U8 = (() => {
+  const lut = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    const lin = c <= 0.04045 ? (c / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4);
+    lut[i] = Math.max(0, Math.min(255, Math.round(lin * 255)));
+  }
+  return lut;
+})();
+
 // Compute smooth normals on curves while keeping CAD edges sharper than `creaseDeg` razor-sharp,
 // AND extract crisp feature-edge LineSegments geometry in the same pass using integer edge keys
 // (~50x faster than THREE.EdgesGeometry on large non-indexed CAD meshes, so first-click highlight is instant).
-function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35, edgeDeg = 28) {
+function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35, edgeDeg = 28, triRgb = null) {
   const cosThresh = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
   const cosEdge = Math.cos(THREE.MathUtils.degToRad(edgeDeg));
   const nTris = idxArr ? (idxArr.length / 3) : (posArr.length / 9);
@@ -371,6 +383,19 @@ function buildCreaseGeometry(posArr, idxArr, creaseDeg = 35, edgeDeg = 28) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  if (triRgb && triRgb.length >= nTris * 3) {
+    const outCol = new Uint8Array(nTris * 9);
+    for (let t = 0; t < nTris; t++) {
+      const r = SRGB_TO_LINEAR_U8[triRgb[t * 3]];
+      const g = SRGB_TO_LINEAR_U8[triRgb[t * 3 + 1]];
+      const b = SRGB_TO_LINEAR_U8[triRgb[t * 3 + 2]];
+      const o = t * 9;
+      outCol[o] = r; outCol[o + 1] = g; outCol[o + 2] = b;
+      outCol[o + 3] = r; outCol[o + 4] = g; outCol[o + 5] = b;
+      outCol[o + 6] = r; outCol[o + 7] = g; outCol[o + 8] = b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(outCol, 3, true));
+  }
   geo.computeBoundingBox();
   return { geo, edgesGeo };
 }
@@ -2591,10 +2616,24 @@ export class AssemblyView {
         centered[i + 2] = -(posArr[i + 1] - pCy);
       }
       const idxArr = nIdxs > 0 ? new Uint32Array(ab, 8 + nVerts * 12, nIdxs) : null;
-      const { geo, edgesGeo } = buildCreaseGeometry(centered, idxArr, 35, 28);
+      const offTrail = 8 + nVerts * 12 + nIdxs * 4;
+      let triRgb = null;
+      if (ab.byteLength >= offTrail + 8 && dv.getUint32(offTrail, true) === 0x4C4F4350) {
+        const nColorTris = dv.getUint32(offTrail + 4, true);
+        if (nColorTris > 0 && ab.byteLength >= offTrail + 8 + nColorTris * 3) {
+          triRgb = new Uint8Array(ab, offTrail + 8, nColorTris * 3);
+        }
+      }
+      const { geo, edgesGeo } = buildCreaseGeometry(centered, idxArr, 35, 28, triRgb);
 
+      const hasVertexColors = !!geo.attributes.color;
       const pal = palette?.[p.id] || {};
-      const mat = this._makeMaterial(pal.hex || p.color_hex, pal.finish || p.finish);
+      const palHexOverride = !!(pal.hex && p.color_hex && pal.hex.toLowerCase() !== p.color_hex.toLowerCase());
+      const useVertexColors = hasVertexColors && !palHexOverride;
+      const mat = this._makeMaterial(useVertexColors ? '#ffffff' : (pal.hex || p.color_hex), pal.finish || p.finish);
+      if (useVertexColors) {
+        mat.vertexColors = true;
+      }
       if (p.parked) {
         mat.transparent = true;
         mat.opacity = 0.62;
@@ -2615,7 +2654,7 @@ export class AssemblyView {
       const dir = pCenter.clone().sub(asmCenterYUp);
       if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
       else dir.normalize();
-      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo });
+      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors });
     };
 
     // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
@@ -4637,7 +4676,19 @@ export class AssemblyView {
       const rec = this.partMeshes.get(pid);
       if (!rec) continue;
       const mat = rec.origMat || rec.mesh.material;
-      if (spec.hex) mat.color.set(spec.hex);
+      if (rec.hasVertexColors) {
+        const defaultHex = (rec.meta?.color_hex || '').toLowerCase();
+        const isOverride = !!(spec.hex && defaultHex && spec.hex.toLowerCase() !== defaultHex);
+        if (isOverride) {
+          mat.vertexColors = false;
+          mat.color.set(spec.hex);
+        } else {
+          mat.vertexColors = true;
+          mat.color.set('#ffffff');
+        }
+      } else if (spec.hex) {
+        mat.color.set(spec.hex);
+      }
       const fin = this.finishPresets[spec.finish] || this.finishPresets.satin;
       mat.roughness = fin.roughness;
       mat.metalness = fin.metalness;

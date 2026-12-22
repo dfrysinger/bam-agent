@@ -116,12 +116,79 @@ def _apply_mat(m, verts_flat):
                  round(maxx, 3), round(maxy, 3), round(maxz, 3)]
 
 
+def _hex_to_rgb_bytes(hx):
+    """Convert '#RRGGBB' hex string to 3-byte RGB bytes object."""
+    s = (hx or "#888888").lstrip("#")
+    if len(s) >= 6:
+        try:
+            return bytes((int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)))
+        except ValueError:
+            pass
+    return b"\x88\x88\x88"
+
+
+def _decode_paint_color(tok):
+    """Decode Bambu Studio / PrusaSlicer hex `paint_color` bit-tree into dominant 1-based extruder (0 = unpainted).
+
+    Nibbles are consumed right-to-left (least significant hex char first):
+      split_type = nib & 3
+        0: leaf -> state = nib >> 2; if state == 3, continuation nibbles add 15 while == 15, then +n to base 3
+        1..3: subdivided triangle with (split_type + 1) equal-area child subtrees
+    """
+    if not tok:
+        return 0
+    idx = len(tok) - 1
+    weights = {}
+
+    def read_nib():
+        nonlocal idx
+        if idx < 0:
+            return 0
+        c = tok[idx]
+        idx -= 1
+        return int(c, 16)
+
+    def walk(area):
+        nib = read_nib()
+        split_type = nib & 3
+        if split_type == 0:
+            state = nib >> 2
+            if state == 3:
+                ext = 3
+                while True:
+                    n = read_nib()
+                    if n == 15:
+                        ext += 15
+                    else:
+                        ext += n
+                        break
+            else:
+                ext = state
+            weights[ext] = weights.get(ext, 0.0) + area
+        else:
+            n_children = split_type + 1
+            child_area = area / n_children
+            for _ in range(n_children):
+                walk(child_area)
+
+    try:
+        walk(1.0)
+    except ValueError:
+        return 0
+    if not weights:
+        return 0
+    best_ext = max(weights.items(), key=lambda kv: kv[1])[0]
+    return best_ext if 0 <= best_ext <= 255 else 0
+
+
 def _parse_model_xml(xml_bytes):
-    """Parse one 3MF .model XML into objects dict {id: {name, mesh:(verts, indices), components:[...], pid, pindex}}."""
+    """Parse one 3MF .model XML into objects dict {id: {name, mesh:(verts, indices, paint_exts), components:[...], pid, pindex}}."""
+    has_paint_attr = b"paint_color" in xml_bytes
     root = ET.fromstring(xml_bytes)
     objects = {}
     build_items = []
     base_colors = {}   # (pid, idx) -> #RRGGBB
+    pc_cache = {} if has_paint_attr else None
 
     for el in root:
         tag = _local(el.tag)
@@ -148,6 +215,7 @@ def _parse_model_xml(xml_bytes):
                         if stag == "mesh":
                             verts = array.array("f")
                             idxs = array.array("I")
+                            paint_exts = None
                             for mchild in sub:
                                 mtag = _local(mchild.tag)
                                 if mtag == "vertices":
@@ -156,12 +224,32 @@ def _parse_model_xml(xml_bytes):
                                         verts.append(float(v.get("y")))
                                         verts.append(float(v.get("z")))
                                 elif mtag == "triangles":
-                                    for t in mchild:
-                                        idxs.append(int(t.get("v1")))
-                                        idxs.append(int(t.get("v2")))
-                                        idxs.append(int(t.get("v3")))
+                                    if has_paint_attr:
+                                        tri_idx = 0
+                                        for t in mchild:
+                                            idxs.append(int(t.get("v1")))
+                                            idxs.append(int(t.get("v2")))
+                                            idxs.append(int(t.get("v3")))
+                                            pc = t.get("paint_color")
+                                            if pc:
+                                                e = pc_cache.get(pc)
+                                                if e is None:
+                                                    e = _decode_paint_color(pc)
+                                                    pc_cache[pc] = e
+                                                if paint_exts is None and e != 0:
+                                                    paint_exts = array.array("B", [0]) * tri_idx
+                                                if paint_exts is not None:
+                                                    paint_exts.append(e)
+                                            elif paint_exts is not None:
+                                                paint_exts.append(0)
+                                            tri_idx += 1
+                                    else:
+                                        for t in mchild:
+                                            idxs.append(int(t.get("v1")))
+                                            idxs.append(int(t.get("v2")))
+                                            idxs.append(int(t.get("v3")))
                             if verts and idxs:
-                                obj_rec["mesh"] = (verts, idxs)
+                                obj_rec["mesh"] = (verts, idxs, paint_exts)
                         elif stag == "components":
                             for comp in sub:
                                 if _local(comp.tag) != "component":
@@ -461,9 +549,11 @@ def _load_3mf(path, plate_num=None):
 
         parts = []
         buffers = {}
+        fil_norm_hex = [normalize_hex(c, "#DCDCDC") for c in fil_cols]
+        fil_rgb_bytes = [_hex_to_rgb_bytes(c) for c in fil_norm_hex]
 
         def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None,
-                      hidden=False, parked=False):
+                      hidden=False, parked=False, paint_exts=None):
             t_verts, bbox = _apply_mat(mat, verts)
             # Determine initial color & finish
             hx = default_hex
@@ -471,16 +561,45 @@ def _load_3mf(path, plate_num=None):
             fil_label = ""
             mat_type = "PLA"
             if extruder is not None and 1 <= extruder <= len(fil_cols):
-                hx = normalize_hex(fil_cols[extruder - 1], hx)
+                hx = fil_norm_hex[extruder - 1]
                 ft = fil_types[extruder - 1] if extruder - 1 < len(fil_types) else "PLA"
                 fid = fil_ids[extruder - 1] if extruder - 1 < len(fil_ids) else ft
                 fin = infer_finish(str(fid), str(ft), "")
                 fil_label = str(fid)
                 mat_type = str(ft or "PLA")
+
+            n_tris = len(idxs) // 3
+            pcol_tail = b""
+            has_vertex_colors = False
+            paint_colors = None
+            if paint_exts is not None and len(paint_exts) == n_tris and fil_rgb_bytes:
+                def_rgb = _hex_to_rgb_bytes(hx)
+                lut_bytes = [def_rgb] * 256
+                lut_hex = [hx] * 256
+                for fi, rgb_b in enumerate(fil_rgb_bytes, 1):
+                    if fi < 256:
+                        lut_bytes[fi] = rgb_b
+                        lut_hex[fi] = fil_norm_hex[fi - 1]
+                used_exts = set(paint_exts.tobytes())
+                used_hex = []
+                seen_hex = set()
+                for ue in sorted(used_exts):
+                    uh = lut_hex[ue]
+                    if uh not in seen_hex:
+                        seen_hex.add(uh)
+                        used_hex.append(uh)
+                if len(used_hex) > 1:
+                    tri_rgb = b"".join(map(lut_bytes.__getitem__, paint_exts))
+                    pcol_tail = b"PCOL" + struct.pack("<I", n_tris) + tri_rgb
+                    has_vertex_colors = True
+                    paint_colors = used_hex
+                elif len(used_hex) == 1:
+                    hx = used_hex[0]
+
             cx = round((bbox[0] + bbox[3]) / 2.0, 3)
             cy = round((bbox[1] + bbox[4]) / 2.0, 3)
             cz = round((bbox[2] + bbox[5]) / 2.0, 3)
-            parts.append({
+            part_rec = {
                 "id": part_key,
                 "name": name or part_key,
                 "object_id": obj_id,
@@ -496,12 +615,16 @@ def _load_3mf(path, plate_num=None):
                 "bbox": bbox,
                 "center": [cx, cy, cz],
                 "vertex_count": len(t_verts) // 3,
-                "triangle_count": len(idxs) // 3,
+                "triangle_count": n_tris,
                 "indexed": True,
-            })
-            # Pack binary payload: [uint32 n_verts][uint32 n_indices][float32...][uint32...]
+            }
+            if has_vertex_colors:
+                part_rec["has_vertex_colors"] = True
+                part_rec["paint_colors"] = paint_colors
+            parts.append(part_rec)
+            # Pack binary payload: [uint32 n_verts][uint32 n_indices][float32...][uint32...][optional PCOL tail]
             header = struct.pack("<II", len(t_verts) // 3, len(idxs))
-            buffers[part_key] = header + t_verts.tobytes() + idxs.tobytes()
+            buffers[part_key] = header + t_verts.tobytes() + idxs.tobytes() + pcol_tail
 
         counter = 0
 
@@ -546,7 +669,7 @@ def _load_3mf(path, plate_num=None):
                 hid_flag = bool(top_meta.get("hidden")) if top_meta else False
                 prk_flag = bool(top_meta.get("parked")) if top_meta else False
                 emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid,
-                          printed=pr_flag, hidden=hid_flag, parked=prk_flag)
+                          printed=pr_flag, hidden=hid_flag, parked=prk_flag, paint_exts=obj["mesh"][2])
 
             for comp in obj["components"]:
                 cpath = comp["path"] or mpath

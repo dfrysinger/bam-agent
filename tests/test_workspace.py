@@ -203,7 +203,8 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         seg_n = hdr_3d["seg_total"]
         seam_n = hdr_3d["seam_total"]
         assert seg_n > 0 and len(hdr_3d["layers"]) == 2
-        assert len(raw_3d) == 4 + hdr_len + seg_n * (16 + 4 + 4 + 4) + seam_n * 16
+        coord_b = 8 if hdr_3d.get("coords_fmt") == "i16_001" else 16
+        assert len(raw_3d) == 4 + hdr_len + seg_n * (coord_b + 4 + 4 + 4) + seam_n * 16
         assert "temp_range" in hdr_3d and "fan_range" in hdr_3d and "height_range" in hdr_3d
 
         # 1c. Per-layer G-code stepping endpoint aligns seg counter with layer segment count
@@ -311,11 +312,67 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         srv.server_close()
 
 
+def test_paint_color_decoding_and_pcol_packing(tmp_path):
+    """Verify Bambu/PrusaSlicer paint_color bit-tree decoding (leaf, extended >2, subdivided) and PCOL tail packing."""
+    import struct
+    import zipfile
+
+    # Leaf tokens: 4=ext1, 8=ext2, 0C=ext3, EC=ext17, 0FC=ext18, 5FC=ext23
+    assert assembly._decode_paint_color("4") == 1
+    assert assembly._decode_paint_color("8") == 2
+    assert assembly._decode_paint_color("0C") == 3
+    assert assembly._decode_paint_color("EC") == 17
+    assert assembly._decode_paint_color("0FC") == 18
+    assert assembly._decode_paint_color("5FC") == 23
+    # Subdivided triangle (split_type=3, 4 children: three ext19 ('1FC') + one ext10 ('7C') -> dominant 19)
+    assert assembly._decode_paint_color("7C1FC1FC1FC3") == 19
+    # Unpainted / empty
+    assert assembly._decode_paint_color("") == 0
+    assert assembly._decode_paint_color("0") == 0
+
+    # End-to-end 3MF load with per-triangle paint_color -> PCOL tail
+    p3mf = tmp_path / "painted_test.3mf"
+    model_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        '<resources><object id="1" type="model"><mesh>'
+        '<vertices>'
+        '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/>'
+        '<vertex x="10" y="10" z="0"/><vertex x="0" y="10" z="0"/>'
+        '</vertices>'
+        '<triangles>'
+        '<triangle v1="0" v2="1" v3="2" paint_color="4"/>'
+        '<triangle v1="0" v2="2" v3="3" paint_color="0FC"/>'
+        '</triangles></mesh></object></resources>'
+        '<build><item objectid="1"/></build></model>'
+    )
+    cols = ["#112233"] + ["#445566"] * 16 + ["#FF00AA"]
+    cfg = json.dumps({"filament_colour": cols, "filament_type": ["PLA"] * len(cols)})
+    with zipfile.ZipFile(p3mf, "w") as z:
+        z.writestr("3D/3dmodel.model", model_xml)
+        z.writestr("Metadata/project_settings.config", cfg)
+
+    asm = assembly.load(str(p3mf))
+    assert len(asm["parts"]) == 1
+    part = asm["parts"][0]
+    assert part["has_vertex_colors"] is True
+    assert set(part["paint_colors"]) == {"#112233", "#FF00AA"}
+    buf = asm["buffers"][part["id"]]
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    off = 8 + nv * 12 + ni * 4
+    assert buf[off:off + 4] == b"PCOL"
+    n_col_tris = struct.unpack_from("<I", buf, off + 4)[0]
+    assert n_col_tris == 2
+    rgb = buf[off + 8:off + 8 + 6]
+    assert rgb == bytes([0x11, 0x22, 0x33, 0xFF, 0x00, 0xAA])
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
         test_filament_catalog_spools_and_ams,
         test_assembly_3mf_stl_and_recolor_export,
+        test_paint_color_decoding_and_pcol_packing,
         test_workspace_http_and_sse_live_capture,
     ):
         with tempfile.TemporaryDirectory() as td:

@@ -69,7 +69,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache with LRU byte-budget eviction (auto-invalidated by content signature!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v8';
+const CACHE_SCHEMA_VER = 'v9';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -211,7 +211,7 @@ const blobCache = (() => {
 function withVersionParam(url, ver) {
   if (!ver) return url;
   const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}v=${encodeURIComponent(ver)}`;
+  return `${url}${sep}v=${encodeURIComponent(`${CACHE_SCHEMA_VER}_${ver}`)}`;
 }
 
 async function cachedJson(cacheKey, url, ver = '') {
