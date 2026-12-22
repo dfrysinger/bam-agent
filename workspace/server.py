@@ -2201,7 +2201,8 @@ class WorkspaceHub:
                             r_ndc = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d) / max(15.0, proj * 0.35)
                 return (d_cam, r_ndc)
 
-            hit_bricks = {}  # bid -> (min_t_hit, min_ray_r_ndc)
+            hit_bricks = {}   # bid -> (min_t_hit, min_ray_r_ndc) for primary front-surface bricks
+            deep_bricks = {}  # bid -> (min_t_hit, min_ray_r_ndc) for deeper bricks along same screen rays (budget spillover)
             # ~70 mm of filament/layer across a ~15mm brick (~13% solid area) = opaque wall (1.0);
             # thinner branches / hollow tubes (~25-35 mm/layer) = ~0.35-0.50 so rays peer down tubes & past twigs!
             solid_ref_mm = max(35.0, (bw + bh) * 2.5)
@@ -2310,20 +2311,22 @@ class WorkspaceHub:
 
                         cam_inside_box = (tmin <= 8.0)
                         opaque_stop = 4.2 if cam_inside_box else 2.0
+                        deep_stop = 9.0
                         opaque_depth = 0.0
                         t_brick = t_cur
                         for step_i in range(gn * 3 + 4):
                             bid = (bz << 8) | (by << 4) | bx
                             cnt_b, len_b, _ = _brick_stats(bid, bz)
                             if cnt_b > 0:
-                                prev = hit_bricks.get(bid)
+                                bucket = hit_bricks if opaque_depth < opaque_stop else deep_bricks
+                                prev = bucket.get(bid)
                                 if prev is None:
-                                    hit_bricks[bid] = (t_brick, ray_r_ndc)
+                                    bucket[bid] = (t_brick, ray_r_ndc)
                                 else:
                                     nd = t_brick if t_brick < prev[0] else prev[0]
                                     nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
                                     if nd != prev[0] or nr != prev[1]:
-                                        hit_bricks[bid] = (nd, nr)
+                                        bucket[bid] = (nd, nr)
                                 # Universal physical density opacity (independent of part/support/infill labels!)
                                 if not (cam_inside_box and step_i == 0):
                                     act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
@@ -2332,7 +2335,7 @@ class WorkspaceHub:
                                     if brick_op > 1.0:
                                         brick_op = 1.0
                                     opaque_depth += brick_op
-                                    if opaque_depth >= opaque_stop:
+                                    if opaque_depth >= deep_stop:
                                         break
 
                             if tmx <= tmy and tmx <= tmz:
@@ -2395,6 +2398,8 @@ class WorkspaceHub:
                 hit_bricks.update(adds)
 
             # ONE universal zoom-invariant screen-space foveal + proximity priority queue!
+            # Primary front bricks always go first; any unused segment budget automatically spills over
+            # into deeper bricks along the same screen rays (smoothing deep holes, shafts, and grazing walls!).
             min_d_cam = min((bm[0] for bm in hit_bricks.values()), default=0.0)
             depth_norm = max(35.0, min_d_cam * 0.45)
 
@@ -2403,10 +2408,16 @@ class WorkspaceHub:
                 d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
                 return r_ndc * 0.80 + d_rel * 0.65
 
-            ordered_bricks = sorted(((bid, _foveal_score(bm)) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
-            total_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_bricks)
+            ordered_primary = sorted(((bid, _foveal_score(bm)) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
+            ordered_deep = sorted(
+                ((bid, _foveal_score(bm)) for bid, bm in deep_bricks.items() if bid not in hit_bricks),
+                key=lambda kv: kv[1],
+            )
+            ordered_bricks = ordered_primary + ordered_deep
+            primary_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_primary)
+            total_raw_segs = primary_raw_segs + sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_deep)
             all_fits_raw = total_raw_segs <= cap
-            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc in ordered_bricks if fsc < 0.65)
+            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc in ordered_primary if fsc < 0.65)
             tight_fovea = (not all_fits_raw) and (fovea_raw > int(cap * 0.85))
 
             def _tol_for(fsc):

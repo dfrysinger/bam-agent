@@ -1564,109 +1564,53 @@ export class AssemblyView {
     return this._isPointNearModel(pt, clearanceMm);
   }
 
-  // Spring-arm camera wall avoidance for manual zoom, orbit, and pan:
-  // - mode 'zoom': clamps zoom-in right before the lens hits plastic (~3mm clearance, zero punch-through)
-  // - mode 'spring': smoothly slides the camera outward along its line of sight whenever orbiting/panning
-  //   brushes into a wall or sweeps across a thin shell — never stalls rotation and still allows flying into open hollows!
-  _resolveCameraWallCollision(prevCam, prevTgt, mode = 'spring') {
+  // Camera wall stop for manual zoom, orbit, and pan:
+  // Stops the camera cleanly ~2.2-2.8mm outside plastic surfaces instead of punching through
+  // or flinging you backward out of holes when tilting inside a cavity!
+  _resolveCameraWallCollision(prevCam, prevTgt, mode = 'stop') {
     if (!prevCam || !prevTgt) return;
     if (this.view3dMode === 'sliced' && !this.slice3d) return;
     if (this.view3dMode === 'model' && !this._modelVox) return;
 
-    const clearance = THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.5, 3.0, 4.5);
+    const clearance = mode === 'zoom'
+      ? THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.5, 2.6, 3.8)
+      : THREE.MathUtils.clamp((this.camera.near || 0.2) * 2.2, 2.0, 3.0);
     const curCam = this.camera.position;
     const curTgt = this.controls.target;
     const moveDist = curCam.distanceTo(prevCam);
-    const steps = Math.max(1, Math.min(20, Math.ceil(moveDist / 2.2)));
+    const steps = Math.max(1, Math.min(20, Math.ceil(moveDist / 2.0)));
     const probe = new THREE.Vector3();
 
     let firstHitStep = -1;
-    let endHit = false;
     for (let s = 1; s <= steps; s++) {
       probe.lerpVectors(prevCam, curCam, s / steps);
       if (this._isPointCollidingWithGeometry(probe, clearance)) {
-        if (firstHitStep < 0) firstHitStep = s;
-        if (s === steps) endHit = true;
-        if (mode === 'zoom') break;
+        firstHitStep = s;
+        break;
       }
     }
     if (firstHitStep < 0) return;
 
-    if (mode === 'zoom') {
-      if (this._isPointCollidingWithGeometry(prevCam, clearance)) {
-        // Already touching/inside plastic: block zooming deeper in
-        curCam.copy(prevCam);
-        curTgt.copy(prevTgt);
-        return;
-      }
-      let lo = (firstHitStep - 1) / steps;
-      let hi = firstHitStep / steps;
-      for (let it = 0; it < 6; it++) {
-        const mid = (lo + hi) * 0.5;
-        probe.lerpVectors(prevCam, curCam, mid);
-        if (this._isPointCollidingWithGeometry(probe, clearance)) hi = mid;
-        else lo = mid;
-      }
-      curCam.lerpVectors(prevCam, curCam, lo);
-      curTgt.lerpVectors(prevTgt, curTgt, lo);
-      return;
-    }
-
-    // Spring-arm mode (orbit / pan): slide smoothly outward along backDir until clear of the wall
-    const backDir = curCam.clone().sub(curTgt);
-    const curDist = backDir.length();
-    if (curDist < 1e-4) return;
-    backDir.divideScalar(curDist);
-
-    const stepOut = Math.max(2.0, clearance * 0.7);
-    const clearOut = clearance + 0.8;
-    const maxExtra = Math.max(140, (this._modelVox?.diag || 260) * 1.5);
-    let dStart = curDist;
-
-    // If a fast swipe tunneled across a thin wall so curCam ended in air just behind it,
-    // advance past that crossed wall along +backDir first so we emerge on the outside!
-    if (!endHit) {
-      let sawWall = false;
-      for (let d = curDist; d <= curDist + Math.min(36, moveDist + 8); d += stepOut) {
-        probe.copy(curTgt).addScaledVector(backDir, d);
-        if (this._isPointCollidingWithGeometry(probe, clearOut)) {
-          sawWall = true;
-          dStart = d;
-        } else if (sawWall) {
-          dStart = d;
-          break;
-        }
-      }
-      if (!sawWall) return;
-    }
-
-    let dFree = dStart;
-    let found = false;
-    for (let d = dStart; d <= curDist + maxExtra; d += stepOut) {
-      probe.copy(curTgt).addScaledVector(backDir, d);
-      if (!this._isPointCollidingWithGeometry(probe, clearOut)) {
-        dFree = d;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
+    if (this._isPointCollidingWithGeometry(prevCam, clearance)) {
+      // If camera started already touching/inside plastic, allow moving out into clear air;
+      // only block if the destination is still colliding.
+      if (!this._isPointCollidingWithGeometry(curCam, clearance)) return;
       curCam.copy(prevCam);
       curTgt.copy(prevTgt);
       return;
     }
-    let lo = Math.max(curDist, dFree - stepOut);
-    let hi = dFree;
-    for (let it = 0; it < 5; it++) {
+
+    // Binary-search along prevCam -> curCam so camera stops smoothly right against the wall (zero flinging!)
+    let lo = (firstHitStep - 1) / steps;
+    let hi = firstHitStep / steps;
+    for (let it = 0; it < 6; it++) {
       const mid = (lo + hi) * 0.5;
-      probe.copy(curTgt).addScaledVector(backDir, mid);
-      if (this._isPointCollidingWithGeometry(probe, clearOut)) lo = mid;
-      else hi = mid;
+      probe.lerpVectors(prevCam, curCam, mid);
+      if (this._isPointCollidingWithGeometry(probe, clearance)) hi = mid;
+      else lo = mid;
     }
-    const finalDist = hi + 0.8;
-    if (finalDist > curDist + 0.05) {
-      curCam.copy(curTgt).addScaledVector(backDir, finalDist);
-    }
+    curCam.lerpVectors(prevCam, curCam, lo);
+    curTgt.lerpVectors(prevTgt, curTgt, lo);
   }
 
   _orbitAround(pivot, dxPx, dyPx) {
@@ -1710,7 +1654,7 @@ export class AssemblyView {
 
     this.camera.position.copy(pivot).add(camOff);
     this.controls.target.copy(pivot).add(tgtOff);
-    this._resolveCameraWallCollision(prevCam, prevTgt, 'spring');
+    this._resolveCameraWallCollision(prevCam, prevTgt, 'stop');
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
@@ -1733,7 +1677,7 @@ export class AssemblyView {
       .addScaledVector(up, clampedDy * worldPerPx);
     this.camera.position.add(move);
     this.controls.target.add(move);
-    this._resolveCameraWallCollision(prevCam, prevTgt, 'spring');
+    this._resolveCameraWallCollision(prevCam, prevTgt, 'stop');
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this.markDirty(3);
