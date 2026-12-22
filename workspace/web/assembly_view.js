@@ -2059,6 +2059,7 @@ export class AssemblyView {
         this.camera.position.lerpVectors(a.p0, a.p1, ease);
         this.controls.target.lerpVectors(a.c0, a.c1, ease);
         this.camera.lookAt(this.controls.target);
+        this._syncClipPlanes();
       }
       if (t >= 1) {
         const done = a.onDone;
@@ -4066,16 +4067,168 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
-  setSlice3DMinLayerIndex(minIdx) {
+  setSlice3DMinLayerIndex(minIdx, opts = {}) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return 0;
     const s = this.slice3d;
+    const prevMin = s.minLayerIdx || 0;
     const clamped = Math.max(0, Math.min(s.layerIdx, Math.round(minIdx || 0)));
     s.minLayerIdx = clamped;
     this._refreshBelowLayerVisibility();
     this._refreshSeamVisibility();
     this._updatePinScales();
+    if (opts.avoidClipping !== false && clamped < prevMin && s.belowMode !== 'single' && this.view3dMode !== 'model') {
+      this._pushCameraOutOfRevealedLayers(clamped, prevMin - 1);
+    }
     setTelemetryBreadcrumb({ min_layer: clamped });
     return clamped;
+  }
+
+  // When expanding the visible layer range (sliding top layer UP or bottom layer DOWN),
+  // check if any newly revealed plastic segment enters the camera lens's near clearance bubble.
+  // If so, smoothly slide the camera straight back along its current line of sight until it sits
+  // cleanly outside all visible layers — preserving look angle & target with zero clipping!
+  _pushCameraOutOfRevealedLayers(newLo, newHi) {
+    const s = this.slice3d;
+    if (!s || !s.hdr?.layers?.length || !s.coords || newHi < newLo) return;
+    const layers = s.hdr.layers;
+    const lo = Math.max(0, Math.min(layers.length - 1, newLo));
+    const hi = Math.max(lo, Math.min(layers.length - 1, newHi));
+
+    const refCam = (this._anim && this._anim.isLayerPushback && this._anim.p1)
+      ? this._anim.p1 : this.camera.position;
+    const refTgt = (this._anim && this._anim.isLayerPushback && this._anim.c1)
+      ? this._anim.c1 : this.controls.target;
+    const backVec = refCam.clone().sub(refTgt);
+    const curDist = backVec.length();
+    if (curDist < 1e-4) return;
+    const backDir = backVec.divideScalar(curDist);
+
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const camCadX = refCam.x + cx - adx;
+    const camCadY = -refCam.z + cy - ady;
+    const camCadZ = refCam.y + cz;
+    const tgtCadX = refTgt.x + cx - adx;
+    const tgtCadY = -refTgt.z + cy - ady;
+    const tgtCadZ = refTgt.y + cz;
+    const bx = backDir.x;
+    const by = -backDir.z;
+    const bz = backDir.y;
+
+    const rTrigger = Math.max(12.0, (this.camera.near || 0.2) * 5.0);
+    const rTriggerSq = rTrigger * rTrigger;
+    const bbox = s.hdr.bbox;
+    if (bbox && (
+      camCadX < bbox[0] - rTrigger || camCadX > bbox[2] + rTrigger ||
+      camCadY < bbox[1] - rTrigger || camCadY > bbox[3] + rTrigger
+    )) {
+      return;
+    }
+
+    const coords = s.coords;
+    const cScale = s.coordScale || 0;
+    const cOx = s.coordOx || 0;
+    const cOy = s.coordOy || 0;
+    const topIdx = s.layerIdx;
+    const topSegLimit = s.segInLayer != null ? s.segInLayer : Infinity;
+
+    // Step 1: Fast trigger test on ONLY the newly revealed layers [lo .. hi]
+    let triggered = false;
+    for (let li = lo; li <= hi && !triggered; li++) {
+      const lay = layers[li];
+      const dz = (lay.z || 0) - camCadZ;
+      if (Math.abs(dz) > rTrigger) continue;
+      const maxXySq = rTriggerSq - dz * dz;
+      const start = lay.start || 0;
+      const cnt = li === topIdx ? Math.min(lay.count || 0, topSegLimit) : (lay.count || 0);
+      for (let i = 0; i < cnt; i++) {
+        const o = (start + i) * 4;
+        const x0 = cScale ? (cOx + coords[o] * cScale) : coords[o];
+        const y0 = cScale ? (cOy + coords[o + 1] * cScale) : coords[o + 1];
+        const x1 = cScale ? (cOx + coords[o + 2] * cScale) : coords[o + 2];
+        const y1 = cScale ? (cOy + coords[o + 3] * cScale) : coords[o + 3];
+        if (pointToSegDistSq2D(camCadX, camCadY, x0, y0, x1, y1) <= maxXySq) {
+          triggered = true;
+          break;
+        }
+      }
+    }
+    if (!triggered) return;
+
+    // Step 2: Solve exact backward exit distance along P(t) = tgt + backDir * t across all visible layers
+    const rClear = Math.max(18.0, rTrigger + 6.0);
+    const rClearSq = rClear * rClear;
+    const minVis = Math.max(0, Math.min(topIdx, s.minLayerIdx || 0));
+    let maxExitT = curDist;
+
+    const testPt = (px, py, wz) => {
+      const rx = px - tgtCadX;
+      const ry = py - tgtCadY;
+      const tq = rx * bx + ry * by + wz * bz;
+      if (tq + rClear <= maxExitT) return;
+      const perpSq = (rx * rx + ry * ry + wz * wz) - tq * tq;
+      if (perpSq < rClearSq) {
+        const exitT = tq + Math.sqrt(rClearSq - Math.max(0, perpSq));
+        if (exitT > maxExitT) maxExitT = exitT;
+      }
+    };
+
+    for (let li = minVis; li <= topIdx; li++) {
+      const lay = layers[li];
+      const lz = lay.z || 0;
+      const wz = lz - tgtCadZ;
+      if (Math.abs(bz) < 1e-4) {
+        if (Math.abs(wz) > rClear) continue;
+      } else {
+        const tCenter = wz / bz;
+        const dtZ = rClear / Math.abs(bz);
+        if (tCenter + dtZ <= maxExitT) continue;
+      }
+      const start = lay.start || 0;
+      const cnt = li === topIdx ? Math.min(lay.count || 0, topSegLimit) : (lay.count || 0);
+      for (let i = 0; i < cnt; i++) {
+        const o = (start + i) * 4;
+        const x0 = cScale ? (cOx + coords[o] * cScale) : coords[o];
+        const y0 = cScale ? (cOy + coords[o + 1] * cScale) : coords[o + 1];
+        const x1 = cScale ? (cOx + coords[o + 2] * cScale) : coords[o + 2];
+        const y1 = cScale ? (cOy + coords[o + 3] * cScale) : coords[o + 3];
+        const ux = x1 - x0;
+        const uy = y1 - y0;
+        const a = ux * ux + uy * uy;
+        const wx = x0 - tgtCadX;
+        const wy = y0 - tgtCadY;
+        const b = ux * bx + uy * by;
+        const d = ux * wx + uy * wy;
+        const e = bx * wx + by * wy + bz * wz;
+        const denom = a - b * b;
+        const sv = denom > 1e-8 ? Math.max(0, Math.min(1, (b * e - d) / denom)) : 0.5;
+        testPt(x0 + sv * ux, y0 + sv * uy, wz);
+        if (a > 1.0) {
+          testPt(x0, y0, wz);
+          testPt(x1, y1, wz);
+        }
+      }
+    }
+
+    const spanX = bbox ? (bbox[2] - bbox[0]) : 256;
+    const spanY = bbox ? (bbox[3] - bbox[1]) : 256;
+    const spanZ = Math.max(10, (layers[layers.length - 1]?.z || 100) - (layers[0]?.z || 0));
+    const maxDist = Math.max(curDist + 120, Math.hypot(spanX, spanY, spanZ) * 2.5);
+    const newDist = Math.min(maxDist, maxExitT + 2.0);
+    if (newDist <= curDist + 0.5) return;
+
+    const p1 = refTgt.clone().addScaledVector(backDir, newDist);
+    this._anim = {
+      t0: performance.now(),
+      dur: 180,
+      p0: this.camera.position.clone(),
+      p1,
+      c0: this.controls.target.clone(),
+      c1: refTgt.clone(),
+      isLayerPushback: true,
+    };
+    this.markDirty(3);
   }
 
   // Ultra-fast (<3ms) analytical ray-plane + 2D segment hit-test across visible sliced layers.
@@ -4208,10 +4361,11 @@ export class AssemblyView {
     this.setSlice3DColorMode(this.slice3d.colorMode || 'feature');
   }
 
-  setSlice3DLayerIndex(idx, segInLayer = null) {
+  setSlice3DLayerIndex(idx, segInLayer = null, opts = {}) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
     const s = this.slice3d;
     const layers = s.hdr.layers;
+    const prevIdx = s.layerIdx;
     const clamped = Math.max(0, Math.min(layers.length - 1, idx));
     const lay = layers[clamped];
     if (s.rawActiveLayer && s.rawActiveLayer.layer !== lay.layer) {
@@ -4255,6 +4409,9 @@ export class AssemblyView {
     }
     this._updateNozzleMarker(lay, segN);
     this._updatePinScales();
+    if (opts.avoidClipping !== false && clamped > prevIdx && s.belowMode !== 'single' && this.view3dMode !== 'model') {
+      this._pushCameraOutOfRevealedLayers(prevIdx + 1, clamped);
+    }
     this.markDirty(2);
     setTelemetryBreadcrumb({ active_layer: clamped, min_layer: s.minLayerIdx || 0 });
   }

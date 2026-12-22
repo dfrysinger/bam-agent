@@ -3507,7 +3507,7 @@ async function setActiveLayerIndex(idx, opts = {}) {
   renderProgTrack();
 
   if (printView.slice3d) {
-    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg, { avoidClipping: opts.avoidClipping !== false });
     if (printView.slice3d.hdr?.simplified) {
       scheduleRawActiveLayerFetch(lay, Boolean(opts.immediateRaw || gcodeOpen));
       scheduleRegionPatchFetch(220);
@@ -3991,8 +3991,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
         setSliceColorMode(st.color_mode || 'feature', false);
         setBelowLayerMode(st.below_mode === 'single' ? 'single' : 'solid', false, false);
-        printView.setSlice3DMinLayerIndex(0);
-        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+        printView.setSlice3DMinLayerIndex(0, { avoidClipping: false });
+        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg, { avoidClipping: false });
         if (hdr.simplified && curLay) {
           scheduleRawActiveLayerFetch(curLay, true);
         }
@@ -4220,7 +4220,7 @@ async function applyRemoteFocus(focus, st) {
   if (state?.world === 'print' && printView.slice3d) {
     if (focus.layer != null && sliceMeta) {
       const idx = sliceMeta.layers.indexOf(focus.layer);
-      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined });
+      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined, avoidClipping: false });
     }
     if (focus.seg != null) {
       setLayerProgression(focus.seg);
@@ -4265,7 +4265,7 @@ async function applyRemoteState(st) {
     if (st.layer != null && sliceMeta) {
       const idx = sliceMeta.layers.indexOf(st.layer);
       if (idx >= 0 && (idx !== activeLayerIdx || (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg))) {
-        await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined });
+        await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined, avoidClipping: false });
       }
     } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
       setLayerProgression(st.seg_in_layer);
