@@ -2480,6 +2480,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 
 /* 3-Up Options Strip (Video | Calib | Preheat) */
 .pd-opt3-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.pd-opt4-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .pd-opt3-btn {
   display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px;
   min-height: 50px; padding: 8px 10px; border-radius: var(--dlg-radius); text-align: left;
@@ -2487,6 +2488,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 }
 .pd-opt3-btn.open { border-color: var(--accent); background: #1c2c3f; }
 .pd-opt3-btn.heat-on { border-color: rgba(232, 122, 36, 0.65); background: rgba(232, 122, 36, 0.14); }
+.pd-opt3-btn.auto-on { border-color: rgba(52, 211, 153, 0.52); background: rgba(16, 185, 129, 0.12); }
 .pd-opt3-btn strong { font-size: var(--dlg-micro); color: var(--muted); display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 4px; }
 .pd-opt3-btn strong .ui-chev { width: 16px; height: 16px; }
 .pd-opt3-btn strong .ui-chev svg { width: 15px; height: 15px; }

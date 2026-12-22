@@ -3577,6 +3577,8 @@ class WorkspaceHub:
             },
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
+            "video": self.video_mgr.get_status(pr["id"]),
+            "auto_power": self.auto_power.get_state(pr["id"]),
             "slice_summary": cached_sum,
             "lint_status": (lint_rep or {}).get("status", "ready") if parsed is not None else None,
             "slice_job": sq["by_plate"].get(pl_id) if pl_id else None,
@@ -4012,6 +4014,16 @@ class WorkspaceHub:
                 "blocking_errors": known_blocking,
                 "dry_run": bool(body.get("dry_run", False)),
             }
+        opts = body.get("options") or {}
+        if isinstance(opts.get("video"), dict):
+            vm, _ = print_pipeline.compute_video_mode(
+                opts.get("video"),
+                bool((pr.get("capabilities") or {}).get("host_video_capture", True)),
+            )
+            try:
+                self.video_mgr.set_mode(printer_id, vm)
+            except Exception:
+                pass
         return self.orchestrator.start_print(req)
 
 
