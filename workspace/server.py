@@ -2311,7 +2311,7 @@ class WorkspaceHub:
 
                         cam_inside_box = (tmin <= 8.0)
                         opaque_stop = 4.2 if cam_inside_box else 2.0
-                        deep_stop = 9.0
+                        deep_stop = 5.5
                         opaque_depth = 0.0
                         t_brick = t_cur
                         for step_i in range(gn * 3 + 4):
@@ -2408,16 +2408,16 @@ class WorkspaceHub:
                 d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
                 return r_ndc * 0.80 + d_rel * 0.65
 
-            ordered_primary = sorted(((bid, _foveal_score(bm)) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
+            ordered_primary = sorted(((bid, _foveal_score(bm), False) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
             ordered_deep = sorted(
-                ((bid, _foveal_score(bm)) for bid, bm in deep_bricks.items() if bid not in hit_bricks),
+                ((bid, _foveal_score(bm), True) for bid, bm in deep_bricks.items() if bid not in hit_bricks),
                 key=lambda kv: kv[1],
             )
             ordered_bricks = ordered_primary + ordered_deep
-            primary_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_primary)
-            total_raw_segs = primary_raw_segs + sum(_brick_stats(bid, bid >> 8)[0] for bid, _ in ordered_deep)
+            primary_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _, _ in ordered_primary)
+            total_raw_segs = primary_raw_segs + sum(_brick_stats(bid, bid >> 8)[0] for bid, _, _ in ordered_deep)
             all_fits_raw = total_raw_segs <= cap
-            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc in ordered_primary if fsc < 0.65)
+            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc, _ in ordered_primary if fsc < 0.65)
             tight_fovea = (not all_fits_raw) and (fovea_raw > int(cap * 0.85))
 
             def _tol_for(fsc):
@@ -2452,8 +2452,9 @@ class WorkspaceHub:
                 return out_map, tot
 
             # Single unified contiguous pass: every accepted brick upgrades ALL active features inside it together!
-            for bid, fsc in ordered_bricks:
-                if used_segs >= cap:
+            deep_cap = int(cap * 0.78)
+            for bid, fsc, is_deep in ordered_bricks:
+                if used_segs >= (deep_cap if is_deep else cap):
                     break
                 bz = bid >> 8
                 tol = _tol_for(fsc)
@@ -2467,7 +2468,8 @@ class WorkspaceHub:
                 btot = scnt + icnt
                 if btot <= 0:
                     continue
-                if accepted_shell and (used_segs + btot > cap):
+                lim = deep_cap if is_deep else cap
+                if accepted_shell and (used_segs + btot > lim):
                     break
                 accepted_shell += 1
                 if icnt > 0:
