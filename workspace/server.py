@@ -722,7 +722,7 @@ class WorkspaceHub:
                 meta = json.load(f)
             now = time.time()
             try:
-                os.utime(dst_g, (now, now))
+                # Touch only metadata json for LRU ordering — never mutate dst_g mtime so file_sig & client/s3d caches stay stable!
                 os.utime(dst_j, (now, now))
             except OSError:
                 pass
