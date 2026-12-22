@@ -2348,14 +2348,18 @@ class WorkspaceHub:
                 else:
                     supp_only_scored.append((bid, fsc))
 
+            est_int_raw = sum(_brick_counts(bid, bid >> 8)[2] for bid, _ in int_scored)
+            all_fits_raw = (est_shell_raw + est_int_raw) <= cap
             # Estimate foveal-center raw cost to decide if gentle tightening is needed only in extreme density
             est_fovea_raw = sum(
                 _brick_counts(bid, bid >> 8)[0] + _brick_counts(bid, bid >> 8)[1]
                 for bid, fsc in part_scored if fsc < 0.65
             )
-            tight_fovea = est_fovea_raw > int(cap * 0.85)
+            tight_fovea = (not all_fits_raw) and (est_fovea_raw > int(cap * 0.85))
 
             def _tol_for(fsc, is_int=False):
+                if all_fits_raw:
+                    return 0.0
                 if is_int:
                     if fsc < 0.65:
                         return 0.012 if tight_fovea else 0.0
