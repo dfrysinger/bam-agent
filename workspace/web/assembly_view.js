@@ -1426,18 +1426,30 @@ export class AssemblyView {
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
     }
-    // When the camera cutaway intersects an uncut full slice model, automatically expose inner walls & infill!
+    if (this.slice3d?.sliceCutUniforms?.uCutNear) {
+      // Keep trimmed solid bead ends 0.65mm past camera.near so NO bead triangle is ever sliced hollow!
+      this.slice3d.sliceCutUniforms.uCutNear.value = this.camera.near + 0.65;
+    }
+    // Automatically expose inner walls & infill when the camera cutaway intersects an uncut full slice model!
     const camCutting = (this.view3dMode !== 'model') && !!this.slice3d?.bboxBox && (distToContent <= near + 4.0);
     if (camCutting !== this._camCutting) {
       this._camCutting = camCutting;
-      if (this.slice3d?.sliceCutUniforms) {
-        const s = this.slice3d;
-        const lastIdx = Math.max(0, (s.hdr.layers?.length || 1) - 1);
-        const isCut = Boolean(s.hdr.has_open_shell) || (s.layerIdx < lastIdx) || ((s.minLayerIdx || 0) > 0) || camCutting;
-        s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
-        this.markDirty(2);
+      this._syncSliceCutawayState();
+    }
+  }
+
+  _syncSliceCutawayState() {
+    const s = this.slice3d;
+    if (!s) return;
+    if (s.sliceCutUniforms) {
+      const lastIdx = Math.max(0, (s.hdr.layers?.length || 1) - 1);
+      const isCut = Boolean(s.hdr.has_open_shell) || (s.layerIdx < lastIdx) || ((s.minLayerIdx || 0) > 0) || !!this._camCutting;
+      s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
+      if (s.sliceCutUniforms.uCutNear) {
+        s.sliceCutUniforms.uCutNear.value = (this.camera?.near || 3.0) + 0.65;
       }
     }
+    this.markDirty(2);
   }
 
   _updateModelBounds() {
@@ -3054,6 +3066,7 @@ export class AssemblyView {
       uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
       uPatchLayers: { value: new THREE.Vector2(0, 0) },
       uProjScaleY: { value: 900.0 },
+      uCutNear: { value: (this.camera?.near || 3.0) + 0.65 },
     };
 
     const makeCompactBeadMat = (isInterior, isPatch = false) => {
@@ -3075,6 +3088,7 @@ export class AssemblyView {
         shader.uniforms.uPatchBox = sliceCutUniforms.uPatchBox;
         shader.uniforms.uPatchLayers = sliceCutUniforms.uPatchLayers;
         shader.uniforms.uProjScaleY = sliceCutUniforms.uProjScaleY;
+        shader.uniforms.uCutNear = sliceCutUniforms.uCutNear;
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
@@ -3099,6 +3113,7 @@ export class AssemblyView {
             uniform vec4 uPatchBox;
             uniform vec2 uPatchLayers;
             uniform float uProjScaleY;
+            uniform float uCutNear;
             float _bamMaskAt(vec2 wxz, float bz) {
               vec2 cp = vec2(wxz.x + uPatchCadOffset.x, uPatchCadOffset.y - wxz.y);
               vec2 gxy = clamp(floor((cp - uPatchGridMin.xy) * uPatchGridInv.xy), vec2(0.0), vec2(15.0));
@@ -3140,12 +3155,33 @@ export class AssemblyView {
             }
             float _beadFade = 1.0;
             if (!_bamCulled) {
-              float _viewDepth = -(modelViewMatrix[0].z * _midXZ.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _midXZ.y + modelViewMatrix[3].z);
-              float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
-              // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
-              // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-              _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
-              vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;
+              // Solid-plastic camera cutaway: cleanly trim any bead crossing the near cutaway plane back to
+              // its solid closed end-cap (and cull beads completely inside the cutaway) — ZERO hollow broken glass!
+              float _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
+              float _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
+              if (min(_d0, _d1) < uCutNear) {
+                if (max(_d0, _d1) <= uCutNear + 0.05) {
+                  _bamCulled = true;
+                } else if (_d0 < uCutNear) {
+                  float _tCut = clamp((uCutNear - _d0) / max(1e-4, _d1 - _d0), 0.0, 0.995);
+                  _p0 = mix(_p0, _p1, _tCut);
+                  _d0 = uCutNear;
+                  _midXZ = (_p0 + _p1) * 0.5;
+                } else {
+                  float _tCut = clamp((uCutNear - _d1) / max(1e-4, _d0 - _d1), 0.0, 0.995);
+                  _p1 = mix(_p1, _p0, _tCut);
+                  _d1 = uCutNear;
+                  _midXZ = (_p0 + _p1) * 0.5;
+                }
+              }
+              if (!_bamCulled) {
+                float _viewDepth = (_d0 + _d1) * 0.5;
+                float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
+                // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
+                // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
+                _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+                vColor.rgb = mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb;
+              }
             }`
           )
           .replace(
@@ -3193,7 +3229,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v9' : (isInterior ? 'compact-bead-int-v9' : 'compact-bead-shell-v9'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v11' : (isInterior ? 'compact-bead-int-v11' : 'compact-bead-shell-v11'));
       return mat;
     };
 
@@ -3399,6 +3435,43 @@ export class AssemblyView {
       color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
       clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
+    topMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uCutNear = sliceCutUniforms.uCutNear;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uCutNear;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          bool _topCulled = false;
+          #ifdef USE_INSTANCING
+            vec3 _tc = instanceMatrix[3].xyz;
+            vec3 _thx = instanceMatrix[0].xyz * 0.5;
+            vec3 _tp0 = _tc - _thx;
+            vec3 _tp1 = _tc + _thx;
+            float _td0 = -(modelViewMatrix[0].z * _tp0.x + modelViewMatrix[1].z * _tp0.y + modelViewMatrix[2].z * _tp0.z + modelViewMatrix[3].z);
+            float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
+            if (min(_td0, _td1) < uCutNear) {
+              if (max(_td0, _td1) <= uCutNear + 0.05) {
+                _topCulled = true;
+              } else {
+                float _tu0 = _td0 < uCutNear ? clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995) : 0.0;
+                float _tu1 = _td1 < uCutNear ? (1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995)) : 1.0;
+                transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5);
+              }
+            }
+          #endif`
+        )
+        .replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+          if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+        );
+    };
+    topMat.customProgramCacheKey = () => 'top-bead-trimcut-v2';
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
     topMesh.castShadow = false;
@@ -3566,6 +3639,7 @@ export class AssemblyView {
     this.setBelowLayerMode('solid');
     this.setSlice3DLayerIndex(topIdx);
     this.setView3DMode(this.view3dMode);
+    this._syncSliceCutawayState();
     if (this.partMeshes.size === 0 && bboxBox) {
       this.fitCamera('iso', false);
     }
