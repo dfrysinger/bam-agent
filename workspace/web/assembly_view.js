@@ -3260,7 +3260,16 @@ export class AssemblyView {
               float _capFade = (_towardCam > 0.05)
                 ? clamp((_dEnd - uCutNear) / max(0.03, _segW * 0.50 * _towardCam), 0.0, 1.0)
                 : 1.0;
-              float _effCapX = _isCutFace ? 0.0 : (aCapX * _capFade);
+              float _stubFade = (_cut0 || _cut1)
+                ? clamp((_segLen - 0.02) / max(0.06, _segW * 0.70), 0.0, 1.0)
+                : 1.0;
+              // For trimmed stubs right on the cutaway plane, fade caps cleanly to 0 so tiny stubs never form
+              // octagonal blobs; for intact untrimmed bends behind uCutNear, keep a 0.28x floor (seals <=30 deg
+              // curves with zero V-notches while staying compact enough to never balloon into blobs).
+              float _dClear = max(0.0, _dEnd - uCutNear);
+              float _nearFloor = (_cut0 || _cut1) ? 0.0 : 0.28;
+              float _nearFade = mix(_nearFloor, 1.0, smoothstep(0.02, max(0.08, _segW * 0.42), _dClear));
+              float _effCapX = _isCutFace ? 0.0 : (aCapX * min(_capFade, min(_stubFade, _nearFade)));
               float _lx = position.x * _segLen + _effCapX * _segW;
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
@@ -3293,7 +3302,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v20' : (isInterior ? 'compact-bead-int-v20' : 'compact-bead-shell-v20'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v21' : (isInterior ? 'compact-bead-int-v21' : 'compact-bead-shell-v21'));
       return mat;
     };
 
