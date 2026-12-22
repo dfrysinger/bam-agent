@@ -824,6 +824,19 @@ body.hud-hidden .canvas-hud {
 .slice-v-rail.single-layer .v-layer-thumb-min {
   display: none;
 }
+.slice-v-rail.is-pending,
+.slice-prog-bar.is-pending,
+#plate-view-switcher.is-pending {
+  opacity: 0.36;
+  pointer-events: none;
+  filter: grayscale(0.55);
+}
+.slice-v-rail.is-pending .v-layer-fill,
+.slice-v-rail.is-pending .v-layer-thumb,
+.slice-prog-bar.is-pending .prog-thumb,
+.slice-prog-bar.is-pending .prog-fill {
+  opacity: 0 !important;
+}
 .v-layer-tether {
   position: absolute; right: 50%; height: 2px; transform: translateY(50%);
   pointer-events: none; z-index: 1;

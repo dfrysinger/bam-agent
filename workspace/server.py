@@ -662,6 +662,8 @@ class WorkspaceHub:
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
                 "camera_print": (pl.get("view_state") or {}).get("camera_print"),
+                "plate_view": (pl.get("view_state") or {}).get("plate_view"),
+                "color_mode": (pl.get("view_state") or {}).get("color_mode"),
             }
             for pl in self.plates
         ]

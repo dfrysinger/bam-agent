@@ -20,6 +20,7 @@ let loadedAsmFile = null;
 let loadedPlateKey = null;
 let loadedPrintSig = null;
 let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
+let plateSwitchPending = false;
 let worldThumbs = { assembly: null, print: null };
 let activeLayerIdx = 0;
 let activeMinLayerIdx = 0;
@@ -3737,6 +3738,19 @@ function setBelowLayerMode(modeId, announce = false, sync = false) {
   if (announce) toast(`Layer view: ${m.label}`, 1300);
 }
 
+function resetSlicerRailDisplay() {
+  const vn = $('v-layer-num');
+  const vz = $('v-layer-z');
+  if (vn) vn.textContent = '—';
+  if (vz) vz.textContent = '…';
+  const mm = $('prog-minimap');
+  if (mm && mm.getContext) {
+    const ctx = mm.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, mm.width, mm.height);
+  }
+  $('slice-legend')?.classList.add('hidden');
+}
+
 function updatePlateViewControls() {
   const inPrint = state?.world === 'print' && state?.has_print_world;
   const hasMesh = !!printMeta;
@@ -3745,20 +3759,25 @@ function updatePlateViewControls() {
   const pv = (state?.plate_view === '3d_sliced') ? '3d_sliced' : '3d_model';
   document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
     const m = btn.dataset.pview;
-    btn.disabled = (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
+    btn.disabled = plateSwitchPending || (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
     btn.classList.toggle('active', pv === m);
   });
   printUI?.updateTopbarPrintBtn();
-  const showSlicerRails = inPrint && hasSlice && pv !== '3d_model';
+  const railsPending = Boolean(inPrint && pv === '3d_sliced' && !hasSlice);
+  const showSlicerRails = Boolean(inPrint && pv === '3d_sliced' && (hasSlice || state?.has_slice || plateSwitchPending));
   $('plate-view-switcher').classList.toggle('hidden', !showSlicerRails);
-  if (!showSlicerRails) closeColorMenu();
+  $('plate-view-switcher').classList.toggle('is-pending', railsPending);
+  if (!showSlicerRails || railsPending) closeColorMenu();
   $('slice-v-rail').classList.toggle('hidden', !showSlicerRails);
+  $('slice-v-rail').classList.toggle('is-pending', railsPending);
   $('slice-prog-bar').classList.toggle('hidden', !showSlicerRails);
+  $('slice-prog-bar').classList.toggle('is-pending', railsPending);
   $('stage').classList.toggle('slicer-rails-active', showSlicerRails);
   $('btn-below-mode').classList.toggle('hidden', !showSlicerRails);
-  updateSliceLegend();
-  // Show G-code drawer only in sliced views (close cleanly when switching to Model view!)
-  const showGcode = showSlicerRails && gcodeOpen;
+  if (railsPending) resetSlicerRailDisplay();
+  else updateSliceLegend();
+  // Show G-code drawer only in sliced views (close cleanly when switching to Model view or while loading!)
+  const showGcode = showSlicerRails && !railsPending && gcodeOpen;
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
@@ -3979,6 +3998,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
       printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
       renderFindingList();
+      if (!samePlateReload) updatePlateViewControls();
     }
     const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
     const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
@@ -4101,6 +4121,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
     }
     if (mySeq !== printLoadSeq) return false;
+    plateSwitchPending = false;
+    updatePlateViewControls();
     if (!samePlateReload || (!reuseMesh && wantMeshNow)) {
       const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
       if (savedPrintCam) {
@@ -5464,17 +5486,42 @@ platesUI = createPlatesUI({
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (pid, label) => {
     closePinPopover();
-    printView.clearSlice3D?.({ keepViewMode: true });
+    closeColorMenu();
+    const targetPl = (state?.plates || []).find((p) => p.id === pid);
+    const savedPv = targetPl?.plate_view;
+    const targetPv = savedPv === '3d_model'
+      ? '3d_model'
+      : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
+    plateSwitchPending = true;
+    printMeta = null;
+    sliceMeta = null;
+    printView.clearSlice3D?.({ keepViewMode: targetPv === '3d_sliced' });
     printView.clearModel?.();
     printView.setPins([]);
-    const targetPl = (state?.plates || []).find((p) => p.id === pid);
+    if (state) {
+      if (state.world !== 'print') {
+        state.world = 'print';
+        $('asm-host')?.classList.add('hidden');
+        $('print-host')?.classList.remove('hidden');
+      }
+      state.plate_view = targetPv;
+      state.has_slice = Boolean(targetPl?.has_gcode);
+    }
+    if (targetPl?.color_mode) {
+      setSliceColorMode(targetPl.color_mode, false);
+    }
     if (targetPl?.camera_print?.pos) {
       printView.setCameraState(targetPl.camera_print);
     }
     loadedPlateKey = null;
+    updatePlateViewControls();
     showLoading(label || 'Loading Print Plate…', 10, 'Preparing plate');
   },
-  onPlateSwitchFailed: () => hideLoading(),
+  onPlateSwitchFailed: () => {
+    plateSwitchPending = false;
+    updatePlateViewControls();
+    hideLoading();
+  },
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;
