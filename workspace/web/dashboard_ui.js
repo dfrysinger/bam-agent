@@ -89,6 +89,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let camAbort = null;
   let camStreamUrlActive = null;
   let camCanvasEl = null;
+  let camVideoEl = null;
+  let camCaptureStream = null;
   let camRetryTimer = null;
   let camLastStamp = null;
   let followLive = true;
@@ -303,6 +305,60 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     return camCanvasEl;
   }
 
+  function ensureNativeFullscreenVideo() {
+    const canvas = ensureCamCanvas();
+    if (!canvas || typeof canvas.captureStream !== 'function' || canvas.width < 2 || canvas.height < 2) {
+      return null;
+    }
+    if (!camVideoEl) {
+      const v = document.createElement('video');
+      v.className = 'db-cam-native-vid';
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      v.controls = false;
+      v.setAttribute('playsinline', '');
+      v.setAttribute('webkit-playsinline', '');
+      v.setAttribute('muted', '');
+      v.addEventListener('webkitendfullscreen', () => {
+        camFullscreen = false;
+      });
+      const onFsChange = () => {
+        const isFs = (document.fullscreenElement === v || document.webkitFullscreenElement === v);
+        v.controls = isFs;
+      };
+      v.addEventListener('fullscreenchange', onFsChange);
+      v.addEventListener('webkitfullscreenchange', onFsChange);
+      document.body.appendChild(v);
+      camVideoEl = v;
+    }
+    if (!camCaptureStream) {
+      try {
+        camCaptureStream = canvas.captureStream(10);
+        camVideoEl.srcObject = camCaptureStream;
+        camVideoEl.play().catch(() => {});
+      } catch (_) {
+        camCaptureStream = null;
+      }
+    }
+    return camVideoEl;
+  }
+
+  function disposeNativeFullscreenVideo() {
+    if (camCaptureStream) {
+      try { camCaptureStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      camCaptureStream = null;
+    }
+    if (camVideoEl) {
+      try {
+        camVideoEl.pause();
+        camVideoEl.srcObject = null;
+        camVideoEl.remove();
+      } catch (_) {}
+      camVideoEl = null;
+    }
+  }
+
   function stopCameraStream({ clearCanvas = false } = {}) {
     if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
     if (camAbort) {
@@ -310,9 +366,12 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       camAbort = null;
     }
     camStreamUrlActive = null;
-    if (clearCanvas && camCanvasEl) {
-      const ctx = camCanvasEl.getContext('2d');
-      if (ctx) ctx.clearRect(0, 0, camCanvasEl.width, camCanvasEl.height);
+    if (clearCanvas) {
+      disposeNativeFullscreenVideo();
+      if (camCanvasEl) {
+        const ctx = camCanvasEl.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, camCanvasEl.width, camCanvasEl.height);
+      }
       camLoaded = false;
       camLastStamp = null;
     }
@@ -363,11 +422,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         URL.revokeObjectURL(objUrl);
       }
     }
-    if (drawn && !camLoaded) {
-      camLoaded = true;
-      canvas.classList.add('loaded');
-      $('db-cam-loading')?.classList.add('hidden');
-      $('db-cam-fallback')?.classList.add('hidden');
+    if (drawn) {
+      ensureNativeFullscreenVideo();
+      if (!camLoaded) {
+        camLoaded = true;
+        canvas.classList.add('loaded');
+        $('db-cam-loading')?.classList.add('hidden');
+        $('db-cam-fallback')?.classList.add('hidden');
+      }
     }
     return drawn;
   }
@@ -561,6 +623,35 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
 
   function enterCamFullscreen() {
     if (!dash?.camera?.available) return;
+    const vid = ensureNativeFullscreenVideo();
+    // 1. iOS Safari native AVPlayerViewController fullscreen (hides Safari chrome, adds pinch-to-zoom, swipe-dismiss & PiP!)
+    if (vid && typeof vid.webkitEnterFullscreen === 'function') {
+      try {
+        vid.play().catch(() => {});
+        vid.webkitEnterFullscreen();
+        return;
+      } catch (_) {}
+    }
+    // 2. Desktop / Android standard Fullscreen API directly on the live <video> element (zero browser chrome)
+    if (vid && typeof vid.requestFullscreen === 'function') {
+      try {
+        vid.play().catch(() => {});
+        vid.requestFullscreen().catch(() => {
+          camFullscreen = true;
+          camFsChromeHidden = false;
+          render();
+        });
+        return;
+      } catch (_) {}
+    }
+    if (vid && typeof vid.webkitRequestFullscreen === 'function') {
+      try {
+        vid.play().catch(() => {});
+        vid.webkitRequestFullscreen();
+        return;
+      } catch (_) {}
+    }
+    // 3. Fallback custom overlay if native fullscreen APIs are unavailable
     camFullscreen = true;
     camFsChromeHidden = false;
     render();
