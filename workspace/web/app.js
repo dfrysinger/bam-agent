@@ -214,36 +214,44 @@ function withVersionParam(url, ver) {
   return `${url}${sep}v=${encodeURIComponent(`${CACHE_SCHEMA_VER}_${ver}`)}`;
 }
 
-async function cachedJson(cacheKey, url, ver = '') {
+async function cachedJson(cacheKey, url, ver = '', signal = null) {
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
     if (hit) return hit;
   }
-  const r = await fetch(withVersionParam(url, ver));
-  if (!r.ok) return null;
-  const data = await r.json();
-  if (cacheKey) blobCache.set(cacheKey, data);
-  return data;
+  if (signal?.aborted) return null;
+  try {
+    const r = await fetch(withVersionParam(url, ver), signal ? { signal } : undefined);
+    if (!r.ok) return null;
+    const data = await r.json();
+    if (cacheKey && !signal?.aborted) blobCache.set(cacheKey, data);
+    return data;
+  } catch (_) {
+    return null;
+  }
 }
 
-async function cachedBuffer(cacheKey, url, ver = '') {
+async function cachedBuffer(cacheKey, url, ver = '', signal = null) {
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
     if (hit && hit.byteLength > 0) return hit;
   }
   const fetchUrl = withVersionParam(url, ver);
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) return null;
     try {
-      const r = await fetch(fetchUrl);
+      const r = await fetch(fetchUrl, signal ? { signal } : undefined);
       if (r.ok) {
         const ab = await r.arrayBuffer();
         const maxCacheBytes = window.innerWidth <= 900 ? (96 * 1024 * 1024) : (192 * 1024 * 1024);
-        if (cacheKey && ab.byteLength > 0 && ab.byteLength <= maxCacheBytes) {
+        if (cacheKey && !signal?.aborted && ab.byteLength > 0 && ab.byteLength <= maxCacheBytes) {
           blobCache.set(cacheKey, ab);
         }
         return ab;
       }
-    } catch (_) {}
+    } catch (_) {
+      if (signal?.aborted) return null;
+    }
     await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
   }
   return null;
@@ -3461,7 +3469,7 @@ function scheduleRawActiveLayerFetch(lay, immediate = false) {
           }
           rawLayerCache.set(nck, ab);
         })
-        .catch(() => {});
+        .catch((err) => { console.warn('loadPrintWorld failed:', err); });
     }
   };
   if (rawLayerCache.has(cacheKey)) {
@@ -3879,6 +3887,7 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
 }
 
 let printLoadSeq = 0;
+let printLoadAbort = null;
 let loadedSliceCacheKey = null;
 
 async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, forceSlice = false } = {}) {
@@ -3891,6 +3900,12 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const mySeq = ++printLoadSeq;
     const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
     const samePlateReload = Boolean(prevPlateId && prevPlateId === st.active_plate_id && printMeta);
+    if (!samePlateReload && printLoadAbort) {
+      try { printLoadAbort.abort(); } catch (_) {}
+    }
+    const loadAc = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    printLoadAbort = loadAc;
+    const loadSig = loadAc ? loadAc.signal : null;
     const sig = st.print_sig || '';
     const sliceSig = st.slice_cache_key || `${sig}:${st.slice_version || 0}`;
     const wantSlicedTab = Boolean(st.has_slice && (forceSlice || st.plate_view === '3d_sliced'));
@@ -3910,9 +3925,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       printView.setNozzlePose(null);
       // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
       printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
+      renderFindingList();
     }
     const activePl = (st.plates || []).find((p) => p.id === st.active_plate_id);
     const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
+    const plQuery = st.active_plate_id ? `?plate_id=${encodeURIComponent(st.active_plate_id)}` : '';
 
     // Always fetch tiny print_meta JSON first (or reuse) so Left Panel part list renders right away,
     // while ONLY downloading the heavy 3D CAD mesh when on Model tab (or explicitly requested)!
@@ -3921,13 +3938,21 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       printMeta = null;
       loadedPrintSig = null;
       printHiddenParts.clear();
-      if (!wantMeshNow) {
-        printView.clearModel?.();
-      }
+      // Immediately clear previous plate's 3D model so an earlier heavy plate never lingers or races with this one
+      printView.clearModel?.();
       if (showUi && !samePlateReload) showLoading(plTitle, 14, wantSlicedTab ? 'Fetching plate info' : 'Fetching plate geometry');
       const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-      pm = await cachedJson(pmKey, '/api/print/meta', sig);
+      pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, sig, loadSig);
       if (mySeq !== printLoadSeq) return false;
+      if (pm && st.active_plate_id && pm.plate_id && pm.plate_id !== st.active_plate_id) {
+        // Guard against any previously cached mismatched entry: fetch fresh directly for this plate_id
+        try {
+          const fr = await fetch(withVersionParam(`/api/print/meta${plQuery}`, `${sig}_fix`), loadSig ? { signal: loadSig } : undefined);
+          pm = fr.ok ? await fr.json() : null;
+          if (pm && pmKey && pm.plate_id === st.active_plate_id) blobCache.set(pmKey, pm);
+        } catch (_) { pm = null; }
+        if (mySeq !== printLoadSeq) return false;
+      }
       if (pm) {
         printMeta = pm;
         platesUI?.renderPlatesDrawer();
@@ -3941,7 +3966,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
       const fetchPart = (pid) => {
         const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-        return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}`, sig);
+        return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}${plQuery}`, sig, loadSig);
       };
       await printView.loadAssembly(printMeta, null, (done, total) => {
         if (mySeq !== printLoadSeq) return;
@@ -3965,8 +3990,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       const smKey = sliceSig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const s3Key = sliceSig ? `slice_3d:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const [smData, ab] = await Promise.all([
-        cachedJson(smKey, '/api/slice/meta', sliceSig),
-        cachedBuffer(s3Key, '/api/slice/3d', sliceSig),
+        cachedJson(smKey, `/api/slice/meta${plQuery}`, sliceSig, loadSig),
+        cachedBuffer(s3Key, `/api/slice/3d${plQuery}`, sliceSig, loadSig),
       ]);
       if (mySeq !== printLoadSeq) return false;
       if (smData) {
@@ -4056,6 +4081,13 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   restorePollTimer = null;
   if (st?.version != null && st.version === lastHandledLoadedVersion) return;
   if (st?.version != null) lastHandledLoadedVersion = st.version;
+  // If user already tapped a newer plate in Left Panel, skip heavy 3D load for this superseded SSE broadcast!
+  const queuedPid = platesUI?.getDesiredPlateId?.();
+  if (queuedPid && st?.active_plate_id && st.active_plate_id !== queuedPid) {
+    state = st;
+    renderPlateList();
+    return;
+  }
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
   const wasWaitingSliced = Boolean(samePlate && state?.plate_view === '3d_sliced' && !printView.slice3d);
@@ -4126,7 +4158,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
           suppressPush = false;
         }
       })
-      .catch(() => {});
+      .catch((err) => { console.warn('loadPrintWorld failed:', err); });
     return;
   }
 
@@ -4384,10 +4416,14 @@ function connectSSE() {
   es.addEventListener('lint_ready', async (e) => {
     try {
       const info = JSON.parse(e.data || '{}');
+      const targetPid = info.plate_id || state?.active_plate_id || '';
       if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
-      const r = await fetch('/api/slice/meta');
+      const pq = targetPid ? `?plate_id=${encodeURIComponent(targetPid)}` : '';
+      const r = await fetch(`/api/slice/meta${pq}`);
       if (r.ok) {
-        sliceMeta = await r.json();
+        const nextMeta = await r.json();
+        if (targetPid && state?.active_plate_id && targetPid !== state.active_plate_id) return;
+        sliceMeta = nextMeta;
         renderFindingList();
       }
       printUI?.onLintReady?.();
@@ -5401,12 +5437,12 @@ printUI = createPrintUI({
         }
         // If SSE 'loaded' already started loading this exact plateKey, await it cleanly instead of double-loading!
         const pk = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
-        if (inFlightPrintLoad && pk && inFlightPrintLoad.key === pk) {
+        if (inFlightPrintLoad && pk && inFlightPrintLoad.key.startsWith(`${pk}|`)) {
           await inFlightPrintLoad.promise;
         } else {
           await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen() || wasWaitingSliced) });
         }
-        if (st.has_slice && st.world === 'print' && !printUI.isDrawerOpen() && state?.plate_view !== '3d_sliced') {
+        if (st.has_slice && st.active_plate_id === state?.active_plate_id && st.world === 'print' && !printUI.isDrawerOpen() && state?.plate_view !== '3d_sliced') {
           await setPlateView('3d_sliced', false);
         }
       }

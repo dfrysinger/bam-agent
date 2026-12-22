@@ -1649,6 +1649,9 @@ export function createPlatesUI(ctx) {
     selectPlateById(pid) {
       requestPlateSwitch(pid, { expand: false });
     },
+    getDesiredPlateId() {
+      return desiredPlateId || null;
+    },
   };
 }
 

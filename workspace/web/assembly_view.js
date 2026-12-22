@@ -408,6 +408,7 @@ export class AssemblyView {
     this.buildPlateMode = !!opts.buildPlateMode;
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
+    this._loadGen = 0;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
     this.selectedPartId = null;
     this.selectedIds = new Set();
@@ -2526,6 +2527,7 @@ export class AssemblyView {
   }
 
   _clearModel() {
+    this._loadGen = (this._loadGen || 0) + 1;
     for (const rec of this.partMeshes.values()) {
       rec.mesh.geometry?.dispose();
       rec.mesh.material?.dispose();
@@ -2564,9 +2566,11 @@ export class AssemblyView {
 
   async loadAssembly(meta, palette, onProgress = null, fetchPartBuffer = null) {
     this._clearModel();
+    const myGen = this._loadGen;
     this.meta = meta;
     if (meta.format === 'gltf') {
       await this._loadGltf(palette);
+      if (myGen !== this._loadGen) return;
       if (onProgress) onProgress(1, 1);
       return;
     }
@@ -2598,6 +2602,7 @@ export class AssemblyView {
           await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
         }
       }
+      if (myGen !== this._loadGen) return;
       doneParts += 1;
       if (onProgress) onProgress(doneParts, totalParts);
       if (!ab || ab.byteLength < 8) return;
@@ -2639,6 +2644,12 @@ export class AssemblyView {
         mat.transparent = true;
         mat.opacity = 0.62;
       }
+      if (myGen !== this._loadGen) {
+        geo.dispose();
+        mat.dispose();
+        edgesGeo?.dispose?.();
+        return;
+      }
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -2668,6 +2679,7 @@ export class AssemblyView {
     });
 
     await Promise.all(workers);
+    if (myGen !== this._loadGen) return;
     this.fitCamera('iso');
   }
 

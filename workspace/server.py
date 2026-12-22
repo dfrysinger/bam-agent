@@ -272,10 +272,12 @@ class WorkspaceHub:
         self._region_grid = None
         self._region_grid_slice_id = None
         self._region_grid_lock = threading.Lock()
+        self._slice_3d_build_lock = threading.Lock()
         self.loaded_assembly = None         # Assembled World mesh payload
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
         self._plate_seq = 0
+        self._select_seq = 0
         self.clients = set()                # set of queue.Queue
         self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
         self.last_png = None
@@ -856,7 +858,85 @@ class WorkspaceHub:
         return pl
 
     def select_plate(self, plate_id):
+        # Pre-load uncached mesh / G-code OUTSIDE self.lock so heavy 3MF/G-code parses never stall other endpoints!
         with self.lock:
+            self._select_seq += 1
+            my_sel_seq = self._select_seq
+            pl = next((x for x in self.plates if x["id"] == plate_id), None)
+            if pl is None:
+                raise KeyError("plate not found: %s" % plate_id)
+            need_mesh = bool(pl["has_mesh"] and pl["_loaded_mesh"] is None)
+            pl_file = pl["file"]
+            pl_num = pl["plate_num"]
+            need_disk_check = bool((not pl["has_gcode"]) and pl["_parsed_slice"] is None and pl_file and os.path.isfile(pl_file))
+            need_gcode = bool(pl["has_gcode"] and pl["_parsed_slice"] is None)
+            cached_gcode_path = pl.get("_cached_gcode_path")
+            skey_for_disk = self._default_slice_key_for_plate(pl) if need_disk_check else None
+
+        pre_mesh = None
+        mesh_failed = False
+        if need_mesh:
+            try:
+                pre_mesh = assembly.load(pl_file, plate_num=pl_num)
+            except Exception:
+                mesh_failed = True
+
+        disk_hit = None
+        if need_disk_check and skey_for_disk:
+            try:
+                disk_hit = self._lookup_disk_slice_cache(skey_for_disk)
+            except Exception:
+                disk_hit = None
+            if disk_hit:
+                cached_gcode_path = disk_hit[0]
+                need_gcode = True
+
+        pre_parsed = None
+        pre_lint = None
+        pre_defer_lint = False
+        if need_gcode:
+            try:
+                gcode_src = cached_gcode_path or pl_file
+                pre_parsed = gc_parser.parse(gcode_src, plate=pl_num)
+                seg_est = sum(len(ld.get("segs") or ()) for ld in (pre_parsed.get("layers") or {}).values())
+                if seg_est > 250_000:
+                    pre_defer_lint = True
+                else:
+                    rep = gc_lint.lint(pre_parsed)
+                    if isinstance(rep, dict):
+                        rep = dict(rep)
+                        rep["status"] = "ready"
+                    pre_lint = rep
+            except Exception:
+                pre_parsed = None
+
+        with self.lock:
+            pl = next((x for x in self.plates if x["id"] == plate_id), None)
+            if pl is None:
+                raise KeyError("plate not found: %s" % plate_id)
+            if pre_mesh is not None and pl["_loaded_mesh"] is None:
+                pl["_loaded_mesh"] = pre_mesh
+                if pl["object_count"] is None:
+                    pl["object_count"] = len({
+                        str(p.get("object_id") or p.get("id"))
+                        for p in (pre_mesh.get("parts") or [])
+                    })
+            elif mesh_failed and pl["_loaded_mesh"] is None:
+                pl["has_mesh"] = False
+            if disk_hit and not pl["has_gcode"]:
+                pl["_cached_gcode_path"] = disk_hit[0]
+                pl["_cached_cli_res"] = disk_hit[1].get("cli")
+                pl["has_gcode"] = True
+            if pre_parsed is not None and pl["_parsed_slice"] is None:
+                pl["_parsed_slice"] = pre_parsed
+                if pre_defer_lint:
+                    self._schedule_background_lint(pl, pre_parsed)
+                else:
+                    pl["_lint_report"] = pre_lint
+            # If a newer select_plate arrived while we were loading this plate off-lock, keep the warmed
+            # mesh/slice cached on `pl` but never steal active focus back from the newer selection!
+            if my_sel_seq != self._select_seq:
+                return self.snapshot_state()
             pl = self._activate_plate_locked(plate_id)
             if pl is None:
                 raise KeyError("plate not found: %s" % plate_id)
@@ -1254,13 +1334,23 @@ class WorkspaceHub:
         self.broadcast("state", st)
         return st
 
-    def slice_meta(self):
+    def slice_meta(self, plate_id=None):
         with self.lock:
-            p = self.parsed_slice
-            rep = self.lint_report
+            if plate_id:
+                pl = next((x for x in self.plates if x["id"] == plate_id), None)
+                if not pl:
+                    return None
+                p = pl.get("_parsed_slice")
+                rep = pl.get("_lint_report")
+                out_pid = pl["id"]
+            else:
+                p = self.parsed_slice
+                rep = self.lint_report
+                out_pid = self.state.get("active_plate_id")
             if not p:
                 return None
             return {
+                "plate_id": out_pid,
                 "file": p["file"],
                 "plate": p["plate"],
                 "bbox": [round(v, 2) for v in p["bbox"]],
@@ -1353,14 +1443,31 @@ class WorkspaceHub:
             res["z"] = p["layers"][layer_num]["z"]
             return res
 
-    def slice_3d_payload(self):
-        """Pack all sliced extrusion segments and 3D seam markers across all layers into a compact binary buffer."""
+    def slice_3d_payload(self, plate_id=None):
+        """Pack all sliced extrusion segments and 3D seam markers across all layers into a compact binary buffer.
+
+        Runs heavy simplification & packing outside `self.lock` (under `_slice_3d_build_lock`) so rapid
+        plate switching, thumbnails, and `/api/state` stay instant even while packing millions of segments.
+        """
         with self.lock:
+            if plate_id and plate_id != self.state.get("active_plate_id"):
+                pl = next((x for x in self.plates if x["id"] == plate_id), None)
+                return pl.get("_slice_3d_cache") if pl else None
             p = self.parsed_slice
             if not p:
                 return None
             if self._slice_3d_cache is not None:
                 return self._slice_3d_cache
+            target_pl_id = self.state.get("active_plate_id")
+            mesh_bbox = list(self.print_loaded_mesh["bbox"]) if (self.print_loaded_mesh and self.print_loaded_mesh.get("bbox")) else None
+
+        with self._slice_3d_build_lock:
+            with self.lock:
+                if self.parsed_slice is p and self._slice_3d_cache is not None:
+                    return self._slice_3d_cache
+                tpl = next((x for x in self.plates if x["id"] == target_pl_id), None) if target_pl_id else None
+                if tpl is not None and tpl.get("_parsed_slice") is p and tpl.get("_slice_3d_cache") is not None:
+                    return tpl["_slice_3d_cache"]
 
             try:
                 default_lh = float(p["config"].get("layer_height") or 0.2)
@@ -1372,7 +1479,7 @@ class WorkspaceHub:
             try:
                 gfile = p.get("file") or ""
                 gsig = self._file_sig(gfile)
-                ab = (self.print_loaded_mesh or {}).get("bbox")
+                ab = mesh_bbox
                 ab_sig = tuple(round(v, 1) for v in ab) if ab else None
                 if gsig:
                     ck_raw = f"s3d_v3_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
@@ -1385,18 +1492,21 @@ class WorkspaceHub:
                         hdr_c = json.loads(blob[4:4 + hlen].decode("utf-8"))
                         sp_r = hdr_c.get("speed_range") or [10.0, 200.0]
                         fl_r = hdr_c.get("flow_range") or [1.0, 18.0]
-                        self._slice_3d_ranges = (
+                        ranges_c = (
                             float(sp_r[0]), max(1e-3, float(sp_r[1]) - float(sp_r[0])),
                             float(fl_r[0]), max(1e-3, float(fl_r[1]) - float(fl_r[0])),
                             default_lh,
                         )
-                        self._slice_3d_cache = blob
-                        self._region_grid = None
-                        self._region_grid_slice_id = id(p)
-                        active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
-                        if active_pl is not None:
-                            active_pl["_slice_3d_cache"] = blob
-                            active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
+                        with self.lock:
+                            tpl = next((x for x in self.plates if x["id"] == target_pl_id), None) if target_pl_id else None
+                            if tpl is not None and tpl.get("_parsed_slice") is p:
+                                tpl["_slice_3d_cache"] = blob
+                                tpl["_slice_3d_ranges"] = ranges_c
+                            if self.parsed_slice is p:
+                                self._slice_3d_ranges = ranges_c
+                                self._slice_3d_cache = blob
+                                self._region_grid = None
+                                self._region_grid_slice_id = id(p)
                         if hdr_c.get("simplified"):
                             threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
                         return blob
@@ -1626,7 +1736,7 @@ class WorkspaceHub:
             # Compute exact XY alignment offset between sliced G-code and 3MF plate meshes
             # (e.g. Bambu P1S/X1C G-code has an exact -2.0 mm Y bed-origin shift relative to 3MF build-plate coords)
             align_dx, align_dy = 0.0, 0.0
-            if self.print_loaded_mesh and self.print_loaded_mesh.get("bbox"):
+            if mesh_bbox:
                 ow_x0, ow_x1 = 1e9, -1e9
                 ow_y0, ow_y1 = 1e9, -1e9
                 for _, segs in filtered_layers:
@@ -1650,7 +1760,7 @@ class WorkspaceHub:
                             if y1 > ow_y1:
                                 ow_y1 = y1
                 if ow_x0 < ow_x1 and ow_y0 < ow_y1:
-                    ab = self.print_loaded_mesh["bbox"]
+                    ab = mesh_bbox
                     raw_dx = ((ab[0] + ab[3]) * 0.5) - ((ow_x0 + ow_x1) * 0.5)
                     raw_dy = ((ab[1] + ab[4]) * 0.5) - ((ow_y0 + ow_y1) * 0.5)
                     # Snap near half-millimeter printer origin offsets (e.g. 1.978 -> 2.000) to avoid overhang bias
@@ -1695,14 +1805,17 @@ class WorkspaceHub:
                 + bytes(env)
                 + bytes(seam_buf)
             )
-            self._slice_3d_ranges = (sp_lo, sp_span, fl_lo, fl_span, default_lh)
-            self._slice_3d_cache = blob
-            self._region_grid = None
-            self._region_grid_slice_id = id(p)
-            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
-            if active_pl is not None:
-                active_pl["_slice_3d_cache"] = blob
-                active_pl["_slice_3d_ranges"] = self._slice_3d_ranges
+            ranges_out = (sp_lo, sp_span, fl_lo, fl_span, default_lh)
+            with self.lock:
+                tpl = next((x for x in self.plates if x["id"] == target_pl_id), None) if target_pl_id else None
+                if tpl is not None and tpl.get("_parsed_slice") is p:
+                    tpl["_slice_3d_cache"] = blob
+                    tpl["_slice_3d_ranges"] = ranges_out
+                if self.parsed_slice is p:
+                    self._slice_3d_ranges = ranges_out
+                    self._slice_3d_cache = blob
+                    self._region_grid = None
+                    self._region_grid_slice_id = id(p)
             if s3d_disk_path and raw_seg_total > 200_000:
                 def _save_s3d_bg(fp_dst, raw_blob):
                     try:
@@ -2502,16 +2615,30 @@ class WorkspaceHub:
                 return None
             return a["buffers"].get(part_id)
 
-    def print_meta(self):
+    def print_meta(self, plate_id=None):
         with self.lock:
-            a = self.print_loaded_mesh
-            pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            if plate_id:
+                pl = next((x for x in self.plates if x["id"] == plate_id), None)
+                if not pl:
+                    return None
+                a = pl.get("_loaded_mesh")
+                if a is None and self.state.get("active_plate_id") == plate_id:
+                    a = self.print_loaded_mesh
+            else:
+                a = self.print_loaded_mesh
+                pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else None
             return self._format_mesh_meta(a, extra=extra)
 
-    def print_buffer(self, part_id):
+    def print_buffer(self, part_id, plate_id=None):
         with self.lock:
-            a = self.print_loaded_mesh
+            if plate_id:
+                pl = next((x for x in self.plates if x["id"] == plate_id), None)
+                a = pl.get("_loaded_mesh") if pl else None
+                if a is None and self.state.get("active_plate_id") == plate_id:
+                    a = self.print_loaded_mesh
+            else:
+                a = self.print_loaded_mesh
             if not a:
                 return None
             return a["buffers"].get(part_id)
@@ -3143,7 +3270,9 @@ class WorkspaceHub:
             live_src, plate_num, req_sig, req_key, result_pkg, plate_id=slice_req.get("plate_id")
         )
         if published:
-            self.broadcast("loaded", self.snapshot_state())
+            snap = self.snapshot_state()
+            evt = "loaded" if (pl is not None and snap.get("active_plate_id") == pl["id"]) else "state"
+            self.broadcast(evt, snap)
             if defer_lint and pl is not None:
                 self._schedule_background_lint(
                     pl, parsed,
@@ -3193,6 +3322,7 @@ class WorkspaceHub:
                 pl["prediction_s"] = summary["time_s"]
                 pl["weight_g"] = summary["total_g"]
                 self.state["plates"] = self._public_plates()
+                self.state["version"] += 1
                 if self.state.get("active_plate_id") == pl["id"]:
                     self.parsed_slice = parsed
                     self.lint_report = lint_rep
@@ -3200,7 +3330,6 @@ class WorkspaceHub:
                     self._slice_3d_cache = None
                     self.state["has_slice"] = True
                     self.state["slice_version"] = pl["slice_version"]
-                    self.state["version"] += 1
             return True
 
     def _derive_canonical_mapping(self, pl, parts, printer_id):
@@ -3542,12 +3671,14 @@ class Handler(BaseHTTPRequestHandler):
                 HUB.unsubscribe(q)
             return
         if p == "/api/slice/meta":
-            meta = HUB.slice_meta()
+            pl_q = qs.get("plate_id", [None])[0]
+            meta = HUB.slice_meta(plate_id=pl_q)
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
             self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"}, cache_control=cc)
             return
         if p == "/api/slice/3d":
-            buf = HUB.slice_3d_payload()
+            pl_q = qs.get("plate_id", [None])[0]
+            buf = HUB.slice_3d_payload(plate_id=pl_q)
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no slice loaded"})
             else:
@@ -3654,13 +3785,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf), cache_control=cc)
             return
         if p == "/api/print/meta":
-            meta = HUB.print_meta()
+            pl_q = qs.get("plate_id", [None])[0]
+            meta = HUB.print_meta(plate_id=pl_q)
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
             self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no print plate mesh loaded"}, cache_control=cc)
             return
         if p.startswith("/api/print/mesh/"):
             pid = urllib.parse.unquote(p[len("/api/print/mesh/"):])
-            buf = HUB.print_buffer(pid)
+            pl_q = qs.get("plate_id", [None])[0]
+            buf = HUB.print_buffer(pid, plate_id=pl_q)
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "plate mesh buffer not found"})
             else:
