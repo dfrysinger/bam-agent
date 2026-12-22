@@ -736,7 +736,7 @@ class WorkspaceHub:
         src_key = self.plate_source_map.get(f, f)
         sess = self.plate_sessions.get(src_key)
         skip_objs = sess.get_skip_object_ids(pn) if sess else []
-        bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+        bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
         print_sig = self._file_sig(f)
         printer_id = self.orchestrator.selected_printer_id
         parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
@@ -3418,7 +3418,7 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
             print_sig = self._file_sig(f)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
@@ -3467,7 +3467,7 @@ class WorkspaceHub:
             sess = self.plate_sessions.get(src_key) if src_key else None
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
-            bed_type = sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate"))
             cached_sum = self.slice_summaries.get((f, pn)) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
@@ -3547,7 +3547,7 @@ class WorkspaceHub:
             "violations": viols,
             "mappings": mappings,
             "preheat_default": preheat_def,
-            "job": self.orchestrator.reconcile_job_with_status(pr["id"], st),
+            "job": self.orchestrator.reconcile_job_with_status(pr["id"], status),
             "can_undo": can_undo,
             "can_redo": can_redo,
         }
@@ -3562,7 +3562,7 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
             print_sig = self._file_sig(f)
             mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
