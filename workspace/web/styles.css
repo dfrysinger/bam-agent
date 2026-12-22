@@ -325,28 +325,61 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 }
 .primary-open-btn:hover { background: #2660a0; }
 
-/* Full-Screen Native-Style Launch / Loading Screen (spinner-first for fast/cached loads; progress bar after ~1.4s) */
+/* Full-Screen Launch Screen (initial boot) & Translucent In-Canvas Loader (plate/model switches) */
 .loading-overlay {
   position: fixed; inset: 0; z-index: 200;
   padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom) 16px;
   display: grid; place-items: center; pointer-events: all;
   background: radial-gradient(circle at 50% 38%, #1d2330 0%, #111318 74%);
+  transition: opacity 0.16s ease;
+}
+.loading-overlay.in-canvas {
+  z-index: 32;
+  background: transparent;
+  pointer-events: none;
 }
 .loading-spinner-view {
   display: flex; flex-direction: column; align-items: center; gap: 12px;
+}
+.loading-overlay.in-canvas .loading-spinner-view {
+  flex-direction: row;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: rgba(18, 22, 30, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);
 }
 .loading-ring {
   width: 34px; height: 34px; border-radius: 50%;
   border: 2.5px solid rgba(143, 154, 174, 0.22);
   border-top-color: var(--accent);
   animation: syncSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+.loading-overlay.in-canvas .loading-ring {
+  width: 18px; height: 18px; border-width: 2px;
 }
 .loading-spin-label { font-size: 13px; color: var(--muted); font-weight: 500; }
+.loading-overlay.in-canvas .loading-spin-label {
+  color: #e2e8f0; font-weight: 600;
+}
 .loading-card {
   width: min(310px, 84vw); padding: 20px 22px; border-radius: 15px;
   background: rgba(24, 28, 35, 0.96); border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 22px 52px rgba(0, 0, 0, 0.62);
   display: none; flex-direction: column; gap: 10px;
+}
+.loading-overlay.in-canvas .loading-card {
+  width: min(296px, 82vw);
+  padding: 15px 18px;
+  background: rgba(18, 22, 30, 0.80);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(61, 165, 255, 0.34);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
 }
 .loading-overlay.show-progress .loading-spinner-view { display: none; }
 .loading-overlay.show-progress .loading-card { display: flex; }

@@ -369,12 +369,15 @@ function loadingStepFromHint(pctOrStage) {
   return 'build';
 }
 
+let workspaceBooted = false;
+
 function showLoading(title, pct = null, sub = '') {
   const ov = $('loading-overlay');
   if (!ov) return;
   loadingHideSeq += 1;
   $('empty-state')?.classList.add('hidden');
   const wasHidden = ov.classList.contains('hidden');
+  ov.classList.toggle('in-canvas', workspaceBooted);
   ov.classList.remove('hidden');
   if (wasHidden) {
     ov.classList.remove('show-progress');
@@ -389,7 +392,7 @@ function showLoading(title, pct = null, sub = '') {
     loadingProgressTimer = setTimeout(() => {
       loadingProgressTimer = null;
       if (!ov.classList.contains('hidden')) ov.classList.add('show-progress');
-    }, 1400);
+    }, workspaceBooted ? 850 : 1400);
   }
   if (title != null) {
     $('loading-title').textContent = title;
@@ -400,6 +403,7 @@ function showLoading(title, pct = null, sub = '') {
 }
 
 function hideLoading() {
+  workspaceBooted = true;
   clearTimeout(loadingProgressTimer);
   loadingProgressTimer = null;
   const ov = $('loading-overlay');
@@ -5405,7 +5409,7 @@ platesUI = createPlatesUI({
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (_pid, label) => {
     closePinPopover();
-    printView.clearSlice3D?.({ keepViewMode: false });
+    printView.clearSlice3D?.({ keepViewMode: true });
     printView.clearModel?.();
     printView.setPins([]);
     loadedPlateKey = null;
