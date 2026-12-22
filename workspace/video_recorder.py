@@ -74,6 +74,7 @@ class VideoRecorderManager:
             "recording": False,
             "rendering": False,
             "frame_count": 0,
+            "sample_count": 0,
             "last_stamp": None,
             "last_state": None,
             "print_name": "",
@@ -144,30 +145,132 @@ class VideoRecorderManager:
                 return False
             return bool(st.get("last_failure_clip_id"))
 
+    @staticmethod
+    def _sample_telemetry(status, frame_idx, started_at):
+        temps = (status or {}).get("temperatures") or {}
+        fans = (status or {}).get("fans") or {}
+        ams0 = ((status or {}).get("ams_units") or [None])[0] or {}
+        t_rel = max(0.0, time.time() - float(started_at or time.time()))
+        raw = {
+            "f": frame_idx,
+            "t": round(t_rel, 1),
+            "l": status.get("layer_num"),
+            "p": status.get("progress"),
+            "n": round(temps["nozzle"], 1) if temps.get("nozzle") is not None else None,
+            "nt": round(temps["nozzle_target"], 1) if temps.get("nozzle_target") is not None else None,
+            "b": round(temps["bed"], 1) if temps.get("bed") is not None else None,
+            "bt": round(temps["bed_target"], 1) if temps.get("bed_target") is not None else None,
+            "c": round(temps["chamber"], 1) if temps.get("chamber") is not None else None,
+            "at": round(ams0["temp"], 1) if ams0.get("temp") is not None else None,
+            "ah": round(ams0["humidity_pct"], 1) if ams0.get("humidity_pct") is not None else None,
+            "fp": round(fans["part"], 1) if fans.get("part") is not None else None,
+            "fa": round(fans["aux"], 1) if fans.get("aux") is not None else None,
+            "fc": round(fans["chamber"], 1) if fans.get("chamber") is not None else None,
+            "sp": status.get("speed_pct"),
+            "sl": status.get("active_slot"),
+            "st": status.get("stage_label"),
+        }
+        return {k: v for k, v in raw.items() if v is not None}
+
+    def _printer_name(self, printer_id):
+        try:
+            pr = self.printer_mgr.get(printer_id)
+            return pr.get("name") or printer_id
+        except Exception:
+            return printer_id
+
+    def _load_meta_entry(self, printer_id, fn, require_video=False):
+        pdir = self._printer_dir(printer_id)
+        jpath = os.path.join(pdir, fn)
+        try:
+            with open(jpath, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict) or fn.endswith(".telemetry.json"):
+            return None
+        cid = meta.get("clip_id") or fn[:-5]
+        safe_pr = _safe_id(printer_id)
+        mp4 = os.path.join(pdir, cid + ".mp4")
+        has_video = os.path.isfile(mp4) and os.path.getsize(mp4) > 0
+        if require_video and not has_video:
+            return None
+        tpath = os.path.join(pdir, cid + ".telemetry.json")
+        has_telemetry = bool(meta.get("has_telemetry")) or os.path.isfile(tpath)
+        poster = os.path.join(pdir, cid + ".jpg")
+        has_poster = os.path.isfile(poster) or (has_video and bool(self.ffmpeg))
+        entry = dict(meta)
+        entry["clip_id"] = cid
+        entry["printer_id"] = entry.get("printer_id") or printer_id
+        entry["printer_name"] = entry.get("printer_name") or self._printer_name(printer_id)
+        entry["has_video"] = has_video
+        entry["size_bytes"] = os.path.getsize(mp4) if has_video else 0
+        entry["url"] = ("/api/videos/%s/%s.mp4" % (safe_pr, cid)) if has_video else None
+        entry["poster_url"] = ("/api/videos/%s/%s.jpg" % (safe_pr, cid)) if has_poster else None
+        entry["has_telemetry"] = has_telemetry
+        entry["fps"] = int(entry.get("fps") or 12)
+        return entry
+
     def list_clips(self, printer_id, limit=15):
         pdir = self._printer_dir(printer_id)
         if not os.path.isdir(pdir):
             return []
         clips = []
         for fn in os.listdir(pdir):
-            if not fn.endswith(".json"):
+            if not fn.endswith(".json") or fn.endswith(".telemetry.json"):
                 continue
-            jpath = os.path.join(pdir, fn)
-            try:
-                with open(jpath, encoding="utf-8") as fh:
-                    meta = json.load(fh)
-            except (OSError, ValueError):
-                continue
-            cid = meta.get("clip_id") or fn[:-5]
-            mp4 = os.path.join(pdir, cid + ".mp4")
-            if not os.path.isfile(mp4) or os.path.getsize(mp4) <= 0:
-                continue
-            meta["clip_id"] = cid
-            meta["size_bytes"] = os.path.getsize(mp4)
-            meta["url"] = "/api/videos/%s/%s.mp4" % (_safe_id(printer_id), cid)
-            clips.append(meta)
+            entry = self._load_meta_entry(printer_id, fn, require_video=True)
+            if entry:
+                clips.append(entry)
         clips.sort(key=lambda c: float(c.get("created_at") or 0), reverse=True)
         return clips[:limit]
+
+    def list_history(self, printer_id=None, kind=None, limit=50):
+        pids = [printer_id] if printer_id else [pr["id"] for pr in self.printer_mgr.printers]
+        items = []
+        for pid in pids:
+            pdir = self._printer_dir(pid)
+            if not os.path.isdir(pdir):
+                continue
+            for fn in os.listdir(pdir):
+                if not fn.endswith(".json") or fn.endswith(".telemetry.json"):
+                    continue
+                entry = self._load_meta_entry(pid, fn, require_video=False)
+                if not entry:
+                    continue
+                if kind and entry.get("kind") != kind:
+                    continue
+                items.append(entry)
+        items.sort(key=lambda c: float(c.get("created_at") or 0), reverse=True)
+        return items[:limit]
+
+    def get_history_detail(self, printer_id, clip_id):
+        safe_pr = _safe_id(printer_id)
+        safe_clip = _safe_id(clip_id)
+        base = os.path.abspath(self.videos_dir)
+        pdir = os.path.abspath(os.path.join(base, safe_pr))
+        if not pdir.startswith(base + os.sep) or not os.path.isdir(pdir):
+            return None
+        entry = self._load_meta_entry(printer_id, safe_clip + ".json", require_video=False)
+        if not entry:
+            return None
+        tpath = os.path.abspath(os.path.join(pdir, safe_clip + ".telemetry.json"))
+        samples = []
+        if tpath.startswith(base + os.sep) and os.path.isfile(tpath):
+            try:
+                with open(tpath, encoding="utf-8") as fh:
+                    tdata = json.load(fh)
+                if isinstance(tdata, dict) and isinstance(tdata.get("samples"), list):
+                    samples = tdata["samples"]
+                elif isinstance(tdata, list):
+                    samples = tdata
+            except (OSError, ValueError):
+                samples = []
+        entry["telemetry"] = {
+            "fps": int(entry.get("fps") or 12),
+            "samples": samples,
+        }
+        return entry
 
     def resolve_clip_path(self, printer_id, clip_id):
         safe_pr = _safe_id(printer_id)
@@ -177,6 +280,47 @@ class VideoRecorderManager:
         if not path.startswith(base + os.sep) or not os.path.isfile(path):
             return None
         return path
+
+    def resolve_poster_path(self, printer_id, clip_id):
+        safe_pr = _safe_id(printer_id)
+        safe_clip = _safe_id(clip_id)
+        base = os.path.abspath(self.videos_dir)
+        pdir = os.path.abspath(os.path.join(base, safe_pr))
+        if not pdir.startswith(base + os.sep):
+            return None
+        jpg = os.path.abspath(os.path.join(pdir, safe_clip + ".jpg"))
+        if jpg.startswith(base + os.sep) and os.path.isfile(jpg) and os.path.getsize(jpg) > 0:
+            return jpg
+        mp4 = os.path.abspath(os.path.join(pdir, safe_clip + ".mp4"))
+        if not (mp4.startswith(base + os.sep) and os.path.isfile(mp4) and self.ffmpeg):
+            return None
+        # Lazily extract a single poster frame near the end of an existing MP4 clip
+        tmp_jpg = jpg + ".tmp.jpg"
+        try:
+            with self._render_lock:
+                if os.path.isfile(jpg) and os.path.getsize(jpg) > 0:
+                    return jpg
+                proc = subprocess.run(
+                    [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                     "-sseof", "-2", "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if proc.returncode != 0 or not os.path.isfile(tmp_jpg):
+                    proc = subprocess.run(
+                        [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                         "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                if os.path.isfile(tmp_jpg) and os.path.getsize(tmp_jpg) > 0:
+                    os.replace(tmp_jpg, jpg)
+                    return jpg
+        except Exception:
+            try:
+                if os.path.exists(tmp_jpg):
+                    os.remove(tmp_jpg)
+            except OSError:
+                pass
+        return None
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
@@ -191,9 +335,6 @@ class VideoRecorderManager:
     def _loop(self):
         while not self._stop.wait(self.poll_s):
             for pr in list(self.printer_mgr.printers):
-                pid = pr["id"]
-                if self.get_mode(pid) == "off":
-                    continue
                 try:
                     self.tick_printer(pr)
                 except Exception:
@@ -205,7 +346,14 @@ class VideoRecorderManager:
             shutil.rmtree(rdir, ignore_errors=True)
         os.makedirs(rdir, exist_ok=True)
 
-    def _capture_frame(self, pr, printer_id, st):
+    def _append_telemetry_line(self, printer_id, sample):
+        rdir = self._ring_dir(printer_id)
+        os.makedirs(rdir, exist_ok=True)
+        tlog = os.path.join(rdir, "telemetry.jsonl")
+        with open(tlog, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
+
+    def _capture_frame(self, pr, printer_id, st, status):
         jpg, stamp = self.printer_mgr.fetch_camera_snapshot(pr)
         if not jpg:
             return False
@@ -219,13 +367,16 @@ class VideoRecorderManager:
             fh.write(jpg)
         st["frame_count"] = idx + 1
         st["last_stamp"] = stamp or ("%.3f" % time.time())
+        try:
+            self._append_telemetry_line(printer_id, self._sample_telemetry(status, idx, st.get("started_at")))
+            st["sample_count"] = int(st.get("sample_count") or 0) + 1
+        except Exception:
+            pass
         return True
 
     def tick_printer(self, pr):
         pid = pr["id"]
         mode = self.get_mode(pid)
-        if mode == "off":
-            return
         status = self.printer_mgr.get_status(pr, include_plug=False)
         if not status.get("connected"):
             return
@@ -243,6 +394,7 @@ class VideoRecorderManager:
                     self._clear_ring(pid)
                     st["recording"] = True
                     st["frame_count"] = 0
+                    st["sample_count"] = 0
                     st["last_stamp"] = None
                     st["print_name"] = task_name or "Print"
                     st["started_at"] = time.time()
@@ -251,31 +403,45 @@ class VideoRecorderManager:
                 st["total_layers"] = int(status.get("total_layers") or st.get("total_layers") or 0)
                 if task_name:
                     st["print_name"] = task_name
-                try:
-                    self._capture_frame(pr, pid, st)
-                except Exception as e:
-                    st["last_error"] = str(e)
+                captured = False
+                if mode != "off":
+                    try:
+                        captured = self._capture_frame(pr, pid, st, status)
+                    except Exception as e:
+                        st["last_error"] = str(e)
+                if not captured:
+                    # Still record telemetry sample even when video mode is off or frame stamp didn't advance
+                    try:
+                        f_ref = max(0, int(st.get("frame_count") or 0) - 1) if mode != "off" else None
+                        self._append_telemetry_line(pid, self._sample_telemetry(status, f_ref, st.get("started_at")))
+                        st["sample_count"] = int(st.get("sample_count") or 0) + 1
+                    except Exception:
+                        pass
             elif st["recording"] and prev_state in ACTIVE_STATES:
                 st["recording"] = False
-                should_save = (
+                want_video = (
                     (cur_state == "FAILED" and mode in ("hifps", "hifps_fail"))
                     or (cur_state == "FINISH" and mode == "hifps")
-                )
-                if should_save and st["frame_count"] >= 2 and self.ffmpeg:
+                ) and st["frame_count"] >= 2 and bool(self.ffmpeg)
+                want_history = want_video or (cur_state in ("FINISH", "FAILED") and int(st.get("sample_count") or 0) >= 2)
+                if want_history:
                     kind = "failure" if cur_state == "FAILED" else "print"
                     clip_id = "%s_%s" % (kind, time.strftime("%Y%m%d_%H%M%S"))
                     stage_dir = os.path.join(self._printer_dir(pid), ".stage_" + clip_id)
                     rdir = self._ring_dir(pid)
                     if os.path.isdir(rdir):
                         shutil.move(rdir, stage_dir)
-                    st["rendering"] = True
+                    st["rendering"] = bool(want_video)
                     render_job = {
                         "printer_id": pid,
+                        "printer_name": pr.get("name") or pid,
                         "clip_id": clip_id,
                         "kind": kind,
+                        "want_video": want_video,
                         "stage_dir": stage_dir,
                         "name": st["print_name"] or "Print",
                         "frame_count": int(st["frame_count"]),
+                        "sample_count": int(st.get("sample_count") or 0),
                         "layer_num": int(st["last_layer"] or 0),
                         "total_layers": int(st["total_layers"] or 0),
                         "started_at": st["started_at"],
@@ -283,41 +449,87 @@ class VideoRecorderManager:
                 else:
                     self._clear_ring(pid)
                 st["frame_count"] = 0
+                st["sample_count"] = 0
 
         if render_job:
             threading.Thread(target=self._render_worker, args=(render_job,), daemon=True).start()
+
+    @staticmethod
+    def _read_staged_telemetry(stage_dir):
+        tlog = os.path.join(stage_dir, "telemetry.jsonl")
+        if not os.path.isfile(tlog):
+            return []
+        samples = []
+        try:
+            with open(tlog, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        samples.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError:
+            return []
+        return samples
 
     def _render_worker(self, job):
         pid = job["printer_id"]
         cid = job["clip_id"]
         stage_dir = job["stage_dir"]
+        want_video = bool(job.get("want_video", True))
         pdir = self._printer_dir(pid)
         os.makedirs(pdir, exist_ok=True)
         out_mp4 = os.path.join(pdir, cid + ".mp4")
         tmp_mp4 = out_mp4 + ".tmp.mp4"
+        out_jpg = os.path.join(pdir, cid + ".jpg")
         meta_path = os.path.join(pdir, cid + ".json")
+        tele_path = os.path.join(pdir, cid + ".telemetry.json")
         fps = 12
         try:
+            samples = self._read_staged_telemetry(stage_dir)
             with self._render_lock:
-                cmd = [
-                    self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-framerate", str(fps),
-                    "-i", os.path.join(stage_dir, "f_%06d.jpg"),
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                    "-preset", "veryfast", "-crf", "23",
-                    tmp_mp4,
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-                if proc.returncode != 0 or not os.path.isfile(tmp_mp4):
-                    raise RuntimeError(proc.stderr.strip() or ("ffmpeg exit %d" % proc.returncode))
-                os.replace(tmp_mp4, out_mp4)
+                has_video = False
+                if want_video:
+                    cmd = [
+                        self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-framerate", str(fps),
+                        "-i", os.path.join(stage_dir, "f_%06d.jpg"),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                        "-preset", "veryfast", "-crf", "23",
+                        tmp_mp4,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+                    if proc.returncode != 0 or not os.path.isfile(tmp_mp4):
+                        raise RuntimeError(proc.stderr.strip() or ("ffmpeg exit %d" % proc.returncode))
+                    os.replace(tmp_mp4, out_mp4)
+                    has_video = True
+                    # Copy representative poster frame (~80% through print)
+                    p_idx = max(0, min(job["frame_count"] - 1, int(job["frame_count"] * 0.8)))
+                    p_src = os.path.join(stage_dir, "f_%06d.jpg" % p_idx)
+                    if os.path.isfile(p_src):
+                        shutil.copy2(p_src, out_jpg)
+                if samples:
+                    with open(tele_path, "w", encoding="utf-8") as fh:
+                        json.dump({"fps": fps, "samples": samples}, fh, separators=(",", ":"))
+                now = time.time()
+                started_at = float(job.get("started_at") or now)
                 meta = {
                     "clip_id": cid,
+                    "printer_id": pid,
+                    "printer_name": job.get("printer_name") or self._printer_name(pid),
                     "kind": job["kind"],
                     "name": job["name"],
-                    "created_at": time.time(),
-                    "duration_s": round(job["frame_count"] / float(fps), 1),
-                    "frame_count": job["frame_count"],
+                    "created_at": now,
+                    "started_at": started_at,
+                    "print_duration_s": round(max(0.0, now - started_at), 1),
+                    "has_video": has_video,
+                    "fps": fps,
+                    "duration_s": round(job["frame_count"] / float(fps), 1) if has_video else 0.0,
+                    "frame_count": job["frame_count"] if has_video else 0,
+                    "has_telemetry": bool(samples),
+                    "sample_count": len(samples),
                     "layer_num": job["layer_num"],
                     "total_layers": job["total_layers"],
                 }
@@ -345,7 +557,7 @@ class VideoRecorderManager:
                 st = self._state.setdefault(pid, self._new_printer_state())
                 st["rendering"] = False
 
-    def _prune_old(self, printer_id, keep_print=10, keep_failure=5):
+    def _prune_old(self, printer_id, keep_print=10, keep_failure=5, keep_history=30):
         clips = self.list_clips(printer_id, limit=200)
         prints = [c for c in clips if c.get("kind") != "failure"]
         fails = [c for c in clips if c.get("kind") == "failure"]
@@ -354,7 +566,17 @@ class VideoRecorderManager:
             cid = victim.get("clip_id")
             if not cid:
                 continue
-            for ext in (".mp4", ".json"):
+            for ext in (".mp4", ".jpg"):
+                try:
+                    os.remove(os.path.join(pdir, cid + ext))
+                except OSError:
+                    pass
+        all_hist = self.list_history(printer_id=printer_id, limit=200)
+        for victim in all_hist[keep_history:]:
+            cid = victim.get("clip_id")
+            if not cid:
+                continue
+            for ext in (".mp4", ".jpg", ".json", ".telemetry.json"):
                 try:
                     os.remove(os.path.join(pdir, cid + ext))
                 except OSError:

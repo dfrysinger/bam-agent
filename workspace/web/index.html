@@ -82,6 +82,21 @@
   <div id="layout">
     <div id="mob-scrim" class="mob-scrim hidden"></div>
     <aside id="left-panel">
+      <!-- Printers & Print History Quick Nav (scales 1 -> N printers; always accessible from hamburger menu) -->
+      <div id="sidebar-printers-section" class="section sb-printers-section">
+        <div id="sb-printers-list" class="sb-printers-list"></div>
+        <button id="btn-open-history" class="sb-history-btn" title="Browse chronological print history, videos & telemetry">
+          <span class="sb-hist-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>Print History</span>
+          </span>
+          <span class="sb-hist-right">
+            <span id="sb-history-badge" class="badge">0</span>
+            <span class="sb-chev">›</span>
+          </span>
+        </button>
+      </div>
+
       <!-- Print Plates sidebar (Plates list + Lint Findings) -->
       <div id="print-sidebar" class="panel-group hidden">
         <div class="section plates-section">
@@ -546,6 +561,10 @@
   <!-- Full-Screen Live Printing Dashboard (Camera + Interactive Live 3D Sliced/Model + Controls + Automation) -->
   <div id="printer-dashboard-scrim" class="pd-scrim hidden"></div>
   <section id="printer-dashboard" class="printer-dashboard hidden" role="dialog" aria-modal="true" aria-label="Printer Dashboard"></section>
+
+  <!-- Full-Screen Chronological Print History (All Printers + Video Player + Synced Telemetry Graph) -->
+  <div id="print-history-scrim" class="pd-scrim hidden"></div>
+  <section id="print-history" class="print-history hidden" role="dialog" aria-modal="true" aria-label="Print History"></section>
 
   <!-- Centered Blocking Processing Overlay (prevents conflicting selections/edits while plate ops run) -->
   <div id="plate-busy-overlay" class="plate-busy-overlay hidden" role="status" aria-live="polite" aria-busy="true">

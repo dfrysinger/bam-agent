@@ -810,14 +810,14 @@ export function createPrintUI(ctx) {
 
       <!-- 2-Up Hardware Cards (Clean 2-line layout: Printer + Build Plate) -->
       <div class="pd-hw-grid">
-        <div class="pd-hw-card ${isBooting || isBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} ${multiPrinter ? 'clickable' : ''}" id="pd-printer-card">
+        <div class="pd-hw-card ${isBooting || isBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} clickable" id="pd-printer-card" title="${multiPrinter ? 'Switch printer or open dashboard' : 'Open printer dashboard'}">
           <div class="pd-hw-top">
             <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
               <strong>${esc(pr.name)}${amsOffline ? ' <span class="pd-ams-warn-tag">⚠ AMS</span>' : ''}</strong>
               <span class="${isBooting || isBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok')}">${printerSubLine}</span>
             </div>
-            ${multiPrinter ? chevronHtml(false) : ''}
+            ${multiPrinter ? chevronHtml(false) : '<span class="pd-card-chev" aria-hidden="true">›</span>'}
           </div>
           ${showBootBar ? `<div class="pd-boot-track"><div class="pd-boot-fill" id="pd-boot-fill"></div></div>` : ''}
         </div>
@@ -1179,9 +1179,15 @@ export function createPrintUI(ctx) {
     });
 
     // Hardware cards & inline recovery
-    if (multiPrinter) {
-      el.querySelector('#pd-printer-card').onclick = () => { subView = 'printers'; renderDrawer(); };
-    }
+    el.querySelector('#pd-printer-card').onclick = () => {
+      if (multiPrinter) {
+        subView = 'printers';
+        renderDrawer();
+      } else {
+        closeDrawer();
+        onOpenDashboard?.(pr.id);
+      }
+    };
     el.querySelector('#pd-plate-card').onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
     el.querySelectorAll('[data-pick-bed]').forEach((b) => {
       b.onclick = async () => {
@@ -1483,7 +1489,10 @@ export function createPrintUI(ctx) {
               <strong>${esc(p.name)}</strong>
               <div class="pd-tray-sub">${esc(p.model)}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
             </div>
-            ${p.id === curId ? '<span class="pd-rfid">Selected</span>' : `<button class="pd-edit-btn" data-sel-pr="${esc(p.id)}">Use</button>`}
+            <div class="pd-pr-acts">
+              ${p.id === curId ? '<span class="pd-rfid">Selected</span>' : `<button class="pd-edit-btn" data-sel-pr="${esc(p.id)}">Use</button>`}
+              <button class="pd-edit-btn pd-dash-btn" data-open-dash="${esc(p.id)}" title="Open ${esc(p.name)} Dashboard">Details ›</button>
+            </div>
           </div>
         `).join('')}
       </div>
@@ -1497,6 +1506,13 @@ export function createPrintUI(ctx) {
           subView = 'main';
           await refreshContext(b.dataset.selPr);
         } catch (e) { toast(e.message, 2800); }
+      };
+    });
+    el.querySelectorAll('[data-open-dash]').forEach((b) => {
+      b.onclick = () => {
+        const pid = b.dataset.openDash;
+        closeDrawer();
+        onOpenDashboard?.(pid);
       };
     });
   }

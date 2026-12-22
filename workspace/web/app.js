@@ -6,6 +6,7 @@ import { AssemblyView } from './assembly_view.js';
 import { createPlatesUI } from './plates_ui.js';
 import { createPrintUI } from './print_ui.js';
 import { createDashboardUI } from './dashboard_ui.js';
+import { createHistoryUI } from './history_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 
@@ -5403,12 +5404,73 @@ platesUI = createPlatesUI({
   },
 });
 
+const historyUI = createHistoryUI({
+  $,
+  toast,
+  onOpenDashboard: (prId) => dashboardUI.open(prId),
+});
+window.__bamHistory = historyUI;
+
 const dashboardUI = createDashboardUI({
   $,
   toast,
   onOpenPrintDrawer: () => printUI?.openDrawer({ speculative: true }),
+  onOpenHistory: (opts) => historyUI.open(opts),
 });
 window.__bamDashboard = dashboardUI;
+
+function sidebarPrinterStatusMeta(p) {
+  if (!p.connected) return { cls: 'off', label: p.plug_state === 'OFF' ? 'Off' : 'Offline' };
+  const ps = String(p.state || '').toUpperCase();
+  if (ps === 'RUNNING') return { cls: 'printing', label: `Printing${p.progress != null ? ` ${Math.round(p.progress)}%` : ''}` };
+  if (ps === 'PREPARE' || ps === 'SLICING') return { cls: 'printing', label: p.stage_label || 'Preparing' };
+  if (ps === 'PAUSE' || ps === 'PAUSED') return { cls: 'paused', label: 'Paused' };
+  if (ps === 'FAILED') return { cls: 'error', label: 'Failed' };
+  if (ps === 'FINISH') return { cls: 'done', label: 'Finished' };
+  if (p.drying) return { cls: 'drying', label: 'AMS Drying' };
+  return { cls: 'idle', label: 'Ready' };
+}
+
+async function refreshSidebarPrinters() {
+  try {
+    const r = await fetch('/api/printers/overview', { cache: 'no-store' });
+    if (!r.ok) return;
+    const data = await r.json();
+    const listEl = $('sb-printers-list');
+    if (listEl) {
+      const prs = data.printers || [];
+      listEl.innerHTML = prs.map((p) => {
+        const sm = sidebarPrinterStatusMeta(p);
+        const safeName = String(p.name || p.id).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        const safeLbl = String(sm.label).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        return `<button class="sb-printer-row" data-sb-printer="${encodeURIComponent(p.id)}">`
+          + `<span class="sb-pr-left"><span class="db-status-dot ${sm.cls}"></span><span class="sb-pr-name">${safeName}</span></span>`
+          + `<span class="sb-pr-right"><span class="sb-pr-state ${sm.cls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
+          + `</button>`;
+      }).join('');
+      listEl.querySelectorAll('[data-sb-printer]').forEach((b) => {
+        b.onclick = () => {
+          const pid = decodeURIComponent(b.dataset.sbPrinter);
+          setMobDrawer(null);
+          dashboardUI.open(pid);
+        };
+      });
+    }
+    const hb = $('sb-history-badge');
+    if (hb) hb.textContent = String(data.history_count || 0);
+  } catch (_) {}
+}
+$('btn-open-history')?.addEventListener('click', () => {
+  setMobDrawer(null);
+  historyUI.open();
+});
+$('btn-mob-left')?.addEventListener('click', () => {
+  if (mobDrawer === 'left') refreshSidebarPrinters();
+});
+refreshSidebarPrinters();
+setInterval(() => {
+  if (!document.hidden) refreshSidebarPrinters();
+}, 20000);
 
 printUI = createPrintUI({
   $,

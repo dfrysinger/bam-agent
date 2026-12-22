@@ -147,8 +147,68 @@ def test_gcode_bed_type_verification():
     print("PASS test_gcode_bed_type_verification")
 
 
+def test_history_telemetry_capture_and_detail():
+    import shutil
+    import time
+
+    class FakePM:
+        printers = [{"id": "p1s-default", "name": "P1S", "gateway_url": "http://127.0.0.1:8010"}]
+        def __init__(self):
+            self.status = {}
+            self.snap = (b"\xff\xd8\xff\xe0jpg", "t1")
+        def get(self, pid):
+            return self.printers[0]
+        def get_status(self, pr, include_plug=False):
+            return self.status
+        def fetch_camera_snapshot(self, pr):
+            return self.snap
+
+    tmp = tempfile.mkdtemp(prefix="bam_hist_test_")
+    try:
+        pm = FakePM()
+        vr = video_recorder.VideoRecorderManager(pm, videos_dir=os.path.join(tmp, "vids"), config_path=os.path.join(tmp, "auto.json"))
+        vr.ffmpeg = None  # force telemetry-only history path cleanly without spawning ffmpeg
+        vr.set_mode("p1s-default", "off")
+
+        pm.status = {
+            "connected": True, "state": "RUNNING", "subtask_name": "Telemetry Test Print",
+            "layer_num": 1, "total_layers": 20, "progress": 5, "speed_pct": 100, "active_slot": "A1",
+            "stage_label": "Printing",
+            "temperatures": {"nozzle": 220.0, "nozzle_target": 220.0, "bed": 65.0, "bed_target": 65.0, "chamber": 29.0},
+            "fans": {"part": 40.0, "aux": 20.0, "chamber": 60.0},
+            "ams_units": [{"temp": 21.5, "humidity_pct": 14.0}],
+        }
+        vr.tick_printer(pm.printers[0])
+
+        pm.status = dict(pm.status, layer_num=10, progress=50,
+                         temperatures={"nozzle": 220.0, "nozzle_target": 220.0, "bed": 65.0, "bed_target": 65.0, "chamber": 33.0},
+                         fans={"part": 100.0, "aux": 50.0, "chamber": 70.0})
+        vr.tick_printer(pm.printers[0])
+
+        pm.status = dict(pm.status, state="FINISH", layer_num=20, progress=100)
+        vr.tick_printer(pm.printers[0])
+        time.sleep(0.15)
+
+        hist = vr.list_history()
+        assert len(hist) == 1
+        assert hist[0]["name"] == "Telemetry Test Print"
+        assert hist[0]["has_telemetry"] is True
+        assert hist[0]["sample_count"] == 2
+
+        detail = vr.get_history_detail("p1s-default", hist[0]["clip_id"])
+        assert detail is not None
+        samples = detail["telemetry"]["samples"]
+        assert len(samples) == 2
+        assert samples[0]["b"] == 65.0 and samples[0]["fp"] == 40.0 and samples[0]["ah"] == 14.0
+        assert samples[1]["c"] == 33.0 and samples[1]["fp"] == 100.0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS test_history_telemetry_capture_and_detail")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
     test_video_recorder_dedup_and_clip_safety()
     test_gcode_bed_type_verification()
+    test_history_telemetry_capture_and_detail()

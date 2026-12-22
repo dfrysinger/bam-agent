@@ -65,7 +65,7 @@ async function apiPost(url, body) {
   return data;
 }
 
-export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
+export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory }) {
   let isOpen = false;
   let printerId = 'p1s-default';
   let dash = null;
@@ -779,18 +779,19 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
                 </div>
               ` : ''}
 
-              ${clips.length ? `
-                <div class="db-clips-list">
-                  <div class="db-clips-hdr">Recent Clips (${clips.length})</div>
-                  ${clips.slice(0, 5).map((c) => `
-                    <button class="db-clip-row" data-clip-url="${esc(c.url)}" data-clip-title="${esc(c.name || c.clip_id)}">
-                      <span class="db-clip-badge ${c.kind === 'failure' ? 'fail' : 'ok'}">${c.kind === 'failure' ? 'Failure' : 'Print'}</span>
-                      <span class="db-clip-name">${esc(c.name || c.clip_id)}</span>
-                      <span class="db-clip-meta">${esc(fmtSeconds(c.duration_s || 0))} · ${esc(fmtBytes(c.size_bytes))} · ${esc(fmtRelTime(c.created_at))}</span>
-                    </button>
-                  `).join('')}
+              <div class="db-clips-list">
+                <div class="db-clips-hdr-row">
+                  <div class="db-clips-hdr">Recent Recordings${clips.length ? ` (${clips.length})` : ''}</div>
+                  <button class="db-link-btn" data-act="open-history">View All History →</button>
                 </div>
-              ` : ''}
+                ${clips.length ? clips.slice(0, 3).map((c) => `
+                  <button class="db-clip-row" data-clip-id="${esc(c.clip_id)}" data-clip-url="${esc(c.url || '')}" data-clip-title="${esc(c.name || c.clip_id)}">
+                    <span class="db-clip-badge ${c.kind === 'failure' ? 'fail' : 'ok'}">${c.kind === 'failure' ? 'Failure' : 'Print'}</span>
+                    <span class="db-clip-name">${esc(c.name || c.clip_id)}</span>
+                    <span class="db-clip-meta">${esc(fmtSeconds(c.duration_s || 0))} · ${esc(fmtBytes(c.size_bytes))} · ${esc(fmtRelTime(c.created_at))}</span>
+                  </button>
+                `).join('') : '<div class="db-muted" style="font-size:12px">No recordings yet — completed prints appear here.</div>'}
+              </div>
             </section>
           `}
         </div>
@@ -965,8 +966,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
       btn.addEventListener('click', () => updateVideoMode(btn.dataset.vidMode));
     });
 
-    el.querySelectorAll('[data-clip-url]').forEach((btn) => {
+    el.querySelectorAll('[data-clip-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (onOpenHistory) {
+          const cid = btn.dataset.clipId;
+          close();
+          onOpenHistory({ printerId, clipId: cid });
+          return;
+        }
         activeClipUrl = btn.dataset.clipUrl;
         activeClipTitle = btn.dataset.clipTitle;
         render();
@@ -980,6 +987,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer }) {
         else if (a === 'open-print-drawer') {
           close();
           onOpenPrintDrawer?.();
+        } else if (a === 'open-history') {
+          close();
+          onOpenHistory?.({ printerId });
         } else if (a === 'cam-fullscreen') {
           enterCamFullscreen();
         } else if (a === 'exit-cam-fullscreen') {

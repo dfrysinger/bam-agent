@@ -4444,6 +4444,67 @@ class Handler(BaseHTTPRequestHandler):
                 "clips": HUB.video_mgr.list_clips(pr_id, limit=20),
             })
             return
+        if p == "/api/printers/overview":
+            pr_list = []
+            for pr in HUB.printer_mgr.printers:
+                st = HUB.printer_mgr.get_status(pr, include_plug=True)
+                pr_list.append({
+                    "id": pr["id"],
+                    "name": pr["name"],
+                    "model": pr.get("model") or "P1S",
+                    "asset": pr.get("asset") or "printer-p1s.png",
+                    "connected": bool(st.get("connected")),
+                    "state": st.get("state") or "UNKNOWN",
+                    "stage_label": st.get("stage_label") or "",
+                    "progress": st.get("progress"),
+                    "busy": bool(st.get("busy")),
+                    "drying": bool(st.get("drying")),
+                    "plug_state": st.get("plug_state") or "UNKNOWN",
+                    "subtask_name": st.get("subtask_name") or "",
+                })
+            hist_count = len(HUB.video_mgr.list_history(limit=200))
+            self._send_json(200, {
+                "ok": True,
+                "selected_printer_id": HUB.orchestrator.selected_printer_id,
+                "printers": pr_list,
+                "history_count": hist_count,
+            })
+            return
+        if p == "/api/history":
+            pr_f = (qs.get("printer_id", [""])[0] or None)
+            kind_f = (qs.get("kind", [""])[0] or None)
+            try:
+                lim = max(1, min(200, int(qs.get("limit", ["50"])[0])))
+            except ValueError:
+                lim = 50
+            items = HUB.video_mgr.list_history(printer_id=pr_f, kind=kind_f, limit=lim)
+            self._send_json(200, {
+                "ok": True,
+                "items": items,
+                "printers": HUB.printer_mgr.list_public(),
+                "total": len(items),
+            })
+            return
+        if p.startswith("/api/history/"):
+            rel = p[len("/api/history/"):]
+            parts_h = [urllib.parse.unquote(x) for x in rel.split("/") if x]
+            if len(parts_h) == 2:
+                detail = HUB.video_mgr.get_history_detail(parts_h[0], parts_h[1])
+                if detail:
+                    self._send_json(200, {"ok": True, "item": detail})
+                    return
+            self._send_json(404, {"ok": False, "error": "history item not found"})
+            return
+        if p.startswith("/api/videos/") and p.endswith(".jpg"):
+            rel = p[len("/api/videos/"):-len(".jpg")]
+            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
+            if len(parts_v) == 2:
+                fpath = HUB.video_mgr.resolve_poster_path(parts_v[0], parts_v[1])
+                if fpath:
+                    self._send_bytes(200, open(fpath, "rb").read(), "image/jpeg", cache_control="private, max-age=3600")
+                    return
+            self._send_json(404, {"ok": False, "error": "poster not found"})
+            return
         if p.startswith("/api/videos/") and p.endswith(".mp4"):
             rel = p[len("/api/videos/"):-len(".mp4")]
             parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]

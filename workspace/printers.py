@@ -496,6 +496,11 @@ class PrinterManager:
                 "nozzle_target": _opt_float(temps.get("nozzle_target")) if connected else None,
                 "chamber": _opt_float(temps.get("chamber")) if connected else None,
             },
+            "fans": {
+                "part": _opt_float(((live or {}).get("fans") or {}).get("part")) if connected else None,
+                "aux": _opt_float(((live or {}).get("fans") or {}).get("aux")) if connected else None,
+                "chamber": _opt_float(((live or {}).get("fans") or {}).get("chamber")) if connected else None,
+            },
             "ams_online": ams_online,
             "ams_cached": cached,
             "trays": merged_trays,
