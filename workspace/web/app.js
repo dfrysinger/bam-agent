@@ -757,23 +757,29 @@ function formatDuration(sec) {
 let lastHandledLoadedVersion = -1;
 
 async function ensurePrintPlateActive(plateId) {
-  if (plateId && plateId !== state?.active_plate_id && (state?.plates || []).some((p) => p.id === plateId)) {
+  if (plateId) {
+    const exists = (state?.plates || []).some((p) => p.id === plateId);
+    if (!exists) return false;
+  }
+  if (plateId && plateId !== state?.active_plate_id) {
     const r = await fetch('/api/plates/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ plate_id: plateId }),
     });
-    if (r.ok) {
-      const d = await r.json();
-      if (d?.state) {
-        await handleLoaded(d.state);
-        return;
-      }
+    if (!r.ok) return false;
+    const d = await r.json();
+    if (d?.state) {
+      await handleLoaded(d.state);
     }
+  }
+  if (inFlightPrintLoad?.promise) {
+    await inFlightPrintLoad.promise;
   }
   if (state?.world !== 'print' && state?.has_print_world) {
     await switchWorld('print', true);
   }
+  return !plateId || state?.active_plate_id === plateId;
 }
 
 async function zoomIntoPin(pin) {
@@ -781,7 +787,11 @@ async function zoomIntoPin(pin) {
   closePinPopover();
   if (isMobileViewport()) setMobDrawer(null);
   if (pin.mode === 'print' || pin.mode === 'slice') {
-    await ensurePrintPlateActive(pin.plate_id);
+    const ok = await ensurePrintPlateActive(pin.plate_id);
+    if (!ok) {
+      toast('That pin’s plate is no longer open', 2400);
+      return;
+    }
     if (printView.slice3d && pin.layer != null) {
       if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
       const layers = getLayerList();
@@ -1901,7 +1911,10 @@ function renderPins() {
     el.className = `pin-row ${pin.author}`;
     if (pendingPin?.id === pin.id) el.classList.add('active-pin');
     const pinPlate = pin.plate_id ? (state?.plates || []).find((p) => p.id === pin.plate_id) : null;
-    const plateTag = pinPlate ? `P${pinPlate.plate_num} · ` : (pin.mode === 'assembly' ? 'Asm · ' : '');
+    const plLabel = pinPlate
+      ? (pinPlate.name && !pinPlate.name.toLowerCase().startsWith('plate ') ? pinPlate.name : `P${pinPlate.plate_num}`)
+      : (pin.plate_name || (pin.mode === 'assembly' ? 'Asm' : ''));
+    const plateTag = plLabel ? `${plLabel} · ` : '';
     const loc = pin.layer != null ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
     const heading = pin.title || pin.part_name || pin.part_id || loc;
     el.innerHTML = `
@@ -1917,7 +1930,11 @@ function renderPins() {
       if (isMobileViewport()) setMobDrawer(null);
       if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
-        await ensurePrintPlateActive(pin.plate_id);
+        const ok = await ensurePrintPlateActive(pin.plate_id);
+        if (!ok) {
+          toast('That pin’s plate is no longer open', 2400);
+          return;
+        }
         if (printView.slice3d && pin.layer != null) {
           if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
           const layers = getLayerList();

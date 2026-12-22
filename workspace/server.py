@@ -363,6 +363,7 @@ class WorkspaceHub:
                 "assembly_file": self.state.get("assembly_file"),
                 "plates": [
                     {
+                        "id": pl["id"],
                         "file": pl["file"],
                         "plate_num": pl["plate_num"],
                         "view_state": pl.get("view_state"),
@@ -427,6 +428,7 @@ class WorkspaceHub:
                     defer_asm_file = asm_file
             plates = data.get("plates") or []
             loaded_any_plate = False
+            old_plate_id_map = {}
             for idx, pl in enumerate(plates):
                 pf = pl.get("file")
                 if pf and os.path.exists(pf):
@@ -434,10 +436,12 @@ class WorkspaceHub:
                         # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
                         self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate, activate=False)
                         loaded_any_plate = True
-                        if isinstance(pl.get("view_state"), dict):
-                            with self.lock:
-                                match_p = next((x for x in reversed(self.plates) if x["file"] == os.path.abspath(pf) and (pl.get("plate_num") is None or x["plate_num"] == pl.get("plate_num"))), None)
-                                if match_p is not None:
+                        with self.lock:
+                            match_p = next((x for x in reversed(self.plates) if x["file"] == os.path.abspath(pf) and (pl.get("plate_num") is None or x["plate_num"] == pl.get("plate_num"))), None)
+                            if match_p is not None:
+                                if pl.get("id"):
+                                    old_plate_id_map[str(pl["id"])] = match_p["id"]
+                                if isinstance(pl.get("view_state"), dict):
                                     match_p["view_state"] = json.loads(json.dumps(pl["view_state"]))
                     except Exception:
                         pass
@@ -476,7 +480,28 @@ class WorkspaceHub:
                     merged.update(data["palette"])
                     self.state["palette"] = merged
                 if isinstance(data.get("pins"), list):
-                    self.state["pins"] = data["pins"]
+                    remapped_pins = []
+                    for pin in data["pins"]:
+                        if not isinstance(pin, dict):
+                            continue
+                        p_copy = dict(pin)
+                        if p_copy.get("mode") in ("print", "slice"):
+                            match_p = None
+                            pf = p_copy.get("plate_file")
+                            pn = p_copy.get("plate_num")
+                            if pf:
+                                apf = os.path.abspath(pf)
+                                match_p = next((x for x in self.plates if x["file"] == apf and (pn is None or x["plate_num"] == pn)), None)
+                            if match_p is None and p_copy.get("plate_id"):
+                                mapped_id = old_plate_id_map.get(str(p_copy["plate_id"])) or str(p_copy["plate_id"])
+                                match_p = next((x for x in self.plates if x["id"] == mapped_id), None)
+                            if match_p is not None:
+                                p_copy["plate_id"] = match_p["id"]
+                                p_copy["plate_file"] = match_p["file"]
+                                p_copy["plate_num"] = match_p["plate_num"]
+                                p_copy["plate_name"] = match_p.get("name") or p_copy.get("plate_name") or ""
+                        remapped_pins.append(p_copy)
+                    self.state["pins"] = remapped_pins
                 if isinstance(data.get("pin_seq"), int):
                     self._pin_seq = max(self._pin_seq, data["pin_seq"])
                 self._sync_active_world_fields()
@@ -1015,6 +1040,10 @@ class WorkspaceHub:
 
             was_active_removed = self.state.get("active_plate_id") in rem_set
             self.plates = [pl for pl in self.plates if pl["id"] not in rem_set]
+            self.state["pins"] = [
+                pin for pin in (self.state.get("pins") or [])
+                if not (pin.get("mode") in ("print", "slice") and pin.get("plate_id") in rem_set)
+            ]
             for sess in touched_sessions:
                 self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
 
@@ -1314,11 +1343,16 @@ class WorkspaceHub:
     def add_pin(self, pin_data):
         with self.lock:
             self._pin_seq += 1
+            target_pid = pin_data.get("plate_id") or self.state.get("active_plate_id")
+            target_pl = next((x for x in self.plates if x["id"] == target_pid), None) if target_pid else None
             pin = {
                 "id": "P%d" % self._pin_seq,
                 "author": pin_data.get("author") or "human",
                 "mode": pin_data.get("mode") or self.state["mode"],
-                "plate_id": pin_data.get("plate_id") or self.state.get("active_plate_id"),
+                "plate_id": target_pid,
+                "plate_file": target_pl["file"] if target_pl else pin_data.get("plate_file"),
+                "plate_num": target_pl["plate_num"] if target_pl else pin_data.get("plate_num"),
+                "plate_name": (target_pl.get("name") or "") if target_pl else str(pin_data.get("plate_name") or ""),
                 "layer": pin_data.get("layer", self.state["layer"]),
                 "seg_in_layer": pin_data.get("seg_in_layer"),
                 "x": pin_data.get("x"),
