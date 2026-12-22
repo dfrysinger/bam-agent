@@ -448,6 +448,109 @@ def test_stable_plate_ids_and_cache_keys(tmp_path):
     assert hub3._manual_ams_picks.get(pid_b) == {"1": "A4"}
 
 
+def test_video_recording_auto_recovery(tmp_path):
+    """VideoRecorderManager auto-recovers in-progress .ring frames/telemetry and orphaned .stage renders across restarts."""
+    from workspace import video_recorder
+
+    class StubPM:
+        def __init__(self):
+            self.printers = [{"id": "p1s-rec", "name": "P1S", "builtin_video_mode": "hifps"}]
+            self.state = "RUNNING"
+            self.subtask = "Plate 1_Test"
+            self.layer = 5
+            self.snap_seq = 0
+
+        def get(self, pid):
+            return self.printers[0]
+
+        def get_status(self, pr, include_plug=False):
+            return {
+                "connected": True,
+                "state": self.state,
+                "subtask_name": self.subtask,
+                "layer_num": self.layer,
+                "total_layers": 50,
+                "progress": 20.0,
+                "temperatures": {"nozzle": 220.0, "nozzle_target": 220.0, "bed": 65.0, "bed_target": 65.0},
+            }
+
+        def fetch_camera_snapshot(self, pr):
+            self.snap_seq += 1
+            return b"\xff\xd8\xff\xe0fake-jpeg-frame-bytes\xff\xd9", f"ts_{self.snap_seq}"
+
+    vdir = str(tmp_path / "videos")
+    cfg = str(tmp_path / "auto.json")
+    pm = StubPM()
+
+    # 1. Start recording 3 frames, simulate crash leaving a 0-byte frame + .tmp file + index gap
+    vr1 = video_recorder.VideoRecorderManager(pm, videos_dir=vdir, config_path=cfg)
+    vr1.ffmpeg = None  # Keep unit test fast & hermetic (tests history + telemetry staging without spawning ffmpeg)
+    vr1.set_mode("p1s-rec", "hifps")
+    for _ in range(3):
+        vr1.tick_printer(pm.printers[0])
+    assert vr1.get_status("p1s-rec")["frame_count"] == 3
+    rdir = vr1._ring_dir("p1s-rec")
+    os.remove(os.path.join(rdir, "f_000001.jpg"))  # gap!
+    with open(os.path.join(rdir, "f_000003.jpg"), "wb") as zf:
+        zf.write(b"")  # 0-byte truncated crash frame
+    with open(os.path.join(rdir, "f_000004.jpg.tmp"), "wb") as tf:
+        tf.write(b"partial")
+
+    # 2. Fresh VideoRecorderManager instance (simulated restart mid-print!) recovers contiguous 2 frames & keeps appending
+    vr2 = video_recorder.VideoRecorderManager(pm, videos_dir=vdir, config_path=cfg)
+    vr2.ffmpeg = None
+    st2 = vr2.get_status("p1s-rec")
+    assert st2["recording"] is True
+    assert st2["frame_count"] == 2
+    assert st2["print_name"] == "Plate 1_Test"
+    assert os.path.isfile(os.path.join(rdir, "f_000000.jpg"))
+    assert os.path.isfile(os.path.join(rdir, "f_000001.jpg"))
+    assert not os.path.exists(os.path.join(rdir, "f_000003.jpg"))
+    assert not os.path.exists(os.path.join(rdir, "f_000004.jpg.tmp"))
+
+    # Next tick resumes seamlessly at frame index 2 (NOT wiping .ring!)
+    pm.layer = 12
+    vr2.tick_printer(pm.printers[0])
+    assert vr2.get_status("p1s-rec")["frame_count"] == 3
+    assert os.path.isfile(os.path.join(rdir, "f_000002.jpg"))
+
+    # 3. Simulate restart right after print finished while server was down -> next tick sees FINISH & saves history!
+    vr3 = video_recorder.VideoRecorderManager(pm, videos_dir=vdir, config_path=cfg)
+    vr3.ffmpeg = None
+    pm.state = "FINISH"
+    vr3.tick_printer(pm.printers[0])
+    deadline = time.time() + 5.0
+    while time.time() < deadline and not vr3.list_history("p1s-rec"):
+        time.sleep(0.05)
+    hist = vr3.list_history("p1s-rec")
+    assert len(hist) == 1
+    assert hist[0]["name"] == "Plate 1_Test"
+    assert hist[0]["has_telemetry"] is True
+
+    # 4. Orphaned .stage_<clip_id> interrupted mid-render auto-completes on start()
+    sdir = os.path.join(vr3._printer_dir("p1s-rec"), ".stage_print_20261222_155500")
+    os.makedirs(sdir, exist_ok=True)
+    with open(os.path.join(sdir, "telemetry.jsonl"), "w", encoding="utf-8") as tf:
+        tf.write('{"f":0,"t":0.0,"l":1}\n{"f":1,"t":5.0,"l":2}\n')
+    with open(os.path.join(sdir, "render_job.json"), "w", encoding="utf-8") as jf:
+        json.dump({
+            "printer_id": "p1s-rec", "printer_name": "P1S", "clip_id": "print_20261222_155500",
+            "kind": "print", "want_video": False, "stage_dir": sdir, "name": "Orphaned Render",
+            "frame_count": 0, "sample_count": 2, "layer_num": 2, "total_layers": 10, "started_at": time.time() - 30,
+        }, jf)
+    vr4 = video_recorder.VideoRecorderManager(pm, videos_dir=vdir, config_path=cfg)
+    vr4.ffmpeg = None
+    vr4.start()
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not any(h["clip_id"] == "print_20261222_155500" for h in vr4.list_history("p1s-rec")):
+            time.sleep(0.05)
+        assert any(h["clip_id"] == "print_20261222_155500" and h["name"] == "Orphaned Render" for h in vr4.list_history("p1s-rec"))
+        assert not os.path.exists(sdir)
+    finally:
+        vr4.stop()
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -456,6 +559,7 @@ if __name__ == "__main__":
         test_paint_color_decoding_and_pcol_packing,
         test_workspace_http_and_sse_live_capture,
         test_stable_plate_ids_and_cache_keys,
+        test_video_recording_auto_recovery,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

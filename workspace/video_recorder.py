@@ -12,6 +12,7 @@ Modes per printer:
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -24,6 +25,7 @@ from workspace.auto_power import _load_automation_store, _save_automation_store
 DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bam-agent/videos")
 ACTIVE_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED"})
 VALID_MODES = frozenset({"hifps", "hifps_fail", "off"})
+_FRAME_RE = re.compile(r"^f_(\d+)\.jpg$")
 
 
 def _find_ffmpeg():
@@ -52,7 +54,9 @@ class VideoRecorderManager:
         self._thread = None
         self._modes = {}
         self._state = {}
+        self._pending_stage_jobs = []
         self._load_modes()
+        self._recover_from_disk()
 
     def _load_modes(self):
         store = _load_automation_store(self.config_path)
@@ -322,10 +326,160 @@ class VideoRecorderManager:
                 pass
         return None
 
+    def _ring_meta_path(self, printer_id):
+        return os.path.join(self._ring_dir(printer_id), "ring_meta.json")
+
+    def _save_ring_meta(self, printer_id, st):
+        rdir = self._ring_dir(printer_id)
+        os.makedirs(rdir, exist_ok=True)
+        meta = {
+            "print_name": st.get("print_name") or "",
+            "started_at": st.get("started_at"),
+            "last_layer": int(st.get("last_layer") or 0),
+            "total_layers": int(st.get("total_layers") or 0),
+            "last_stamp": st.get("last_stamp"),
+        }
+        dst = self._ring_meta_path(printer_id)
+        tmp = dst + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, separators=(",", ":"))
+            os.replace(tmp, dst)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _scan_and_compact_frames(folder):
+        """Return contiguous frame count in `folder`, pruning any 0-byte/partial frames and closing index gaps."""
+        if not os.path.isdir(folder):
+            return 0, None
+        found = []
+        for fn in os.listdir(folder):
+            if fn.endswith(".tmp"):
+                try:
+                    os.remove(os.path.join(folder, fn))
+                except OSError:
+                    pass
+                continue
+            m = _FRAME_RE.match(fn)
+            if not m:
+                continue
+            fpath = os.path.join(folder, fn)
+            try:
+                sr = os.stat(fpath)
+                if sr.st_size <= 0:
+                    os.remove(fpath)
+                    continue
+                found.append((int(m.group(1)), fn, sr.st_mtime))
+            except OSError:
+                continue
+        if not found:
+            return 0, None
+        found.sort(key=lambda x: x[0])
+        earliest_mtime = min(x[2] for x in found)
+        # Ensure strictly contiguous 0..N-1 numbering so ffmpeg `-i f_%06d.jpg` never stops at a gap
+        for new_idx, (old_idx, fn, _mt) in enumerate(found):
+            if old_idx != new_idx:
+                src = os.path.join(folder, fn)
+                dst = os.path.join(folder, "f_%06d.jpg" % new_idx)
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        return len(found), earliest_mtime
+
+    def _recover_from_disk(self):
+        """Auto-recover in-progress `.ring/` recordings and orphaned `.stage_*` renders after a host restart."""
+        for pr in self.printer_mgr.printers:
+            pid = pr["id"]
+            # 1. Recover in-progress .ring/ frames + telemetry (missing wall-clock frames during restart are OK!)
+            rdir = self._ring_dir(pid)
+            if os.path.isdir(rdir):
+                fcnt, first_mt = self._scan_and_compact_frames(rdir)
+                samples = self._read_staged_telemetry(rdir)
+                if fcnt > 0 or samples:
+                    rmeta = {}
+                    mpath = self._ring_meta_path(pid)
+                    if os.path.isfile(mpath):
+                        try:
+                            with open(mpath, encoding="utf-8") as fh:
+                                d = json.load(fh)
+                            if isinstance(d, dict):
+                                rmeta = d
+                        except (OSError, ValueError):
+                            rmeta = {}
+                    last_s = samples[-1] if samples else {}
+                    started_at = rmeta.get("started_at") or first_mt or time.time()
+                    st = self._state.setdefault(pid, self._new_printer_state())
+                    st["recording"] = True
+                    st["last_state"] = "RUNNING"  # Enables finish/failure detection if print ended during downtime
+                    st["frame_count"] = fcnt
+                    st["sample_count"] = len(samples)
+                    st["print_name"] = str(rmeta.get("print_name") or "")
+                    st["started_at"] = float(started_at)
+                    st["last_layer"] = int(rmeta.get("last_layer") or last_s.get("l") or 0)
+                    st["total_layers"] = int(rmeta.get("total_layers") or 0)
+                    st["last_stamp"] = rmeta.get("last_stamp")
+
+            # 2. Queue orphaned .stage_<clip_id>/ renders interrupted mid-ffmpeg
+            pdir = self._printer_dir(pid)
+            if os.path.isdir(pdir):
+                for fn in sorted(os.listdir(pdir)):
+                    if not fn.startswith(".stage_"):
+                        continue
+                    sdir = os.path.join(pdir, fn)
+                    if not os.path.isdir(sdir):
+                        continue
+                    job_path = os.path.join(sdir, "render_job.json")
+                    job = None
+                    if os.path.isfile(job_path):
+                        try:
+                            with open(job_path, encoding="utf-8") as fh:
+                                job = json.load(fh)
+                        except (OSError, ValueError):
+                            job = None
+                    fcnt, first_mt = self._scan_and_compact_frames(sdir)
+                    samples = self._read_staged_telemetry(sdir)
+                    if job is None:
+                        if fcnt < 2 and len(samples) < 2:
+                            shutil.rmtree(sdir, ignore_errors=True)
+                            continue
+                        cid = fn[len(".stage_"):]
+                        job = {
+                            "printer_id": pid,
+                            "printer_name": pr.get("name") or pid,
+                            "clip_id": cid,
+                            "kind": "failure" if cid.startswith("failure_") else "print",
+                            "want_video": bool(fcnt >= 2 and self.ffmpeg),
+                            "stage_dir": sdir,
+                            "name": "Recovered Print",
+                            "frame_count": fcnt,
+                            "sample_count": len(samples),
+                            "layer_num": int((samples[-1].get("l") if samples else 0) or 0),
+                            "total_layers": 0,
+                            "started_at": first_mt or time.time(),
+                        }
+                    else:
+                        job["stage_dir"] = sdir
+                        job["frame_count"] = fcnt
+                        job["sample_count"] = len(samples)
+                        job["want_video"] = bool(job.get("want_video") and fcnt >= 2 and self.ffmpeg)
+                    self._pending_stage_jobs.append(job)
+
     def start(self):
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        with self._lock:
+            pending = list(self._pending_stage_jobs)
+            self._pending_stage_jobs.clear()
+        for job in pending:
+            pid = job["printer_id"]
+            with self._lock:
+                st = self._state.setdefault(pid, self._new_printer_state())
+                if job.get("want_video"):
+                    st["rendering"] = True
+            threading.Thread(target=self._render_worker, args=(job,), daemon=True).start()
         self._thread = threading.Thread(target=self._loop, name="bam-video-recorder", daemon=True)
         self._thread.start()
 
@@ -363,8 +517,10 @@ class VideoRecorderManager:
         os.makedirs(rdir, exist_ok=True)
         idx = int(st.get("frame_count") or 0)
         fname = os.path.join(rdir, "f_%06d.jpg" % idx)
-        with open(fname, "wb") as fh:
+        tmp_f = fname + ".tmp"
+        with open(tmp_f, "wb") as fh:
             fh.write(jpg)
+        os.replace(tmp_f, fname)
         st["frame_count"] = idx + 1
         st["last_stamp"] = stamp or ("%.3f" % time.time())
         try:
@@ -372,6 +528,8 @@ class VideoRecorderManager:
             st["sample_count"] = int(st.get("sample_count") or 0) + 1
         except Exception:
             pass
+        if idx == 0 or (idx % 10 == 0):
+            self._save_ring_meta(printer_id, st)
         return True
 
     def tick_printer(self, pr):
@@ -399,10 +557,15 @@ class VideoRecorderManager:
                     st["print_name"] = task_name or "Print"
                     st["started_at"] = time.time()
                     st["last_failure_clip_id"] = None
+                    self._save_ring_meta(pid, st)
+                prev_layer = int(st.get("last_layer") or 0)
                 st["last_layer"] = int(status.get("layer_num") or st.get("last_layer") or 0)
                 st["total_layers"] = int(status.get("total_layers") or st.get("total_layers") or 0)
-                if task_name:
+                if task_name and task_name != st.get("print_name"):
                     st["print_name"] = task_name
+                    self._save_ring_meta(pid, st)
+                elif st["last_layer"] != prev_layer:
+                    self._save_ring_meta(pid, st)
                 captured = False
                 if mode != "off":
                     try:
@@ -446,6 +609,12 @@ class VideoRecorderManager:
                         "total_layers": int(st["total_layers"] or 0),
                         "started_at": st["started_at"],
                     }
+                    try:
+                        os.makedirs(stage_dir, exist_ok=True)
+                        with open(os.path.join(stage_dir, "render_job.json"), "w", encoding="utf-8") as fh:
+                            json.dump(render_job, fh, separators=(",", ":"))
+                    except OSError:
+                        pass
                 else:
                     self._clear_ring(pid)
                 st["frame_count"] = 0
