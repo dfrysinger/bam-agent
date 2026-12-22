@@ -367,6 +367,71 @@ def test_paint_color_decoding_and_pcol_packing(tmp_path):
     assert rgb == bytes([0x11, 0x22, 0x33, 0xFF, 0x00, 0xAA])
 
 
+def test_stable_plate_ids_and_cache_keys(tmp_path):
+    """Stable pl_<hex> IDs never shift or collide across deletions, restarts, pins, AMS picks, or cache keys."""
+    f1 = str(tmp_path / "plate_a.3mf")
+    f2 = str(tmp_path / "plate_b.3mf")
+    assembly.write_assembly_3mf([
+        {"name": "A", "vertices": [(0, 0, 0), (10, 0, 0), (10, 10, 0)], "triangles": [(0, 1, 2)], "color_hex": "#111111"},
+    ], f1, title="Plate A")
+    assembly.write_assembly_3mf([
+        {"name": "B", "vertices": [(0, 0, 0), (20, 0, 0), (20, 20, 0)], "triangles": [(0, 1, 2)], "color_hex": "#222222"},
+    ], f2, title="Plate B")
+
+    sess_path = str(tmp_path / "session.json")
+    hub1 = ws_server.WorkspaceHub(persist_path=sess_path)
+    st1 = hub1.open_file(f1, world="print")
+    pid_a = st1["active_plate_id"]
+    st2 = hub1.open_file(f2, world="print", append_plate=True)
+    pid_b = st2["active_plate_id"]
+
+    assert ws_server.WorkspaceHub._is_stable_plate_id(pid_a), pid_a
+    assert ws_server.WorkspaceHub._is_stable_plate_id(pid_b), pid_b
+    assert pid_a != pid_b
+    assert st2["print_sig"].startswith(f"{pid_b}:p1:"), st2["print_sig"]
+    pl_b_pub = next(p for p in st2["plates"] if p["id"] == pid_b)
+    assert pl_b_pub["thumb_sig"].startswith(f"iso3d_v2:{pid_b}:p1:"), pl_b_pub["thumb_sig"]
+
+    # Attach pin + manual AMS pick to Plate B, delete Plate A, save & restart into a brand new hub
+    hub1.add_pin({"mode": "print", "plate_id": pid_b, "point": [1.0, 2.0, 3.0], "title": "On B"})
+    hub1._manual_ams_picks[pid_a] = {"1": "A1"}
+    hub1._manual_ams_picks[pid_b] = {"1": "A3"}
+    hub1.remove_plate(pid_a)
+    assert pid_a not in hub1._manual_ams_picks
+    hub1.save_session(strict=True)
+
+    hub2 = ws_server.WorkspaceHub(persist_path=sess_path)
+    assert hub2.restore_session() is True
+    st_restored = hub2.snapshot_state()
+    assert len(st_restored["plates"]) == 1
+    assert st_restored["plates"][0]["id"] == pid_b
+    assert st_restored["active_plate_id"] == pid_b
+    assert st_restored["pins"][0]["plate_id"] == pid_b
+    assert hub2._manual_ams_picks.get(pid_b) == {"1": "A3"}
+
+    # Re-opening Plate A gives it its own stable ID (never colliding with pid_b)
+    st_reopen = hub2.open_file(f1, world="print", append_plate=True)
+    assert st_reopen["active_plate_id"] == pid_a
+
+    # Legacy numeric pl_20 session migrates cleanly to stable IDs and remaps pins + AMS picks
+    legacy_path = str(tmp_path / "legacy_session.json")
+    with open(legacy_path, "w", encoding="utf-8") as lf:
+        json.dump({
+            "plates": [{"id": "pl_20", "file": f2, "plate_num": 1}],
+            "active_plate_file": f2,
+            "active_plate_num": 1,
+            "world": "print",
+            "pins": [{"id": "P1", "mode": "print", "plate_id": "pl_20", "point": [0, 0, 0], "title": "Legacy"}],
+            "manual_ams_picks": {"pl_20": {"1": "A4"}},
+        }, lf)
+    hub3 = ws_server.WorkspaceHub(persist_path=legacy_path)
+    assert hub3.restore_session() is True
+    st3 = hub3.snapshot_state()
+    assert st3["active_plate_id"] == pid_b
+    assert st3["pins"][0]["plate_id"] == pid_b
+    assert hub3._manual_ams_picks.get(pid_b) == {"1": "A4"}
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -374,6 +439,7 @@ if __name__ == "__main__":
         test_assembly_3mf_stl_and_recolor_export,
         test_paint_color_decoding_and_pcol_packing,
         test_workspace_http_and_sse_live_capture,
+        test_stable_plate_ids_and_cache_keys,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

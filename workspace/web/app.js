@@ -71,7 +71,7 @@ let bgWorldName = null;
 
 // Persistent IndexedDB binary cache with LRU byte-budget eviction (auto-invalidated by content signature!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v10';
+const CACHE_SCHEMA_VER = 'v11';
 const blobCache = (() => {
   let dbPromise = null;
   const open = () => {
@@ -209,6 +209,12 @@ const blobCache = (() => {
     },
   };
 })();
+
+function buildPlateKey(st, forceHasSlice = null) {
+  if (!st?.has_print_world) return null;
+  const hasSlice = forceHasSlice != null ? (forceHasSlice ? 1 : 0) : (st.has_slice ? 1 : 0);
+  return `${st.active_plate_id || ''}|${st.plate || 1}|${st.print_file || ''}|${st.print_sig || ''}|${hasSlice}|${st.slice_cache_key || ''}|${st.slice_version || 0}`;
+}
 
 function withVersionParam(url, ver) {
   if (!ver) return url;
@@ -3072,7 +3078,8 @@ async function loadGcodeForActiveLayer() {
   const layers = getLayerList();
   const lay = layers[activeLayerIdx];
   if (!lay) return;
-  const ck = `${loadedPlateKey}|${lay.layer}`;
+  const startPlateKey = loadedPlateKey;
+  const ck = `${startPlateKey}|${lay.layer}`;
   gcodeExpandedChapters.clear();
   gcodeAutoOpenedChapterId = null;
   activeGcodeLineLn = null;
@@ -3083,11 +3090,12 @@ async function loadGcodeForActiveLayer() {
   }
   $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">Loading G-code...</div>';
   const r = await fetch(`/api/slice/layer/${lay.layer}/gcode`);
-  if (!r.ok) {
-    $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">G-code unavailable for this layer.</div>';
+  if (!r.ok || loadedPlateKey !== startPlateKey) {
+    if (loadedPlateKey === startPlateKey) $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">G-code unavailable for this layer.</div>';
     return;
   }
   const data = await r.json();
+  if (loadedPlateKey !== startPlateKey) return;
   if (Array.isArray(data?.lines)) {
     for (let i = 0; i < data.lines.length; i++) data.lines[i]._idx = i;
   }
@@ -3519,12 +3527,13 @@ function scheduleRawActiveLayerFetch(lay, immediate = false) {
     return;
   }
   const mySeq = ++rawLayerFetchSeq;
+  const myKey = rawLayerCacheKey;
   const run = async () => {
     try {
       const r = await fetch(`/api/slice/layer/${encodeURIComponent(lay.layer)}/3d`);
-      if (!r.ok || mySeq !== rawLayerFetchSeq) return;
+      if (!r.ok || mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
       const ab = await r.arrayBuffer();
-      if (mySeq !== rawLayerFetchSeq) return;
+      if (mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
       if (rawLayerCache.size >= 48) {
         const oldest = rawLayerCache.keys().next().value;
         if (oldest != null) rawLayerCache.delete(oldest);
@@ -3761,7 +3770,7 @@ async function setPlateView(pv, sync = true) {
   if (nextPv === '3d_sliced' && !printView.slice3d && printMeta) {
     if (state.has_slice) {
       // Slice already completed on server — load its 3D toolpaths immediately instead of re-slicing!
-      const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|1|${state.slice_version || 0}`;
+      const pk = buildPlateKey(state, true);
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
       hideLoading();
     } else {
@@ -3770,7 +3779,7 @@ async function setPlateView(pv, sync = true) {
     }
   } else if (nextPv === '3d_model' && printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0) {
     // CAD model mesh was deferred because plate opened directly in Sliced view — hydrate it on demand now!
-    const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|${state.has_slice ? 1 : 0}|${state.slice_version || 0}`;
+    const pk = buildPlateKey(state);
     await loadPrintWorld(state, pk, { showUi: true, forceMesh: true });
     hideLoading();
   }
@@ -3816,7 +3825,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
       await loadAssemblyWorld(state, { showUi: true });
       hideLoading();
     } else if (world === 'print' && state.has_print_world) {
-      const pk = `${state.active_plate_id}|${state.print_file}|${state.print_sig || ''}|${state.has_slice ? 1 : 0}|${state.slice_version || 0}`;
+      const pk = buildPlateKey(state);
       if (pk !== loadedPlateKey) {
         showLoading('Loading Print Plate…', 10, 'Restoring workspace');
         await loadPrintWorld(state, pk, { showUi: true });
@@ -3965,6 +3974,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       loadedSliceCacheKey = null;
       activeGcodeLineLn = null;
       gcodeCurrentData = null;
+      if (!samePlateReload) gcodeCache.clear();
       printView.setNozzlePose(null);
       // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
       printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
@@ -4039,11 +4049,21 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       if (showUi) showLoading('Loading Sliced Toolpaths…', wantMeshNow ? 56 : 24, 'Reading 3D layers');
       const smKey = sliceSig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const s3Key = sliceSig ? `slice_3d_v5:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
-      const [smData, ab] = await Promise.all([
+      let [smData, ab] = await Promise.all([
         cachedJson(smKey, `/api/slice/meta${plQuery}`, sliceSig, loadSig),
         cachedBuffer(s3Key, `/api/slice/3d${plQuery}`, sliceSig, loadSig),
       ]);
       if (mySeq !== printLoadSeq) return false;
+      const badSliceId = Boolean(smData && st.active_plate_id && smData.plate_id && smData.plate_id !== st.active_plate_id);
+      const badSliceNum = Boolean(smData && st.plate != null && smData.plate != null && Number(smData.plate) !== Number(st.plate));
+      if (badSliceId || badSliceNum) {
+        try {
+          const fr = await fetch(withVersionParam(`/api/slice/meta${plQuery}`, `${sliceSig}_fix`), loadSig ? { signal: loadSig } : undefined);
+          smData = fr.ok ? await fr.json() : null;
+          if (smData && smKey && smData.plate_id === st.active_plate_id) blobCache.set(smKey, smData);
+        } catch (_) { smData = null; }
+        if (mySeq !== printLoadSeq) return false;
+      }
       if (smData) {
         sliceMeta = smData;
       }
@@ -4160,7 +4180,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   renderPlateList();
 
   const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
-  const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
+  const plateKey = buildPlateKey(st);
   const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
   const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
 
@@ -4340,7 +4360,7 @@ async function applyRemoteFocus(focus, st) {
 }
 
 async function applyRemoteState(st) {
-  const plateKey = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
+  const plateKey = buildPlateKey(st);
   if (!state || st.assembly_file !== loadedAsmFile || plateKey !== loadedPlateKey) {
     await handleLoaded(st);
     return;
@@ -5581,7 +5601,7 @@ printUI = createPrintUI({
           st = { ...st, plate_view: '3d_sliced' };
         }
         // If SSE 'loaded' already started loading this exact plateKey, await it cleanly instead of double-loading!
-        const pk = st.has_print_world ? `${st.active_plate_id}|${st.print_file}|${st.print_sig || ''}|${st.has_slice ? 1 : 0}|${st.slice_version || 0}` : null;
+        const pk = buildPlateKey(st);
         if (inFlightPrintLoad && pk && inFlightPrintLoad.key.startsWith(`${pk}|`)) {
           await inFlightPrintLoad.promise;
         } else {

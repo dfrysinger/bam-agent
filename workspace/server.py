@@ -308,7 +308,6 @@ class WorkspaceHub:
         self.loaded_assembly = None         # Assembled World mesh payload
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
-        self._plate_seq = 0
         self._select_seq = 0
         self.clients = set()                # set of queue.Queue
         self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
@@ -391,6 +390,7 @@ class WorkspaceHub:
                 "palette": self.state.get("palette"),
                 "pins": self.state.get("pins"),
                 "pin_seq": self._pin_seq,
+                "manual_ams_picks": self._manual_ams_picks,
                 "orchestrator": self.orchestrator.export_persisted_state(),
             }
             try:
@@ -429,18 +429,27 @@ class WorkspaceHub:
             plates = data.get("plates") or []
             loaded_any_plate = False
             old_plate_id_map = {}
+            migrated_plate_ids = False
             for idx, pl in enumerate(plates):
                 pf = pl.get("file")
                 if pf and os.path.exists(pf):
                     try:
+                        saved_id = str(pl.get("id") or "")
+                        stable_id = saved_id if self._is_stable_plate_id(saved_id) else None
                         # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
-                        self.open_file(pf, world="print", plate=pl.get("plate_num"), append_plate=loaded_any_plate, activate=False)
+                        self.open_file(
+                            pf, world="print", plate=pl.get("plate_num"),
+                            append_plate=loaded_any_plate, activate=False,
+                            plate_id=stable_id,
+                        )
                         loaded_any_plate = True
                         with self.lock:
                             match_p = next((x for x in reversed(self.plates) if x["file"] == os.path.abspath(pf) and (pl.get("plate_num") is None or x["plate_num"] == pl.get("plate_num"))), None)
                             if match_p is not None:
-                                if pl.get("id"):
-                                    old_plate_id_map[str(pl["id"])] = match_p["id"]
+                                if saved_id:
+                                    old_plate_id_map[saved_id] = match_p["id"]
+                                    if saved_id != match_p["id"]:
+                                        migrated_plate_ids = True
                                 if isinstance(pl.get("view_state"), dict):
                                     match_p["view_state"] = json.loads(json.dumps(pl["view_state"]))
                     except Exception:
@@ -504,10 +513,22 @@ class WorkspaceHub:
                     self.state["pins"] = remapped_pins
                 if isinstance(data.get("pin_seq"), int):
                     self._pin_seq = max(self._pin_seq, data["pin_seq"])
+                if isinstance(data.get("manual_ams_picks"), dict):
+                    valid_pids = {x["id"] for x in self.plates}
+                    restored_picks = {}
+                    for raw_pid, slot_map in data["manual_ams_picks"].items():
+                        if not isinstance(slot_map, dict):
+                            continue
+                        mapped_pid = old_plate_id_map.get(str(raw_pid), str(raw_pid))
+                        if mapped_pid in valid_pids:
+                            restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
+                    self._manual_ams_picks = restored_picks
                 self._sync_active_world_fields()
                 self.state["version"] += 1
         finally:
             self._restoring = False
+        if migrated_plate_ids:
+            self._schedule_save_session(immediate=True)
         if defer_asm_file:
             def _bg_load_asm(fp):
                 try:
@@ -558,6 +579,28 @@ class WorkspaceHub:
                 self.clients.discard(q)
 
     @staticmethod
+    def _is_stable_plate_id(pid):
+        """Return True for content/path-hashed stable plate IDs (pl_<hex>), False for legacy sequential pl_<digits>."""
+        s = str(pid or "")
+        if not s.startswith("pl_") or len(s) < 11:
+            return False
+        body = s[3:].split("_", 1)[0]
+        return len(body) >= 10 and all(c in "0123456789abcdef" for c in body.lower())
+
+    @staticmethod
+    def _make_plate_id(file_path, plate_num, existing_ids=None):
+        """Deterministic, collision-free plate ID derived from (abspath, plate_num) — never shifts or reuses across restarts."""
+        ap = os.path.abspath(os.path.expanduser(file_path or ""))
+        pn = int(plate_num or 1)
+        base = "pl_" + hashlib.sha256(f"{ap}|{pn}".encode("utf-8")).hexdigest()[:10]
+        if not existing_ids or base not in existing_ids:
+            return base
+        suffix = 2
+        while f"{base}_{suffix}" in existing_ids:
+            suffix += 1
+        return f"{base}_{suffix}"
+
+    @staticmethod
     def _file_sig(path):
         if not path:
             return ""
@@ -572,15 +615,16 @@ class WorkspaceHub:
             st = json.loads(json.dumps(self.state))
             st["clients"] = len(self.clients)
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
-            p_sig = self._file_sig(st.get("print_file"))
-            # Key by stable (plate_num, file_sig) instead of ephemeral pl_N so multi-plate .3mfs never collide in browser IndexedDB after reorders!
-            st["print_sig"] = f"p{st.get('plate') or 1}:{p_sig}" if p_sig else ""
-            # Stable content-addressed slice cache key (survives server restarts so phone IndexedDB hits!)
             act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
+            act_pid = act_pl["id"] if act_pl else (st.get("active_plate_id") or "")
+            p_sig = self._file_sig(st.get("print_file"))
+            # Key by stable (plate_id, plate_num, file_sig) so multi-plate .3mfs and working.3mf edits never collide in browser IndexedDB/HTTP caches!
+            st["print_sig"] = f"{act_pid}:p{st.get('plate') or 1}:{p_sig}" if p_sig else ""
+            # Stable content-addressed slice cache key derived strictly from act_pl (never global parsed_slice)
             if act_pl and st.get("has_slice"):
-                gpath = act_pl.get("_cached_gcode_path") or (self.parsed_slice or {}).get("file") or act_pl.get("file")
+                gpath = act_pl.get("_cached_gcode_path") or (act_pl.get("_parsed_slice") or {}).get("file") or act_pl.get("file")
                 gsig = self._file_sig(gpath)
-                st["slice_cache_key"] = f"{gsig}:p{act_pl.get('plate_num') or 1}" if gsig else ""
+                st["slice_cache_key"] = f"{act_pl['id']}:p{act_pl.get('plate_num') or 1}:{gsig}" if gsig else ""
             else:
                 st["slice_cache_key"] = ""
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
@@ -613,7 +657,7 @@ class WorkspaceHub:
                 "has_gcode": pl["has_gcode"],
                 "has_mesh": pl["has_mesh"],
                 "has_thumb": True,
-                "thumb_sig": f"iso3d_v2:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
+                "thumb_sig": f"iso3d_v2:{pl['id']}:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
@@ -1042,6 +1086,8 @@ class WorkspaceHub:
 
             was_active_removed = self.state.get("active_plate_id") in rem_set
             self.plates = [pl for pl in self.plates if pl["id"] not in rem_set]
+            for pid in rem_set:
+                self._manual_ams_picks.pop(pid, None)
             self.state["pins"] = [
                 pin for pin in (self.state.get("pins") or [])
                 if not (pin.get("mode") in ("print", "slice") and pin.get("plate_id") in rem_set)
@@ -1106,7 +1152,7 @@ class WorkspaceHub:
                     pl2["_generated_thumb"] = png
         return png
 
-    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True):
+    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True, plate_id=None):
         ap = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(ap):
             raise FileNotFoundError("file not found: %s" % ap)
@@ -1171,6 +1217,7 @@ class WorkspaceHub:
         with self.lock:
             if not append_plate:
                 self.plates = []
+            used_ids = {x["id"] for x in self.plates}
             added_ids = []
             for ps in plate_specs:
                 existing = next(
@@ -1180,8 +1227,11 @@ class WorkspaceHub:
                 if existing is not None:
                     added_ids.append(existing["id"])
                     continue
-                self._plate_seq += 1
-                pid = "pl_%d" % self._plate_seq
+                if plate_id and (plate is None or int(plate) == int(ps["plate_num"])) and plate_id not in used_ids:
+                    pid = str(plate_id)
+                else:
+                    pid = self._make_plate_id(ap, ps["plate_num"], existing_ids=used_ids)
+                used_ids.add(pid)
                 self.plates.append({
                     "id": pid,
                     "file": ap,
@@ -2833,6 +2883,7 @@ class WorkspaceHub:
         old_for_file = {x["plate_num"]: x for x in self.plates if x["file"] == wp}
         insert_idx = next((i for i, x in enumerate(self.plates) if x["file"] == wp), None)
         other_plates = [x for x in self.plates if x["file"] != wp]
+        used_ids = {x["id"] for x in other_plates}
         new_for_file = []
         for ps in inspected:
             pn = ps["plate_num"]
@@ -2841,9 +2892,9 @@ class WorkspaceHub:
                 pid = prev["id"]
                 view_st = prev.get("view_state")
             else:
-                self._plate_seq += 1
-                pid = "pl_%d" % self._plate_seq
+                pid = self._make_plate_id(wp, pn, existing_ids=used_ids)
                 view_st = None
+            used_ids.add(pid)
             rec = {
                 "id": pid,
                 "file": wp,

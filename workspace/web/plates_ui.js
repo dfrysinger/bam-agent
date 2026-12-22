@@ -469,7 +469,12 @@ export function createPlatesUI(ctx) {
     const activeParts = (meta?.parts || []);
     const activeObjs = groupPlateObjects(activeParts);
     const activePl = plates.find((p) => p.id === effectiveActiveId);
-    if (activePl && meta && (!meta.plate_id || meta.plate_id === activePl.id)) {
+    const activeMetaMatches = Boolean(
+      activePl && meta
+      && (!meta.plate_id || meta.plate_id === activePl.id)
+      && (meta.plate_num == null || activePl.plate_num == null || Number(meta.plate_num) === Number(activePl.plate_num))
+    );
+    if (activeMetaMatches) {
       platePartsCache.set(activePl.id, { sig: activePl.thumb_sig || '', objs: activeObjs });
     }
 
@@ -739,7 +744,11 @@ export function createPlatesUI(ctx) {
       const isBusy = busyPlateId === pl.id;
       const displayName = `Plate ${pl.plate_num || (idx + 1)}`;
       const subName = pl.name && !/^plate\s+\d+$/i.test(pl.name) ? ` · ${pl.name}` : '';
-      const metaMatches = Boolean(meta && (!meta.plate_id || meta.plate_id === pl.id));
+      const metaMatches = Boolean(
+        meta
+        && (!meta.plate_id || meta.plate_id === pl.id)
+        && (meta.plate_num == null || pl.plate_num == null || Number(meta.plate_num) === Number(pl.plate_num))
+      );
       const partCount = (isAct && metaMatches) ? activeObjs.length : (pl.object_count ?? '?');
       const weightLabel = (pl.has_gcode && pl.weight_g) ? ` · ${pl.weight_g}g` : '';
 
