@@ -2401,6 +2401,16 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .pd-boot-track { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.10); overflow: hidden; width: 100%; }
 .pd-boot-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #e5a928, #f7d15c); border-radius: 999px; will-change: width; }
 .pd-boot-fill.err { background: linear-gradient(90deg, #c93434, #ff5454); }
+.pd-hw-wake-btn {
+  width: 100%; min-height: 30px; padding: 4px 10px; border-radius: 8px;
+  border: 1px solid rgba(55, 214, 122, 0.45);
+  background: rgba(55, 214, 122, 0.14); color: #8be8b1;
+  font-size: var(--dlg-sub); font-weight: 700; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+.pd-hw-wake-btn:hover:not(:disabled) { background: rgba(55, 214, 122, 0.24); border-color: rgba(55, 214, 122, 0.72); }
+.pd-hw-wake-btn:disabled { opacity: 0.65; cursor: default; }
 
 .pd-inline-strip {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -2642,6 +2652,8 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 
 
 /* ==================== FULL-SCREEN LIVE PRINTING DASHBOARD ==================== */
+#printer-dashboard-scrim { z-index: 95; }
+#print-history-scrim { z-index: 97; }
 .printer-dashboard {
   position: fixed;
   inset: 0;

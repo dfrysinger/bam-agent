@@ -73,7 +73,7 @@ async function apiPost(url, body) {
   return data;
 }
 
-export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, onStatusChange }) {
+export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, onStatusChange, onClose }) {
   let isOpen = false;
   let printerId = 'p1s-default';
   let dash = null;
@@ -445,6 +445,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       loaded3dHasMesh = false;
     }
     closeSheet(root(), scrim());
+    onClose?.();
   }
 
   // ==================== ACTIONS ====================

@@ -53,6 +53,7 @@ export function createPrintUI(ctx) {
   let openAmsDropdownIdx = null;
   let openOptPop = null; // null | 'video' | 'auto_power' | 'calib' | 'preheat' | 'plate'
   let animateOptPop = null; // tracks freshly opened tile for smooth enter animation without re-animating on inner clicks
+  let wakingManual = false;
   let autoPowerRulesOpen = false;
   let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
   let lastRunningSliceKey = null;
@@ -484,6 +485,7 @@ export function createPrintUI(ctx) {
     const bKey = bootTrackKey(prId);
     const bInfo = data.boot || {};
     const stNow = data.status || {};
+    if (stNow.connected || stNow.plug_state === 'ON') wakingManual = false;
     const bootActive = Boolean(!stNow.connected && stNow.plug_state === 'ON' && data.owned_wake && !bInfo.timed_out);
     if (bootActive) {
       progMgr.ensure(bKey, {
@@ -706,9 +708,10 @@ export function createPrintUI(ctx) {
     const bInfo = printCtx.boot || {};
     const bCtrl = progMgr.get(bKey);
     const isBootCompleting = Boolean(st.connected && bCtrl && bCtrl.getStatus() === 'completing');
-    const isBooting = Boolean(!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out);
+    const isBooting = Boolean(wakingManual || (!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out));
     const showBootBar = isBooting || isBootCompleting;
     const isOffline = !st.connected && !isBooting;
+    const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
     const isBusy = Boolean(st.connected && (st.busy || st.drying));
     const amsOffline = Boolean(st.connected && !st.ams_online);
     const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
@@ -727,7 +730,7 @@ export function createPrintUI(ctx) {
       : (isSlicing || isBooting
         ? 'Starts automatically once ready'
         : (isOffline && st.plug_state === 'OFF'
-          ? `Wakes ${pr.name} → Print`
+          ? `Turns on ${pr.name} automatically`
           : `${pr.name} ${st.state || 'Ready'}`));
     if (blockingErrors.length > 0) {
       ctaDisabled = true;
@@ -754,7 +757,7 @@ export function createPrintUI(ctx) {
     const printerSubLine = isBooting
       ? 'Booting…'
       : (isOffline
-        ? (st.plug_state === 'OFF' ? 'Plug OFF · Wakes' : 'Not responding')
+        ? (st.plug_state === 'OFF' ? 'Powered off' : 'Not responding')
         : (isBusy
           ? `<i class="pd-dot warn"></i>${esc(busyStateLabel)}${busyPct ? ` ${busyPct}` : ''}`
           : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`));
@@ -864,6 +867,7 @@ export function createPrintUI(ctx) {
             ${multiPrinter ? chevronHtml(false) : '<span class="pd-card-chev" aria-hidden="true">›</span>'}
           </div>
           ${showBootBar ? `<div class="pd-boot-track"><div class="pd-boot-fill" id="pd-boot-fill"></div></div>` : ''}
+          ${canWakeNow ? `<button class="pd-hw-wake-btn" id="pd-wake-btn" type="button">⏻ Wake</button>` : ''}
         </div>
         <div class="pd-hw-card clickable ${openOptPop === 'plate' ? 'open' : ''}" id="pd-plate-card">
           <div class="pd-hw-top">
@@ -1244,13 +1248,32 @@ export function createPrintUI(ctx) {
     });
 
     // Hardware cards & inline recovery
+    const wakeBtn = el.querySelector('#pd-wake-btn');
+    if (wakeBtn) {
+      wakeBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (wakingManual) return;
+        const pid = printCtx?.printer?.id;
+        if (!pid) return;
+        wakingManual = true;
+        renderDrawer();
+        try {
+          await apiPost(`/api/printers/${encodeURIComponent(pid)}/wake`, {});
+          toast(`Waking ${printCtx.printer?.name || 'printer'}…`, 2200);
+          await refreshContext();
+        } catch (e) {
+          wakingManual = false;
+          toast(`Wake failed: ${e.message}`, 3200);
+          renderDrawer();
+        }
+      };
+    }
     el.querySelector('#pd-printer-card').onclick = () => {
       if (multiPrinter) {
         subView = 'printers';
         renderDrawer();
       } else {
         const pid = printCtx?.printer?.id || 'p1s-default';
-        closeDrawer();
         onOpenDashboard?.(pid);
       }
     };
@@ -1608,7 +1631,6 @@ export function createPrintUI(ctx) {
     el.querySelectorAll('[data-open-dash]').forEach((b) => {
       b.onclick = () => {
         const pid = b.dataset.openDash;
-        closeDrawer();
         onOpenDashboard?.(pid);
       };
     });
@@ -1695,6 +1717,7 @@ export function createPrintUI(ctx) {
   return {
     openDrawer,
     closeDrawer,
+    refreshContext,
     isDrawerOpen: () => drawerOpen,
     updateTopbarPrintBtn,
     triggerSpeculativeSlice,

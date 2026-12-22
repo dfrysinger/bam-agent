@@ -5507,6 +5507,10 @@ const dashboardUI = createDashboardUI({
   onOpenPrintDrawer: () => printUI?.openDrawer({ speculative: true }),
   onOpenHistory: (opts) => historyUI.open(opts),
   onStatusChange: () => { refreshSidebarPrinters(); },
+  onClose: () => {
+    refreshSidebarPrinters();
+    if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
+  },
 });
 window.__bamDashboard = dashboardUI;
 
