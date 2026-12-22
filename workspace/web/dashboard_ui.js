@@ -90,8 +90,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let camStreamUrlActive = null;
   let camCanvasEl = null;
   let camRetryTimer = null;
-  let camFrameBusy = false;
-  let camPendingFrame = null;
+  let camLastStamp = null;
   let followLive = true;
   let manualLayerIdx = null;
   let sliceColorMode = 'feature';
@@ -311,95 +310,66 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       camAbort = null;
     }
     camStreamUrlActive = null;
-    camPendingFrame = null;
     if (clearCanvas && camCanvasEl) {
       const ctx = camCanvasEl.getContext('2d');
       if (ctx) ctx.clearRect(0, 0, camCanvasEl.width, camCanvasEl.height);
       camLoaded = false;
+      camLastStamp = null;
     }
   }
 
-  async function paintJpegFrame(jpegBytes) {
-    if (!isOpen || heroMode !== 'camera') return;
-    if (camFrameBusy) {
-      // Drop intermediate frames if decoding is slower than network so live view stays zero-lag
-      camPendingFrame = jpegBytes;
-      return;
-    }
-    camFrameBusy = true;
-    try {
-      const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
-      const canvas = ensureCamCanvas();
-      let bmp = null;
-      if (typeof createImageBitmap === 'function') {
-        bmp = await createImageBitmap(blob);
-      }
-      if (!isOpen || heroMode !== 'camera') {
-        if (bmp) bmp.close();
-        return;
-      }
-      if (bmp) {
+  async function paintJpegBlob(blob) {
+    if (!isOpen || heroMode !== 'camera') return false;
+    const canvas = ensureCamCanvas();
+    let drawn = false;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bmp = await createImageBitmap(blob);
+        if (!isOpen || heroMode !== 'camera') {
+          bmp.close();
+          return false;
+        }
         if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
           canvas.width = bmp.width;
           canvas.height = bmp.height;
         }
         const ctx = canvas.getContext('2d');
-        if (ctx) ctx.drawImage(bmp, 0, 0);
-        bmp.close();
-      } else {
-        const objUrl = URL.createObjectURL(blob);
-        try {
-          const img = new Image();
-          img.src = objUrl;
-          await img.decode();
-          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-            canvas.width = img.naturalWidth;
-            canvas.height = img.naturalHeight;
-          }
-          const ctx = canvas.getContext('2d');
-          if (ctx) ctx.drawImage(img, 0, 0);
-        } finally {
-          URL.revokeObjectURL(objUrl);
+        if (ctx) {
+          ctx.drawImage(bmp, 0, 0);
+          drawn = true;
         }
-      }
-      if (!camLoaded) {
-        camLoaded = true;
-        canvas.classList.add('loaded');
-        $('db-cam-loading')?.classList.add('hidden');
-        $('db-cam-fallback')?.classList.add('hidden');
-      }
-    } catch (_) {
-      // Skip malformed frame silently; keep last good frame visible!
-    } finally {
-      camFrameBusy = false;
-      if (camPendingFrame && isOpen && heroMode === 'camera') {
-        const next = camPendingFrame;
-        camPendingFrame = null;
-        paintJpegFrame(next);
+        bmp.close();
+      } catch (_) {
+        drawn = false;
       }
     }
-  }
-
-  function findHeaderEnd(buf) {
-    for (let i = 0; i <= buf.length - 4; i++) {
-      if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+    if (!drawn) {
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        img.src = objUrl;
+        await img.decode();
+        if (!isOpen || heroMode !== 'camera') return false;
+        if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0);
+          drawn = true;
+        }
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
     }
-    return -1;
-  }
-
-  function findMarker(buf, b0, b1, from = 0) {
-    for (let i = from; i <= buf.length - 2; i++) {
-      if (buf[i] === b0 && buf[i + 1] === b1) return i;
+    if (drawn && !camLoaded) {
+      camLoaded = true;
+      canvas.classList.add('loaded');
+      $('db-cam-loading')?.classList.add('hidden');
+      $('db-cam-fallback')?.classList.add('hidden');
     }
-    return -1;
-  }
-
-  function concatU8(a, b) {
-    if (!a.length) return b;
-    const out = new Uint8Array(a.length + b.length);
-    out.set(a, 0);
-    out.set(b, a.length);
-    return out;
+    return drawn;
   }
 
   function startCameraStream(forceRestart = false) {
@@ -410,7 +380,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       stopCameraStream({ clearCanvas: printerOff });
       return;
     }
-    const baseUrl = cam.stream_url;
+    const baseUrl = cam.snapshot_url;
     if (!baseUrl) return;
     if (!forceRestart && camAbort && camStreamUrlActive === baseUrl) return;
 
@@ -418,71 +388,44 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     const ac = new AbortController();
     camAbort = ac;
     camStreamUrlActive = baseUrl;
-    const streamUrl = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
 
+    // Sequential double-buffered JPEG snapshot loop:
+    // - 100% compatible with iOS Safari WebKit (unlike fetch() on multipart/x-mixed-replace, which WebKit rejects!)
+    // - Zero progressive black-bottom scanline flashes over 5G (every frame downloads & decodes completely offscreen before painting!)
+    // - Natural backpressure (never queues overlapping fetches on slow cellular) + timestamp dedupe!
     (async () => {
-      try {
-        const resp = await fetch(streamUrl, { signal: ac.signal, cache: 'no-store' });
-        if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
-        const reader = resp.body.getReader();
-        const dec = new TextDecoder('ascii');
-        let buf = new Uint8Array(0);
-        while (!ac.signal.aborted) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (!value || !value.length) continue;
-          buf = concatU8(buf, value);
-          if (buf.length > 4 * 1024 * 1024) {
-            buf = new Uint8Array(0);
-            continue;
+      let consecutiveErrs = 0;
+      while (!ac.signal.aborted && isOpen && heroMode === 'camera' && !document.hidden) {
+        const t0 = performance.now();
+        try {
+          const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+          const resp = await fetch(url, { signal: ac.signal, cache: 'no-store' });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const stamp = resp.headers.get('X-Camera-Timestamp') || '';
+          const blob = await resp.blob();
+          if (ac.signal.aborted) break;
+          if (blob.size > 512 && (!stamp || stamp !== camLastStamp || !camLoaded)) {
+            const ok = await paintJpegBlob(blob);
+            if (ok && stamp) camLastStamp = stamp;
           }
-          let latestFrame = null;
-          while (buf.length > 8) {
-            const hdrEnd = findHeaderEnd(buf);
-            if (hdrEnd < 0) break;
-            const hdrText = dec.decode(buf.subarray(0, hdrEnd));
-            const mLen = /content-length:\s*(\d+)/i.exec(hdrText);
-            const bodyStart = hdrEnd + 4;
-            if (mLen) {
-              const clen = Number(mLen[1]);
-              if (!Number.isFinite(clen) || clen <= 0 || clen > 3 * 1024 * 1024) {
-                buf = buf.slice(bodyStart);
-                continue;
-              }
-              if (buf.length < bodyStart + clen) break;
-              latestFrame = buf.slice(bodyStart, bodyStart + clen);
-              buf = buf.slice(bodyStart + clen);
-            } else {
-              const soi = findMarker(buf, 0xFF, 0xD8, bodyStart);
-              if (soi < 0) break;
-              const eoi = findMarker(buf, 0xFF, 0xD9, soi + 2);
-              if (eoi < 0) break;
-              latestFrame = buf.slice(soi, eoi + 2);
-              buf = buf.slice(eoi + 2);
-            }
-          }
-          if (latestFrame && !ac.signal.aborted) {
-            paintJpegFrame(latestFrame);
+          consecutiveErrs = 0;
+        } catch (_) {
+          if (ac.signal.aborted) break;
+          consecutiveErrs += 1;
+          if (consecutiveErrs >= 3 && !camLoaded) {
+            $('db-cam-loading')?.classList.add('hidden');
+            $('db-cam-fallback')?.classList.remove('hidden');
           }
         }
-      } catch (e) {
-        if (ac.signal.aborted) return;
-      } finally {
-        if (camAbort === ac) {
-          camAbort = null;
-          camStreamUrlActive = null;
-        }
+        const elapsed = performance.now() - t0;
+        const delayMs = consecutiveErrs > 0 ? Math.min(2500, 600 * consecutiveErrs) : Math.max(180, 650 - elapsed);
+        await new Promise((resolve) => {
+          camRetryTimer = setTimeout(() => { camRetryTimer = null; resolve(); }, delayMs);
+        });
       }
-      // Stream ended or failed: keep last good frame visible and reconnect cleanly in 1.5s
-      if (!ac.signal.aborted && isOpen && heroMode === 'camera' && !document.hidden) {
-        if (!camLoaded) {
-          $('db-cam-loading')?.classList.add('hidden');
-          $('db-cam-fallback')?.classList.remove('hidden');
-        }
-        camRetryTimer = setTimeout(() => {
-          camRetryTimer = null;
-          startCameraStream(true);
-        }, 1500);
+      if (camAbort === ac) {
+        camAbort = null;
+        camStreamUrlActive = null;
       }
     })();
   }
