@@ -1543,9 +1543,10 @@ class WorkspaceHub:
                     feat_tol_map[fn] = (outer_tol * outer_tol, outer_max * outer_max)
                 for fn in _SURFACE_FEATS:
                     feat_tol_map[fn] = (surf_tol * surf_tol, outer_max * outer_max)
-                # Keep Inner wall in _INTERIOR_FEATS (culled when uncut) but tighten its chord tolerance so
+                # Keep Inner wall & Floating vertical shell in tight chord tolerance so
                 # peeking inside concave wall cavities never shows 12mm chords cutting across curved walls!
                 feat_tol_map["Inner wall"] = (surf_tol * surf_tol, outer_max * outer_max)
+                feat_tol_map["Floating vertical shell"] = (surf_tol * surf_tol, outer_max * outer_max)
                 for fn in FEAT_LIST:
                     if fn not in feat_tol_map:
                         feat_tol_map[fn] = (inner_tol * inner_tol, inner_max * inner_max)

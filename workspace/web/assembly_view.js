@@ -3142,31 +3142,20 @@ export class AssemblyView {
             vec2 _midXZ = (_p0 + _p1) * 0.5;
             float _yMid = aSeg1.x * 0.01;
             float _segHy = max(0.01, aSeg1.z * 0.005);
-            if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
-                if (uPatchUseMask > 0.5) {
-                  // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
-                  // (p0, mid, AND p1 must all be patched to hide a coarse chord -> mathematically zero boundary holes!)
-                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
-                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
-                  if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
-                    _bamCulled = true;
-                  }
-                } else {
-                  _bamCulled = true;
-                }
-              }
-            }
             float _beadFade = 1.0;
             float _cutSide = 0.0;
             bool _isCutFace = false;
+            float _d0 = 0.0;
+            float _d1 = 0.0;
+            bool _cut0 = false;
+            bool _cut1 = false;
             if (!_bamCulled) {
-              // Solid-plastic camera cutaway: cleanly trim any bead crossing the near cutaway plane back to
-              // a razor-flat solid cross-section cut face (leaving real uncut bead ends rounded!)
-              float _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
-              float _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
-              bool _cut0 = false;
-              bool _cut1 = false;
+              // 1. Trim bead against camera cutaway plane FIRST so:
+              //    (a) beads fully inside the cutaway skip all mask texture fetches, and
+              //    (b) long coarse chords whose invisible front end lay in an unpatched brick ahead of uCutNear
+              //        are tested ONLY on their visible trimmed portion (preventing doubled/split cut beads!).
+              _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
+              _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
               if (min(_d0, _d1) < uCutNear) {
                 if (max(_d0, _d1) <= uCutNear + 0.05) {
                   _bamCulled = true;
@@ -3184,20 +3173,35 @@ export class AssemblyView {
                   _cut1 = true;
                 }
               }
-              if (!_bamCulled) {
-                if (_d0 < uCutNear + 0.60) _cut0 = true;
-                if (_d1 < uCutNear + 0.60) _cut1 = true;
-                _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
-                _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
-                float _viewDepth = (_d0 + _d1) * 0.5;
-                float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
-                // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
-                // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-                _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
-                vColor.rgb = _isCutFace
-                  ? (aCol.rgb * 0.72)
-                  : (mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb);
+            }
+            if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
+              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
+                if (uPatchUseMask > 0.5) {
+                  // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
+                  // on the visible trimmed chord (p0, mid, AND p1 must all be patched -> zero boundary holes!)
+                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
+                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
+                  if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
+                    _bamCulled = true;
+                  }
+                } else {
+                  _bamCulled = true;
+                }
               }
+            }
+            if (!_bamCulled) {
+              if (_d0 < uCutNear + 0.60) _cut0 = true;
+              if (_d1 < uCutNear + 0.60) _cut1 = true;
+              _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
+              _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
+              float _viewDepth = (_d0 + _d1) * 0.5;
+              float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
+              // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
+              // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
+              _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+              vColor.rgb = _isCutFace
+                ? (aCol.rgb * 0.72)
+                : (mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb);
             }`
           )
           .replace(
@@ -3249,7 +3253,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v13' : (isInterior ? 'compact-bead-int-v13' : 'compact-bead-shell-v13'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v14' : (isInterior ? 'compact-bead-int-v14' : 'compact-bead-shell-v14'));
       return mat;
     };
 
