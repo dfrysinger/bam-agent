@@ -2167,7 +2167,12 @@ export class AssemblyView {
       this._hidePivotDot();
       setGestureBadge('');
 
-      if (cancelled) return;
+      if (cancelled) {
+        if (nav.moved && nav.mode !== 'part_drag') {
+          this.cb.onCameraChange(this.getCameraState());
+        }
+        return;
+      }
 
       if (nav.mode === 'part_drag') {
         this._holdPartId = null;
@@ -3317,9 +3322,9 @@ export class AssemblyView {
                   float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
                   float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
                   bool _mpMid = (_bamMaskAt(_midXZ, _bz) > _thr);
+                  bool _mp0 = (_bamMaskAt(_p0, _bz) > _thr);
+                  bool _mp1 = (_bamMaskAt(_p1, _bz) > _thr);
                   if (_mpMid) {
-                    bool _mp0 = (_bamMaskAt(_p0, _bz) > _thr);
-                    bool _mp1 = (_bamMaskAt(_p1, _bz) > _thr);
                     if (_mp0 && _mp1) {
                       _bamCulled = true;
                     } else if (_mp0 && !_mp1) {
@@ -3333,6 +3338,28 @@ export class AssemblyView {
                       _open0 = true; _m0 = 0.0;
                     } else if (!_mp0 && _mp1) {
                       float _lo = 0.0, _hi = 0.5;
+                      for (int _bi = 0; _bi < 5; _bi++) {
+                        float _tm = 0.5 * (_lo + _hi);
+                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _hi = _tm; else _lo = _tm;
+                      }
+                      _p1 = mix(_p0, _p1, _lo);
+                      _midXZ = (_p0 + _p1) * 0.5;
+                      _open1 = true; _m1 = 0.0;
+                    }
+                  } else if (uInteriorBand < 0.5) {
+                    // For curved shell walls whose midpoint sits just outside a patched brick, also clip any
+                    // endpoint poking into the patched brick so coarse chords never bleed through concave walls!
+                    if (_mp0 && !_mp1) {
+                      float _lo = 0.0, _hi = 0.5;
+                      for (int _bi = 0; _bi < 5; _bi++) {
+                        float _tm = 0.5 * (_lo + _hi);
+                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _lo = _tm; else _hi = _tm;
+                      }
+                      _p0 = mix(_p0, _p1, _hi);
+                      _midXZ = (_p0 + _p1) * 0.5;
+                      _open0 = true; _m0 = 0.0;
+                    } else if (!_mp0 && _mp1) {
+                      float _lo = 0.5, _hi = 1.0;
                       for (int _bi = 0; _bi < 5; _bi++) {
                         float _tm = 0.5 * (_lo + _hi);
                         if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _hi = _tm; else _lo = _tm;
@@ -4496,15 +4523,17 @@ export class AssemblyView {
     if (q.lmin < p.hdr.lmin || q.lmax > p.hdr.lmax || (p.hdr.lmax - q.lmax) > 45) return false;
     if (p.camPos && q.camPos) {
       const moved = Math.hypot(q.camPos[0] - p.camPos[0], q.camPos[1] - p.camPos[1], q.camPos[2] - p.camPos[2]);
-      if (moved > 10.0) return false;
+      const maxMove = Math.max(1.2, Math.min(8.0, (q.visSpan || 20) * 0.14));
+      if (moved > maxMove) return false;
     }
     if (p.camDir && q.camDir) {
       const dot = p.camDir[0] * q.camDir[0] + p.camDir[1] * q.camDir[1] + p.camDir[2] * q.camDir[2];
-      if (dot < 0.99) return false;
+      if (dot < 0.9985) return false;
     }
+    if (p.near != null && q.near != null && Math.abs(q.near - p.near) > 0.6) return false;
     if (p.visSpan && q.visSpan) {
       const ratio = q.visSpan / Math.max(1e-3, p.visSpan);
-      if (ratio < 0.88 || ratio > 1.14) return false;
+      if (ratio < 0.91 || ratio > 1.10) return false;
     }
     return true;
   }
@@ -4668,6 +4697,7 @@ export class AssemblyView {
       camPos: meta.camPos || null,
       camDir: meta.camDir || null,
       visSpan: meta.visSpan || null,
+      near: meta.near ?? null,
     };
 
     const layPad = ((cnt * 2) & 3) ? 2 : 0;

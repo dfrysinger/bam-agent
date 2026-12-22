@@ -3429,7 +3429,7 @@ function scheduleRegionPatchFetch(delayMs = 180) {
       if (!r.ok || mySeq !== regionPatchSeq) return;
       const ab = await r.arrayBuffer();
       if (mySeq !== regionPatchSeq || !printView.slice3d) return;
-      printView.applyRegionPatch3D(ab, { camPos: q.camPos || null, camDir: q.camDir || null, visSpan: q.visSpan || null });
+      printView.applyRegionPatch3D(ab, { camPos: q.camPos || null, camDir: q.camDir || null, visSpan: q.visSpan || null, near: q.near ?? null });
     } catch (_) {
       // Ignore abort / transient errors
     } finally {
