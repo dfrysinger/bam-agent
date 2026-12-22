@@ -3291,6 +3291,9 @@ export class AssemblyView {
             vec2 _p0 = aSeg0.xy * _seg0Scale;
             vec2 _p1 = aSeg0.zw * _seg0Scale;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
+            vec2 _origP0 = _p0;
+            vec2 _origP1 = _p1;
+            vec2 _origMidXZ = _midXZ;
             float _yMid = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
@@ -3353,13 +3356,13 @@ export class AssemblyView {
               }
             }
             if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
+              if (_origMidXZ.x >= uPatchBox.x && _origMidXZ.x <= uPatchBox.z && _origMidXZ.y >= uPatchBox.y && _origMidXZ.y <= uPatchBox.w) {
                 if (uPatchUseMask > 0.5) {
-                  // Exact integer Z-slab matching server ((li * 16) // n_layers) + 3-point conservative culling
-                  // on the visible trimmed chord (p0, mid, AND p1 must all be patched -> zero boundary holes!)
+                  // Match server brick indexing using ORIGINAL untrimmed endpoints/midpoint so long segments
+                  // whose midpoint sits in an unpatched foreground brick are never wrongly culled after cutaway trim!
                   float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
                   float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
-                  if (_bamMaskAt(_p0, _bz) > _thr && _bamMaskAt(_midXZ, _bz) > _thr && _bamMaskAt(_p1, _bz) > _thr) {
+                  if (_bamMaskAt(_origP0, _bz) > _thr && _bamMaskAt(_origMidXZ, _bz) > _thr && _bamMaskAt(_origP1, _bz) > _thr) {
                     _bamCulled = true;
                   }
                 } else {
