@@ -1852,7 +1852,11 @@ export function createPrintUI(ctx) {
       if (job.state === 'printing') {
         progMgr.complete(pKey, () => {
           progMgr.clear(pKey);
-          if (drawerOpen) refreshContext().catch(() => {});
+          if (drawerOpen) {
+            const targetPrId = job.printer_id || printCtx?.printer?.id || 'p1s-default';
+            closeDrawer();
+            onOpenDashboard?.(targetPrId);
+          }
         });
         toast(`Started print on ${job.printer_name || 'printer'}`, 3000);
       } else if (job.state === 'failed' || job.state === 'canceled') {

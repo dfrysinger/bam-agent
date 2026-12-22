@@ -87,6 +87,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let camFsChromeHidden = false;
   let camUseSnapshot = false;
   let camLoaded = false;
+  let camStreamNonce = 1;
+  let camRetryTimer = null;
   let followLive = true;
   let manualLayerIdx = null;
   let sliceColorMode = 'feature';
@@ -377,7 +379,27 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
 
   function stopCamFrameWatch() {
     if (camFrameTimer) { clearInterval(camFrameTimer); camFrameTimer = null; }
+    if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
   }
+
+  function reconnectCamera() {
+    stopSnapPoll();
+    stopCamFrameWatch();
+    camUseSnapshot = false;
+    camLoaded = false;
+    camStreamNonce += 1;
+    const img = $('db-cam-img');
+    if (img) img.src = '';
+    if (isOpen) render();
+  }
+
+  // Reconnect live MJPEG camera automatically when returning from iOS background / app switch
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && isOpen) {
+      if (heroMode === 'camera') reconnectCamera();
+      refreshDashboard({ silent: true });
+    }
+  });
 
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -395,6 +417,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     activeClipTitle = null;
     camUseSnapshot = false;
     camLoaded = false;
+    camStreamNonce += 1;
     powerTransition = null;
     stopPowerMonitor();
     openDashOpt = null;
@@ -410,6 +433,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (!camFullscreen) return;
     camFullscreen = false;
     camFsChromeHidden = false;
+    camLoaded = false;
+    camStreamNonce += 1;
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -420,6 +445,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (!dash?.camera?.available) return;
     camFullscreen = true;
     camFsChromeHidden = false;
+    camStreamNonce += 1;
     render();
     const ov = $('db-cam-fs-overlay');
     if (ov && ov.requestFullscreen) {
@@ -516,7 +542,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     const has3DModel = Boolean(active && a3.available && a3.has_mesh);
     if (!active && heroMode !== 'camera') heroMode = 'camera';
     const camSrc = cam.available
-      ? (camUseSnapshot ? `${cam.snapshot_url}?t=${Date.now()}` : cam.stream_url)
+      ? (camUseSnapshot
+        ? `${cam.snapshot_url}${cam.snapshot_url.includes('?') ? '&' : '?'}t=${Date.now()}`
+        : `${cam.stream_url}${cam.stream_url.includes('?') ? '&' : '?'}t=${camStreamNonce}`)
       : '';
     const printerOff = !st.connected && st.plug_state === 'OFF';
     const camConnecting = Boolean(cam.available && !camLoaded && !printerOff);
@@ -537,7 +565,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         <div class="db-hero-stage">
           <div class="db-cam-wrap ${heroMode === 'camera' ? '' : 'hidden'}">
             ${cam.available && !camFullscreen && !printerOff
-              ? `<img id="db-cam-img" class="db-cam-img ${camLoaded ? 'loaded' : ''}" src="${esc(camSrc)}" alt="Printer camera" />`
+              ? `<img id="db-cam-img" class="db-cam-img ${camLoaded ? 'loaded' : ''}" data-stream-nonce="${camStreamNonce}" src="${esc(camSrc)}" alt="" aria-label="Printer camera" />`
               : (printerOff
                 ? '<div class="db-cam-empty">Printer powered off</div>'
                 : (!cam.available ? '<div class="db-cam-empty">Camera unavailable</div>' : ''))}
@@ -596,7 +624,12 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     const preserve3d = Boolean(dashView && existing3dHost);
     if (preserve3d) existing3dHost.remove();
     const existingCamImg = $('db-cam-img');
-    const preserveCam = Boolean(heroMode === 'camera' && !camUseSnapshot && existingCamImg && existingCamImg.getAttribute('src'));
+    const camBroken = Boolean(existingCamImg && existingCamImg.complete && existingCamImg.naturalWidth === 0);
+    const sameStreamNonce = Boolean(existingCamImg && existingCamImg.dataset.streamNonce === String(camStreamNonce));
+    const preserveCam = Boolean(
+      heroMode === 'camera' && !camUseSnapshot && existingCamImg
+      && existingCamImg.getAttribute('src') && sameStreamNonce && !camBroken
+    );
     if (preserveCam) existingCamImg.remove();
 
     const pr = dash?.printer || { id: printerId, name: 'Printer', model: 'P1S' };
@@ -978,15 +1011,22 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         }, 120);
       }
       camImg.onerror = () => {
+        camLoaded = false;
+        camImg.classList.remove('loaded');
         if (!camUseSnapshot && dash?.camera?.snapshot_url) {
           camUseSnapshot = true;
-          camImg.src = `${dash.camera.snapshot_url}?t=${Date.now()}`;
+          camImg.src = `${dash.camera.snapshot_url}${dash.camera.snapshot_url.includes('?') ? '&' : '?'}t=${Date.now()}`;
           startSnapPollIfNeeded();
         } else {
           stopCamFrameWatch();
           $('db-cam-loading')?.classList.add('hidden');
           const fb = $('db-cam-fallback');
           if (fb) fb.classList.remove('hidden');
+          // Auto-retry MJPEG stream in 3s so transient drops recover without a manual refresh
+          camRetryTimer = setTimeout(() => {
+            camRetryTimer = null;
+            if (isOpen && heroMode === 'camera' && !document.hidden) reconnectCamera();
+          }, 3000);
         }
       };
       camImg.onload = markCamReady;
@@ -1012,7 +1052,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
           stopSnapPoll();
         }
         if (next === 'camera') {
+          camUseSnapshot = false;
           camLoaded = false;
+          camStreamNonce += 1;
         }
         heroMode = next;
         render();
