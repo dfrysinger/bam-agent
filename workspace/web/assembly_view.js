@@ -3251,11 +3251,12 @@ export class AssemblyView {
               float _segW = max(0.05, aSeg1.y * 0.005);
               float _dEnd = (aCapX < 0.0) ? _d0 : _d1;
               float _towardCam = (aCapX < 0.0) ? max(0.0, (_d1 - _d0) / _segLen) : max(0.0, (_d0 - _d1) / _segLen);
-              // Taper rounded caps that point head-on toward the camera right behind uCutNear so the next
-              // segment behind a flat cut face never pokes a rounded dome forward through the cut. Sideways
-              // intact bends (_towardCam <= 0.25) keep 100% full caps (zero retraction -> zero V-cracks!).
-              float _capFade = (_towardCam > 0.25)
-                ? clamp((_dEnd - uCutNear) / max(0.04, _segW * 0.50 * _towardCam), 0.0, 1.0)
+              // Taper rounded caps that point toward the camera near uCutNear (with a small clearance buffer
+              // behind the cut plane) so the next segment behind a slanted perpendicular cut face NEVER pokes
+              // its rounded cap forward through the cut. Intact sideways bends (_towardCam <= 0.18) keep 100%
+              // full caps (zero retraction -> zero V-cracks!).
+              float _capFade = (_towardCam > 0.18)
+                ? clamp((_dEnd - uCutNear - _segW * 0.28) / max(0.05, _segW * 0.38 * _towardCam), 0.0, 1.0)
                 : 1.0;
               float _capScale = _capFade;
               if (_cut0 || _cut1) {
@@ -3281,7 +3282,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v25' : (isInterior ? 'compact-bead-int-v25' : 'compact-bead-shell-v25'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v26' : (isInterior ? 'compact-bead-int-v26' : 'compact-bead-shell-v26'));
       return mat;
     };
 
@@ -3577,11 +3578,11 @@ export class AssemblyView {
                   float _tN = clamp((_jd - uCutNear) / max(1e-4, _jd - _dNext), 0.0, 1.0);
                   _minRem = min(_minRem, _lN * _tN);
                 }
-                if (_minRem < _jw * 0.22) {
+                if (_minRem < _jw * 0.50) {
                   _jointCulled = true;
                 } else {
                   _jointNearCut = true;
-                  float _jScale = clamp(_minRem / max(0.05, _jw * 0.50), 0.0, 1.0);
+                  float _jScale = clamp(_minRem / max(0.05, _jw * 0.65), 0.0, 1.0);
                   transformed.xz *= _jScale;
                 }
               }
@@ -3602,7 +3603,7 @@ export class AssemblyView {
           gl_Position = _jointCulled ? vec4(2.0, 2.0, 2.0, 1.0) : (projectionMatrix * mvPosition);`
         );
     };
-    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v5';
+    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v6';
     const maxTopJoints = Math.max(1, Math.min(maxLaySegs * 2, isMob ? 75000 : 180000));
     const topJointAdjAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 4), 4);
     jointGeo.setAttribute('aJointAdj', topJointAdjAttr);
