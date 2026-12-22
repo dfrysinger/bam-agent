@@ -728,6 +728,54 @@ class TestPrintPipeline(unittest.TestCase):
                 else:
                     os.environ["BAM_SLICE_CACHE_DIR"] = old_env
 
+    def test_n_plug_off_and_stale_preboot_mqtt_rejection(self):
+        """Plug OFF overrides stale cloud MQTT IDLE; freshly powered-on plug rejects pre-boot MQTT until a fresh report arrives."""
+        class StaleMqttHttp:
+            def __init__(self):
+                self.plug = "OFF"
+                self.age_s = 180.0
+
+            def request_json(self, method, url, body=None, timeout=10.0):
+                if url.endswith("/smart-plugs/1/status"):
+                    return 200, {"state": self.plug, "reachable": True}
+                if url.endswith("/smart-plugs/1/control"):
+                    self.plug = "ON" if (body or {}).get("action") == "on" else "OFF"
+                    return 200, {"ok": True}
+                if url.endswith("/printers/1/status"):
+                    return 200, {"connected": True, "state": "IDLE", "status_age_s": self.age_s, "temperatures": {"bed": 19}}
+                return 404, {}
+
+        http = StaleMqttHttp()
+        pr = {
+            "id": "p1s-stale",
+            "name": "P1S",
+            "model": "P1S",
+            "gateway_url": "http://127.0.0.1:8010",
+            "printer_num": 1,
+            "smart_plug_id": 1,
+        }
+        pm = printers.PrinterManager(printers=[pr], ams_cache_path=os.path.join(self.td.name, "ams_stale.json"), http_client=http)
+
+        # 1. Plug is OFF while cloud MQTT still caches IDLE -> must report OFFLINE + Plug OFF
+        st_off = pm.get_status(pr, include_plug=True)
+        self.assertFalse(st_off["connected"])
+        self.assertEqual(st_off["state"], "OFFLINE")
+        self.assertEqual(st_off["plug_state"], "OFF")
+
+        # 2. Turn plug ON -> stale pre-boot MQTT (age 180s) must still report OFFLINE while booting
+        pm.set_plug(pr, True)
+        st_booting = pm.get_status(pr, include_plug=True)
+        self.assertEqual(st_booting["plug_state"], "ON")
+        self.assertFalse(st_booting["connected"])
+        self.assertEqual(st_booting["state"], "OFFLINE")
+
+        # 3. Printer finishes booting and publishes a fresh post-boot MQTT report -> online & IDLE!
+        pm._plug_on_since[pr["id"]] -= 10.0
+        http.age_s = 0.5
+        st_online = pm.get_status(pr, include_plug=True)
+        self.assertTrue(st_online["connected"])
+        self.assertEqual(st_online["state"], "IDLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

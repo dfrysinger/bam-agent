@@ -216,6 +216,8 @@ class PrinterManager:
             ams_cache_path or os.environ.get("BAM_AMS_CACHE") or DEFAULT_AMS_CACHE_PATH
         )
         self.http = http_client or DefaultHttpClient()
+        self._plug_on_since = {}     # printer_id -> unix ts when plug transitioned OFF->ON (blocks stale pre-boot MQTT)
+        self._last_plug_state = {}   # printer_id -> last observed 'ON'/'OFF'
 
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
@@ -324,21 +326,30 @@ class PrinterManager:
         return info.get("state")
 
     def set_plug(self, printer, on):
+        pid = printer["id"]
         if str(printer.get("plug_backend") or "").strip().lower() in ("shelly_gen2", "shelly_gen1"):
-            return DirectPlugAdapter.set_power(printer, on)
-        plug_id = printer.get("smart_plug_id")
-        if plug_id is None or not printer.get("gateway_url"):
-            raise AdapterError("printer %r has no smart plug configured" % printer["id"])
-        action = "on" if on else "off"
-        code, data = self.http.request_json(
-            "POST",
-            "%s/api/v1/smart-plugs/%s/control" % (printer["gateway_url"], plug_id),
-            body={"action": action},
-            timeout=10.0,
-        )
-        if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
-            raise AdapterError("smart plug %s failed (%s): %s" % (action, code, data))
-        return {"ok": True, "action": action, "response": data}
+            res = DirectPlugAdapter.set_power(printer, on)
+        else:
+            plug_id = printer.get("smart_plug_id")
+            if plug_id is None or not printer.get("gateway_url"):
+                raise AdapterError("printer %r has no smart plug configured" % pid)
+            action = "on" if on else "off"
+            code, data = self.http.request_json(
+                "POST",
+                "%s/api/v1/smart-plugs/%s/control" % (printer["gateway_url"], plug_id),
+                body={"action": action},
+                timeout=10.0,
+            )
+            if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
+                raise AdapterError("smart plug %s failed (%s): %s" % (action, code, data))
+            res = {"ok": True, "action": action, "response": data}
+        if on:
+            self._plug_on_since[pid] = time.time()
+            self._last_plug_state[pid] = "ON"
+        else:
+            self._plug_on_since.pop(pid, None)
+            self._last_plug_state[pid] = "OFF"
+        return res
 
     def get_queue(self, printer):
         if not printer.get("gateway_url"):
@@ -385,8 +396,28 @@ class PrinterManager:
             pinfo = self.get_plug_info(printer)
             plug_state = pinfo.get("state") or ("ON" if connected else None)
             plug_power_w = pinfo.get("power_w")
+        pid = printer["id"]
         if plug_state == "OFF":
+            self._last_plug_state[pid] = "OFF"
+            self._plug_on_since.pop(pid, None)
             connected = False
+        elif plug_state == "ON":
+            if self._last_plug_state.get(pid) == "OFF":
+                self._plug_on_since[pid] = time.time()
+            self._last_plug_state[pid] = "ON"
+        # Reject stale pre-power-off cloud MQTT reports while waiting for a freshly powered-on printer to boot!
+        plug_on_ts = self._plug_on_since.get(pid)
+        if connected and plug_on_ts is not None:
+            raw_age = (live or {}).get("status_age_s")
+            if raw_age is not None:
+                try:
+                    report_ts = time.time() - float(raw_age)
+                    if report_ts < plug_on_ts + 2.0:
+                        connected = False
+                    else:
+                        self._plug_on_since.pop(pid, None)
+                except (TypeError, ValueError):
+                    pass
         state = "OFFLINE" if not connected else str((live or {}).get("state") or "IDLE").upper()
         temps = (live or {}).get("temperatures") or {}
         busy = state in BUSY_STATES
