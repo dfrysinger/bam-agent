@@ -598,14 +598,14 @@ export function createPlatesUI(ctx) {
           startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
         });
         row.onclick = (e) => {
-          if (e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip')) return;
+          if (dragPayload || e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip') || e.target.closest('.pl-sw')) return;
           if (selectMode) {
             const next = new Set(printView.selectedIds);
             if (isSel) obj.part_ids.forEach((id) => next.delete(id));
             else obj.part_ids.forEach((id) => next.add(id));
             printView.selectParts([...next]);
           } else {
-            // Single-tap toggles selection of this object cleanly (tap again deselects!)
+            // Single-tap selects & frames this object and closes the mobile drawer like a picker
             const onlyThisSelected = isSel && activeObjs.filter(isObjSel).length === 1;
             if (onlyThisSelected) {
               printView.selectParts([]);
@@ -613,6 +613,7 @@ export function createPlatesUI(ctx) {
               printView.selectParts([...obj.part_ids]);
               printView.frameSelection(true);
             }
+            onCloseDrawer?.();
           }
           renderPlatesDrawer();
           renderSelectionUI();

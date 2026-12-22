@@ -573,7 +573,8 @@ class WorkspaceHub:
             st["clients"] = len(self.clients)
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             p_sig = self._file_sig(st.get("print_file"))
-            st["print_sig"] = f"{st.get('active_plate_id') or ''}:{p_sig}" if p_sig else ""
+            # Key by stable (plate_num, file_sig) instead of ephemeral pl_N so multi-plate .3mfs never collide in browser IndexedDB after reorders!
+            st["print_sig"] = f"p{st.get('plate') or 1}:{p_sig}" if p_sig else ""
             # Stable content-addressed slice cache key (survives server restarts so phone IndexedDB hits!)
             act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
             if act_pl and st.get("has_slice"):
@@ -612,7 +613,7 @@ class WorkspaceHub:
                 "has_gcode": pl["has_gcode"],
                 "has_mesh": pl["has_mesh"],
                 "has_thumb": True,
-                "thumb_sig": f"iso3d_v2:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
+                "thumb_sig": f"iso3d_v2:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),

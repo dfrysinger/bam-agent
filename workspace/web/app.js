@@ -1423,16 +1423,13 @@ function renderPartList() {
     row.onclick = (e) => {
       if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
       if (e.metaKey || e.ctrlKey || e.shiftKey) { toggleId(p.id); return; }
-      const now = performance.now();
-      const isDblTap = row._lastTap && (now - row._lastTap) < 340;
-      row._lastTap = isDblTap ? 0 : now;
       asmView.selectParts([p.id]);
       renderColorGroups();
       renderPartList();
       renderSelectedPartControls();
       pushState({ selection: { part_id: asmView.selectedPartId } });
-      if (isDblTap) {
-        if (isMobileViewport()) setMobDrawer(null);
+      if (isMobileViewport()) {
+        setMobDrawer(null);
         asmView.frameSelection(true);
       }
     };
@@ -1506,6 +1503,10 @@ function renderPartList() {
         asmView.selectParts([...next]);
       } else {
         asmView.selectParts(ids);
+        if (isMobileViewport()) {
+          setMobDrawer(null);
+          asmView.frameSelection(true);
+        }
       }
       renderColorGroups();
       renderPartList();
@@ -3986,7 +3987,9 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
       pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, sig, loadSig);
       if (mySeq !== printLoadSeq) return false;
-      if (pm && st.active_plate_id && pm.plate_id && pm.plate_id !== st.active_plate_id) {
+      const badPlateId = Boolean(pm && st.active_plate_id && pm.plate_id && pm.plate_id !== st.active_plate_id);
+      const badPlateNum = Boolean(pm && st.plate != null && pm.plate_num != null && Number(pm.plate_num) !== Number(st.plate));
+      if (badPlateId || badPlateNum) {
         // Guard against any previously cached mismatched entry: fetch fresh directly for this plate_id
         try {
           const fr = await fetch(withVersionParam(`/api/print/meta${plQuery}`, `${sig}_fix`), loadSig ? { signal: loadSig } : undefined);
