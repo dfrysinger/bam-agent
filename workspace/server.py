@@ -4304,10 +4304,12 @@ class Handler(BaseHTTPRequestHandler):
         raw = self._read_body()
         return json.loads(raw) if raw else {}
 
-    def _serve_video_range(self, file_path):
-        size = os.path.getsize(file_path)
+    def _serve_video_range(self, file_path, head_only=False):
+        st = os.stat(file_path)
+        size = st.st_size
+        etag = '"%x-%x"' % (int(st.st_mtime), size)
         rng = self.headers.get("Range")
-        start, end = 0, size - 1
+        start, end = 0, max(0, size - 1)
         code = 200
         if rng and rng.startswith("bytes="):
             part = rng[6:].split(",")[0].strip()
@@ -4320,20 +4322,29 @@ class Handler(BaseHTTPRequestHandler):
                     length = int(e_str)
                     start = max(0, size - length)
                     end = size - 1
-                start = max(0, min(start, size - 1))
+                if start >= size or start < 0:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 end = max(start, min(end, size - 1))
                 code = 206
             except ValueError:
-                start, end, code = 0, size - 1, 200
-        length = (end - start) + 1
+                start, end, code = 0, max(0, size - 1), 200
+        length = ((end - start) + 1) if size > 0 else 0
         self.send_response(code)
         self.send_header("Content-Type", "video/mp4")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", self.date_time_string(st.st_mtime))
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "private, max-age=3600")
         self.end_headers()
+        if head_only or length <= 0:
+            return
         with open(file_path, "rb") as fh:
             fh.seek(start)
             rem = length
@@ -4343,9 +4354,46 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.close_connection = True
                     break
                 rem -= len(chunk)
+
+    def do_HEAD(self):
+        u = urllib.parse.urlsplit(self.path)
+        p = u.path
+        if p.startswith("/api/videos/") and p.endswith(".mp4"):
+            rel = p[len("/api/videos/"):-len(".mp4")]
+            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
+            if len(parts_v) == 2:
+                fpath = HUB.video_mgr.resolve_clip_path(parts_v[0], parts_v[1])
+                if fpath:
+                    self._serve_video_range(fpath, head_only=True)
+                    return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if p.startswith("/api/videos/") and p.endswith(".jpg"):
+            rel = p[len("/api/videos/"):-len(".jpg")]
+            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
+            if len(parts_v) == 2:
+                fpath = HUB.video_mgr.resolve_poster_path(parts_v[0], parts_v[1])
+                if fpath:
+                    st = os.stat(fpath)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(st.st_size))
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    self.end_headers()
+                    return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _proxy_camera_stream(self, pr):
         url = HUB.printer_mgr.camera_stream_url(pr)

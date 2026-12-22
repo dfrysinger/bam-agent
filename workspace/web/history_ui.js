@@ -124,7 +124,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
       toast(`History error: ${e.message}`, 3000);
     } finally {
       loadingList = false;
-      render();
+      if (!activeDetail) render();
     }
   }
 

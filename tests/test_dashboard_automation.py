@@ -176,7 +176,7 @@ def test_history_telemetry_capture_and_detail():
             "stage_label": "Printing",
             "temperatures": {"nozzle": 220.0, "nozzle_target": 220.0, "bed": 65.0, "bed_target": 65.0, "chamber": 29.0},
             "fans": {"part": 40.0, "aux": 20.0, "chamber": 60.0},
-            "ams_units": [{"temp": 21.5, "humidity_pct": 14.0}],
+            "ams_units": [{"temp": "26.9", "humidity_pct": 14.0}],
         }
         vr.tick_printer(pm.printers[0])
 
@@ -199,7 +199,7 @@ def test_history_telemetry_capture_and_detail():
         assert detail is not None
         samples = detail["telemetry"]["samples"]
         assert len(samples) == 2
-        assert samples[0]["b"] == 65.0 and samples[0]["fp"] == 40.0 and samples[0]["ah"] == 14.0
+        assert samples[0]["b"] == 65.0 and samples[0]["fp"] == 40.0 and samples[0]["ah"] == 14.0 and samples[0]["at"] == 26.9
         assert samples[1]["c"] == 33.0 and samples[1]["fp"] == 100.0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

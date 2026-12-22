@@ -150,7 +150,19 @@ class VideoRecorderManager:
             return bool(st.get("last_failure_clip_id"))
 
     @staticmethod
-    def _sample_telemetry(status, frame_idx, started_at):
+    def _fnum(val, ndigits=1):
+        if val is None or val == "":
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        if f != f:  # NaN guard
+            return None
+        return round(f, ndigits)
+
+    @classmethod
+    def _sample_telemetry(cls, status, frame_idx, started_at):
         temps = (status or {}).get("temperatures") or {}
         fans = (status or {}).get("fans") or {}
         ams0 = ((status or {}).get("ams_units") or [None])[0] or {}
@@ -159,18 +171,18 @@ class VideoRecorderManager:
             "f": frame_idx,
             "t": round(t_rel, 1),
             "l": status.get("layer_num"),
-            "p": status.get("progress"),
-            "n": round(temps["nozzle"], 1) if temps.get("nozzle") is not None else None,
-            "nt": round(temps["nozzle_target"], 1) if temps.get("nozzle_target") is not None else None,
-            "b": round(temps["bed"], 1) if temps.get("bed") is not None else None,
-            "bt": round(temps["bed_target"], 1) if temps.get("bed_target") is not None else None,
-            "c": round(temps["chamber"], 1) if temps.get("chamber") is not None else None,
-            "at": round(ams0["temp"], 1) if ams0.get("temp") is not None else None,
-            "ah": round(ams0["humidity_pct"], 1) if ams0.get("humidity_pct") is not None else None,
-            "fp": round(fans["part"], 1) if fans.get("part") is not None else None,
-            "fa": round(fans["aux"], 1) if fans.get("aux") is not None else None,
-            "fc": round(fans["chamber"], 1) if fans.get("chamber") is not None else None,
-            "sp": status.get("speed_pct"),
+            "p": cls._fnum(status.get("progress"), 1),
+            "n": cls._fnum(temps.get("nozzle"), 1),
+            "nt": cls._fnum(temps.get("nozzle_target"), 1),
+            "b": cls._fnum(temps.get("bed"), 1),
+            "bt": cls._fnum(temps.get("bed_target"), 1),
+            "c": cls._fnum(temps.get("chamber"), 1),
+            "at": cls._fnum(ams0.get("temp"), 1),
+            "ah": cls._fnum(ams0.get("humidity_pct"), 1),
+            "fp": cls._fnum(fans.get("part"), 1),
+            "fa": cls._fnum(fans.get("aux"), 1),
+            "fc": cls._fnum(fans.get("chamber"), 1),
+            "sp": cls._fnum(status.get("speed_pct"), 1),
             "sl": status.get("active_slot"),
             "st": status.get("stage_label"),
         }
@@ -665,8 +677,13 @@ class VideoRecorderManager:
                         self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                         "-framerate", str(fps),
                         "-i", os.path.join(stage_dir, "f_%06d.jpg"),
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                        "-preset", "veryfast", "-crf", "23",
+                        "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                        "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
+                        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709",
+                        "-g", str(fps * 2),
+                        "-movflags", "+faststart",
+                        "-preset", "veryfast", "-crf", "26",
+                        "-maxrate", "1800k", "-bufsize", "3600k",
                         tmp_mp4,
                     ]
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
