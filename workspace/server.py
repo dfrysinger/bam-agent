@@ -2046,9 +2046,10 @@ class WorkspaceHub:
                 bcount_cache[bid] = res
                 return res
 
-            def _brick_score(bx, by, bz):
+            def _brick_cam_metrics(bx, by, bz):
+                """Return (d_cam, r_ndc) for zoom-invariant screen-space foveal + proximity priority."""
                 if not has_cam:
-                    return 0.0
+                    return (0.0, 0.0)
                 bmx = gx0 + (bx + 0.5) * bw
                 bmy = gy0 + (by + 0.5) * bh
                 bmz = gz0 + (bz + 0.5) * bd
@@ -2056,18 +2057,27 @@ class WorkspaceHub:
                 vy = bmy - cpy
                 vz = bmz - cpz
                 d_cam = math.sqrt(vx * vx + vy * vy + vz * vz)
-                d_ray = 0.0
-                if has_dir:
-                    proj = vx * cdx + vy * cdy + vz * cdz
-                    if proj > 0.0:
-                        rx_d = vx - proj * cdx
-                        ry_d = vy - proj * cdy
-                        rz_d = vz - proj * cdz
-                        d_ray = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d)
-                return d_cam * 0.70 + d_ray * 0.85
+                if has_frustum:
+                    proj_fwd = vx * cdx + vy * cdy + vz * cdz
+                    denom_f = max(4.0, proj_fwd)
+                    ndc_x = (vx * crx + vy * cry + vz * crz) / (denom_f * tan_half * asp)
+                    ndc_y = (vx * cux + vy * cuy + vz * cuz) / (denom_f * tan_half)
+                    r_ndc = math.sqrt(ndc_x * ndc_x + ndc_y * ndc_y)
+                    if proj_fwd < 0.0:
+                        r_ndc += 1.5
+                else:
+                    r_ndc = 0.0
+                    if has_dir:
+                        proj = vx * cdx + vy * cdy + vz * cdz
+                        if proj > 0.0:
+                            rx_d = vx - proj * cdx
+                            ry_d = vy - proj * cdy
+                            rz_d = vz - proj * cdz
+                            r_ndc = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d) / max(15.0, proj * 0.35)
+                return (d_cam, r_ndc)
 
-            hit_shell = {}  # bid -> min score
-            hit_int = {}    # bid -> min score
+            hit_shell = {}  # bid -> (d_cam, r_ndc)
+            hit_int = {}    # bid -> (d_cam, r_ndc)
 
             if has_frustum:
                 crx, cry, crz = float(cam_right[0]), float(cam_right[1]), float(cam_right[2])
@@ -2180,19 +2190,17 @@ class WorkspaceHub:
                             np, ns, ni = _brick_counts(bid, bz)
                             eff_int = ni if (include_interior or bz == 0) else 0
                             if np > 0 or ns > 0 or eff_int > 0:
-                                sc = _brick_score(bx, by, bz)
-                                if ns > 0:
-                                    prev = hit_shell.get(bid)
-                                    if prev is None or sc < prev:
-                                        hit_shell[bid] = sc
+                                if (bid not in hit_shell) and (bid not in hit_int):
+                                    bm = _brick_cam_metrics(bx, by, bz)
+                                else:
+                                    bm = hit_shell.get(bid) or hit_int.get(bid)
+                                if ns > 0 and bid not in hit_shell:
+                                    hit_shell[bid] = bm
                                 if np > 0:
-                                    prev = hit_shell.get(bid)
-                                    if prev is None or sc < prev:
-                                        hit_shell[bid] = sc
-                                    if eff_int > 0:
-                                        pi = hit_int.get(bid)
-                                        if pi is None or sc < pi:
-                                            hit_int[bid] = sc
+                                    if bid not in hit_shell:
+                                        hit_shell[bid] = bm
+                                    if eff_int > 0 and bid not in hit_int:
+                                        hit_int[bid] = bm
                                     # When camera sits inside a narrow cavity brick (step 0), don't let the wall
                                     # right beside the lens block rays from reaching the surface in front of it!
                                     if not (cam_inside_box and step_i == 0):
@@ -2202,9 +2210,8 @@ class WorkspaceHub:
                                         if opaque_depth >= opaque_stop:
                                             break
                                 elif eff_int > 0:
-                                    pi = hit_int.get(bid)
-                                    if pi is None or sc < pi:
-                                        hit_int[bid] = sc
+                                    if bid not in hit_int:
+                                        hit_int[bid] = bm
                                     if not (cam_inside_box and step_i == 0):
                                         infill_depth += 1
                                         if infill_depth >= infill_stop:
@@ -2238,11 +2245,11 @@ class WorkspaceHub:
                         for bx in range(bx0, bx1 + 1):
                             bid = (bz << 8) | (by << 4) | bx
                             np, ns, ni = _brick_counts(bid, bz)
-                            sc = _brick_score(bx, by, bz)
+                            bm = _brick_cam_metrics(bx, by, bz)
                             if np > 0 or ns > 0:
-                                hit_shell[bid] = sc
+                                hit_shell[bid] = bm
                             if ni > 0 and (include_interior or bz == 0):
-                                hit_int[bid] = sc
+                                hit_int[bid] = bm
 
             # Close any single-brick interior holes on the same Z-slab so grazing curved walls/cavities never drop a brick
             def _fill_slab_holes(hit_map, check_int=False):
@@ -2274,45 +2281,61 @@ class WorkspaceHub:
                                 if ((bz << 8) | (ay << 4) | ax) in hit_map:
                                     adj += 1
                         if adj >= 2:
-                            adds[nbid] = _brick_score(nbx, nby, bz)
+                            adds[nbid] = _brick_cam_metrics(nbx, nby, bz)
                 hit_map.update(adds)
 
             _fill_slab_holes(hit_shell, check_int=False)
             _fill_slab_holes(hit_int, check_int=True)
 
-            def _tol_for(score, tight=False, is_int=False):
-                if is_int:
-                    if score < 72.0:
-                        return 0.015 if tight else 0.0
-                    if score < 135.0:
-                        return 0.045 if tight else 0.035
-                    return 0.085 if tight else 0.075
-                if score < 72.0:
-                    return 0.015 if tight else 0.0
-                if score < 135.0:
-                    return 0.038 if tight else 0.025
-                return 0.068 if tight else 0.055
+            # Zoom-invariant screen-space foveal + relative-depth score!
+            # 0.0 = dead-center & closest visible surface; ~0.55 = foveal cone edge; ~1.05 = screen edge
+            all_d = [bm[0] for bm in hit_shell.values()] + [bm[0] for bm in hit_int.values()]
+            min_d_cam = min(all_d) if all_d else 0.0
+            depth_norm = max(35.0, min_d_cam * 0.45)
 
-            # Estimate raw visible shell segments to decide whether gentle foveated tightening is needed
+            def _foveal_score(bm):
+                d_cam, r_ndc = bm
+                d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
+                return r_ndc + d_rel * 0.45
+
+            shell_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_shell.items()]
+            int_scored = [(bid, _foveal_score(bm)) for bid, bm in hit_int.items()]
+            shell_scored.sort(key=lambda kv: kv[1])
+            int_scored.sort(key=lambda kv: kv[1])
+
+            # Separate actual part-wall bricks (np > 0) from pure-support bricks (np == 0, ns > 0)
+            # so a dense forest of peripheral tree supports NEVER starves the part's walls or inner walls!
+            part_scored = []
+            supp_only_scored = []
             est_shell_raw = 0
-            for bid in hit_shell:
+            for bid, fsc in shell_scored:
                 bz = bid >> 8
-                np, ns, _ = _brick_counts(bid, bz)
-                est_shell_raw += (np + ns)
-            tight_shell = est_shell_raw > int(cap * 1.15)
+                np_b, ns_b, _ = _brick_counts(bid, bz)
+                est_shell_raw += (np_b + ns_b)
+                if np_b > 0:
+                    part_scored.append((bid, fsc))
+                else:
+                    supp_only_scored.append((bid, fsc))
 
-            # Distance-tiered contiguous budget fill (center-out, ZERO holes, ZERO bailout):
-            # Tier 1: Near shell + supports (focus cone < 95mm)
-            # Tier 2: Near visible interior (focus cone < 95mm — so peeking inside a cut isn't starved by distant supports!)
-            # Tier 3: Mid/far shell + supports (>= 95mm)
-            # Tier 4: Mid/far visible interior (>= 95mm)
-            near_cutoff = 95.0
-            shell_sorted = sorted(hit_shell.items(), key=lambda kv: kv[1])
-            int_sorted = sorted(hit_int.items(), key=lambda kv: kv[1])
-            shell_near = [(b, s) for b, s in shell_sorted if s < near_cutoff]
-            shell_far = [(b, s) for b, s in shell_sorted if s >= near_cutoff]
-            int_near = [(b, s) for b, s in int_sorted if s < near_cutoff]
-            int_far = [(b, s) for b, s in int_sorted if s >= near_cutoff]
+            # Estimate foveal-center raw cost to decide if gentle tightening is needed only in extreme density
+            est_fovea_raw = sum(
+                _brick_counts(bid, bid >> 8)[0] + _brick_counts(bid, bid >> 8)[1]
+                for bid, fsc in part_scored if fsc < 0.65
+            )
+            tight_fovea = est_fovea_raw > int(cap * 0.85)
+
+            def _tol_for(fsc, is_int=False):
+                if is_int:
+                    if fsc < 0.55:
+                        return 0.012 if tight_fovea else 0.0
+                    if fsc < 1.05:
+                        return 0.035
+                    return 0.070
+                if fsc < 0.55:
+                    return 0.012 if tight_fovea else 0.0
+                if fsc < 1.05:
+                    return 0.025
+                return 0.055
 
             mask = bytearray(gn * gn * gn)
             accepted_shell = set()
@@ -2341,8 +2364,10 @@ class WorkspaceHub:
 
             def _fill_shell_tier(items):
                 nonlocal used_segs, max_tol_used
-                for bid, sc in items:
-                    tol = _tol_for(sc, tight=tight_shell, is_int=False)
+                for bid, fsc in items:
+                    if used_segs >= cap:
+                        break
+                    tol = _tol_for(fsc, is_int=False)
                     pm, pc = _extract_brick_segs(part_bricks[bid], li0, li1, tol)
                     sm, scnt = _extract_brick_segs(supp_bricks[bid], li0, li1, tol)
                     btot = pc + scnt
@@ -2371,7 +2396,7 @@ class WorkspaceHub:
 
             def _fill_int_tier(items):
                 nonlocal used_segs, raw_matched
-                for bid, sc in items:
+                for bid, fsc in items:
                     if used_segs >= cap:
                         break
                     bz = bid >> 8
@@ -2381,7 +2406,7 @@ class WorkspaceHub:
                     li_hi_eff = li1 if include_interior else min(li1, 2)
                     if li_hi_eff < li0:
                         continue
-                    tol = _tol_for(sc, tight=tight_shell, is_int=True)
+                    tol = _tol_for(fsc, is_int=True)
                     im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_eff, tol)
                     if icnt <= 0:
                         continue
@@ -2398,10 +2423,12 @@ class WorkspaceHub:
                             dst.extend(ss)
                     used_segs += icnt
 
-            _fill_shell_tier(shell_near)
-            _fill_int_tier(int_near)
-            _fill_shell_tier(shell_far)
-            _fill_int_tier(int_far)
+            # True concentric screen-space foveal rings:
+            # Within each ring: 1) part outer/surface walls -> 2) visible inner walls/infill -> 3) pure support bricks!
+            for r_lo, r_hi in ((0.0, 0.55), (0.55, 1.05), (1.05, 1e9)):
+                _fill_shell_tier([(b, s) for b, s in part_scored if r_lo <= s < r_hi])
+                _fill_int_tier([(b, s) for b, s in int_scored if r_lo <= s < r_hi])
+                _fill_shell_tier([(b, s) for b, s in supp_only_scored if r_lo <= s < r_hi])
 
             per_layer = []
             for li_k in sorted(layer_buckets.keys()):
