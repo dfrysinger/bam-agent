@@ -3145,10 +3145,13 @@ export class AssemblyView {
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
         const isScarfAny = isScarfFloor || isScarfTop;
         const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
-        const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
+        const hRaw = dims[d2 + 1] || 40;
+        const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
+        const zOff = ((hRaw >> 8) & 0xff) / 200.0;
+        const segZTop = lay.z - zOff;
         const yMid = isScarfFloor
-          ? ((lay.z - layH) + physH * 0.5) - cz
-          : (lay.z - physH * 0.5) - cz;
+          ? ((segZTop - layH) + physH * 0.5) - cz
+          : (segZTop - physH * 0.5) - cz;
         const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
@@ -3698,10 +3701,13 @@ export class AssemblyView {
           const isScarfTop = (dims[d2] & 0x4000) !== 0;
           const isScarfAny = isScarfFloor || isScarfTop;
           const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
-          const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
+          const hRaw = dims[d2 + 1] || 40;
+          const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
+          const zOff = ((hRaw >> 8) & 0xff) / 200.0;
+          const segZTop = lay.z - zOff;
           const yMid = isScarfFloor
-            ? ((lay.z - layH) + physH * 0.5) - cz
-            : (lay.z - physH * 0.5) - cz;
+            ? ((segZTop - layH) + physH * 0.5) - cz
+            : (segZTop - physH * 0.5) - cz;
           const hy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
           const puff = isHi ? 1.32 : 1.0;
           const mx = (x0 + x1) * 0.5;
@@ -3919,9 +3925,12 @@ export class AssemblyView {
       const isScarfFloor = (dims[d2] & 0x8000) !== 0;
       const isScarfTop = (dims[d2] & 0x4000) !== 0;
       const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
-      const physH = Math.max(0.015, (dims[d2 + 1] || 40) / 200.0);
+      const hRaw = dims[d2 + 1] || 40;
+      const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
+      const zOff = ((hRaw >> 8) & 0xff) / 200.0;
+      const segZTop = lay.z - zOff;
       const layH = lay.height || 0.2;
-      const yMid = isScarfFloor ? ((lay.z - layH) + physH * 0.5) - cz : (lay.z - physH * 0.5) - cz;
+      const yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
       const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
       seg0[c4 + 0] = clampI16(Math.round(x0 * 100));
       seg0[c4 + 1] = clampI16(Math.round(z0 * 100));
@@ -4503,9 +4512,11 @@ export class AssemblyView {
         const wMm = Math.max(0.15, (dim0 & 0x3fff) / 100.0);
         const ws = THREE.MathUtils.clamp(wMm / 0.42, 0.72, 1.24);
         const layH = lay.height || 0.2;
-        const physH = Math.max(0.015, (src.dims[d2 + 1] || 40) / 200.0);
+        const hRaw = src.dims[d2 + 1] || 40;
+        const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
+        const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const hy = (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02);
-        const localYMid = isScarfFloor ? (-layH + physH * 0.5) : (-physH * 0.5);
+        const localYMid = (isScarfFloor ? (-layH + physH * 0.5) : (-physH * 0.5)) - zOff;
         if (this._nozPuddleMesh) {
           this._nozPuddleMesh.position.y = localYMid;
           this._nozPuddleMesh.scale.set(wMm * 1.003, hy, wMm * 1.003);
@@ -4619,7 +4630,7 @@ export class AssemblyView {
         return [tmp.r, tmp.g, tmp.b];
       }
       if (colorMode === 'height') {
-        const physH = (src.dims[i * 2 + 1] || 40) / 200.0;
+        const physH = ((src.dims[i * 2 + 1] || 40) & 0xff) / 200.0;
         const [r, g, b] = heatRgb((physH - hLo) / hSpan);
         tmp.setRGB(r, g, b, THREE.SRGBColorSpace);
         return [tmp.r, tmp.g, tmp.b];

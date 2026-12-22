@@ -26,6 +26,7 @@ SEG_DZ = 9          # Z delta across this move (non-zero on scarf ramps)
 SEG_FLOW = 10       # volumetric flow mm^3/s computed from E, length, and feedrate
 SEG_TEMP = 11       # active nozzle temperature (deg C)
 SEG_FAN = 12        # active part-cooling fan speed (0..100%)
+SEG_ZTOP = 13       # active nozzle Z height (mm) at end of move (supports sub-layer Z offsets e.g. P3C color mixing)
 
 FILAMENT_AREA_MM2 = math.pi * (1.75 / 2.0) ** 2
 
@@ -376,7 +377,7 @@ def parse(path, plate=None):
                         dz = nz - z_cur
                         seg_l = math.hypot(dx, dy)
                         flow = (de * FILAMENT_AREA_MM2 * speed / seg_l) if seg_l > 1e-5 else 0.0
-                        ld["segs"].append((x, y, nx, ny, line_w, speed, feat, obj_label, fil, dz, flow, nozzle_temp, fan_pct))
+                        ld["segs"].append((x, y, nx, ny, line_w, speed, feat, obj_label, fil, dz, flow, nozzle_temp, fan_pct, nz))
                         if feat not in NON_MODEL_FEATURES and (not ld["filaments"] or ld["filaments"][-1] != fil):
                             if fil not in ld["filaments"]:
                                 ld["filaments"].append(fil)
@@ -423,8 +424,8 @@ def parse(path, plate=None):
                     px, py = qx, qy
                 flow = (de * FILAMENT_AREA_MM2 * speed / arc_len) if arc_len > 1e-5 else 0.0
                 px, py = x, y
-                for qx, qy in pts:
-                    ld["segs"].append((px, py, qx, qy, line_w, speed, feat, obj_label, fil, dz_step, flow, nozzle_temp, fan_pct))
+                for k_pt, (qx, qy) in enumerate(pts, 1):
+                    ld["segs"].append((px, py, qx, qy, line_w, speed, feat, obj_label, fil, dz_step, flow, nozzle_temp, fan_pct, z_cur + dz_step * k_pt))
                     px, py = qx, qy
                 if feat not in NON_MODEL_FEATURES and fil not in ld["filaments"]:
                     ld["filaments"].append(fil)

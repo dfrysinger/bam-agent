@@ -52,6 +52,7 @@ from gcode_inspect.parser import (
     SEG_X1,
     SEG_Y0,
     SEG_Y1,
+    SEG_ZTOP,
 )
 from workspace import assembly, filaments, layout, plate_ops, print_pipeline, printers, slice_summary
 from gui import slicer as gui_slicer
@@ -150,6 +151,7 @@ def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_
         s0 = segs[i]
         feat = s0[SEG_FEAT]
         fil = s0[SEG_FIL]
+        ztop0 = s0[SEG_ZTOP] if len(s0) > SEG_ZTOP else None
         if abs(s0[SEG_DZ]) > 1e-4 or id(s0) in scarf_tops:
             out.append(s0)
             i += 1
@@ -173,6 +175,8 @@ def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_
         while j < n:
             sj = segs[j]
             if sj[SEG_FEAT] != feat or sj[SEG_FIL] != fil or abs(sj[SEG_DZ]) > 1e-4 or id(sj) in scarf_tops:
+                break
+            if ztop0 is not None and len(sj) > SEG_ZTOP and abs(sj[SEG_ZTOP] - ztop0) > 0.005:
                 break
             if (sj[SEG_X0] - bx) ** 2 + (sj[SEG_Y0] - by) ** 2 > 1e-4:
                 break
@@ -1482,9 +1486,9 @@ class WorkspaceHub:
                 ab = mesh_bbox
                 ab_sig = tuple(round(v, 1) for v in ab) if ab else None
                 if gsig:
-                    ck_raw = f"s3d_v3_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
+                    ck_raw = f"s3d_v4_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
                     ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
-                    s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v3.bin")
+                    s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
                     if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
                         with open(s3d_disk_path, "rb") as f:
                             blob = f.read()
@@ -1720,7 +1724,13 @@ class WorkspaceHub:
                             h_lo = phys_h
                         if phys_h > h_hi:
                             h_hi = phys_h
-                    h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                    h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
+                    zoff_u8 = 0
+                    if not is_scarf and len(s) > SEG_ZTOP:
+                        z_diff = ld["z"] - s[SEG_ZTOP]
+                        if z_diff > 0.004:
+                            zoff_u8 = min(255, int(round(z_diff * 200.0)))
+                    h_code = h_u8 | (zoff_u8 << 8)
                     pack_u2u2(dims, idx * 4, w_code, h_code)
                     t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
                     f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
@@ -2014,7 +2024,13 @@ class WorkspaceHub:
                     phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
                 else:
                     phys_h = max(0.06, min(0.80, lh_fallback))
-                h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
+                zoff_u8 = 0
+                if not is_scarf and len(s) > SEG_ZTOP:
+                    z_diff = ld["z"] - s[SEG_ZTOP]
+                    if z_diff > 0.004:
+                        zoff_u8 = min(255, int(round(z_diff * 200.0)))
+                h_code = h_u8 | (zoff_u8 << 8)
                 pack_u2u2(dims, idx * 4, w_code, h_code)
                 t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
                 f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
@@ -2507,7 +2523,13 @@ class WorkspaceHub:
                         phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
                     else:
                         phys_h = max(0.06, min(0.80, lh_fallback))
-                    h_code = max(1, min(65535, int(round(phys_h * 200.0))))
+                    h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
+                    zoff_u8 = 0
+                    if not is_scarf and len(s) > SEG_ZTOP:
+                        z_diff = ld["z"] - s[SEG_ZTOP]
+                        if z_diff > 0.004:
+                            zoff_u8 = min(255, int(round(z_diff * 200.0)))
+                    h_code = h_u8 | (zoff_u8 << 8)
                     pack_u2u2(dims, idx * 4, w_code, h_code)
                     t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
                     f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
