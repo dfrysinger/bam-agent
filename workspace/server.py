@@ -2073,7 +2073,9 @@ class WorkspaceHub:
                 return (d_cam, r_ndc)
 
             hit_bricks = {}  # bid -> (min_t_hit, min_ray_r_ndc)
-            solid_ref_mm = max(12.0, (bw + bh) * 0.85)  # ~25 mm/layer across a ~15mm brick = solid wall (opacity 1.0)
+            # ~70 mm of filament/layer across a ~15mm brick (~13% solid area) = opaque wall (1.0);
+            # thinner branches / hollow tubes (~25-35 mm/layer) = ~0.35-0.50 so rays peer down tubes & past twigs!
+            solid_ref_mm = max(35.0, (bw + bh) * 2.5)
 
             if has_frustum:
                 crx, cry, crz = float(cam_right[0]), float(cam_right[1]), float(cam_right[2])
@@ -2177,7 +2179,7 @@ class WorkspaceHub:
                         else:
                             tmz = 1e9
 
-                        cam_inside_box = (tmin <= 1e-6)
+                        cam_inside_box = (tmin <= 8.0)
                         opaque_stop = 4.2 if cam_inside_box else 2.0
                         opaque_depth = 0.0
                         t_brick = t_cur
