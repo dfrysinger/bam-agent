@@ -223,40 +223,6 @@ def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_
     return out
 
 
-def _ensure_3mf_bed_type(src_path, bed_type, work_dir):
-    """Ensure `Metadata/project_settings.config` inside `src_path` has canonical `curr_bed_type == bed_type`.
-
-    If already matching (or not a .3mf zip with project_settings.config), returns `src_path` directly.
-    Otherwise writes a patched copy into `work_dir` so BambuStudio CLI never silently falls back to
-    Cool Plate (35C) on legacy display aliases like 'Smooth PEI Plate / High Temp Plate'.
-    """
-    want = plate_ops.normalize_bed_type(bed_type or "Textured PEI Plate")
-    if not src_path or not os.path.isfile(src_path) or not zipfile.is_zipfile(src_path):
-        return src_path
-    try:
-        with zipfile.ZipFile(src_path, "r") as zin:
-            if "Metadata/project_settings.config" not in zin.namelist():
-                return src_path
-            raw_cfg = zin.read("Metadata/project_settings.config").decode("utf-8", "replace")
-            cfg = json.loads(raw_cfg)
-            if not isinstance(cfg, dict) or cfg.get("curr_bed_type") == want:
-                return src_path
-            cfg["curr_bed_type"] = want
-            patched_cfg = json.dumps(cfg, indent=4).encode("utf-8")
-            os.makedirs(work_dir, exist_ok=True)
-            out_path = os.path.join(work_dir, "patched_bed_src.3mf")
-            with zipfile.ZipFile(out_path, "w") as zout:
-                for info in zin.infolist():
-                    data = patched_cfg if info.filename == "Metadata/project_settings.config" else zin.read(info.filename)
-                    zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-                    zi.compress_type = info.compress_type
-                    zi.external_attr = info.external_attr
-                    zout.writestr(zi, data)
-            return out_path
-    except Exception:
-        return src_path
-
-
 def _read_gcode_bed_type(gcode_3mf_path, plate_num=1):
     """Read `(curr_bed_type, first_m140_temp_c)` emitted inside a sliced `.gcode.3mf`."""
     if not gcode_3mf_path or not os.path.isfile(gcode_3mf_path) or not zipfile.is_zipfile(gcode_3mf_path):
@@ -782,12 +748,6 @@ class WorkspaceHub:
         if not (os.path.isfile(dst_g) and os.path.getsize(dst_g) > 0 and os.path.isfile(dst_j)):
             return None
         try:
-            # Guard against stale/poisoned cached gcode whose emitted curr_bed_type disagrees with skey!
-            if isinstance(skey, tuple) and len(skey) >= 3 and skey[2]:
-                want_bed = plate_ops.normalize_bed_type(skey[2])
-                actual_bed, _ = _read_gcode_bed_type(dst_g, int(skey[1] or 1))
-                if actual_bed and actual_bed != want_bed:
-                    return None
             with open(dst_j, "r", encoding="utf-8") as f:
                 meta = json.load(f)
             now = time.time()
@@ -808,7 +768,7 @@ class WorkspaceHub:
         src_key = self.plate_source_map.get(f, f)
         sess = self.plate_sessions.get(src_key)
         skip_objs = sess.get_skip_object_ids(pn) if sess else []
-        bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
+        bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
         print_sig = self._file_sig(f)
         printer_id = self.orchestrator.selected_printer_id
         parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
@@ -3325,11 +3285,10 @@ class WorkspaceHub:
             run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
             os.makedirs(run_dir, exist_ok=True)
             out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
-            want_bed = plate_ops.normalize_bed_type(slice_req.get("bed_type") or "Textured PEI Plate")
-            slice_src = _ensure_3mf_bed_type(src, want_bed, run_dir)
+            want_bed = slice_req.get("bed_type") or "Textured PEI Plate"
 
             cli_res = gui_slicer.slice_file(
-                slice_src,
+                src,
                 plate=plate_num,
                 out_path=out_path,
                 timelapse=bool(slice_req.get("timelapse", False)),
@@ -3497,7 +3456,7 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
+            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
             print_sig = self._file_sig(f)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
@@ -3546,7 +3505,7 @@ class WorkspaceHub:
             sess = self.plate_sessions.get(src_key) if src_key else None
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
-            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate"))
+            bed_type = sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
             cached_sum = self.slice_summaries.get((f, pn)) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
@@ -4018,7 +3977,7 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = plate_ops.normalize_bed_type(sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate"))
+            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
             print_sig = self._file_sig(f)
             mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
