@@ -1326,7 +1326,6 @@ export function createPlatesUI(ctx) {
           printView.commitLivePartRotation();
           if (res.state) await onStateUpdated(res.state);
           syncViolations(res.violations);
-          if (inPrintModelView()) showUndoToast(`Rotated ${st.deg}°`);
         };
         try {
           const p = runRot();
@@ -1411,7 +1410,6 @@ export function createPlatesUI(ctx) {
               printView.commitLivePartRotation();
               if (res.state) await onStateUpdated(res.state);
               syncViolations(res.violations);
-              if (inPrintModelView()) showUndoToast('Rotated +90°');
             };
             try {
               const p = runRot90();
@@ -1644,7 +1642,7 @@ export function createPlatesUI(ctx) {
           if (onSwitchToSlicedAfterFix) onSwitchToSlicedAfterFix();
           else if (onRequestSlice) onRequestSlice();
         } else {
-          showUndoToast(`Auto-fixed ${res.fixed || 1} part`, pid);
+          toast(`Auto-fixed ${res.fixed || 1} part`, 1800);
         }
       } catch (err) {
         if (err?.name === 'AbortError' || ac?.signal?.aborted) return;
@@ -1747,7 +1745,6 @@ export function createPlatesUI(ctx) {
           }
         }
         syncViolations(res.violations);
-        if (inPrintModelView()) showUndoToast('Moved part', pid);
       };
       const p = runTransform();
       if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });

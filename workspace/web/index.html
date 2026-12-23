@@ -55,21 +55,6 @@
         <span class="caret">▾</span>
       </button>
     </div>
-    <!-- Assembly-only Undo/Redo (hidden in Print/Sliced mode to keep toolbar clean & spacious) -->
-    <div id="undo-redo-group" class="icon-pill-group hidden">
-      <button id="btn-undo" class="icon-pill-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M9 14L4 9l5-5"/>
-          <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
-        </svg>
-      </button>
-      <button id="btn-redo" class="icon-pill-btn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M15 14l5-5-5-5"/>
-          <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
-        </svg>
-      </button>
-    </div>
     <button id="btn-top-print" class="tb-print-btn hidden" title="Open Print & AMS Drawer"><span>Print</span></button>
     <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
     <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
@@ -195,6 +180,22 @@
             </svg>
           </button>
           <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
+        </div>
+
+        <!-- Floating Undo / Redo Pill anchored cleanly at top-right of canvas (Model & Assembly views) -->
+        <div id="canvas-top-right-hud" class="canvas-tools-pill canvas-tools-right hidden">
+          <button id="btn-undo" class="tb-icon-btn" title="Undo (⌘Z)" aria-label="Undo" disabled>
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 14L4 9l5-5"/>
+              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+            </svg>
+          </button>
+          <button id="btn-redo" class="tb-icon-btn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled>
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 14l5-5-5-5"/>
+              <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
+            </svg>
+          </button>
         </div>
 
         <!-- Color View & Seams Floating Menu (anchored below Color button in unified top bar) -->

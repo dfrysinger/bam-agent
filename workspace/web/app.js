@@ -589,11 +589,25 @@ function activeFilamentGroups() {
   return [...map.values()].sort((a, b) => b.ids.length - a.ids.length);
 }
 
+let optimisticPlateCanUndo = false;
+
 function updateUndoRedoBtns() {
+  const pill = $('canvas-top-right-hud');
   const u = $('btn-undo');
   const r = $('btn-redo');
-  if (u) u.disabled = undoStack.length === 0;
-  if (r) r.disabled = redoStack.length === 0;
+  const inAsm = Boolean(state?.world === 'assembly' && state?.has_assembly_world);
+  const inPrintModel = Boolean(state?.world === 'print' && state?.has_print_world && state?.plate_view === '3d_model');
+  if (pill) pill.classList.toggle('hidden', !(inAsm || inPrintModel));
+  if (inAsm) {
+    if (u) u.disabled = undoStack.length === 0;
+    if (r) r.disabled = redoStack.length === 0;
+  } else if (inPrintModel) {
+    if (u) u.disabled = !(state?.can_undo || optimisticPlateCanUndo);
+    if (r) r.disabled = !state?.can_redo;
+  } else {
+    if (u) u.disabled = true;
+    if (r) r.disabled = true;
+  }
 }
 
 function pushUndoSnapshot() {
@@ -935,11 +949,14 @@ function trackPlateEdit(editPromise, { inPlaceTransform = false } = {}) {
   renderFindingList();
   updatePlateViewControls();
   if (inPlaceTransform) inPlaceTransformPending = true;
+  optimisticPlateCanUndo = true;
+  updateUndoRedoBtns();
   const tracked = Promise.resolve(editPromise).finally(() => {
     if (pendingPlateEditPromise === tracked) {
       pendingPlateEditPromise = null;
       inPlaceTransformPending = false;
     }
+    updateUndoRedoBtns();
   });
   pendingPlateEditPromise = tracked;
   return tracked;
@@ -3998,6 +4015,7 @@ function updatePlateViewControls() {
     btn.classList.toggle('active', pv === m);
   });
   printUI?.updateTopbarPrintBtn();
+  updateUndoRedoBtns();
   const railsPending = Boolean(inPrint && pv === '3d_sliced' && !hasSlice);
   const showSlicerRails = Boolean(inPrint && pv === '3d_sliced');
   $('plate-view-switcher').classList.toggle('hidden', !showSlicerRails);
@@ -4195,7 +4213,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   const inPrint = world === 'print';
 
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
-  $('undo-redo-group')?.classList.toggle('hidden', !inAsm);
+  updateUndoRedoBtns();
   $('assembly-sidebar').classList.toggle('hidden', !inAsm);
   $('print-sidebar').classList.toggle('hidden', !inPrint);
   $('right-panel').classList.toggle('hidden', !inAsm);
@@ -4238,6 +4256,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   updateWorldPip();
   if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
   printUI?.updateTopbarPrintBtn();
+  updateUndoRedoBtns();
   platesUI?.renderSelectionUI();
   if (sync) pushState({ world, plate_view: state.plate_view });
 }
@@ -4500,11 +4519,13 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     samePlate: Boolean(prevPidBeforeLoad && prevPidBeforeLoad === st.active_plate_id),
   };
   printUI?.updateTopbarPrintBtn();
+  updateUndoRedoBtns();
   try {
     return await runPromise;
   } finally {
     if (inFlightPrintLoad?.promise === runPromise) inFlightPrintLoad = null;
     printUI?.updateTopbarPrintBtn();
+  updateUndoRedoBtns();
   }
 }
 
@@ -4564,6 +4585,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   closePopover();
   closeColorMenu();
   state = st;
+  optimisticPlateCanUndo = false;
+  updateUndoRedoBtns();
   closePinPopover();
   // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
   renderPlateList();
@@ -4933,8 +4956,26 @@ document.addEventListener('touchmove', (e) => {
   e.preventDefault();
 }, { passive: false });
 $('mob-scrim')?.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
-$('btn-undo').onclick = doUndo;
-$('btn-redo').onclick = doRedo;
+$('btn-undo').onclick = async () => {
+  if (state?.world === 'print') {
+    if (pendingPlateEditPromise) {
+      try { await pendingPlateEditPromise; } catch (_) {}
+    }
+    platesUI?.doPlateUndo?.();
+  } else {
+    doUndo();
+  }
+};
+$('btn-redo').onclick = async () => {
+  if (state?.world === 'print') {
+    if (pendingPlateEditPromise) {
+      try { await pendingPlateEditPromise; } catch (_) {}
+    }
+    platesUI?.doPlateRedo?.();
+  } else {
+    doRedo();
+  }
+};
 
 // Top Bar Model/Sliced toggle + Floating 2D/3D Toggle + Color/Seams Menu + Vertical Layer Precision Scrubber
 document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {

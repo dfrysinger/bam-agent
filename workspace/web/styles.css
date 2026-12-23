@@ -54,7 +54,7 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
   touch-action: manipulation;
 }
 #topbar, #violation-bar, #context-chip, #toast, #print-bulk-chip, #dup-dock, #z-rot-handle,
-.canvas-hud-cluster, .canvas-portal, #plate-view-switcher, #slice-v-rail, #slice-prog-bar, #cp-center-bar {
+.canvas-hud-cluster, .canvas-portal, .canvas-tools-pill, #plate-view-switcher, #slice-v-rail, #slice-prog-bar, #cp-center-bar {
   touch-action: none;
 }
 .scroll-list, #left-panel, #right-panel, #print-drawer, .pd-sheet, .dash-body, .hist-body, #gcode-list {
@@ -738,8 +738,16 @@ body.hud-hidden .canvas-hud {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
   user-select: none;
 }
-#world-pip:not(.hidden) ~ .canvas-tools-pill {
+#world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) {
   left: calc(120px + var(--safe-l));
+}
+.canvas-tools-right {
+  left: auto;
+  right: calc(14px + var(--safe-r));
+}
+.canvas-tools-pill .tb-icon-btn:disabled {
+  opacity: 0.34;
+  pointer-events: none;
 }
 
 /* Right-Edge Minimal Vertical Layer Slider (open canvas + crisp individual frosted pills & rimmed track!) */
@@ -1496,9 +1504,14 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     padding: 3px;
     border-radius: 12px;
   }
-  #world-pip:not(.hidden) ~ .canvas-tools-pill {
+  #world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) {
     top: calc(var(--hud-top) + 74px);
     left: calc(10px + var(--safe-l));
+  }
+  .canvas-tools-right {
+    top: calc(var(--hud-top) + 8px);
+    left: auto;
+    right: calc(10px + var(--safe-r));
   }
   .canvas-tools-pill .tb-icon-btn {
     width: 36px; height: 36px; border-radius: 9px; font-size: 18px;
@@ -1669,7 +1682,7 @@ html.pwa-standalone body {
 }
 @media (max-height: 680px) and (max-width: 900px) {
   .pip-square { width: 50px; height: 50px; border-radius: 10px; }
-  #world-pip:not(.hidden) ~ .canvas-tools-pill { top: calc(var(--hud-top) + 64px); }
+  #world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) { top: calc(var(--hud-top) + 64px); }
 }
 
 @media (max-width: 440px) {

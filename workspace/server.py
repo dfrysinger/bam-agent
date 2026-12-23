@@ -632,6 +632,12 @@ class WorkspaceHub:
                 st["slice_cache_key"] = f"{act_pl['id']}:p{act_pl.get('plate_num') or 1}:{gsig}" if gsig else ""
             else:
                 st["slice_cache_key"] = ""
+            sess = None
+            if act_pl and act_pl.get("file"):
+                src_key = self.plate_source_map.get(act_pl["file"], act_pl["file"])
+                sess = self.plate_sessions.get(src_key)
+            st["can_undo"] = bool(sess and sess.undo_stack)
+            st["can_redo"] = bool(sess and sess.redo_stack)
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
         return st
 
