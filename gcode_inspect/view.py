@@ -58,7 +58,8 @@ FEATURE_COLORS = {
     "Support transition": (74, 134, 94),
     "Brim": (88, 128, 104),
     "Skirt": (92, 98, 108),
-    "Prime tower": (96, 86, 114),
+    "Prime tower": (132, 120, 172),
+    "Wipe tower": (132, 120, 172),
 }
 
 

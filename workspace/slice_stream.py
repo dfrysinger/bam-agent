@@ -38,7 +38,7 @@ FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
 FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
 FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
 
-S3D_SCHEMA_VERSION = "s3d_v5_i16_v2"
+S3D_SCHEMA_VERSION = "s3d_v5_i16_v3"
 
 INTERIOR_FEATURES = frozenset((
     "Inner wall",

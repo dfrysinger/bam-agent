@@ -346,9 +346,13 @@ def test_view_skip_features_contract_and_index_seeded_nozzle_temp(tmp_path):
         "; CHANGE_LAYER",
         "; Z_HEIGHT: 0.20",
         "; LAYER_HEIGHT: 0.20",
-        "; FEATURE:Prime tower",
+        "; FEATURE:Custom",
         "; LINE_WIDTH:0.42",
-        "G1 X200 Y200 F12000",
+        "G1 X10 Y10 F12000",
+        "G1 X30 Y10 E0.4 F3600",
+        "; FEATURE:Prime tower",
+        "; CP_TOOLCHANGE_WIPE CT0 FL1",
+        "G1 X200 Y200 E0.1 F990",
         "G1 X210 Y200 E0.4 F3600",
         "; FEATURE:Outer wall",
         "G1 X50 Y50 F12000",
@@ -365,10 +369,15 @@ def test_view_skip_features_contract_and_index_seeded_nozzle_temp(tmp_path):
     extrude_lines = [ln for ln in ex["lines"] if ln["kind"] == "extrude"]
     assert extrude_lines and all(ln["st"][3] == 245.0 for ln in extrude_lines)
 
-    # Segment count aligns across lint, slice_stream, and extract_layer_gcode (all skip Prime tower)
+    # CP_TOOLCHANGE_WIPE clears have_xy so no cross-plate streak is emitted from (30,10) -> (200,200)
+    pt_segs = [s for s in parsed["layers"][1]["segs"] if s[parser.SEG_FEAT] == "Prime tower"]
+    assert len(pt_segs) == 1
+    assert pt_segs[0][parser.SEG_X0] == 200.0 and pt_segs[0][parser.SEG_X1] == 210.0
+
+    # Segment count aligns across lint, slice_stream, and extract_layer_gcode (all skip Custom, keep Prime tower)
     vmap = lint._layer_view_index_map(parsed["layers"][1]["segs"])
     layer_payload = slice_stream.build_slice_layer_payload(parsed, 1)
-    assert len(vmap) == len(layer_payload["segs"]) == ex["seg_count"] == 2
+    assert len(vmap) == len(layer_payload["segs"]) == ex["seg_count"] == 3
 
 
 if __name__ == "__main__":

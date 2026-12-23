@@ -34,7 +34,7 @@ NON_MODEL_FEATURES = frozenset({
     "Prime tower", "Wipe tower", "Skirt", "Brim", "Custom",
     "Support", "Support interface", "Support transition",
 })
-VIEW_SKIP_FEATURES = frozenset({"Prime tower", "Wipe tower", "Custom"})
+VIEW_SKIP_FEATURES = frozenset({"Custom"})
 SUPPORT_FEATURES = frozenset({"Support", "Support interface", "Support transition"})
 WALL_FEATURES = frozenset({"Outer wall", "Inner wall", "Overhang wall"})
 _M620_S_RE = re.compile(r"S(\d+)[A-Za-z]?")
@@ -131,6 +131,12 @@ class GcodeModalState:
                 return "line_width"
             except ValueError:
                 return None
+        if raw.startswith("; CP_TOOLCHANGE_WIPE"):
+            # Firmware filament-swap macros reposition the toolhead to the prime tower without
+            # emitting an explicit G0/G1 XY travel; clear have_xy so the first wipe move never
+            # draws a false extrusion line across the build plate from the previous model part.
+            self.have_xy = False
+            return "toolchange_wipe"
         return None
 
     def apply_modal_cmd(self, cmd, parts):
