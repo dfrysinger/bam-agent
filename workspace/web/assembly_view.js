@@ -2576,9 +2576,6 @@ export class AssemblyView {
     this._liveRotOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
-    if (this.buildPlateMode && meta.prime_tower !== undefined) {
-      this.setPrimeTower(meta.prime_tower);
-    }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2653,9 +2650,6 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
-    if (this.buildPlateMode && meta.prime_tower !== undefined) {
-      this.setPrimeTower(meta.prime_tower);
-    }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
