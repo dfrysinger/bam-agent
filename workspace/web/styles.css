@@ -388,7 +388,10 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 .cp-sub { font-size: 11.5px; color: rgba(226, 232, 240, 0.78); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cp-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; pointer-events: auto; }
 .toast {
-  position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+  position: fixed;
+  top: calc(var(--hud-top) + 10px);
+  bottom: auto;
+  left: 50%; transform: translateX(-50%);
   background: rgba(20, 24, 32, 0.96); border: 1px solid var(--accent);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
   color: var(--text); padding: 8px 14px; border-radius: 9px; font-size: 12.5px; z-index: 110;
@@ -1623,7 +1626,8 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     max-height: 70%;
   }
   .toast {
-    bottom: calc(var(--mob-edge-b) + 106px);
+    top: calc(var(--hud-top) + 10px);
+    bottom: auto;
     max-width: calc(100vw - 32px);
     text-align: center;
   }

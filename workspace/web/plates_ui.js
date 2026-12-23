@@ -1192,7 +1192,7 @@ export function createPlatesUI(ctx) {
     const violBar = $('violation-bar');
     const bulkChip = $('print-bulk-chip');
 
-    if (activeViolation) {
+    if (activeViolation && inPrintModelView()) {
       if (violBar) {
         violBar.classList.remove('hidden');
         $('viol-bar-title').textContent = activeViolation.part_name || 'Part';

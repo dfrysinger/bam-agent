@@ -422,7 +422,7 @@ function showLoading(title, pct = null, sub = '') {
   }
 }
 
-function hideLoading() {
+function hideLoading({ immediate = false } = {}) {
   dismissLaunchCurtain();
   clearTimeout(loadingProgressTimer);
   loadingProgressTimer = null;
@@ -434,7 +434,8 @@ function hideLoading() {
     delete cp.dataset.owner;
     loadProgMgr.clear(APP_LOAD_KEY);
   };
-  if (cp.classList.contains('hidden')) {
+  if (immediate || cp.classList.contains('hidden')) {
+    loadingHideSeq += 1;
     hideNow();
     return;
   }
@@ -835,6 +836,42 @@ function resetPrintPlateContext({ keepViewMode = false } = {}) {
   printView.selectParts?.([]);
 }
 
+function enterPrintViewSkeleton(targetPv, { showCard = false, title = '', pct = 10, sub = '' } = {}) {
+  const nextPv = (targetPv === '3d_model') ? '3d_model' : '3d_sliced';
+  closePinPopover();
+  closeColorMenu();
+  if (nextPv === '3d_model' && gcodeOpen) {
+    setGcodeOpen(false, false);
+  }
+  if (state) {
+    if (state.world !== 'print') {
+      state.world = 'print';
+      $('asm-host')?.classList.add('hidden');
+      $('print-host')?.classList.remove('hidden');
+    }
+    state.plate_view = nextPv;
+    state.mode = 'assembly';
+  }
+  const inPrint = state?.world === 'print';
+  $('print-host')?.classList.toggle('hidden', !inPrint);
+  $('btn-hud-backdrop')?.classList.remove('hidden');
+  $('viewcube-scene')?.classList.remove('hidden');
+  const vc = $('viewcube');
+  asmView.viewCubeEl = state?.world === 'assembly' ? vc : null;
+  printView.viewCubeEl = inPrint ? vc : null;
+  if (inPrint) {
+    printView.setView3DMode(nextPv === '3d_sliced' ? 'sliced' : 'model');
+    printView.resize();
+  }
+  updatePlateViewControls();
+  renderPins();
+  platesUI?.renderSelectionUI();
+  renderContextChip();
+  if (showCard) {
+    showLoading(title || 'Loading…', pct, sub);
+  }
+}
+
 function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = {}) {
   const targetPl = (state?.plates || []).find((p) => p.id === pid);
   const savedPv = preferredView || targetPl?.plate_view;
@@ -844,17 +881,9 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   plateSwitchPending = true;
   pendingSwitchTargetId = pid || null;
   loadedPlateKey = null;
-  closePinPopover();
-  closeColorMenu();
   platesUI?.setPendingPlateId?.(pid);
   resetPrintPlateContext({ keepViewMode: targetPv === '3d_sliced' });
   if (state) {
-    if (state.world !== 'print') {
-      state.world = 'print';
-      $('asm-host')?.classList.add('hidden');
-      $('print-host')?.classList.remove('hidden');
-    }
-    state.plate_view = targetPv;
     state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
   }
   setSliceColorMode(targetPl?.color_mode || 'feature', false);
@@ -863,13 +892,12 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   if (targetPl?.camera_print?.pos) {
     printView.setCameraState(targetPl.camera_print);
   }
-  updatePlateViewControls();
   const autoLbl = label || (
     targetPl?.name && !/^plate\s+\d+$/i.test(targetPl.name)
       ? `Loading ${targetPl.name}…`
       : `Loading Plate ${targetPl?.plate_num || ''}…`
   );
-  showLoading(autoLbl.trim(), 10, 'Preparing plate');
+  enterPrintViewSkeleton(targetPv, { showCard: true, title: autoLbl.trim(), pct: 10, sub: 'Preparing plate' });
 }
 
 function abortPlateSwitchTransition() {
@@ -3971,7 +3999,7 @@ function updatePlateViewControls() {
   });
   printUI?.updateTopbarPrintBtn();
   const railsPending = Boolean(inPrint && pv === '3d_sliced' && !hasSlice);
-  const showSlicerRails = Boolean(inPrint && pv === '3d_sliced' && (hasSlice || state?.has_slice || plateSwitchPending));
+  const showSlicerRails = Boolean(inPrint && pv === '3d_sliced');
   $('plate-view-switcher').classList.toggle('hidden', !showSlicerRails);
   $('plate-view-switcher').classList.toggle('is-pending', railsPending);
   if (!showSlicerRails || railsPending) closeColorMenu();
@@ -3990,99 +4018,133 @@ function updatePlateViewControls() {
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
 }
 
+let viewNavSeq = 0;
+
+async function refreshActivePlateViolations(plateId = null) {
+  const pid = plateId || state?.active_plate_id;
+  if (!pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+  try {
+    const vr = await fetch(`/api/plates/violations?plate_id=${encodeURIComponent(pid)}`);
+    if (!vr.ok) return;
+    const vd = await vr.json();
+    if (state?.active_plate_id !== pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+    platesUI?.syncViolations?.(vd.violations || []);
+  } catch (_) {}
+}
+
 async function setPlateView(pv, sync = true) {
   if (!state) return;
   const nextPv = (pv === '3d_model') ? '3d_model' : '3d_sliced';
-  const slicedBtn = document.querySelector('#top-plate-mode [data-pview="3d_sliced"]');
-  const setSlicedBusy = (busy) => {
-    if (!slicedBtn) return;
-    if (busy) {
-      if (!slicedBtn.dataset.origLabel) slicedBtn.dataset.origLabel = slicedBtn.textContent;
-      slicedBtn.innerHTML = '<span class="pd-mini-spin"></span>';
-      slicedBtn.classList.add('is-busy');
-    } else if (slicedBtn.classList.contains('is-busy')) {
-      slicedBtn.textContent = slicedBtn.dataset.origLabel || 'Sliced';
-      slicedBtn.classList.remove('is-busy');
+  const myNavSeq = ++viewNavSeq;
+
+  // Golden navigation rule: switch immediately to the target view's skeleton on frame 1 (zero wait),
+  // keeping Model / Sliced / Print clickable while on-canvas progress runs asynchronously!
+  if (nextPv === '3d_sliced') {
+    const needWork = Boolean(!printView.slice3d && printMeta);
+    const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
+    const plName = activePl?.name && !/^plate\s+\d+$/i.test(activePl.name)
+      ? activePl.name
+      : `Plate ${activePl?.plate_num || state.plate || 1}`;
+    const cardTitle = pendingPlateEditPromise
+      ? `Saving ${plName}…`
+      : (state.has_slice ? 'Loading Sliced Toolpaths…' : `Slicing ${plName}…`);
+    const cardSub = pendingPlateEditPromise
+      ? 'Applying layout changes'
+      : (state.has_slice ? 'Reading 3D layers' : 'Checking plate layout');
+
+    enterPrintViewSkeleton('3d_sliced', {
+      showCard: needWork,
+      title: cardTitle,
+      pct: 12,
+      sub: cardSub,
+    });
+
+    if (!needWork) {
+      if (printView.slice3d) {
+        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+        updateLayerReadouts();
+        updateProgReadout();
+      }
+      hideLoading({ immediate: true });
+      if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
+      return;
     }
-  };
-  if (nextPv === '3d_sliced' && pendingPlateEditPromise) {
-    // Wait for any in-flight drag/rotate save to commit before checking layout / triggering slicing
-    setSlicedBusy(true);
-    try { await pendingPlateEditPromise; } catch (_) {}
-  }
-  if (nextPv === '3d_sliced' && !printView.slice3d && printMeta) {
+
+    if (pendingPlateEditPromise) {
+      try { await pendingPlateEditPromise; } catch (_) {}
+      if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+    }
+
     if (state.has_slice) {
-      setSlicedBusy(false);
-      // Slice already completed on server — load its 3D toolpaths immediately instead of re-slicing!
       const pk = buildPlateKey(state, true);
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
+      if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
       hideLoading();
-    } else {
-      // Pre-flight physical layout check: if a part is off the build plate or in the cutter zone,
-      // stay in Model view and illuminate the exact violation + Fix / Fix & Slice controls instead of failing CLI slicing!
-      setSlicedBusy(true);
-      try {
-        const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
-        const vr = await fetch(`/api/plates/violations${q}`);
-        if (vr.ok) {
-          const vd = await vr.json();
-          const blocking = (vd.violations || []).filter((v) => v && v.blocking !== false);
-          if (blocking.length > 0) {
-            setSlicedBusy(false);
-            if (state.plate_view !== '3d_model') {
-              state.plate_view = '3d_model';
-              printView.setView3DMode('model');
-              updatePlateViewControls();
-              renderPins();
-            }
-            platesUI?.showViolationOn3D(blocking[0]);
-            toast(`Can’t slice: ${blocking[0].title || blocking[0].part_name} (${blocking[0].detail || 'layout error'})`, 3600);
-            return;
-          }
-        }
-      } catch (_) {}
-      setSlicedBusy(false);
-      // Switch right into Sliced view (empty build plate + instant centered progress bar) while slicing runs!
-      state.plate_view = '3d_sliced';
-      printView.setView3DMode('sliced');
+      if (printView.slice3d) {
+        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+        updateLayerReadouts();
+        updateProgReadout();
+      }
+      updatePlateViewControls();
       renderPins();
-      printUI?.autoSliceForSlicedTab();
+      if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
+      return;
     }
-  } else if (nextPv === '3d_model' && printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0) {
-    // CAD model mesh was deferred because plate opened directly in Sliced view — hydrate it on demand now!
+
+    // Run pre-flight layout violation check while already showing the Sliced loading skeleton;
+    // if the plate has blocking physical errors, bump cleanly back to Model view with the bottom action bar!
+    showLoading(`Slicing ${plName}…`, 14, 'Checking plate layout');
+    try {
+      const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
+      const vr = await fetch(`/api/plates/violations${q}`);
+      if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+      if (vr.ok) {
+        const vd = await vr.json();
+        if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+        const blocking = (vd.violations || []).filter((v) => v && v.blocking !== false);
+        if (blocking.length > 0) {
+          hideLoading({ immediate: true });
+          await setPlateView('3d_model', sync);
+          platesUI?.showViolationOn3D(blocking[0]);
+          toast(`Can’t slice: ${blocking[0].title || blocking[0].part_name} (${blocking[0].detail || 'layout error'})`, 3600);
+          return;
+        }
+      }
+    } catch (_) {
+      if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+    }
+
+    // Layout is valid — hand #canvas-progress cleanly to foreground slicing!
+    printUI?.autoSliceForSlicedTab();
+    if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
+    return;
+  }
+
+  // Switching to Model view: instant frame-1 navigation; hydrate deferred CAD mesh on-canvas if needed!
+  const needMeshHydrate = Boolean(printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0);
+  const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
+  const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
+  if (!needMeshHydrate) {
+    hideLoading({ immediate: true });
+  }
+  enterPrintViewSkeleton('3d_model', {
+    showCard: needMeshHydrate,
+    title: plTitle,
+    pct: 18,
+    sub: 'Loading 3D model mesh',
+  });
+  if (sync) pushState({ world: state.world, plate_view: '3d_model' });
+
+  if (needMeshHydrate) {
     const pk = buildPlateKey(state);
     await loadPrintWorld(state, pk, { showUi: true, forceMesh: true });
+    if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_model') return;
     hideLoading();
+    renderPins();
+    platesUI?.renderSelectionUI();
+  } else {
+    refreshActivePlateViolations(state.active_plate_id);
   }
-  if (nextPv === '3d_model' && gcodeOpen) {
-    setGcodeOpen(false, false);
-  }
-  state.plate_view = nextPv;
-  state.mode = 'assembly';
-
-  const inPrint = state.world === 'print';
-  $('print-host').classList.toggle('hidden', !inPrint);
-  $('btn-hud-backdrop').classList.remove('hidden');
-  $('viewcube-scene').classList.remove('hidden');
-
-  const vc = $('viewcube');
-  asmView.viewCubeEl = state.world === 'assembly' ? vc : null;
-  printView.viewCubeEl = inPrint ? vc : null;
-
-  if (inPrint) {
-    printView.setView3DMode(nextPv === '3d_sliced' ? 'sliced' : 'model');
-    if (printView.slice3d && nextPv !== '3d_model') {
-      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-      updateLayerReadouts();
-      updateProgReadout();
-    }
-    printView.resize();
-  }
-  updatePlateViewControls();
-  renderPins();
-  platesUI?.renderSelectionUI();
-  renderContextChip();
-  if (sync) pushState({ world: state.world, plate_view: nextPv });
 }
 
 async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
@@ -4220,6 +4282,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
   if (inFlightPrintLoad && inFlightPrintLoad.key === dedupKey) {
     return inFlightPrintLoad.promise;
   }
+  const prevPidBeforeLoad = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
   const runPromise = (async () => {
     const mySeq = ++printLoadSeq;
     const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
@@ -4421,9 +4484,16 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     renderFindingList();
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
+    if (!canSyncInPlace && st.plate_view === '3d_model' && st.active_plate_id) {
+      refreshActivePlateViolations(st.active_plate_id);
+    }
     return true;
   })();
-  inFlightPrintLoad = { key: dedupKey, promise: runPromise };
+  inFlightPrintLoad = {
+    key: dedupKey,
+    promise: runPromise,
+    samePlate: Boolean(prevPidBeforeLoad && prevPidBeforeLoad === st.active_plate_id),
+  };
   printUI?.updateTopbarPrintBtn();
   try {
     return await runPromise;
@@ -5892,7 +5962,7 @@ setInterval(() => {
 printUI = createPrintUI({
   $,
   getState: () => state,
-  isPlateLoading: () => Boolean(plateSwitchPending || inFlightPrintLoad || !loadedPlateKey),
+  isPlateLoading: () => Boolean(plateSwitchPending || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onStateUpdated: (st, opts) => {
