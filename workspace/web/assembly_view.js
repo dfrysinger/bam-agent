@@ -583,7 +583,7 @@ export class AssemblyView {
       const cSc = src.coordScale || 0;
       const cOx = src.coordOx || 0;
       const cOy = src.coordOy || 0;
-      for (let s = 0; s < segLimit; s += step) {
+      const trySeg = (s) => {
         const c4 = (start + s) * 4;
         const cx0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
         const cy0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
@@ -593,8 +593,8 @@ export class AssemblyView {
         const mz = -((((cy0 + cy1) * 0.5) + ady) - cy);
         worldV.set(mx, yMid, mz);
         projV.copy(worldV).project(this.camera);
-        if (projV.z < -1 || projV.z > 1) continue;
-        if (onScreenOnly && (Math.abs(projV.x) > 1.08 || Math.abs(projV.y) > 1.08)) continue;
+        if (projV.z < -1 || projV.z > 1) return;
+        if (onScreenOnly && (Math.abs(projV.x) > 1.08 || Math.abs(projV.y) > 1.08)) return;
         const dx = projV.x - ndc.x;
         const dy = projV.y - ndc.y;
         const score = dx * dx + dy * dy;
@@ -602,9 +602,44 @@ export class AssemblyView {
           bestScore = score;
           bestPt = worldV.clone();
         }
+      };
+      for (let s = 0; s < segLimit; s += step) trySeg(s);
+      // Always include highlighted finding segments so large-layer stride sampling never skips them
+      if (li === layerIdx && this.highlightedFinding?.layer === lay.layer
+          && Array.isArray(this.highlightedFinding.seg_indices)
+          && (!hdr.simplified || src.isRaw)) {
+        for (const s of this.highlightedFinding.seg_indices) {
+          if (s >= 0 && s < segLimit) trySeg(s);
+        }
       }
     }
     return bestPt;
+  }
+
+  _pickActiveSliceLayerPlane(clientX, clientY) {
+    if (!this.slice3d || !this.slice3d.hdr.layers.length) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+    const lay = this.slice3d.hdr.layers[this.slice3d.layerIdx];
+    if (!lay) return null;
+    this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+    const { origin: O, direction: D } = this._raycaster.ray;
+    if (Math.abs(D.y) <= 0.06) return null;
+    const { cx, cy, cz } = this.originOffset;
+    const yPlane = (lay.z - (lay.height || 0.2) * 0.5) - cz;
+    const t = (yPlane - O.y) / D.y;
+    const distCam = Math.max(20, this.camera.position.distanceTo(this.controls.target));
+    if (t < (this.camera.near || 0.2) || t > distCam * 4) return null;
+    const wx = O.x + D.x * t;
+    const wz = O.z + D.z * t;
+    const bbox = this.slice3d.hdr.bbox || [0, 0, 256, 256];
+    const cadX = (wx + cx) - (this.sliceAlign?.dx || 0);
+    const cadY = (cy - wz) - (this.sliceAlign?.dy || 0);
+    const pad = 12.0;
+    if (cadX < bbox[0] - pad || cadX > bbox[2] + pad || cadY < bbox[1] - pad || cadY > bbox[3] + pad) {
+      return null;
+    }
+    return new THREE.Vector3(wx, yPlane, wz);
   }
 
   _smartPivotPoint(e) {
@@ -613,6 +648,8 @@ export class AssemblyView {
     if (this.view3dMode === 'sliced' && this.slice3d) {
       const hit = this.pickSliceMoveAtClient(e.clientX, e.clientY);
       if (hit?.worldPt) return hit.worldPt;
+      const planePt = this._pickActiveSliceLayerPlane(e.clientX, e.clientY);
+      if (planePt) return planePt;
       const nearBead = this._closestSlicePointOnScreen(ndc, true);
       if (nearBead) return nearBead;
       const anyBead = this._closestSlicePointOnScreen(ndc, false);

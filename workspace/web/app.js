@@ -76,10 +76,19 @@ function isMobileViewport() {
 
 function setHudHidden(hidden) {
   hudHidden = !!hidden;
+  if (hudHidden) {
+    $('color-menu-pop')?.classList.add('hidden');
+    $('btn-color-menu')?.classList.remove('active');
+  }
   document.body.classList.toggle('hud-hidden', hudHidden);
 }
 
 function toggleHud() {
+  const cmPop = $('color-menu-pop');
+  if (cmPop && !cmPop.classList.contains('hidden')) {
+    closeColorMenu();
+    return;
+  }
   setHudHidden(!hudHidden);
 }
 
@@ -1325,7 +1334,7 @@ async function focusLintFinding(f, { sync = true } = {}) {
     const layers = sliceMeta?.layers || [];
     const targetLayer = resolved.layer ?? f.layer;
     const idx = targetLayer != null ? layers.indexOf(targetLayer) : -1;
-    if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false });
+    if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false, immediateRaw: true });
     const cat = resolved.category || f.category || f.kind || '';
     const cm3d = cat === 'SPEED_JUMP' ? 'speed' : (cat === 'SEAM_GAP' ? 'seam' : 'feature');
     setSliceColorMode(cm3d, false);
@@ -2449,7 +2458,7 @@ async function applyRemoteFocus(focus, st) {
       if (state?.selection) state.selection.finding_id = f.id;
       const idx = sliceMeta.layers.indexOf(f.layer);
       if (state.plate_view === '3d_model') await setPlateView('3d_sliced', false);
-      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false });
+      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false, immediateRaw: true });
       const cm3d = st?.color_mode || (f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature'));
       setSliceColorMode(cm3d, false);
       printView.setHighlightedFinding(f);
@@ -3129,34 +3138,45 @@ $('btn-hud-backdrop').onclick = () => {
 
 filamentStudio.bindEvents();
 
-document.addEventListener('mousedown', (e) => {
-  const pop = $('fil-popover');
-  if (!pop.classList.contains('hidden')) {
-    if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament') && !e.target.closest('#btn-chip-swatch') && !e.target.closest('#btn-chip-filament')) {
-      filamentStudio.closePopover();
-    }
-  }
+// Capture-phase outside-tap dismissal for popovers (works identically on iOS touch & desktop mouse,
+// and swallows the dismiss tap on the 3D canvas so tapping outside a dropdown never toggles the HUD!)
+document.addEventListener('pointerdown', (e) => {
+  const onCanvas = Boolean(e.target?.closest?.('#stage, canvas'));
   const cmPop = $('color-menu-pop');
   if (cmPop && !cmPop.classList.contains('hidden') && !cmPop.contains(e.target) && !e.target.closest('#btn-color-menu')) {
     closeColorMenu();
+    if (onCanvas) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    return;
+  }
+  const pop = $('fil-popover');
+  if (pop && !pop.classList.contains('hidden')
+      && !pop.contains(e.target)
+      && !e.target.closest('.fil-group-swatch')
+      && !e.target.closest('.part-swatch-btn')
+      && !e.target.closest('#btn-sel-filament')
+      && !e.target.closest('#btn-chip-swatch')
+      && !e.target.closest('#btn-chip-filament')) {
+    filamentStudio.closePopover();
+    if (onCanvas) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    return;
   }
   const pp = $('pin-popover');
-  if (!pp.classList.contains('hidden') && !pp.contains(e.target) && !e.target.closest('.pin-row')) {
-    const overPin = active3DView()._hitPinAtClient(e.clientX, e.clientY, isMobileViewport() ? 30 : 24);
+  if (pp && !pp.classList.contains('hidden') && !pp.contains(e.target) && !e.target.closest('.pin-row')) {
+    const overPin = active3DView()._hitPinAtClient(e.clientX, e.clientY, (e.pointerType === 'touch' || isMobileViewport()) ? 30 : 24);
     if (!overPin) closePinPopover();
   }
-});
-document.addEventListener('pointerdown', (e) => {
-  if (e.pointerType !== 'touch') return;
-  const pp = $('pin-popover');
-  if (!pp.classList.contains('hidden') && !pp.contains(e.target) && !e.target.closest('.pin-row')) {
-    const overPin = active3DView()._hitPinAtClient(e.clientX, e.clientY, 30);
-    if (!overPin) closePinPopover();
-  }
-});
+}, true);
 
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
+    const cmPop = $('color-menu-pop');
+    if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }

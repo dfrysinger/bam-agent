@@ -1150,7 +1150,11 @@ export const sliceEngineMethods = {
       coordScale: this.slice3d.coordScale || 0, coordOx: this.slice3d.coordOx || 0, coordOy: this.slice3d.coordOy || 0,
     };
     const matched = new Set();
-    if (Array.isArray(f.seg_indices) && f.seg_indices.length > 0 && (!this.slice3d.hdr.simplified || src.isRaw)) {
+    const hasSegIndices = Array.isArray(f.seg_indices) && f.seg_indices.length > 0;
+    if (hasSegIndices) {
+      // On simplified base layers, seg_indices belong to the unsimplified raw active layer:
+      // wait cleanly for src.isRaw instead of falsely painting every unrelated bead inside f.bbox red!
+      if (this.slice3d.hdr.simplified && !src.isRaw) return null;
       for (const ix of f.seg_indices) {
         if (ix >= 0 && ix < src.count) matched.add(ix);
       }
@@ -1178,44 +1182,10 @@ export const sliceEngineMethods = {
     return matched;
   },
 
-  _rebuildFindingOutline(lay) {
+  _rebuildFindingOutline() {
+    // Offending beads themselves are highlighted red & puffed while surrounding beads dim —
+    // no wireframe 3D bounding box needed.
     this._clearFindingOutline();
-    const f = this.highlightedFinding;
-    if (!f || !lay || f.layer !== lay.layer || !Array.isArray(f.bbox) || f.bbox.length !== 4) return;
-    if (this.view3dMode === 'model') return;
-    const { cx, cy, cz } = this.originOffset;
-    const adx = this.sliceAlign?.dx || 0;
-    const ady = this.sliceAlign?.dy || 0;
-    const pad = 0.65;
-    const x0 = (f.bbox[0] - pad + adx) - cx;
-    const x1 = (f.bbox[2] + pad + adx) - cx;
-    const z0 = -((f.bbox[1] - pad + ady) - cy);
-    const z1 = -((f.bbox[3] + pad + ady) - cy);
-    const yTop = (lay.z - cz) + 0.14;
-    const yBot = Math.max(-0.02, (lay.z - (lay.height || 0.2) - cz) - 0.04);
-
-    // Crisp neon-magenta 3D callout frame around the offending extrusion region
-    const verts = new Float32Array([
-      // Top loop
-      x0, yTop, z0,  x1, yTop, z0,
-      x1, yTop, z0,  x1, yTop, z1,
-      x1, yTop, z1,  x0, yTop, z1,
-      x0, yTop, z1,  x0, yTop, z0,
-      // Subtle vertical corner ticks
-      x0, yBot, z0,  x0, yTop, z0,
-      x1, yBot, z0,  x1, yTop, z0,
-      x1, yBot, z1,  x1, yTop, z1,
-      x0, yBot, z1,  x0, yTop, z1,
-    ]);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
-    const mat = new THREE.LineBasicMaterial({
-      color: 0xff2436, transparent: true, opacity: 0.95, depthTest: false,
-    });
-    const lines = new THREE.LineSegments(geo, mat);
-    lines.renderOrder = 15;
-    this.findingHighlightGroup.add(lines);
-    this.findingHighlightGroup.visible = true;
   },
 
   setHighlightedFinding(finding) {
