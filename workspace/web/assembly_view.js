@@ -3007,7 +3007,18 @@ export class AssemblyView {
       const dir = pCenter.clone().sub(asmCenterYUp);
       if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
       else dir.normalize();
-      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors });
+      const poseObjCx = Number(p.pose?.cx ?? pCx);
+      const poseObjCy = Number(p.pose?.cy ?? pCy);
+      const poseRotZ = Number(p.pose?.rot_z_deg ?? 0);
+      const loadPose = this.buildPlateMode ? {
+        objCx: poseObjCx,
+        objCy: poseObjCy,
+        rotZDeg: poseRotZ,
+        localOx: mesh.position.x - (poseObjCx - cx),
+        localOz: mesh.position.z - (-(poseObjCy - cy)),
+        meshRotY: mesh.rotation.y,
+      } : null;
+      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
 
     // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
@@ -6138,11 +6149,25 @@ export class AssemblyView {
   syncPartMetadata(meta) {
     if (!meta) return;
     this.meta = meta;
+    const { cx, cy } = this.originOffset;
     const byId = new Map((meta.parts || []).map((p) => [p.id, p]));
     for (const [sid, rec] of this.partMeshes) {
       const p = byId.get(sid);
       if (!p) continue;
       rec.meta = p;
+      // Deterministically place every GPU mesh from authoritative absolute pose relative to loadPose
+      // (zero cumulative drift across drag, rotate, autofix, hide/show, Undo, and Redo!)
+      if (this.buildPlateMode && rec.loadPose && p.pose && typeof p.pose === 'object') {
+        const dRad = THREE.MathUtils.degToRad(Number(p.pose.rot_z_deg || 0) - rec.loadPose.rotZDeg);
+        const cos = Math.cos(dRad);
+        const sin = Math.sin(dRad);
+        const pivX = Number(p.pose.cx) - cx;
+        const pivZ = -(Number(p.pose.cy) - cy);
+        rec.mesh.position.x = pivX + rec.loadPose.localOx * cos + rec.loadPose.localOz * sin;
+        rec.mesh.position.z = pivZ - rec.loadPose.localOx * sin + rec.loadPose.localOz * cos;
+        rec.mesh.rotation.y = rec.loadPose.meshRotY + dRad;
+      }
+      rec.mesh.visible = !p.hidden;
       rec.basePos = rec.mesh.position.clone();
       if (rec.mesh.material) {
         const wantParked = Boolean(p.parked);
@@ -6151,44 +6176,11 @@ export class AssemblyView {
         rec.mesh.material.needsUpdate = true;
       }
     }
+    this._liveRotOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
-  }
-
-  applyServerMovedObjects(movedObjects) {
-    if (!Array.isArray(movedObjects) || !movedObjects.length) return false;
-    const { cx, cy } = this.originOffset;
-    let movedAny = false;
-    for (const mv of movedObjects) {
-      const ids = Array.isArray(mv.part_ids) ? mv.part_ids : [];
-      const ocx = Number(mv.old_cx) - cx;
-      const ocz = -(Number(mv.old_cy) - cy);
-      const ncx = Number(mv.new_cx) - cx;
-      const ncz = -(Number(mv.new_cy) - cy);
-      const rad = THREE.MathUtils.degToRad(Number(mv.rot_z_deg || 0));
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      for (const sid of ids) {
-        const rec = this.partMeshes.get(sid);
-        if (!rec) continue;
-        const ox = rec.mesh.position.x - ocx;
-        const oz = rec.mesh.position.z - ocz;
-        rec.mesh.position.x = ncx + ox * cos + oz * sin;
-        rec.mesh.position.z = ncz - ox * sin + oz * cos;
-        rec.mesh.rotation.y += rad;
-        movedAny = true;
-      }
-    }
-    if (movedAny) {
-      this._liveRotOrigin = null;
-      this._updateModelBounds();
-      this._refreshSelectionBoxes();
-      if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
-      this.markDirty(2);
-    }
-    return movedAny;
   }
 
   getSelectedScreenAnchor() {

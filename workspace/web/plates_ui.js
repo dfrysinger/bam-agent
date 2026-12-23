@@ -5,7 +5,7 @@ export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onSwitchToSlicedAfterFix, onDropPinFromMenu, onCloseDrawer,
-    onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit,
+    onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
   } = ctx;
 
   const packOpts = {
@@ -40,6 +40,7 @@ export function createPlatesUI(ctx) {
   let zRotState = null;
   let plateOpBusy = false;
   let busyPlateId = null;
+  let undoRedoBusy = false;
 
   async function apiPost(url, body = {}) {
     const r = await fetch(url, {
@@ -59,28 +60,42 @@ export function createPlatesUI(ctx) {
     return d;
   }
 
-  async function doPlateUndo() {
-    await withPlateBusy('Undoing…', async () => {
-      try {
-        const res = await apiPost('/api/plates/undo', { plate_id: activePlateId() });
-        if (res.state) await onStateUpdated(res.state, { silent: true });
-        toast('Undone', 1500);
-      } catch (e) {
-        toast(`Undo failed: ${e.message}`, 2400);
+  async function runUndoRedo(kind, { plateId = null, waitBefore = null } = {}) {
+    if (undoRedoBusy) return;
+    undoRedoBusy = true;
+    const isUndo = kind === 'undo';
+    const btn = $(isUndo ? 'btn-undo' : 'btn-redo');
+    const otherBtn = $(isUndo ? 'btn-redo' : 'btn-undo');
+    const origHtml = btn ? btn.innerHTML : null;
+    if (btn) {
+      btn.innerHTML = '<span class="pd-mini-spin"></span>';
+      btn.disabled = true;
+    }
+    if (otherBtn) otherBtn.disabled = true;
+    try {
+      if (waitBefore) {
+        try { await waitBefore; } catch (_) {}
       }
-    });
+      const res = await apiPost(isUndo ? '/api/plates/undo' : '/api/plates/redo', {
+        plate_id: plateId || activePlateId(),
+      });
+      if (res.state) await onStateUpdated(res.state, { silent: true });
+      if (Array.isArray(res.violations)) syncViolations(res.violations);
+    } catch (e) {
+      toast(`${isUndo ? 'Undo' : 'Redo'} failed: ${e.message}`, 2400);
+    } finally {
+      if (btn && origHtml !== null) btn.innerHTML = origHtml;
+      undoRedoBusy = false;
+      onUpdateUndoRedoBtns?.();
+    }
   }
 
-  async function doPlateRedo() {
-    await withPlateBusy('Redoing…', async () => {
-      try {
-        const res = await apiPost('/api/plates/redo', { plate_id: activePlateId() });
-        if (res.state) await onStateUpdated(res.state, { silent: true });
-        toast('Redone', 1500);
-      } catch (e) {
-        toast(`Redo failed: ${e.message}`, 2400);
-      }
-    });
+  function doPlateUndo(waitBefore = null) {
+    return runUndoRedo('undo', { waitBefore });
+  }
+
+  function doPlateRedo(waitBefore = null) {
+    return runUndoRedo('redo', { waitBefore });
   }
 
   function activePlateId() {
@@ -157,17 +172,9 @@ export function createPlatesUI(ctx) {
     const btn = document.createElement('button');
     btn.className = 'toast-undo-btn';
     btn.textContent = 'Undo';
-    btn.onclick = async () => {
+    btn.onclick = () => {
       t.classList.add('hidden');
-      await withPlateBusy('Undoing…', async () => {
-        try {
-          const res = await apiPost('/api/plates/undo', { plate_id: pinnedPlateId });
-          if (res.state) await onStateUpdated(res.state, { silent: true });
-          toast('Undone', 1500);
-        } catch (e) {
-          toast(`Undo failed: ${e.message}`, 2600);
-        }
-      });
+      runUndoRedo('undo', { plateId: pinnedPlateId });
     };
     t.appendChild(sp);
     t.appendChild(btn);
@@ -1329,7 +1336,7 @@ export function createPlatesUI(ctx) {
         };
         try {
           const p = runRot();
-          if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+          if (onBeforePlateEdit) onBeforePlateEdit(p);
           await p;
         } catch (err) {
           printView.setLivePartRotation(st.ids, 0);
@@ -1413,7 +1420,7 @@ export function createPlatesUI(ctx) {
             };
             try {
               const p = runRot90();
-              if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+              if (onBeforePlateEdit) onBeforePlateEdit(p);
               await p;
             } catch (err) {
               printView.setLivePartRotation(ids, 0);
@@ -1635,7 +1642,7 @@ export function createPlatesUI(ctx) {
       };
       try {
         const p = work();
-        if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+        if (onBeforePlateEdit) onBeforePlateEdit(p);
         const res = await p;
         if (!res || ac?.signal?.aborted) return;
         if (thenSlice) {
@@ -1710,6 +1717,7 @@ export function createPlatesUI(ctx) {
     syncViolations,
     doPlateUndo,
     doPlateRedo,
+    isUndoRedoBusy: () => undoRedoBusy,
     handleHoldTapMultiSelect(partId) {
       closeContextMenu();
       const groupIds = expandObjectIds(partId);
@@ -1747,7 +1755,7 @@ export function createPlatesUI(ctx) {
         syncViolations(res.violations);
       };
       const p = runTransform();
-      if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+      if (onBeforePlateEdit) onBeforePlateEdit(p);
       return p;
     },
     selectPlateById(pid) {

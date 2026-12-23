@@ -615,6 +615,12 @@ class WorkspaceHub:
         except OSError:
             return ""
 
+    def _session_for_file_locked(self, fpath):
+        if not fpath:
+            return None
+        src_key = self.plate_source_map.get(fpath, fpath)
+        return self.plate_sessions.get(src_key)
+
     def snapshot_state(self):
         with self.lock:
             st = json.loads(json.dumps(self.state))
@@ -622,9 +628,25 @@ class WorkspaceHub:
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
             act_pid = act_pl["id"] if act_pl else (st.get("active_plate_id") or "")
-            p_sig = self._file_sig(st.get("print_file"))
-            # Key by stable (plate_id, plate_num, file_sig) so multi-plate .3mfs and working.3mf edits never collide in browser IndexedDB/HTTP caches!
-            st["print_sig"] = f"{act_pid}:p{st.get('plate') or 1}:{p_sig}" if p_sig else ""
+            pn = int(st.get("plate") or (act_pl.get("plate_num") if act_pl else 1) or 1)
+            f_cur = (act_pl.get("file") if act_pl else None) or st.get("print_file")
+            src_key = self.plate_source_map.get(f_cur, f_cur) if f_cur else None
+            sess = self.plate_sessions.get(src_key) if src_key else None
+            # Anchor geometry_sig on the immutable source file (Invariant I1) + sess.geometry_rev so
+            # pose/visibility/bed-type edits, background write-behind flushes, and XML undo/redo keep
+            # geometry_sig identical (zero 38 MB mesh re-downloads!) while layout_rev updates print_sig.
+            base_sig = self._file_sig(src_key) or self._file_sig(f_cur)
+            geo_rev = int(sess.geometry_rev) if sess else 1
+            layout_rev = int(sess.layout_rev) if sess else 0
+            if base_sig:
+                geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
+                geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
+                st["geometry_sig"] = geo_sig
+                st["print_sig"] = f"{geo_sig}:l{layout_rev}"
+            else:
+                st["geometry_sig"] = ""
+                st["print_sig"] = ""
+            st["layout_rev"] = layout_rev
             # Stable content-addressed slice cache key derived strictly from act_pl (never global parsed_slice)
             if act_pl and st.get("has_slice"):
                 gpath = act_pl.get("_cached_gcode_path") or (act_pl.get("_parsed_slice") or {}).get("file") or act_pl.get("file")
@@ -632,10 +654,6 @@ class WorkspaceHub:
                 st["slice_cache_key"] = f"{act_pl['id']}:p{act_pl.get('plate_num') or 1}:{gsig}" if gsig else ""
             else:
                 st["slice_cache_key"] = ""
-            sess = None
-            if act_pl and act_pl.get("file"):
-                src_key = self.plate_source_map.get(act_pl["file"], act_pl["file"])
-                sess = self.plate_sessions.get(src_key)
             st["can_undo"] = bool(sess and sess.undo_stack)
             st["can_redo"] = bool(sess and sess.redo_stack)
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
@@ -865,6 +883,13 @@ class WorkspaceHub:
         except Exception:
             return None
 
+    def _slice_source_sig_locked(self, fpath):
+        base = self._file_sig(fpath)
+        if not base:
+            return ""
+        sess = self._session_for_file_locked(fpath)
+        return f"{base}:l{sess.layout_rev}" if sess else base
+
     def _default_slice_key_for_plate(self, pl):
         if not pl or not pl.get("file") or not os.path.isfile(pl["file"]):
             return None
@@ -874,7 +899,7 @@ class WorkspaceHub:
         sess = self.plate_sessions.get(src_key)
         skip_objs = sess.get_skip_object_ids(pn) if sess else []
         bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
-        print_sig = self._file_sig(f)
+        print_sig = self._slice_source_sig_locked(f)
         printer_id = self.orchestrator.selected_printer_id
         parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
         try:
@@ -886,9 +911,14 @@ class WorkspaceHub:
 
     def _ensure_plate_loaded(self, pl):
         """Lazily load and cache mesh + gcode + async lint for a plate record."""
+        sess = self._session_for_file_locked(pl.get("file"))
+        if sess and sess.is_dirty():
+            sess.flush_to_disk(wait=True)
         if pl["has_mesh"] and pl["_loaded_mesh"] is None:
             try:
-                pl["_loaded_mesh"] = assembly.load(pl["file"], plate_num=pl["plate_num"])
+                loaded_m = assembly.load(pl["file"], plate_num=pl["plate_num"])
+                self._ensure_mesh_poses(loaded_m)
+                pl["_loaded_mesh"] = loaded_m
                 if pl["object_count"] is None:
                     pl["object_count"] = len({
                         str(p.get("object_id") or p.get("id"))
@@ -1021,16 +1051,26 @@ class WorkspaceHub:
             need_mesh = bool(pl["has_mesh"] and pl["_loaded_mesh"] is None)
             pl_file = pl["file"]
             pl_num = pl["plate_num"]
+            pl_sess = self._session_for_file_locked(pl_file)
             need_disk_check = bool((not pl["has_gcode"]) and pl["_parsed_slice"] is None and pl_file and os.path.isfile(pl_file))
             need_gcode = bool(pl["has_gcode"] and pl["_parsed_slice"] is None)
             cached_gcode_path = pl.get("_cached_gcode_path")
-            skey_for_disk = self._default_slice_key_for_plate(pl) if need_disk_check else None
+            skey_for_disk = self._default_slice_key_for_plate(pl) if (need_disk_check and not (pl_sess and pl_sess.is_dirty())) else None
+
+        if pl_sess and pl_sess.is_dirty():
+            pl_sess.flush_to_disk(wait=True)
+            if need_disk_check:
+                with self.lock:
+                    pl_ref = next((x for x in self.plates if x["id"] == plate_id), None)
+                    if pl_ref:
+                        skey_for_disk = self._default_slice_key_for_plate(pl_ref)
 
         pre_mesh = None
         mesh_failed = False
         if need_mesh:
             try:
                 pre_mesh = assembly.load(pl_file, plate_num=pl_num)
+                self._ensure_mesh_poses(pre_mesh)
             except Exception:
                 mesh_failed = True
 
@@ -1174,10 +1214,11 @@ class WorkspaceHub:
             pnum = pl["plate_num"]
             tfile = pl.get("thumb_file")
             cached = pl.get("_generated_thumb")
+            pl_sess = self._session_for_file_locked(fpath)
             # For working copies edited by BamStudio (not unsliced raw Bambu Studio .gcode.3mf),
             # regenerate if we haven't rendered an isometric 3D thumb yet!
             is_working = os.path.basename(fpath) == "working.3mf"
-            if tfile:
+            if tfile and not (pl_sess and pl_sess.is_dirty()):
                 raw = assembly.read_3mf_entry(fpath, tfile)
                 # Serve immediately if non-working, already iso3d_v2, or a native transparent RGBA 3D thumbnail
                 # (old flat-2D and v1 shadow-blob thumbnails were opaque RGB color_type=2 at PNG byte 25).
@@ -1186,6 +1227,8 @@ class WorkspaceHub:
                     return raw
             if cached:
                 return cached
+        if pl_sess and pl_sess.is_dirty():
+            pl_sess.flush_to_disk(wait=True)
         # Render crisp zoomed-in isometric 3D thumbnail outside self.lock
         try:
             png = plate_ops.render_plate_thumb_from_file(fpath, plate_num=pnum)
@@ -2835,6 +2878,7 @@ class WorkspaceHub:
     def _format_mesh_meta(self, a, extra=None):
         if not a:
             return None
+        self._ensure_mesh_poses(a)
         out = {
             "file": a["file"],
             "format": a["format"],
@@ -2888,12 +2932,14 @@ class WorkspaceHub:
             if a and not a.get("_buffers_stale"):
                 return (a.get("buffers") or {}).get(part_id)
             if pl and pl.get("file") and os.path.isfile(pl["file"]):
-                reload_info = (pl["id"], pl["file"], pl["plate_num"])
+                reload_info = (pl["id"], pl["file"], pl["plate_num"], self._session_for_file_locked(pl["file"]))
         if not reload_info:
             return None
-        pid_r, f_r, pn_r = reload_info
+        pid_r, f_r, pn_r, sess_r = reload_info
         # Serialize lazy reloads so 4 parallel browser mesh requests never trigger a 4x assembly.load() GIL stampede!
         with self._mesh_reload_lock:
+            if sess_r and sess_r.is_dirty():
+                sess_r.flush_to_disk(wait=True)
             with self.lock:
                 pl = next((x for x in self.plates if x["id"] == pid_r), None)
                 a = pl.get("_loaded_mesh") if pl else None
@@ -2901,6 +2947,7 @@ class WorkspaceHub:
                     return (a.get("buffers") or {}).get(part_id)
             try:
                 fresh = assembly.load(f_r, plate_num=pn_r)
+                self._ensure_mesh_poses(fresh)
             except Exception:
                 return None
             with self.lock:
@@ -3021,12 +3068,86 @@ class WorkspaceHub:
         return [grouped[k] for k in order]
 
     @staticmethod
-    def _transform_loaded_mesh_in_memory(mesh, moved_objects, bed_mm=layout.DEFAULT_BED_MM):
-        """Apply rigid XY move/rotation to cached mesh metadata (bbox/center/hull_2d) in <1ms; mark buffers stale."""
+    def _ensure_mesh_poses(mesh):
+        """Ensure every part in `mesh['parts']` carries an authoritative rigid object `pose` ({cx, cy, rot_z_deg})."""
+        if not mesh or not mesh.get("parts"):
+            return mesh
+        parts = mesh["parts"]
+        if all(isinstance(p.get("pose"), dict) for p in parts):
+            return mesh
+        grouped_bb = {}
+        for p in parts:
+            oid = str(p.get("object_id") or "")
+            key = ("oid", oid) if oid else ("id", p["id"])
+            bb = p.get("bbox")
+            if not (bb and len(bb) == 6):
+                continue
+            cur = grouped_bb.get(key)
+            if cur is None:
+                grouped_bb[key] = list(bb)
+            else:
+                grouped_bb[key] = [
+                    min(cur[0], bb[0]), min(cur[1], bb[1]), min(cur[2], bb[2]),
+                    max(cur[3], bb[3]), max(cur[4], bb[4]), max(cur[5], bb[5]),
+                ]
+        for p in parts:
+            if isinstance(p.get("pose"), dict):
+                continue
+            oid = str(p.get("object_id") or "")
+            key = ("oid", oid) if oid else ("id", p["id"])
+            ub = grouped_bb.get(key)
+            if ub and len(ub) == 6:
+                ucx = round((ub[0] + ub[3]) * 0.5, 3)
+                ucy = round((ub[1] + ub[4]) * 0.5, 3)
+            elif p.get("center") and len(p["center"]) >= 2:
+                ucx = round(float(p["center"][0]), 3)
+                ucy = round(float(p["center"][1]), 3)
+            else:
+                ucx, ucy = 128.0, 128.0
+            p["pose"] = {"cx": ucx, "cy": ucy, "rot_z_deg": 0.0}
+        return mesh
+
+    @classmethod
+    def _clone_mesh_meta_snapshot(cls, mesh):
+        """Return a lightweight (~5 KB) deep copy of mesh metadata (no binary vertex buffers)."""
+        if not mesh:
+            return None
+        import copy as _copy
+        cls._ensure_mesh_poses(mesh)
+        out = {k: _copy.deepcopy(v) for k, v in mesh.items() if k != "buffers"}
+        out["buffers"] = {}
+        out["_buffers_stale"] = True
+        return out
+
+    @classmethod
+    def _apply_visibility_in_memory(cls, mesh, changed_oids, hidden):
+        """Toggle `hidden` on cached mesh metadata in <0.5 ms without touching binary buffers."""
+        if not mesh:
+            return None
+        out = cls._clone_mesh_meta_snapshot(mesh)
+        oid_set = {str(o) for o in (changed_oids or ())}
+        for p in (out.get("parts") or ()):
+            oid = str(p.get("object_id") or "")
+            if oid in oid_set or p.get("id") in oid_set:
+                p["hidden"] = bool(hidden)
+        return out
+
+    @classmethod
+    def _apply_bed_type_in_memory(cls, mesh, bed_type):
+        if not mesh:
+            return None
+        out = cls._clone_mesh_meta_snapshot(mesh)
+        out["bed_type"] = bed_type
+        return out
+
+    @classmethod
+    def _transform_loaded_mesh_in_memory(cls, mesh, moved_objects, bed_mm=layout.DEFAULT_BED_MM):
+        """Apply rigid XY move/rotation to cached mesh metadata (bbox/center/hull_2d/pose) in <1ms; mark buffers stale."""
         if not mesh or not moved_objects:
             return None
         import copy as _copy
         import math as _math
+        cls._ensure_mesh_poses(mesh)
         mv_by_oid = {str(m.get("object_id") or ""): m for m in moved_objects if m.get("object_id")}
         if not mv_by_oid:
             return None
@@ -3040,10 +3161,18 @@ class WorkspaceHub:
             oid = str(p.get("object_id") or "")
             mv = mv_by_oid.get(oid)
             if mv:
-                rad = _math.radians(float(mv.get("rot_z_deg") or 0.0))
+                rot_deg = float(mv.get("rot_z_deg") or 0.0)
+                rad = _math.radians(rot_deg)
                 c, s = _math.cos(rad), _math.sin(rad)
                 ocx, ocy = float(mv["old_cx"]), float(mv["old_cy"])
                 ncx, ncy = float(mv["new_cx"]), float(mv["new_cy"])
+                old_pose = np.get("pose") if isinstance(np.get("pose"), dict) else {}
+                old_rot = float(old_pose.get("rot_z_deg") or 0.0)
+                np["pose"] = {
+                    "cx": round(ncx, 3),
+                    "cy": round(ncy, 3),
+                    "rot_z_deg": round((old_rot + rot_deg) % 360.0, 3),
+                }
                 hull = np.get("hull_2d")
                 if hull and len(hull) >= 3:
                     nh = []
@@ -3088,6 +3217,43 @@ class WorkspaceHub:
         if all_bb is not None:
             out["bbox"] = [round(v, 3) for v in all_bb]
         return out
+
+    def _apply_fast_xml_plate_state_locked(self, pl, new_mesh, sess, invalidate_all_plates=False):
+        """Update in-memory plate state for XML-only edits & undo/redo in <1 ms (no ZIP read or assembly.load)."""
+        wp = sess.working_path
+        targets = [x for x in self.plates if x["file"] == wp] if invalidate_all_plates else [pl]
+        for x in targets:
+            x["has_gcode"] = False
+            x["_cached_gcode_path"] = None
+            x["_cached_cli_res"] = None
+            x["_parsed_slice"] = None
+            x["_lint_report"] = None
+            x["_layer_cache"] = {}
+            x["_slice_3d_cache"] = None
+            x["_generated_thumb"] = None
+            self.slice_summaries.pop((wp, x["plate_num"]), None)
+            self.slice_summaries.pop((x["file"], x["plate_num"]), None)
+        if new_mesh is not None:
+            self._ensure_mesh_poses(new_mesh)
+            pl["_loaded_mesh"] = new_mesh
+        if self.state.get("active_plate_id") == pl["id"]:
+            if new_mesh is not None:
+                self.print_loaded_mesh = new_mesh
+            self.parsed_slice = None
+            self.lint_report = None
+            self.layer_cache = pl["_layer_cache"]
+            self._slice_3d_cache = None
+            self.state["print_file"] = pl["file"]
+            self.state["plate"] = pl["plate_num"]
+            self.state["has_slice"] = False
+            self.state["layer"] = None
+            self.state["seg_in_layer"] = None
+            self.state["gcode_open"] = False
+            self.state["plate_view"] = "3d_model"
+            self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
+        self._sync_active_world_fields()
+        self.state["version"] += 1
+        return self.snapshot_state()
 
     def _sync_plates_after_edit_locked(self, sess, preferred_plate_num=None, preloaded_meshes=None):
         """Refresh self.plates entries from sess.working_path and reload active plate mesh."""
@@ -3236,18 +3402,32 @@ class WorkspaceHub:
             old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
 
             preloaded_meshes = None
+            fast_xml_mesh = None
+            fast_xml_mode = False
+            fast_xml_all_plates = False
+            prev_mesh = pl.get("_loaded_mesh") or (
+                self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+            )
+            if prev_mesh is not None:
+                self._ensure_mesh_poses(prev_mesh)
+
             if op == "transform":
-                prev_mesh = pl.get("_loaded_mesh") or (
-                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
-                )
                 known_parts = self._known_parts_from_mesh(prev_mesh)
+                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                rev_before = sess.revision
                 res = sess.transform_parts(
                     pn, body.get("transforms") or [], bed_mm=bed_mm,
-                    known_parts=known_parts, refresh_thumbs=(),
+                    known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
                 )
+                if prev_snap is not None and sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
                 fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
                 if fast_mesh is not None:
-                    preloaded_meshes = {pn: fast_mesh}
+                    fast_xml_mesh = fast_mesh
+                    fast_xml_mode = True
+                elif prev_mesh is not None:
+                    fast_xml_mesh = prev_mesh
+                    fast_xml_mode = True
                 pref_pn = pn
             elif op == "duplicate":
                 res = sess.duplicate_parts(
@@ -3281,6 +3461,7 @@ class WorkspaceHub:
                     else:
                         tgt_pn = tpl["plate_num"]
                 if cross_file_tpl is not None:
+                    sess.flush_to_disk(wait=True)
                     tgt_sess, tgt_pl = self._ensure_plate_session_locked(cross_file_tpl["id"])
                     part_ids = body.get("part_ids") or []
                     res = tgt_sess.import_from_3mf(
@@ -3309,7 +3490,18 @@ class WorkspaceHub:
                     res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn)
                     pref_pn = res.get("target_plate_num") or pn
             elif op == "visibility":
-                res = sess.set_parts_visibility(pn, body.get("part_ids") or [], bool(body.get("hidden")))
+                known_parts = self._known_parts_from_mesh(prev_mesh)
+                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                rev_before = sess.revision
+                res = sess.set_parts_visibility(
+                    pn, body.get("part_ids") or [], bool(body.get("hidden")),
+                    known_parts=known_parts, defer_disk=True,
+                )
+                if prev_snap is not None and sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
+                if prev_mesh is not None:
+                    fast_xml_mesh = self._apply_visibility_in_memory(prev_mesh, res.get("changed_oids") or body.get("part_ids"), bool(body.get("hidden")))
+                    fast_xml_mode = True
                 pref_pn = pn
             elif op == "delete_parts":
                 res = sess.delete_parts(pn, body.get("part_ids") or [])
@@ -3329,6 +3521,7 @@ class WorkspaceHub:
                     # Cross-.3mf drag consolidation: destination is the dropped-onto plate (tgt_pl)!
                     tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
                     src_sess, src_pl = self._ensure_plate_session_locked(src_pl["id"])
+                    src_sess.flush_to_disk(wait=True)
                     src_file_plates = [x for x in self.plates if x["file"] == src_sess.working_path]
                     res = tgt_sess.import_from_3mf(
                         src_sess.working_path, src_pl["plate_num"], tgt_pl["plate_num"],
@@ -3376,11 +3569,15 @@ class WorkspaceHub:
             elif op == "consolidate":
                 engine = str(body.get("engine") or "outline_2d")
                 if engine == "bambu_cli":
+                    sess.flush_to_disk(wait=True)
                     out_tmp = os.path.join(sess.work_dir, "cli_arranged.3mf")
                     gui_slicer.arrange_file(sess.working_path, out_tmp)
                     sess._push_undo("Bambu CLI Arrange")
                     os.replace(out_tmp, sess.working_path)
+                    sess._xml_cache = None
                     sess.revision += 1
+                    sess.geometry_rev += 1
+                    sess.layout_rev += 1
                     res = {"ok": True, "engine": "bambu_cli", "plates_before": len(self.plates),
                            "plates_after": len(assembly.inspect_3mf_plates(sess.working_path)),
                            "utilization_pct": 0, "revision": sess.revision}
@@ -3407,6 +3604,7 @@ class WorkspaceHub:
                         other_ids = {x["id"] for x in other_file_plates}
                         for opl in other_file_plates:
                             osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
+                            osess.flush_to_disk(wait=True)
                             sess.import_from_3mf(
                                 osess.working_path, opl_ref["plate_num"], pn,
                                 auto_pack=False, push_undo=False,
@@ -3436,11 +3634,7 @@ class WorkspaceHub:
                         )
                         # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
                         if len(sess.undo_stack) >= 2:
-                            inter_snap, _ = sess.undo_stack.pop()
-                            try:
-                                os.remove(inter_snap)
-                            except OSError:
-                                pass
+                            sess._cleanup_entry(sess.undo_stack.pop())
                         self.cross_file_undo.append({
                             "dst_wp": sess.working_path,
                             "dst_rev": sess.revision,
@@ -3463,31 +3657,54 @@ class WorkspaceHub:
                         )
                         pref_pn = (res.get("plate_nums") or [pn])[0]
             elif op == "autofix":
-                prev_mesh = pl.get("_loaded_mesh") or (
-                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
-                )
                 known_parts = self._known_parts_from_mesh(prev_mesh)
+                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                rev_before = sess.revision
                 res = sess.autofix_plate(
                     pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
-                    known_parts=known_parts, refresh_thumbs=(),
+                    known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
                 )
+                if prev_snap is not None and sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
                 fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
                 if fast_mesh is not None:
-                    preloaded_meshes = {pn: fast_mesh}
+                    fast_xml_mesh = fast_mesh
+                    fast_xml_mode = True
+                elif prev_mesh is not None:
+                    fast_xml_mesh = prev_mesh
+                    fast_xml_mode = True
                 pref_pn = pn
             elif op == "bed_type":
-                res = sess.set_bed_type(body["bed_type"])
+                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                rev_before = sess.revision
+                res = sess.set_bed_type(body["bed_type"], defer_disk=True)
+                if prev_snap is not None and sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
+                if prev_mesh is not None:
+                    fast_xml_mesh = self._apply_bed_type_in_memory(prev_mesh, body["bed_type"])
+                    fast_xml_mode = True
+                    fast_xml_all_plates = True
                 pref_pn = pn
             elif op == "undo":
                 xf = None
                 if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
                     xf = self.cross_file_undo.pop()
                 pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
-                res = sess.undo()
+                cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                res = sess.undo(current_meta=cur_meta, defer_disk=True)
                 if not res.get("ok"):
                     return res
-                if pin_snap is not None:
+                restored_meta = res.pop("restored_meta", None)
+                if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
+                    self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
+                elif pin_snap is not None:
                     self.state["pins"] = pin_snap
+                if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                    fast_xml_mesh = restored_meta["mesh"]
+                    fast_xml_mode = True
+                elif res.get("kind") == "xml" and not xf:
+                    # XML undo on a different plate or without cached meta: flush before full sync
+                    sess.flush_to_disk(wait=True)
                 if xf:
                     for ss in xf.get("src_sessions") or []:
                         ss.undo()
@@ -3505,20 +3722,33 @@ class WorkspaceHub:
                             self.plates.append(restored)
                 pref_pn = pn
             elif op == "redo":
-                res = sess.redo()
+                cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                res = sess.redo(current_meta=cur_meta, defer_disk=True)
                 if not res.get("ok"):
                     return res
+                restored_meta = res.pop("restored_meta", None)
+                if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
+                    self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
+                if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                    fast_xml_mesh = restored_meta["mesh"]
+                    fast_xml_mode = True
+                elif res.get("kind") == "xml":
+                    sess.flush_to_disk(wait=True)
                 pref_pn = pn
             else:
                 raise ValueError("unknown plate op: %s" % op)
 
             # Recompute plate-id map for target sess (may differ from initial sess on cross-file merge/move)
             cur_old_map = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path} or old_plate_id_by_pnum
-            st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn, preloaded_meshes=preloaded_meshes)
+            if fast_xml_mode:
+                st = self._apply_fast_xml_plate_state_locked(pl, fast_xml_mesh, sess, invalidate_all_plates=fast_xml_all_plates)
+            else:
+                st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn, preloaded_meshes=preloaded_meshes)
             moved_objs = res.get("moved_objects") or []
             if moved_objs and op not in ("undo", "redo"):
                 new_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
-                self.pin_undo_snapshots[(sess.working_path, sess.revision)] = pins_before_edit
+                if not fast_xml_mode:
+                    self.pin_undo_snapshots[(sess.working_path, sess.revision)] = pins_before_edit
                 self._transform_pins_for_moved_objects_locked(moved_objs, sess.working_path, cur_old_map, new_plate_id_by_pnum)
                 st = self.snapshot_state()
             res["can_undo"] = bool(sess.undo_stack)
@@ -3705,7 +3935,7 @@ class WorkspaceHub:
         if not parsed or not summary:
             return False
         with self.lock:
-            cur_sig = self._file_sig(live_src)
+            cur_sig = self._slice_source_sig_locked(live_src)
             pl = (
                 next((x for x in self.plates if x["id"] == plate_id), None)
                 if plate_id else None
@@ -3793,6 +4023,13 @@ class WorkspaceHub:
 
     def start_background_slice(self, body):
         with self.lock:
+            pl0 = self._active_plate_record_locked(body.get("plate_id"))
+            if not pl0:
+                raise ValueError("no active plate to slice")
+            sess0 = self._session_for_file_locked(pl0["file"])
+        if sess0 and sess0.is_dirty():
+            sess0.flush_to_disk(wait=True)
+        with self.lock:
             pl = self._active_plate_record_locked(body.get("plate_id"))
             if not pl:
                 raise ValueError("no active plate to slice")
@@ -3803,9 +4040,11 @@ class WorkspaceHub:
             pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
+            if sess and sess.is_dirty():
+                sess.flush_to_disk(wait=True)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
             bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
-            print_sig = self._file_sig(f)
+            print_sig = self._slice_source_sig_locked(f)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
             timelapse = bool(body.get("timelapse", False))
@@ -4377,6 +4616,13 @@ class WorkspaceHub:
 
     def start_print_job(self, body):
         with self.lock:
+            pl0 = self._active_plate_record_locked(body.get("plate_id"))
+            if not pl0:
+                raise ValueError("no active plate to print")
+            sess0 = self._session_for_file_locked(pl0["file"])
+        if sess0 and sess0.is_dirty():
+            sess0.flush_to_disk(wait=True)
+        with self.lock:
             pl = self._active_plate_record_locked(body.get("plate_id"))
             if not pl:
                 raise ValueError("no active plate to print")
@@ -4384,9 +4630,11 @@ class WorkspaceHub:
             pn = pl["plate_num"]
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
+            if sess and sess.is_dirty():
+                sess.flush_to_disk(wait=True)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
             bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
-            print_sig = self._file_sig(f)
+            print_sig = self._slice_source_sig_locked(f)
             mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id

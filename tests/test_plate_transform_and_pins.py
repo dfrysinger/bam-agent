@@ -360,6 +360,163 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertGreaterEqual(fixes[0]["x_mm"] - rad, 0.0)
         self.assertLessEqual(fixes[0]["x_mm"] + rad, 256.0)
 
+    def test_fast_xml_undo_redo_deferred_flush_and_geometry_sig(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+
+                mesh0 = assembly.load(src, plate_num=1)
+                hub._ensure_mesh_poses(mesh0)
+                hub.plates = [{
+                    "id": "pl_undo_fast",
+                    "file": src,
+                    "plate_num": 1,
+                    "name": "Base",
+                    "has_gcode": False,
+                    "has_mesh": True,
+                    "thumb_file": None,
+                    "prediction_s": None,
+                    "weight_g": None,
+                    "object_count": 1,
+                    "_loaded_mesh": mesh0,
+                    "_parsed_slice": None,
+                    "_lint_report": None,
+                    "_layer_cache": {},
+                    "_slice_3d_cache": None,
+                }]
+                hub.state["active_plate_id"] = "pl_undo_fast"
+                hub.state["print_file"] = src
+                hub.state["plate"] = 1
+                hub.print_loaded_mesh = mesh0
+                pin0 = hub.add_pin({
+                    "mode": "print", "plate_id": "pl_undo_fast", "plate_view": "3d_model",
+                    "x": 0.0, "y": 0.0, "z": 10.0, "part_id": mesh0["parts"][0]["id"],
+                    "title": "Pin 1",
+                })
+
+                st0 = hub.snapshot_state()
+                geo_sig_0 = st0["geometry_sig"]
+                print_sig_0 = st0["print_sig"]
+                self.assertTrue(geo_sig_0)
+                self.assertFalse(st0["can_undo"])
+                self.assertFalse(st0["can_redo"])
+
+                # 1. First drag creates PlateWorkingSession & defers disk flush (<200ms even with initial copy)
+                res_mv = hub.plate_edit("transform", {
+                    "plate_id": "pl_undo_fast",
+                    "transforms": [{"part_id": mesh0["parts"][0]["id"], "dx_mm": 30.0, "dy_mm": -15.0, "rot_z_deg": 45.0}],
+                })
+                self.assertTrue(res_mv["ok"])
+                sess = hub.plate_sessions[src]
+                self.assertTrue(sess.is_dirty())
+                st1 = res_mv["state"]
+                # geometry_sig MUST stay identical across initial session creation & XML pose edit!
+                self.assertEqual(st1["geometry_sig"], geo_sig_0)
+                self.assertNotEqual(st1["print_sig"], print_sig_0)
+                self.assertTrue(st1["can_undo"])
+                self.assertFalse(st1["can_redo"])
+
+                meta1 = hub.print_meta("pl_undo_fast")
+                for p in meta1["parts"]:
+                    self.assertAlmostEqual(p["pose"]["cx"], 158.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["cy"], 113.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["rot_z_deg"], 45.0, places=2)
+                moved_pin = next(p for p in hub.state["pins"] if p["id"] == pin0["id"])
+                self.assertAlmostEqual(moved_pin["x"], 30.0, places=2)
+                self.assertAlmostEqual(moved_pin["y"], -15.0, places=2)
+
+                # 2. Fast XML Undo (<50ms, zero disk rewrite, geometry_sig unchanged, pose + pins restored!)
+                t0 = _time.perf_counter()
+                res_u = hub.plate_edit("undo", {"plate_id": "pl_undo_fast"})
+                dt_undo_ms = (_time.perf_counter() - t0) * 1000.0
+                self.assertTrue(res_u["ok"])
+                self.assertEqual(res_u["kind"], "xml")
+                self.assertLess(dt_undo_ms, 50.0)
+                st2 = res_u["state"]
+                self.assertEqual(st2["geometry_sig"], geo_sig_0)
+                self.assertFalse(st2["can_undo"])
+                self.assertTrue(st2["can_redo"])
+                meta2 = hub.print_meta("pl_undo_fast")
+                for p in meta2["parts"]:
+                    self.assertAlmostEqual(p["pose"]["cx"], 128.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["cy"], 128.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["rot_z_deg"], 0.0, places=2)
+                restored_pin = next(p for p in hub.state["pins"] if p["id"] == pin0["id"])
+                self.assertAlmostEqual(restored_pin["x"], 0.0, places=2)
+                self.assertAlmostEqual(restored_pin["y"], 0.0, places=2)
+
+                # 3. Fast XML Redo (<50ms, zero disk rewrite, geometry_sig unchanged, pose + pins re-applied!)
+                t1 = _time.perf_counter()
+                res_r = hub.plate_edit("redo", {"plate_id": "pl_undo_fast"})
+                dt_redo_ms = (_time.perf_counter() - t1) * 1000.0
+                self.assertTrue(res_r["ok"])
+                self.assertEqual(res_r["kind"], "xml")
+                self.assertLess(dt_redo_ms, 50.0)
+                st3 = res_r["state"]
+                self.assertEqual(st3["geometry_sig"], geo_sig_0)
+                self.assertTrue(st3["can_undo"])
+                self.assertFalse(st3["can_redo"])
+                meta3 = hub.print_meta("pl_undo_fast")
+                for p in meta3["parts"]:
+                    self.assertAlmostEqual(p["pose"]["cx"], 158.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["cy"], 113.0, places=2)
+                    self.assertAlmostEqual(p["pose"]["rot_z_deg"], 45.0, places=2)
+                redone_pin = next(p for p in hub.state["pins"] if p["id"] == pin0["id"])
+                self.assertAlmostEqual(redone_pin["x"], 30.0, places=2)
+                self.assertAlmostEqual(redone_pin["y"], -15.0, places=2)
+
+                # 4. Write-behind flush writes exact moved+rotated transform to working.3mf without changing geometry_sig
+                sess.flush_to_disk(wait=True)
+                self.assertFalse(sess.is_dirty())
+                self.assertEqual(hub.snapshot_state()["geometry_sig"], geo_sig_0)
+                loaded_disk = assembly.load(sess.working_path, plate_num=1)
+                self.assertAlmostEqual(loaded_disk["parts"][0]["center"][0], 158.0, places=2)
+                self.assertAlmostEqual(loaded_disk["parts"][0]["center"][1], 113.0, places=2)
+
+                # 5. Visibility edit + Undo stays XML-only with identical geometry_sig
+                res_v = hub.plate_edit("visibility", {
+                    "plate_id": "pl_undo_fast",
+                    "part_ids": [mesh0["parts"][0]["id"]],
+                    "hidden": True,
+                })
+                self.assertTrue(res_v["ok"])
+                self.assertEqual(res_v["state"]["geometry_sig"], geo_sig_0)
+                self.assertTrue(all(p.get("hidden") for p in hub.print_meta("pl_undo_fast")["parts"]))
+                res_vu = hub.plate_edit("undo", {"plate_id": "pl_undo_fast"})
+                self.assertEqual(res_vu["kind"], "xml")
+                self.assertEqual(res_vu["state"]["geometry_sig"], geo_sig_0)
+                self.assertTrue(all(not p.get("hidden") for p in hub.print_meta("pl_undo_fast")["parts"]))
+
+                # 6. Structural edit (duplicate) increments geometry_rev & structural Undo restores it
+                res_dup = hub.plate_edit("duplicate", {
+                    "plate_id": "pl_undo_fast",
+                    "part_ids": [mesh0["parts"][0]["id"]],
+                    "count": 2,
+                    "auto_pack": True,
+                })
+                self.assertTrue(res_dup["ok"])
+                self.assertNotEqual(res_dup["state"]["geometry_sig"], geo_sig_0)
+                self.assertEqual(len(hub.print_meta("pl_undo_fast")["parts"]), 4)
+
+                res_dup_undo = hub.plate_edit("undo", {"plate_id": "pl_undo_fast"})
+                self.assertTrue(res_dup_undo["ok"])
+                self.assertEqual(res_dup_undo["kind"], "file")
+                self.assertNotEqual(res_dup_undo["state"]["geometry_sig"], res_dup["state"]["geometry_sig"])
+                self.assertEqual(len(hub.print_meta("pl_undo_fast")["parts"]), 2)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
 
 if __name__ == "__main__":
     unittest.main()

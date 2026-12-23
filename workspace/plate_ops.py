@@ -5,6 +5,7 @@ Every mutation operates on an atomic working copy (`working.3mf.tmp` -> `os.repl
 -> `working.3mf`) inside a dedicated session work directory, retaining a bounded
 undo/redo snapshot history.
 """
+import atexit
 import copy
 import hashlib
 import json
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -823,7 +825,16 @@ def _read_3mf_parts_for_layout(path, plate_num):
 
 
 class PlateWorkingSession:
-    """Manages a non-destructive working copy of a .3mf file with atomic writes and undo/redo."""
+    """Manages a non-destructive working copy of a .3mf file with atomic writes and undo/redo.
+
+    Supports two undo entry kinds:
+      - kind="xml": lightweight (~5 KB) in-memory snapshot of 3dmodel.model, model_settings.config,
+        and project_settings.config for zero-copy <1 ms pose/visibility/bed-type edits & undo/redo,
+        backed by debounced write-behind flushing to working.3mf.
+      - kind="file": full .3mf snapshot for structural edits that add/remove sub-model files or objects.
+    """
+
+    FLUSH_DELAY_S = 1.5
 
     def __init__(self, source_path, work_root=None):
         validate_3mf_zip(source_path)
@@ -834,154 +845,472 @@ class PlateWorkingSession:
         os.makedirs(self.work_dir, exist_ok=True)
         self.working_path = os.path.join(self.work_dir, "working.3mf")
         shutil.copy2(self.source_path, self.working_path)
-        self.undo_stack = []   # list of (snapshot_path, label)
-        self.redo_stack = []   # list of (snapshot_path, label)
+        self._io_lock = threading.RLock()
+        self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes)
+        self._dirty_overrides = {}  # filename -> bytes pending write-behind flush
+        self._dirty_drops = set()   # filenames to strip on flush
+        self._flush_timer = None
+        self.undo_stack = []        # list of entry dicts ({kind, label, ...})
+        self.redo_stack = []        # list of entry dicts ({kind, label, ...})
         self._snap_seq = 0
         self.revision = 1
+        self.geometry_rev = 1       # increments ONLY on structural mesh/object/plate changes
+        self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
+        atexit.register(self._atexit_flush)
 
-    def _push_undo(self, label):
-        self._snap_seq += 1
-        snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
-        shutil.copy2(self.working_path, snap)
-        self.undo_stack.append((snap, label))
-        while len(self.undo_stack) > MAX_UNDO_DEPTH:
-            old_snap, _ = self.undo_stack.pop(0)
+    def _atexit_flush(self):
+        try:
+            self.flush_to_disk()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cleanup_entry(entry):
+        if isinstance(entry, dict) and entry.get("kind") == "file" and entry.get("snap"):
             try:
-                os.remove(old_snap)
+                os.remove(entry["snap"])
             except OSError:
                 pass
-        # Clear redo branch on new mutation
-        for rs, _ in self.redo_stack:
+        elif isinstance(entry, tuple) and entry and isinstance(entry[0], str):
             try:
-                os.remove(rs)
+                os.remove(entry[0])
             except OSError:
                 pass
-        self.redo_stack.clear()
 
-    def undo(self):
-        if not self.undo_stack:
-            return {"ok": False, "error": "nothing to undo"}
-        self._snap_seq += 1
-        cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
-        shutil.copy2(self.working_path, cur_snap)
-        snap, label = self.undo_stack.pop()
-        self.redo_stack.append((cur_snap, label))
-        os.replace(snap, self.working_path)
-        self.revision += 1
-        return {"ok": True, "label": label, "revision": self.revision,
-                "can_undo": bool(self.undo_stack), "can_redo": bool(self.redo_stack)}
-
-    def redo(self):
-        if not self.redo_stack:
-            return {"ok": False, "error": "nothing to redo"}
-        self._snap_seq += 1
-        cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
-        shutil.copy2(self.working_path, cur_snap)
-        snap, label = self.redo_stack.pop()
-        self.undo_stack.append((cur_snap, label))
-        os.replace(snap, self.working_path)
-        self.revision += 1
-        return {"ok": True, "label": label, "revision": self.revision,
-                "can_undo": bool(self.undo_stack), "can_redo": bool(self.redo_stack)}
-
-    def _read_xml_state(self):
+    def _ensure_xml_cache_locked(self):
+        if self._xml_cache is not None:
+            return self._xml_cache
         with zipfile.ZipFile(self.working_path, "r") as z:
             names = set(z.namelist())
-            model_root = ET.fromstring(z.read("3D/3dmodel.model"))
-            build_el = None
-            res_el = None
-            for ch in model_root:
-                tag = assembly._local(ch.tag)
-                if tag == "build":
-                    build_el = ch
-                elif tag == "resources":
-                    res_el = ch
-            build_items = list(build_el) if build_el is not None else []
+            model_bytes = z.read("3D/3dmodel.model")
             ms_raw = z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
-            ms_root = _ensure_model_settings_xml(ms_raw, build_items)
-            cfg = {}
-            if "Metadata/project_settings.config" in names:
+            if ms_raw is None:
+                model_root = ET.fromstring(model_bytes)
+                build_el = next((ch for ch in model_root if assembly._local(ch.tag) == "build"), None)
+                ms_root = _ensure_model_settings_xml(None, list(build_el) if build_el is not None else [])
+                ms_bytes = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
+            else:
+                ms_bytes = ms_raw
+            cfg_bytes = z.read("Metadata/project_settings.config") if "Metadata/project_settings.config" in names else b"{}"
+        self._xml_cache = (model_bytes, ms_bytes, cfg_bytes)
+        return self._xml_cache
+
+    def _schedule_flush_locked(self):
+        if self._flush_timer is not None:
+            try:
+                self._flush_timer.cancel()
+            except Exception:
+                pass
+        t = threading.Timer(self.FLUSH_DELAY_S, self._bg_flush_once)
+        t.daemon = True
+        self._flush_timer = t
+        t.start()
+
+    def _bg_flush_once(self):
+        try:
+            self.flush_to_disk(wait=False)
+        except Exception:
+            pass
+
+    def is_dirty(self):
+        with self._io_lock:
+            return bool(self._dirty_overrides or self._dirty_drops)
+
+    def flush_to_disk(self, wait=True):
+        """Write any deferred in-memory XML overrides atomically to working.3mf.
+
+        Uses optimistic snapshot-and-replace so fast in-memory drags/rotates/undos never block on
+        the 20 MB ZIP rewrite; when `wait=True`, loops until working.3mf matches the latest revision.
+        """
+        flushed_any = False
+        while True:
+            with self._io_lock:
+                if self._flush_timer is not None:
+                    try:
+                        self._flush_timer.cancel()
+                    except Exception:
+                        pass
+                    self._flush_timer = None
+                if not self._dirty_overrides and not self._dirty_drops:
+                    return flushed_any
+                overrides = dict(self._dirty_overrides)
+                drops = set(self._dirty_drops)
+                snap_rev = self.revision
+                base_path = self.working_path
+            tmp_dst = "%s.flush.%s.tmp" % (base_path, uuid.uuid4().hex[:8])
+            try:
+                _atomic_rewrite_3mf(base_path, tmp_dst, overrides, drop_names=drops)
+            except Exception:
                 try:
-                    cfg = json.loads(z.read("Metadata/project_settings.config"))
-                except ValueError:
+                    if os.path.isfile(tmp_dst):
+                        os.remove(tmp_dst)
+                except OSError:
                     pass
+                raise
+            with self._io_lock:
+                if self.revision == snap_rev:
+                    os.replace(tmp_dst, self.working_path)
+                    self._dirty_overrides.clear()
+                    self._dirty_drops.clear()
+                    return True
+                # Another edit arrived while writing: discard stale tmp and retry (or reschedule if async)
+                try:
+                    if os.path.isfile(tmp_dst):
+                        os.remove(tmp_dst)
+                except OSError:
+                    pass
+                flushed_any = True
+                if not wait:
+                    self._schedule_flush_locked()
+                    return False
+
+    def _clear_redo_locked(self):
+        for entry in self.redo_stack:
+            self._cleanup_entry(entry)
+        self.redo_stack.clear()
+
+    def _trim_undo_locked(self):
+        while len(self.undo_stack) > MAX_UNDO_DEPTH:
+            self._cleanup_entry(self.undo_stack.pop(0))
+
+    def _push_undo_xml(self, label, meta=None):
+        with self._io_lock:
+            mb, msb, cfgb = self._ensure_xml_cache_locked()
+            self.undo_stack.append({
+                "kind": "xml",
+                "label": label,
+                "model_bytes": mb,
+                "ms_bytes": msb,
+                "cfg_bytes": cfgb,
+                "drops": set(self._dirty_drops),
+                "geometry_rev": self.geometry_rev,
+                "meta": meta,
+            })
+            self._trim_undo_locked()
+            self._clear_redo_locked()
+
+    def _push_undo(self, label, meta=None):
+        self.flush_to_disk(wait=True)
+        with self._io_lock:
+            self._snap_seq += 1
+            snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+            shutil.copy2(self.working_path, snap)
+            self.undo_stack.append({
+                "kind": "file",
+                "label": label,
+                "snap": snap,
+                "geometry_rev": self.geometry_rev,
+                "meta": meta,
+            })
+            self._trim_undo_locked()
+            self._clear_redo_locked()
+
+    def attach_top_undo_meta(self, meta):
+        with self._io_lock:
+            if self.undo_stack and isinstance(self.undo_stack[-1], dict):
+                self.undo_stack[-1]["meta"] = meta
+
+    def undo(self, current_meta=None, defer_disk=False):
+        with self._io_lock:
+            if not self.undo_stack:
+                return {"ok": False, "error": "nothing to undo"}
+            entry = self.undo_stack.pop()
+            kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
+            label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
+
+            if kind == "xml":
+                cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                self.redo_stack.append({
+                    "kind": "xml",
+                    "label": label,
+                    "model_bytes": cur_mb,
+                    "ms_bytes": cur_msb,
+                    "cfg_bytes": cur_cfgb,
+                    "drops": set(self._dirty_drops),
+                    "geometry_rev": self.geometry_rev,
+                    "meta": current_meta,
+                })
+                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                self._xml_cache = (mb, msb, cfgb)
+                self._dirty_overrides["3D/3dmodel.model"] = mb
+                self._dirty_overrides["Metadata/model_settings.config"] = msb
+                self._dirty_overrides["Metadata/project_settings.config"] = cfgb
+                self._dirty_drops |= set(entry.get("drops") or ())
+                self.revision += 1
+                self.layout_rev += 1
+                if defer_disk:
+                    self._schedule_flush_locked()
+                else:
+                    self.flush_to_disk(wait=True)
+                return {
+                    "ok": True,
+                    "kind": "xml",
+                    "label": label,
+                    "revision": self.revision,
+                    "geometry_rev": self.geometry_rev,
+                    "layout_rev": self.layout_rev,
+                    "restored_meta": entry.get("meta"),
+                    "can_undo": bool(self.undo_stack),
+                    "can_redo": bool(self.redo_stack),
+                }
+
+            # Structural file-snapshot undo
+            self.flush_to_disk(wait=True)
+            self._snap_seq += 1
+            cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+            shutil.copy2(self.working_path, cur_snap)
+            self.redo_stack.append({
+                "kind": "file",
+                "label": label,
+                "snap": cur_snap,
+                "geometry_rev": self.geometry_rev,
+                "meta": current_meta,
+            })
+            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
+            os.replace(snap_path, self.working_path)
+            self._xml_cache = None
+            self._dirty_overrides.clear()
+            self._dirty_drops.clear()
+            self.revision += 1
+            self.geometry_rev += 1
+            self.layout_rev += 1
+            return {
+                "ok": True,
+                "kind": "file",
+                "label": label,
+                "revision": self.revision,
+                "geometry_rev": self.geometry_rev,
+                "layout_rev": self.layout_rev,
+                "restored_meta": entry.get("meta") if isinstance(entry, dict) else None,
+                "can_undo": bool(self.undo_stack),
+                "can_redo": bool(self.redo_stack),
+            }
+
+    def redo(self, current_meta=None, defer_disk=False):
+        with self._io_lock:
+            if not self.redo_stack:
+                return {"ok": False, "error": "nothing to redo"}
+            entry = self.redo_stack.pop()
+            kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
+            label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
+
+            if kind == "xml":
+                cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                self.undo_stack.append({
+                    "kind": "xml",
+                    "label": label,
+                    "model_bytes": cur_mb,
+                    "ms_bytes": cur_msb,
+                    "cfg_bytes": cur_cfgb,
+                    "drops": set(self._dirty_drops),
+                    "geometry_rev": self.geometry_rev,
+                    "meta": current_meta,
+                })
+                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                self._xml_cache = (mb, msb, cfgb)
+                self._dirty_overrides["3D/3dmodel.model"] = mb
+                self._dirty_overrides["Metadata/model_settings.config"] = msb
+                self._dirty_overrides["Metadata/project_settings.config"] = cfgb
+                self._dirty_drops |= set(entry.get("drops") or ())
+                self.revision += 1
+                self.layout_rev += 1
+                if defer_disk:
+                    self._schedule_flush_locked()
+                else:
+                    self.flush_to_disk(wait=True)
+                return {
+                    "ok": True,
+                    "kind": "xml",
+                    "label": label,
+                    "revision": self.revision,
+                    "geometry_rev": self.geometry_rev,
+                    "layout_rev": self.layout_rev,
+                    "restored_meta": entry.get("meta"),
+                    "can_undo": bool(self.undo_stack),
+                    "can_redo": bool(self.redo_stack),
+                }
+
+            # Structural file-snapshot redo
+            self.flush_to_disk(wait=True)
+            self._snap_seq += 1
+            cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+            shutil.copy2(self.working_path, cur_snap)
+            self.undo_stack.append({
+                "kind": "file",
+                "label": label,
+                "snap": cur_snap,
+                "geometry_rev": self.geometry_rev,
+                "meta": current_meta,
+            })
+            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
+            os.replace(snap_path, self.working_path)
+            self._xml_cache = None
+            self._dirty_overrides.clear()
+            self._dirty_drops.clear()
+            self.revision += 1
+            self.geometry_rev += 1
+            self.layout_rev += 1
+            return {
+                "ok": True,
+                "kind": "file",
+                "label": label,
+                "revision": self.revision,
+                "geometry_rev": self.geometry_rev,
+                "layout_rev": self.layout_rev,
+                "restored_meta": entry.get("meta") if isinstance(entry, dict) else None,
+                "can_undo": bool(self.undo_stack),
+                "can_redo": bool(self.redo_stack),
+            }
+
+    def _read_xml_state(self):
+        with self._io_lock:
+            mb, msb, cfgb = self._ensure_xml_cache_locked()
+        model_root = ET.fromstring(mb)
+        build_el = None
+        res_el = None
+        for ch in model_root:
+            tag = assembly._local(ch.tag)
+            if tag == "build":
+                build_el = ch
+            elif tag == "resources":
+                res_el = ch
+        build_items = list(build_el) if build_el is not None else []
+        ms_root = _ensure_model_settings_xml(msb, build_items)
+        cfg = {}
+        try:
+            cfg = json.loads(cfgb)
+        except ValueError:
+            pass
         return model_root, res_el, build_el, ms_root, cfg
 
     def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None,
-                    extra_files=None, push_undo=True, refresh_thumbs=None, pre_rendered_thumbs=None):
-        if push_undo:
-            self._push_undo(label)
-        overrides = dict(extra_files or {})
-        if model_root is not None:
-            overrides["3D/3dmodel.model"] = ET.tostring(model_root, encoding="utf-8", xml_declaration=True)
-        if ms_root is not None:
-            overrides["Metadata/model_settings.config"] = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
-        if cfg is not None:
-            overrides["Metadata/project_settings.config"] = json.dumps(cfg, indent=4).encode("utf-8")
-        pre_thumbs = dict(pre_rendered_thumbs or {})
-        for pn, png in pre_thumbs.items():
-            if png:
-                overrides["Metadata/plate_%d_small.png" % int(pn)] = png
-        drop = set()
-        if invalidate_plates:
-            _strip_plate_gcode(drop, invalidate_plates)
-        _atomic_rewrite_3mf(self.working_path, self.working_path, overrides, drop_names=drop)
+                    extra_files=None, push_undo=True, refresh_thumbs=None, pre_rendered_thumbs=None,
+                    defer_disk=False, structural=True):
+        with self._io_lock:
+            is_xml_only = (not structural) and (not extra_files) and (not pre_rendered_thumbs)
+            if push_undo:
+                if is_xml_only:
+                    self._push_undo_xml(label)
+                else:
+                    self._push_undo(label)
 
-        # Regenerate top-down thumbnails only for modified plates that weren't pre-rendered in memory
-        thumb_pnums = set(int(x) for x in (refresh_thumbs if refresh_thumbs is not None else (invalidate_plates or ()))) - set(int(k) for k in pre_thumbs.keys())
-        if thumb_pnums:
-            thumb_overrides = {}
-            for pn in sorted(thumb_pnums):
-                try:
-                    objs = self.get_plate_parts(pn)
-                except Exception:
-                    objs = []
-                png = _render_plate_thumb_png(objs)
+            cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+            new_mb = ET.tostring(model_root, encoding="utf-8", xml_declaration=True) if model_root is not None else cur_mb
+            new_msb = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True) if ms_root is not None else cur_msb
+            new_cfgb = json.dumps(cfg, indent=4).encode("utf-8") if cfg is not None else cur_cfgb
+            self._xml_cache = (new_mb, new_msb, new_cfgb)
+
+            drop = set()
+            if invalidate_plates:
+                _strip_plate_gcode(drop, invalidate_plates)
+
+            if defer_disk and is_xml_only:
+                if model_root is not None:
+                    self._dirty_overrides["3D/3dmodel.model"] = new_mb
+                if ms_root is not None:
+                    self._dirty_overrides["Metadata/model_settings.config"] = new_msb
+                if cfg is not None:
+                    self._dirty_overrides["Metadata/project_settings.config"] = new_cfgb
+                self._dirty_drops |= drop
+                self.revision += 1
+                self.layout_rev += 1
+                self._schedule_flush_locked()
+                return self.revision
+
+            # Immediate disk commit (also merges any earlier pending deferred overrides)
+            overrides = dict(self._dirty_overrides)
+            overrides.update(dict(extra_files or {}))
+            if model_root is not None:
+                overrides["3D/3dmodel.model"] = new_mb
+            if ms_root is not None:
+                overrides["Metadata/model_settings.config"] = new_msb
+            if cfg is not None:
+                overrides["Metadata/project_settings.config"] = new_cfgb
+            pre_thumbs = dict(pre_rendered_thumbs or {})
+            for pn, png in pre_thumbs.items():
                 if png:
-                    thumb_overrides["Metadata/plate_%d_small.png" % pn] = png
-            if thumb_overrides:
-                _atomic_rewrite_3mf(self.working_path, self.working_path, thumb_overrides)
+                    overrides["Metadata/plate_%d_small.png" % int(pn)] = png
+            drop |= set(self._dirty_drops)
+            if self._flush_timer is not None:
+                try:
+                    self._flush_timer.cancel()
+                except Exception:
+                    pass
+                self._flush_timer = None
+            _atomic_rewrite_3mf(self.working_path, self.working_path, overrides, drop_names=drop)
+            self._dirty_overrides.clear()
+            self._dirty_drops.clear()
 
-        self.revision += 1
-        return self.revision
+            # Regenerate top-down thumbnails only for modified plates that weren't pre-rendered in memory
+            thumb_pnums = set(int(x) for x in (refresh_thumbs if refresh_thumbs is not None else (invalidate_plates or ()))) - set(int(k) for k in pre_thumbs.keys())
+            if thumb_pnums:
+                thumb_overrides = {}
+                for pn in sorted(thumb_pnums):
+                    try:
+                        objs = self.get_plate_parts(pn)
+                    except Exception:
+                        objs = []
+                    png = _render_plate_thumb_png(objs)
+                    if png:
+                        thumb_overrides["Metadata/plate_%d_small.png" % pn] = png
+                if thumb_overrides:
+                    _atomic_rewrite_3mf(self.working_path, self.working_path, thumb_overrides)
+
+            self.revision += 1
+            self.layout_rev += 1
+            if structural:
+                self.geometry_rev += 1
+            return self.revision
 
     def get_plate_parts(self, plate_num):
+        self.flush_to_disk(wait=True)
         return _read_3mf_parts_for_layout(self.working_path, plate_num)
 
     def get_skip_object_ids(self, plate_num):
-        """Return object IDs that are hidden OR overflow-parked on `plate_num`."""
-        parts = self.get_plate_parts(plate_num)
+        """Return object IDs that are hidden OR overflow-parked on `plate_num` (fast XML-only check)."""
+        _, _, _, ms_root, _ = self._read_xml_state()
+        target_oids = set()
+        for pl in ms_root.findall("plate"):
+            if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
+                for mi in pl.findall("model_instance"):
+                    oid = _get_meta(mi, "object_id")
+                    if oid:
+                        target_oids.add(str(oid))
         skip = []
         seen = set()
-        for p in parts:
-            if p.get("hidden") or p.get("parked"):
-                oid = str(p.get("object_id") or "")
-                if oid and oid not in seen:
-                    seen.add(oid)
-                    skip.append(oid)
+        for obj in ms_root.findall("object"):
+            oid = str(obj.get("id") or "")
+            if not oid or (target_oids and oid not in target_oids):
+                continue
+            is_hidden = (_get_meta(obj, "bam_hidden") or "").lower() == "true"
+            is_parked = (_get_meta(obj, "bam_parked") or "").lower() == "true"
+            if (is_hidden or is_parked) and oid not in seen:
+                seen.add(oid)
+                skip.append(oid)
         return skip
 
     def get_bed_type(self):
         try:
-            with zipfile.ZipFile(self.working_path, "r") as z:
-                if "Metadata/project_settings.config" in z.namelist():
-                    cfg = json.loads(z.read("Metadata/project_settings.config"))
-                    return cfg.get("curr_bed_type") or "Textured PEI Plate"
-        except (OSError, zipfile.BadZipFile, ValueError, KeyError):
+            _, _, _, _, cfg = self._read_xml_state()
+            return cfg.get("curr_bed_type") or "Textured PEI Plate"
+        except (OSError, zipfile.BadZipFile, ValueError, KeyError, ET.ParseError):
             pass
         return "Textured PEI Plate"
 
-    def set_bed_type(self, bed_type):
+    def set_bed_type(self, bed_type, defer_disk=False):
         if bed_type not in BED_TYPES:
             raise ValueError("unsupported bed_type: %s" % bed_type)
         _, _, _, ms_root, cfg = self._read_xml_state()
         cfg["curr_bed_type"] = bed_type
         plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
-        rev = self._commit_xml("Change plate to %s" % bed_type, cfg=cfg, invalidate_plates=plate_nums)
+        rev = self._commit_xml(
+            "Change plate to %s" % bed_type, cfg=cfg, invalidate_plates=plate_nums,
+            refresh_thumbs=() if defer_disk else None, defer_disk=defer_disk, structural=False,
+        )
         return {"ok": True, "bed_type": bed_type, "revision": rev}
 
     def transform_parts(self, plate_num, transforms, bed_mm=layout.DEFAULT_BED_MM,
-                        known_parts=None, refresh_thumbs=None):
+                        known_parts=None, refresh_thumbs=None, defer_disk=False):
         """Apply XY/Z translations, Z rotation, and optional scale to parts on `plate_num`.
 
         Each transform entry supports:
@@ -1068,11 +1397,12 @@ class PlateWorkingSession:
             updated += 1
 
         rev = self._commit_xml("Transform %d part(s)" % updated, model_root=model_root, ms_root=ms_root,
-                               invalidate_plates=[plate_num], refresh_thumbs=refresh_thumbs)
+                               invalidate_plates=[plate_num], refresh_thumbs=refresh_thumbs,
+                               defer_disk=defer_disk, structural=False)
         return {"ok": True, "updated": updated, "moved_objects": moved_objects, "revision": rev}
 
-    def set_parts_visibility(self, plate_num, part_ids, hidden):
-        parts = self.get_plate_parts(plate_num)
+    def set_parts_visibility(self, plate_num, part_ids, hidden, known_parts=None, defer_disk=False):
+        parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         want = set(part_ids)
         oids = {str(p.get("object_id") or "") for p in parts if _part_matches_ids(p, want)}
         _, _, _, ms_root, _ = self._read_xml_state()
@@ -1087,8 +1417,12 @@ class PlateWorkingSession:
             else:
                 _del_meta(ms_objs[oid], "bam_hidden")
             changed += 1
-        rev = self._commit_xml(("Hide" if hidden else "Show") + " parts", ms_root=ms_root, invalidate_plates=[plate_num])
-        return {"ok": True, "changed": changed, "hidden": bool(hidden), "revision": rev}
+        rev = self._commit_xml(
+            ("Hide" if hidden else "Show") + " parts", ms_root=ms_root,
+            invalidate_plates=[plate_num], refresh_thumbs=() if defer_disk else None,
+            defer_disk=defer_disk, structural=False,
+        )
+        return {"ok": True, "changed": changed, "hidden": bool(hidden), "changed_oids": sorted(oids), "revision": rev}
 
     def delete_parts(self, plate_num, part_ids):
         parts = self.get_plate_parts(plate_num)
@@ -1893,7 +2227,8 @@ class PlateWorkingSession:
         }
 
     def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
-                      exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None):
+                      exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
+                      defer_disk=False):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         fixes = layout.compute_autofix_transforms(
             parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
@@ -1902,7 +2237,7 @@ class PlateWorkingSession:
             return {"ok": True, "fixed": 0, "revision": self.revision}
         res = self.transform_parts(
             plate_num, fixes, bed_mm=bed_mm,
-            known_parts=parts, refresh_thumbs=refresh_thumbs,
+            known_parts=parts, refresh_thumbs=refresh_thumbs, defer_disk=defer_disk,
         )
         res["fixed"] = len(fixes)
         return res

@@ -19,6 +19,7 @@ let printMeta = null;
 let loadedAsmFile = null;
 let loadedPlateKey = null;
 let loadedPrintSig = null;
+let loadedGeometrySig = null;
 let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
 let plateSwitchPending = false;
 let pendingSwitchTargetId = null;
@@ -602,8 +603,13 @@ function updateUndoRedoBtns() {
     if (u) u.disabled = undoStack.length === 0;
     if (r) r.disabled = redoStack.length === 0;
   } else if (inPrintModel) {
-    if (u) u.disabled = !(state?.can_undo || optimisticPlateCanUndo);
-    if (r) r.disabled = !state?.can_redo;
+    if (platesUI?.isUndoRedoBusy?.()) {
+      if (u) u.disabled = true;
+      if (r) r.disabled = true;
+    } else {
+      if (u) u.disabled = !(state?.can_undo || optimisticPlateCanUndo);
+      if (r) r.disabled = !state?.can_redo;
+    }
   } else {
     if (u) u.disabled = true;
     if (r) r.disabled = true;
@@ -923,7 +929,6 @@ function abortPlateSwitchTransition() {
 }
 
 let pendingPlateEditPromise = null;
-let inPlaceTransformPending = false;
 
 function pinPlateView(pin) {
   if (pin?.plate_view === '3d_model' || pin?.plate_view === '3d_sliced') return pin.plate_view;
@@ -931,7 +936,7 @@ function pinPlateView(pin) {
   return '3d_model';
 }
 
-function trackPlateEdit(editPromise, { inPlaceTransform = false } = {}) {
+function trackPlateEdit(editPromise) {
   // Optimistically invalidate the stale pre-edit 3D slice immediately so tapping Sliced right after
   // dragging or rotating never reveals the old pre-move slice while /api/plates/transform is saving!
   sliceMeta = null;
@@ -948,13 +953,11 @@ function trackPlateEdit(editPromise, { inPlaceTransform = false } = {}) {
   }
   renderFindingList();
   updatePlateViewControls();
-  if (inPlaceTransform) inPlaceTransformPending = true;
   optimisticPlateCanUndo = true;
   updateUndoRedoBtns();
   const tracked = Promise.resolve(editPromise).finally(() => {
     if (pendingPlateEditPromise === tracked) {
       pendingPlateEditPromise = null;
-      inPlaceTransformPending = false;
     }
     updateUndoRedoBtns();
   });
@@ -4318,15 +4321,13 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     printLoadAbort = loadAc;
     const loadSig = loadAc ? loadAc.signal : null;
     const sig = st.print_sig || '';
+    const geoSig = st.geometry_sig || sig;
     const sliceSig = st.slice_cache_key || `${sig}:${st.slice_version || 0}`;
     const wantSlicedTab = Boolean(st.has_slice && (forceSlice || st.plate_view === '3d_sliced'));
     const wantMeshNow = Boolean(forceMesh || !wantSlicedTab || st.plate_view === '3d_model');
     const wantSliceNow = Boolean(st.has_slice && (forceSlice || st.plate_view !== '3d_model'));
     const reuseMesh = Boolean(samePlateReload && sig && sig === loadedPrintSig && printMeta && printView.partMeshes.size > 0);
     const reuseSlice = Boolean(samePlateReload && sliceSig && sliceSig === loadedSliceCacheKey && printView.slice3d);
-    // Snapshot inPlaceTransformPending SYNCHRONOUSLY before any await so SSE vs HTTP arrival order can NEVER race!
-    const wantInPlaceSync = Boolean(inPlaceTransformPending && samePlateReload && !forceMesh && printView.partMeshes.size > 0);
-    if (wantInPlaceSync) inPlaceTransformPending = false;
     const preservedCam = samePlateReload ? printView.getCameraState() : null;
     const preservedSel = samePlateReload ? [...printView.selectedIds] : [];
     loadedPlateKey = plateKey;
@@ -4347,13 +4348,14 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
     const plQuery = st.active_plate_id ? `?plate_id=${encodeURIComponent(st.active_plate_id)}` : '';
 
-    // Always fetch tiny print_meta JSON when plate or print_sig changed so updated part centers/bboxes
-    // are never stale after drags/rotations, while avoiding blanking the canvas on same-plate edits!
+    // Always fetch tiny print_meta JSON when plate or print_sig changed so updated part poses/bboxes/visibility
+    // are never stale after drags/rotations/undo/redo, while avoiding blanking the canvas on same-plate edits!
     let pm = (samePlateReload && sig && sig === loadedPrintSig) ? printMeta : null;
     if (!pm) {
       if (!samePlateReload) {
         printMeta = null;
         loadedPrintSig = null;
+        loadedGeometrySig = null;
         printHiddenParts.clear();
         // Immediately clear previous plate's 3D model and pins so an earlier heavy plate never lingers or races with this one
         printView.clearModel?.();
@@ -4384,22 +4386,24 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
     }
 
-    const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
-    if (targetSavedCam && (!samePlateReload || (!reuseMesh && wantMeshNow))) {
-      printView.setCameraState(targetSavedCam);
-    }
-
-    const canSyncInPlace = Boolean(
-      wantInPlaceSync && pm && printView.partMeshes.size > 0
+    const canSyncLayoutOnly = Boolean(
+      samePlateReload && !forceMesh && !reuseMesh && geoSig && geoSig === loadedGeometrySig
+      && pm && printView.partMeshes.size > 0
       && (pm.parts || []).length === printView.partMeshes.size
       && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))
     );
+    const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
+    if (targetSavedCam && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow))) {
+      printView.setCameraState(targetSavedCam);
+    }
+
     let showedMeshReloadBar = false;
-    if (canSyncInPlace) {
-      // GPU meshes were already moved/rotated smoothly in-place at 60 FPS — just sync fresh 2KB metadata
-      // instead of wiping the model and re-downloading 30+ MB of unchanged triangles over cellular!
+    if (canSyncLayoutOnly) {
+      // Geometry is immutable (geometry_sig unchanged): deterministically sync absolute poses & visibility
+      // from 2 KB metadata in <1 ms instead of re-downloading 30+ MB of unchanged triangles!
       printView.syncPartMetadata(pm);
       loadedPrintSig = sig || null;
+      loadedGeometrySig = geoSig || null;
     } else if (wantMeshNow && !reuseMesh && pm) {
       const displayBar = Boolean(showUi || samePlateReload);
       if (displayBar) {
@@ -4424,6 +4428,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
       if (mySeq !== printLoadSeq) return false;
       loadedPrintSig = sig || null;
+      loadedGeometrySig = geoSig || null;
       if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
       if (preservedSel.length) {
         const validIds = new Set((pm.parts || []).map((p) => p.id));
@@ -4508,7 +4513,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     renderFindingList();
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
-    if (!canSyncInPlace && st.plate_view === '3d_model' && st.active_plate_id) {
+    if (!canSyncLayoutOnly && st.plate_view === '3d_model' && st.active_plate_id) {
       refreshActivePlateViolations(st.active_plate_id);
     }
     return true;
@@ -4613,6 +4618,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   if (!st.has_print_world) {
     loadedPlateKey = null;
     loadedPrintSig = null;
+    loadedGeometrySig = null;
     sliceMeta = null;
     printMeta = null;
     printView.clearSlice3D();
@@ -4956,22 +4962,16 @@ document.addEventListener('touchmove', (e) => {
   e.preventDefault();
 }, { passive: false });
 $('mob-scrim')?.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
-$('btn-undo').onclick = async () => {
+$('btn-undo').onclick = () => {
   if (state?.world === 'print') {
-    if (pendingPlateEditPromise) {
-      try { await pendingPlateEditPromise; } catch (_) {}
-    }
-    platesUI?.doPlateUndo?.();
+    platesUI?.doPlateUndo?.(pendingPlateEditPromise);
   } else {
     doUndo();
   }
 };
-$('btn-redo').onclick = async () => {
+$('btn-redo').onclick = () => {
   if (state?.world === 'print') {
-    if (pendingPlateEditPromise) {
-      try { await pendingPlateEditPromise; } catch (_) {}
-    }
-    platesUI?.doPlateRedo?.();
+    platesUI?.doPlateRedo?.(pendingPlateEditPromise);
   } else {
     doRedo();
   }
@@ -5905,7 +5905,8 @@ platesUI = createPlatesUI({
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),
-  onBeforePlateEdit: (p, opts) => trackPlateEdit(p, opts),
+  onBeforePlateEdit: (p) => trackPlateEdit(p),
+  onUpdateUndoRedoBtns: () => updateUndoRedoBtns(),
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;
