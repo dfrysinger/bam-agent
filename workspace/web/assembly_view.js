@@ -5951,10 +5951,9 @@ export class AssemblyView {
 
       const dist = this.camera.position.distanceTo(m.position);
       const base = this._pinScaleForDist(dist);
-      const active = !!(pin && (pin.id === this._activePinId || pin.id === this._hoverPinId));
-      m.scale.setScalar(base * (active ? 1.24 : 1.0));
+      m.scale.setScalar(base);
       if (ud.ring) {
-        ud.ring.visible = active;
+        ud.ring.visible = false;
       }
     }
     if (this.previewPinMesh && this.previewPinMesh.visible) {
