@@ -2060,6 +2060,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
       if (pm) {
         printMeta = pm;
+        if (pm.bed_type) printView.setBedType?.(pm.bed_type);
         platesUI?.renderPlatesDrawer();
         const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
         for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
@@ -2138,6 +2139,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
       if (smData) {
         sliceMeta = smData;
+        if (smData.bed_type) printView.setBedType?.(smData.bed_type);
       }
       if (ab) {
         if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');

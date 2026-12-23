@@ -187,6 +187,7 @@ def build_slice_meta(p, rep=None, plate_id=None):
         "feat_names": FEAT_LIST,
         "feat_colors": FEAT_HEX,
         "interior_features": sorted(INTERIOR_FEATURES),
+        "bed_type": str((p.get("config") or {}).get("curr_bed_type") or "Textured PEI Plate"),
         "lint": rep,
     }
 

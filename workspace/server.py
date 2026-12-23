@@ -2310,6 +2310,10 @@ class WorkspaceHub:
             pt_info = self._prime_tower_for_plate_locked(pl, a)
             if pt_info is not None:
                 extra["prime_tower"] = pt_info
+            f_pl = (pl or {}).get("file") or (a or {}).get("file")
+            sess_pl = self._session_for_file_locked(f_pl) if f_pl else None
+            bed_t = sess_pl.get_bed_type() if sess_pl else ((a or {}).get("bed_type") or "Textured PEI Plate")
+            extra["bed_type"] = bed_t
             return self._format_mesh_meta(a, extra=extra or None)
 
     def print_buffer(self, part_id, plate_id=None):

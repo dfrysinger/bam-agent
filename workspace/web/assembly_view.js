@@ -10,6 +10,7 @@ import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry
 import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
+import { createBambuBuildPlate } from './three/bambu_plate.js';
 
 const DEFAULT_FINISHES = {
   matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
@@ -38,6 +39,7 @@ export class AssemblyView {
     this.finishPresets = DEFAULT_FINISHES;
     this.meta = null;
     this._loadGen = 0;
+    this._backdropName = 'studio';
     this._modelBox = null;           // cached visible model Box3 for cutaway interior detection
     this._camCutting = false;        // true when camera inspection cutaway intersects uncut model bbox
     this._lastRenderTs = 0;
@@ -204,33 +206,25 @@ export class AssemblyView {
     this.scene.add(this.grid);
 
     if (this.buildPlateMode) {
-      // Crisp 256x256 P1S build plate perimeter + front-edge indicator (+Z = printer front door)
-      const bpVerts = new Float32Array([
-        -128, -0.06, -128,   128, -0.06, -128,
-         128, -0.06, -128,   128, -0.06,  128,
-         128, -0.06,  128,  -128, -0.06,  128,
-        -128, -0.06,  128,  -128, -0.06, -128,
-      ]);
-      const bpGeo = new THREE.BufferGeometry();
-      bpGeo.setAttribute('position', new THREE.BufferAttribute(bpVerts, 3));
-      this.scene.add(new THREE.LineSegments(bpGeo, new THREE.LineBasicMaterial({ color: 0x62708a, transparent: true, opacity: 0.78 })));
-      const frontGeo = new THREE.BufferGeometry();
-      frontGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-32, -0.04, 128, 32, -0.04, 128]), 3));
-      this.scene.add(new THREE.LineSegments(frontGeo, new THREE.LineBasicMaterial({ color: 0x3da5ff, transparent: true, opacity: 0.9 })));
+      // Realistic procedural Bambu Lab 256×256 spring-steel plate (matches active bed_type & fades cleanly underneath)
+      this.bambuPlate = createBambuBuildPlate('Textured PEI Plate');
+      this.scene.add(this.bambuPlate.group);
+      this.grid.visible = false; // silkscreen grid lives on the physical plate above; reference grid fades in underneath
 
       // P1S front-left 18x28 mm filament-cutter exclusion zone (CAD x:[0,18], y:[0,28] -> Three X:[-128,-110], Z:[100,128])
       this.cutterZoneGroup = new THREE.Group();
+      this._cutterAlert = false;
       const czFill = new THREE.Mesh(
         new THREE.PlaneGeometry(18, 28),
-        new THREE.MeshBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false })
+        new THREE.MeshBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
       );
       czFill.rotation.x = -Math.PI / 2;
-      czFill.position.set(-119, -0.02, 114);
+      czFill.position.set(-119, -0.05, 114);
       const czEdgeVerts = new Float32Array([
-        -128, 0.02, 100, -110, 0.02, 100,
-        -110, 0.02, 100, -110, 0.02, 128,
-        -110, 0.02, 128, -128, 0.02, 128,
-        -128, 0.02, 128, -128, 0.02, 100,
+        -128, -0.02, 100, -110, -0.02, 100,
+        -110, -0.02, 100, -110, -0.02, 128,
+        -110, -0.02, 128, -128, -0.02, 128,
+        -128, -0.02, 128, -128, -0.02, 100,
       ]);
       const czEdgeGeo = new THREE.BufferGeometry();
       czEdgeGeo.setAttribute('position', new THREE.BufferAttribute(czEdgeVerts, 3));
@@ -1033,17 +1027,36 @@ export class AssemblyView {
   }
 
   _updateUnderPlateLighting() {
-    // Smoothly brighten underside inspection rig & soften build-plate grid when looking up from beneath y = 0
+    // Smoothly brighten underside inspection rig & dissolve solid Bambu plate when orbiting beneath y = 0
     const belowT = THREE.MathUtils.smoothstep(-this.camera.position.y, -4, 24);
-    if (this.underKeyLight) this.underKeyLight.intensity = THREE.MathUtils.lerp(0.30, 1.12, belowT);
-    if (this.underFillLight) this.underFillLight.intensity = THREE.MathUtils.lerp(0.15, 0.58, belowT);
-    if (this.ground) this.ground.visible = this.camera.position.y > -0.5;
-    if (this.grid) {
-      const gOp = THREE.MathUtils.lerp(1.0, 0.24, belowT);
-      if (Array.isArray(this.grid.material)) {
-        for (const m of this.grid.material) m.opacity = gOp;
-      } else if (this.grid.material) {
-        this.grid.material.opacity = gOp;
+    if (this.underKeyLight) this.underKeyLight.intensity = THREE.MathUtils.lerp(0.30, 1.18, belowT);
+    if (this.underFillLight) this.underFillLight.intensity = THREE.MathUtils.lerp(0.15, 0.62, belowT);
+    if (this.bambuPlate) {
+      const { belowT: plateBelowT, solidOp } = this.bambuPlate.updateForCamera(this.camera.position.y, this._backdropName);
+      if (this.ground) this.ground.visible = false;
+      if (this.grid) {
+        const gOp = plateBelowT * 0.22;
+        this.grid.visible = gOp > 0.01;
+        if (Array.isArray(this.grid.material)) {
+          for (const m of this.grid.material) m.opacity = gOp;
+        } else if (this.grid.material) {
+          this.grid.material.opacity = gOp;
+        }
+      }
+      if (this.cutterZoneGroup && !this._cutterAlert) {
+        const czScale = Math.max(0.18, solidOp);
+        if (this._cutterFillMat) this._cutterFillMat.opacity = 0.16 * solidOp;
+        if (this._cutterEdgeMat) this._cutterEdgeMat.opacity = 0.72 * czScale;
+      }
+    } else {
+      if (this.ground) this.ground.visible = this.camera.position.y > -0.5;
+      if (this.grid) {
+        const gOp = THREE.MathUtils.lerp(1.0, 0.24, belowT);
+        if (Array.isArray(this.grid.material)) {
+          for (const m of this.grid.material) m.opacity = gOp;
+        } else if (this.grid.material) {
+          this.grid.material.opacity = gOp;
+        }
       }
     }
   }
@@ -1441,6 +1454,7 @@ export class AssemblyView {
 
   clearShadowMap() {
     if (this.ground) this.ground.visible = false;
+    if (this.bambuPlate) this.bambuPlate.topMesh.receiveShadow = false;
     if (this.keyLight?.shadow?.map) {
       this.keyLight.shadow.map.dispose();
       this.keyLight.shadow.map = null;
@@ -1458,11 +1472,22 @@ export class AssemblyView {
       this.clearShadowMap();
       return;
     }
-    if (this.ground) this.ground.visible = true;
+    if (this.bambuPlate) {
+      if (this.ground) this.ground.visible = false;
+      this.bambuPlate.topMesh.receiveShadow = true;
+    } else if (this.ground) {
+      this.ground.visible = true;
+    }
     if (this.renderer?.shadowMap) {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.needsUpdate = true;
     }
+  }
+
+  setBedType(bedType) {
+    if (!this.bambuPlate || !bedType) return;
+    this.bambuPlate.setBedType(bedType);
+    this.markDirty(2);
   }
 
   _clearModel() {
@@ -1648,7 +1673,10 @@ export class AssemblyView {
     if (myGen !== this._loadGen) return;
     this._updateModelBounds();
     this._syncGroundShadowVisibility();
-    if (this.buildPlateMode) this.setPrimeTower(meta?.prime_tower || null);
+    if (this.buildPlateMode) {
+      if (meta?.bed_type) this.setBedType(meta.bed_type);
+      this.setPrimeTower(meta?.prime_tower || null);
+    }
     if (!skipFit) this.fitCamera('iso');
   }
 
@@ -1694,6 +1722,7 @@ export class AssemblyView {
   }
 
   setBackdrop(name) {
+    this._backdropName = name || 'studio';
     const b = BACKDROPS[name] || BACKDROPS.studio;
     this.scene.background = new THREE.Color(b.bg);
     this.markDirty(2);
@@ -1703,10 +1732,14 @@ export class AssemblyView {
     this.grid = new THREE.GridHelper(256, 16, b.gridA, b.gridB);
     this.grid.position.y = -0.12;
     if (Array.isArray(this.grid.material)) {
-      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = 1.0; });
+      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = this.bambuPlate ? 0.0 : 1.0; });
     } else if (this.grid.material) {
       this.grid.material.transparent = true;
-      this.grid.material.opacity = 1.0;
+      this.grid.material.opacity = this.bambuPlate ? 0.0 : 1.0;
+    }
+    if (this.bambuPlate) {
+      this.grid.visible = false;
+      this.bambuPlate.setBackdrop(this._backdropName);
     }
     this.scene.add(this.grid);
   }
@@ -2189,10 +2222,11 @@ export class AssemblyView {
   }
 
   setCutterZoneAlert(alert) {
+    this._cutterAlert = Boolean(alert);
     if (!this._cutterFillMat || !this._cutterEdgeMat) return;
     const col = alert ? 0xff4848 : 0xf4c244;
     this._cutterFillMat.color.setHex(col);
-    this._cutterFillMat.opacity = alert ? 0.34 : 0.14;
+    this._cutterFillMat.opacity = alert ? 0.34 : 0.16;
     this._cutterEdgeMat.color.setHex(col);
     this._cutterEdgeMat.opacity = alert ? 0.96 : 0.72;
     this.markDirty(2);
@@ -2734,8 +2768,9 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
-    if (this.buildPlateMode && meta.prime_tower !== undefined) {
-      this.setPrimeTower(meta.prime_tower);
+    if (this.buildPlateMode) {
+      if (meta.bed_type) this.setBedType(meta.bed_type);
+      if (meta.prime_tower !== undefined) this.setPrimeTower(meta.prime_tower);
     }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
@@ -2825,6 +2860,8 @@ export class AssemblyView {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }
       for (const g of sharedPinGeoSet) g?.dispose?.();
+      this.bambuPlate?.dispose?.();
+      this.bambuPlate = null;
       this._pinGeos = null;
       this._pinEnvMap?.dispose?.();
       this._pinEnvMap = null;
