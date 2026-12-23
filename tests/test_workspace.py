@@ -866,6 +866,70 @@ def test_state_rev_monotonic_and_plate_view_keys_reset(tmp_path):
     _assert_advanced(st_close, "close_project")
 
 
+def test_webkit_video_head_range_and_cache_headers(tmp_path):
+    """H5: WebKit/AVFoundation video contract — HEAD 200 (no no-store), Range 206 exact slice, out-of-range 416."""
+    import http.client
+
+    videos_dir = tmp_path / "videos"
+    pr_id = "p1s-webkit"
+    clip_id = "print_20261223_120000"
+    clip_dir = videos_dir / pr_id
+    clip_dir.mkdir(parents=True)
+
+    # Synthetic 4096-byte MP4 payload with ISO BMFF header + unique byte sequence for slice verification
+    header = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"
+    payload = header + bytes((i * 37 + 13) & 0xFF for i in range(4096 - len(header)))
+    assert len(payload) == 4096
+    (clip_dir / f"{clip_id}.mp4").write_bytes(payload)
+
+    hub = ws_server.WorkspaceHub()
+    orig_videos_dir = hub.video_mgr.videos_dir
+    hub.video_mgr.videos_dir = str(videos_dir)
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    url_path = f"/api/videos/{pr_id}/{clip_id}.mp4"
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            # 1. HEAD probe: 200, Accept-Ranges: bytes, exact Content-Length, video/mp4, no no-store
+            conn.request("HEAD", url_path)
+            r_head = conn.getresponse()
+            head_body = r_head.read()
+            assert r_head.status == 200, f"HEAD expected 200, got {r_head.status}"
+            assert head_body == b""
+            assert (r_head.getheader("Accept-Ranges") or "").lower() == "bytes"
+            assert int(r_head.getheader("Content-Length") or "-1") == len(payload)
+            assert "video/mp4" in (r_head.getheader("Content-Type") or "").lower()
+            assert "no-store" not in (r_head.getheader("Cache-Control") or "").lower()
+
+            # 2. Range GET bytes=0-1023: 206, exact Content-Range, exact 1024-byte slice
+            conn.request("GET", url_path, headers={"Range": "bytes=0-1023"})
+            r_part = conn.getresponse()
+            part_body = r_part.read()
+            assert r_part.status == 206, f"Range GET expected 206, got {r_part.status}"
+            assert r_part.getheader("Content-Range") == f"bytes 0-1023/{len(payload)}"
+            assert int(r_part.getheader("Content-Length") or "-1") == 1024
+            assert "video/mp4" in (r_part.getheader("Content-Type") or "").lower()
+            assert "no-store" not in (r_part.getheader("Cache-Control") or "").lower()
+            assert len(part_body) == 1024 and part_body == payload[:1024]
+
+            # 3. Unsatisfiable Range bytes=999999-: 416 with Content-Range: bytes */<total>
+            conn.request("GET", url_path, headers={"Range": "bytes=999999-"})
+            r_oos = conn.getresponse()
+            r_oos.read()
+            assert r_oos.status == 416, f"Out-of-range GET expected 416, got {r_oos.status}"
+            assert r_oos.getheader("Content-Range") == f"bytes */{len(payload)}"
+        finally:
+            conn.close()
+    finally:
+        hub.video_mgr.videos_dir = orig_videos_dir
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -879,6 +943,7 @@ if __name__ == "__main__":
         test_arrange_file_and_orchestrator_lock_decoupling,
         test_printer_dashboard_endpoint_returns_valid_urls,
         test_state_rev_monotonic_and_plate_view_keys_reset,
+        test_webkit_video_head_range_and_cache_headers,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

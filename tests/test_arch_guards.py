@@ -507,6 +507,45 @@ class ArchGuardsTest(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    # ==================== GUARD 5: MOBILE SAFARI HUD & WEBKIT MEDIA ====================
+
+    def test_guard5_mobile_hud_token_touch_guard_and_webkit_media(self):
+        with open(STYLES_CSS, "r", encoding="utf-8") as fh:
+            css = re.sub(r"/\*[\s\S]*?\*/", "", fh.read())
+
+        self.assertRegex(
+            css,
+            r"--mob-bottom-hud-h\s*:",
+            "styles.css must define --mob-bottom-hud-h for synchronized mobile HUD bottom reservation",
+        )
+        self.assertGreaterEqual(
+            len(re.findall(r"var\(\s*--mob-bottom-hud-h\s*\)", css)),
+            6,
+            "styles.css must share var(--mob-bottom-hud-h) across ViewCube and bottom selection/action bars",
+        )
+
+        # installTouchScrollGuard exported from ui_motion.js and wired in app.js
+        with open(os.path.join(WEB_DIR, "ui_motion.js"), "r", encoding="utf-8") as fh:
+            ui_motion_src = fh.read()
+        self.assertIn("installTouchScrollGuard", _extract_js_exports(ui_motion_src))
+        with open(os.path.join(WEB_DIR, "app.js"), "r", encoding="utf-8") as fh:
+            app_src = _strip_js_comments(fh.read())
+        self.assertIn("installTouchScrollGuard", app_src)
+
+        # Zero fetch() calls on multipart/x-mixed-replace or /camera/stream (WebKit rejects multipart fetch)
+        bad_fetches = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            if re.search(r"multipart/x-mixed-replace|/camera/stream", clean):
+                bad_fetches.append(rel)
+        self.assertEqual(
+            bad_fetches,
+            [],
+            f"Frontend JS must NEVER fetch multipart/x-mixed-replace or /camera/stream (breaks WebKit): {bad_fetches}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ import { createPrintUI } from './print_ui.js';
 import { createDashboardUI } from './dashboard_ui.js';
 import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
+import { installTouchScrollGuard } from './ui_motion.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 import { acceptRevision, escHtml, safeCssColor, safeClassToken, showToast as toast } from './shared/utils.js';
@@ -2726,25 +2727,26 @@ $('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'le
 $('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
 $('mob-scrim').onclick = () => setMobDrawer(null);
 
-// Prevent iOS Safari from rubber-band scrolling the document viewport when dragging floating
-// toolbars, violation banners, context chips, notifications, or non-scrollable drawer areas!
-document.addEventListener('touchmove', (e) => {
-  const t = e.target;
-  if (!t || !t.closest) return;
-  if (t.closest('input[type="range"], .pl-grip, canvas')) return;
-  let el = t.nodeType === 1 ? t : t.parentElement;
-  while (el && el !== document.body && el !== document.documentElement) {
-    const st = getComputedStyle(el);
-    const oy = st.overflowY;
-    const ox = st.overflowX;
-    const canScrollY = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1;
-    const canScrollX = (ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 1;
-    if (canScrollY || canScrollX) return;
-    el = el.parentElement;
-  }
-  e.preventDefault();
-}, { passive: false });
-$('mob-scrim')?.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+// Unified mobile Safari / iOS PWA touch-scroll isolation: prevent drags inside HUD drawers,
+// overlays, scrims, and floating bars from leaking into the WebGL canvas or document scroll
+// even when drawer content does not overflow, while preserving native scrolling when it does.
+for (const id of [
+  'left-panel',
+  'right-panel',
+  'gcode-panel',
+  'print-drawer',
+  'printer-dashboard',
+  'print-history',
+  'open-project-modal',
+  'mob-scrim',
+  'print-drawer-scrim',
+  'printer-dashboard-scrim',
+  'print-history-scrim',
+  'open-project-scrim',
+]) {
+  installTouchScrollGuard($(id));
+}
+installTouchScrollGuard(document);
 $('btn-undo').onclick = () => {
   if (state?.world === 'print') {
     platesUI?.doPlateUndo?.(pendingPlateEditPromise);

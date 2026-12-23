@@ -19,7 +19,8 @@
   --app-h: 100dvh;
   --canvas-h: 100%;
   --mob-bar-b: max(8px, calc(var(--safe-b) - 14px));
-  --mob-edge-b: var(--mob-bar-b);
+  --mob-bottom-hud-h: var(--mob-bar-b);
+  --mob-edge-b: var(--mob-bottom-hud-h);
   --mob-gc-h: 40%;
   /* Universal Dialog & Drawer Sizing System (calibrated to the Plate section) */
   --dlg-title: 15px;
@@ -1385,7 +1386,8 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     --canvas-h: 100lvh;
     --hud-top: calc(env(safe-area-inset-top, 0px) + 6px);
     --mob-bar-b: max(8px, calc(var(--safe-b) - 14px));
-    --mob-edge-b: calc(var(--mob-bar-b) + var(--topbar-h) + 8px);
+    --mob-bottom-hud-h: calc(var(--mob-bar-b) + var(--topbar-h) + 8px);
+    --mob-edge-b: var(--mob-bottom-hud-h);
     /* Mobile Universal Dialog & Drawer Sizing System (matches the Plate section) */
     --dlg-title: 16.5px;
     --dlg-sec-title: 12px;
@@ -1472,7 +1474,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   #left-panel, #right-panel {
     position: fixed;
     top: calc(var(--hud-top) + 6px);
-    bottom: var(--mob-edge-b);
+    bottom: var(--mob-bottom-hud-h);
     width: min(calc(100vw - 16px - var(--safe-l) - var(--safe-r)), 460px);
     z-index: var(--z-mob-drawer);
     border-radius: 16px;
@@ -1567,19 +1569,19 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* Floating contextual selection / action pill centered cleanly above bottom bar */
   .sel-float-chip {
-    bottom: calc(var(--mob-edge-b) + 4px);
+    bottom: calc(var(--mob-bottom-hud-h) + 4px);
     left: 50%; right: auto; transform: translateX(-50%);
     max-width: calc(100vw - 24px - var(--safe-l) - var(--safe-r));
     min-height: 42px; padding: 2px 5px; border-radius: 12px;
   }
   #stage.slicer-rails-active .sel-float-chip {
-    bottom: calc(var(--mob-edge-b) + 46px);
+    bottom: calc(var(--mob-bottom-hud-h) + 46px);
     left: 50%; right: auto; transform: translateX(-50%);
     max-width: calc(100vw - 108px - var(--safe-l) - var(--safe-r));
   }
   #stage.gcode-open .sel-float-chip {
     left: 50%; right: auto; transform: translateX(-50%);
-    bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px);
+    bottom: calc(var(--mob-gc-h) + var(--mob-bottom-hud-h) + 56px);
   }
   .chip-swatch-btn { min-width: 36px; min-height: 38px; padding: 0 5px; }
   .chip-fil-btn, .chip-act-btn { min-height: 38px; font-size: 13px; padding: 0 8px; }
@@ -1590,7 +1592,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .slice-v-rail {
     right: calc(6px + var(--safe-r));
     top: calc(var(--hud-top) + 10px);
-    bottom: calc(var(--mob-edge-b) + 52px);
+    bottom: calc(var(--mob-bottom-hud-h) + 52px);
     width: 44px; padding: 0; gap: 6px;
   }
   .v-rail-readout { padding: 3px 6px; }
@@ -1607,34 +1609,34 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .slice-v-rail.is-zoomed .v-layer-thumb.is-active-handle { width: 25px; height: 25px; }
   .v-layer-badge { right: 52px; font-size: 12.5px; padding: 5px 11px; }
 
-  /* ViewCube hugs bottom-left corner tightly above timeline */
+  /* ViewCube hugs bottom-left corner tightly above bottom HUD reservation */
   .canvas-hud {
     left: calc(10px + var(--safe-l));
-    bottom: calc(var(--mob-edge-b) + 2px);
+    bottom: calc(var(--mob-bottom-hud-h) + 2px);
     transform: scale(0.82);
     transform-origin: bottom left;
     transition: bottom 0.18s ease, opacity 0.18s ease;
   }
   #stage.slicer-rails-active .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 50px);
+    bottom: calc(var(--mob-bottom-hud-h) + 50px);
   }
   #stage:has(#sel-float-chip:not(.hidden), #print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 60px);
+    bottom: calc(var(--mob-bottom-hud-h) + 60px);
   }
   #stage:has(#dup-dock:not(.hidden)) .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 168px);
+    bottom: calc(var(--mob-bottom-hud-h) + 168px);
   }
   #stage:has(#scale-dock:not(.hidden)) .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 236px);
+    bottom: calc(var(--mob-bottom-hud-h) + 236px);
   }
   #stage.slicer-rails-active:has(#sel-float-chip:not(.hidden)) .canvas-hud {
-    bottom: calc(var(--mob-edge-b) + 104px);
+    bottom: calc(var(--mob-bottom-hud-h) + 104px);
   }
 
   /* Minimal Full-Width Bottom Progression Scrubber (individual circular frosted pills + rimmed minimap!) */
   .slice-prog-bar {
     left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
-    bottom: var(--mob-edge-b);
+    bottom: var(--mob-bottom-hud-h);
     min-height: 40px; padding: 0; gap: 6px;
   }
   .prog-step-btn { width: 38px; height: 38px; }
@@ -1647,7 +1649,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .slice-prog-bar.is-zoomed .prog-thumb { width: 27px; height: 27px; }
   .prog-zoom-badge { bottom: 52px; font-size: 12.5px; padding: 5px 11px; }
   .slice-legend {
-    bottom: calc(var(--mob-edge-b) + 46px);
+    bottom: calc(var(--mob-bottom-hud-h) + 46px);
     font-size: 11px; padding: 4px 10px; gap: 6px;
   }
   .legend-bar { width: 72px; }
@@ -1657,7 +1659,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     top: auto;
     left: calc(8px + var(--safe-l));
     right: calc(8px + var(--safe-r));
-    bottom: calc(var(--mob-edge-b) + 4px);
+    bottom: calc(var(--mob-bottom-hud-h) + 4px);
     width: auto;
     height: var(--mob-gc-h);
     border-radius: 16px;
@@ -1684,13 +1686,13 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   .gc-step-title { font-size: 12.5px; }
   .gc-line { height: 28px; padding: 0 10px; font-size: 12px; }
   .gc-tok { padding: 2px 4px; }
-  #stage.gcode-open .slice-v-rail { right: calc(6px + var(--safe-r)); bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px); }
+  #stage.gcode-open .slice-v-rail { right: calc(6px + var(--safe-r)); bottom: calc(var(--mob-gc-h) + var(--mob-bottom-hud-h) + 56px); }
   #stage.gcode-open .slice-prog-bar {
     right: calc(8px + var(--safe-r));
-    bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 10px);
+    bottom: calc(var(--mob-gc-h) + var(--mob-bottom-hud-h) + 10px);
   }
-  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px); }
-  #stage.gcode-open .slice-legend { left: 50%; bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 54px); }
+  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-gc-h) + var(--mob-bottom-hud-h) + 56px); }
+  #stage.gcode-open .slice-legend { left: 50%; bottom: calc(var(--mob-gc-h) + var(--mob-bottom-hud-h) + 54px); }
 
   /* Popovers fit cleanly inside narrow phone screens */
   .fil-popover, .pin-popover {
@@ -1767,7 +1769,8 @@ html.pwa-standalone body {
     --topbar-gap: 4px;
     --hud-top: calc(env(safe-area-inset-top, 0px) + 4px);
     --mob-bar-b: max(6px, calc(var(--safe-b) - 14px));
-    --mob-edge-b: calc(var(--mob-bar-b) + var(--topbar-h) + 6px);
+    --mob-bottom-hud-h: calc(var(--mob-bar-b) + var(--topbar-h) + 6px);
+    --mob-edge-b: var(--mob-bottom-hud-h);
   }
   #topbar { top: auto; bottom: var(--mob-bar-b); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30); }
   body.hud-hidden #topbar { transform: translate(-50%, calc(100% + 28px)); }
@@ -1777,24 +1780,24 @@ html.pwa-standalone body {
   .v3d-btn { height: 32px; font-size: 12.5px; }
   .pip-square { width: 48px; height: 48px; }
   .gcode-panel {
-    top: calc(var(--hud-top) + 8px); left: auto; right: calc(8px + var(--safe-r)); bottom: calc(var(--mob-edge-b) + 8px);
+    top: calc(var(--hud-top) + 8px); left: auto; right: calc(8px + var(--safe-r)); bottom: calc(var(--mob-bottom-hud-h) + 8px);
     width: min(44vw, 320px); height: auto;
     border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.14);
   }
   #stage.gcode-open .slice-v-rail,
   #stage.gcode-open .slice-prog-bar { right: calc(min(44vw, 320px) + 16px + var(--safe-r)); }
-  #stage.gcode-open .slice-v-rail { bottom: calc(var(--mob-edge-b) + 48px); }
-  #stage.gcode-open .slice-prog-bar { bottom: var(--mob-edge-b); }
-  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-edge-b) + 48px); }
+  #stage.gcode-open .slice-v-rail { bottom: calc(var(--mob-bottom-hud-h) + 48px); }
+  #stage.gcode-open .slice-prog-bar { bottom: var(--mob-bottom-hud-h); }
+  #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-bottom-hud-h) + 48px); }
   #stage.gcode-open .sel-float-chip {
-    bottom: calc(var(--mob-edge-b) + 46px);
+    bottom: calc(var(--mob-bottom-hud-h) + 46px);
     left: calc((100% - min(44vw, 320px)) * 0.5);
     right: auto; transform: translateX(-50%);
   }
   #stage.gcode-open .slice-legend {
     left: calc((100% - min(44vw, 320px)) * 0.5);
-    bottom: calc(var(--mob-edge-b) + 46px);
+    bottom: calc(var(--mob-bottom-hud-h) + 46px);
   }
 }
 
@@ -2832,9 +2835,9 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
     border-radius: 16px;
   }
   .dup-dock, .violation-bar, .print-bulk-chip {
-    bottom: calc(var(--mob-edge-b) + 4px);
+    bottom: calc(var(--mob-bottom-hud-h) + 4px);
   }
-  .part-ctx-menu { bottom: calc(var(--mob-edge-b) + 56px); }
+  .part-ctx-menu { bottom: calc(var(--mob-bottom-hud-h) + 56px); }
 }
 
 
@@ -3145,6 +3148,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: 12px 13px 22px;
   display: flex;
   flex-direction: column;

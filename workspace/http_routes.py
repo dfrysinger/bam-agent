@@ -135,8 +135,8 @@ class Handler(BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         start, end = 0, max(0, size - 1)
         code = 200
-        if rng and rng.startswith("bytes="):
-            part = rng[6:].split(",")[0].strip()
+        if rng and rng.strip().lower().startswith("bytes="):
+            part = rng.strip()[6:].split(",")[0].strip()
             s_str, _, e_str = part.partition("-")
             try:
                 if s_str:
@@ -144,15 +144,18 @@ class Handler(BaseHTTPRequestHandler):
                     end = int(e_str) if e_str else (size - 1)
                 elif e_str:
                     length = int(e_str)
-                    start = max(0, size - length)
-                    end = size - 1
-                if start >= size or start < 0:
+                    if length <= 0:
+                        start, end = size, size - 1
+                    else:
+                        start = max(0, size - length)
+                        end = size - 1
+                if start >= size or start < 0 or end < start:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                end = max(start, min(end, size - 1))
+                end = min(end, size - 1)
                 code = 206
             except ValueError:
                 start, end, code = 0, max(0, size - 1), 200

@@ -7,6 +7,47 @@ export function chevronHtml(open = false, extraClass = '') {
 }
 
 const closeTimers = new WeakMap();
+const touchScrollGuarded = new WeakSet();
+
+function hasScrollableAncestor(startEl, boundaryEl) {
+  let cur = startEl;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    if (cur.nodeType === 1) {
+      const st = getComputedStyle(cur);
+      const oy = st.overflowY;
+      const ox = st.overflowX;
+      const canScrollY = (oy === 'auto' || oy === 'scroll') && cur.scrollHeight > cur.clientHeight + 1;
+      const canScrollX = (ox === 'auto' || ox === 'scroll') && cur.scrollWidth > cur.clientWidth + 1;
+      if (canScrollY || canScrollX) return true;
+    }
+    if (cur === boundaryEl) break;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+/**
+ * Prevent touch drags inside a HUD drawer/overlay from leaking into the underlying
+ * WebGL canvas or rubber-band scrolling the document even when content does not
+ * overflow (scrollHeight <= clientHeight), while preserving native scrolling inside
+ * overflowing children. Idempotent per element.
+ */
+export function installTouchScrollGuard(el) {
+  if (!el || touchScrollGuarded.has(el)) return;
+  touchScrollGuarded.add(el);
+  el.addEventListener('touchmove', (e) => {
+    const t = e.target;
+    const elem = t?.nodeType === 1 ? t : t?.parentElement;
+    if (!elem) return;
+    if (elem.closest?.('input[type="range"], .pl-grip, canvas')) return;
+    if (hasScrollableAncestor(elem, el)) {
+      if (el !== document) e.stopPropagation();
+      return;
+    }
+    e.preventDefault();
+    if (el !== document) e.stopPropagation();
+  }, { passive: false });
+}
 
 export function cancelPendingClose(el) {
   const prev = closeTimers.get(el);
@@ -66,11 +107,13 @@ export function animateAccordionsIn(root) {
 /** Smoothly open a modal drawer/sheet + optional scrim. */
 export function openSheet(sheetEl, scrimEl = null) {
   if (sheetEl) {
+    installTouchScrollGuard(sheetEl);
     cancelPendingClose(sheetEl);
     sheetEl.classList.add('ui-sheet');
     sheetEl.classList.remove('hidden');
   }
   if (scrimEl) {
+    installTouchScrollGuard(scrimEl);
     cancelPendingClose(scrimEl);
     scrimEl.classList.add('ui-scrim');
     scrimEl.classList.remove('hidden');

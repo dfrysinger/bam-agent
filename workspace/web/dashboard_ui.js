@@ -389,9 +389,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       if (!camLoaded) {
         camLoaded = true;
         canvas.classList.add('loaded');
-        $('db-cam-loading')?.classList.add('hidden');
-        $('db-cam-fallback')?.classList.add('hidden');
       }
+      $('db-cam-loading')?.classList.add('hidden');
+      $('db-cam-fallback')?.classList.add('hidden');
     }
     return drawn;
   }
@@ -409,6 +409,14 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     if (!forceRestart && camAbort && camStreamUrlActive === baseUrl) return;
 
     stopCameraStream({ clearCanvas: false });
+    if (forceRestart) {
+      // Force repaint on resume (iOS WebKit may purge backgrounded canvas pixel memory)
+      camLastStamp = null;
+      if (!camLoaded) {
+        $('db-cam-fallback')?.classList.add('hidden');
+        $('db-cam-loading')?.classList.remove('hidden');
+      }
+    }
     const ac = new AbortController();
     camAbort = ac;
     camStreamUrlActive = baseUrl;

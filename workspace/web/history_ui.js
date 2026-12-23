@@ -59,6 +59,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
   // Detail state
   let activeDetail = null;   // full item with telemetry
   let loadingDetail = false;
+  let detailReqSeq = 0;
   let activeGroup = 'temps';
   let cursorIdx = 0;
   let rafId = null;
@@ -74,9 +75,17 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
     }
   }
 
-  async function loadList() {
+  function detachVideo() {
+    const vid = $('ph-video');
+    if (vid) {
+      try { vid.pause(); } catch (_) {}
+      vid.removeAttribute('src');
+    }
+  }
+
+  async function loadList({ silent = false } = {}) {
     loadingList = true;
-    render();
+    if (!activeDetail && !silent) render();
     try {
       const qs = new URLSearchParams();
       if (filterPrinter) qs.set('printer_id', filterPrinter);
@@ -94,6 +103,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
   }
 
   async function openDetail(printerId, clipId) {
+    const reqSeq = ++detailReqSeq;
     stopSyncLoop();
     loadingDetail = true;
     activeDetail = { printer_id: printerId, clip_id: clipId, name: 'Loading…' };
@@ -101,15 +111,18 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
     render();
     try {
       const data = await apiGet(`/api/history/${encodeURIComponent(printerId)}/${encodeURIComponent(clipId)}`);
+      if (reqSeq !== detailReqSeq || !isOpen || !activeDetail) return;
       activeDetail = data.item;
       cursorIdx = 0;
       // Pick first chart group that actually has non-null samples
       const samples = activeDetail?.telemetry?.samples || [];
       activeGroup = pickDefaultGroup(samples);
     } catch (e) {
+      if (reqSeq !== detailReqSeq) return;
       toast(`Could not load print details: ${e.message}`, 3200);
       activeDetail = null;
     } finally {
+      if (reqSeq !== detailReqSeq) return;
       loadingDetail = false;
       render();
       if (activeDetail) {
@@ -140,7 +153,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
     activeDetail = null;
     openSheet(root(), scrim());
     if (clipId && printerId) {
-      loadList(); // refresh list in background for back-nav
+      loadList({ silent: true }); // refresh list in background without clobbering detail view
       await openDetail(printerId, clipId);
     } else {
       await loadList();
@@ -149,12 +162,9 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
 
   function close() {
     isOpen = false;
+    detailReqSeq += 1;
     stopSyncLoop();
-    const vid = $('ph-video');
-    if (vid) {
-      try { vid.pause(); } catch (_) {}
-      vid.removeAttribute('src');
-    }
+    detachVideo();
     activeDetail = null;
     closeSheet(root(), scrim());
   }
@@ -586,7 +596,9 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
         const a = b.dataset.act;
         if (a === 'close') close();
         else if (a === 'back-list') {
+          detailReqSeq += 1;
           stopSyncLoop();
+          detachVideo();
           activeDetail = null;
           render();
           if (!items.length) loadList();
