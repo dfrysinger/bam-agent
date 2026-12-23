@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import slicer  # noqa: E402
 
 
-def _make_3mf(path, plates, sliced=(), with_objects=True):
+def _make_3mf(path, plates, sliced=(), with_objects=True, project_settings=None, include_model=True):
     cfg = "<config>" + "".join(
         '<plate><metadata key="plater_id" value="%d"/><metadata key="plater_name" value="%s"/>%s</plate>'
         % (
@@ -19,7 +19,11 @@ def _make_3mf(path, plates, sliced=(), with_objects=True):
         for k, v in plates.items()
     ) + "</config>"
     with zipfile.ZipFile(path, "w") as z:
+        if include_model:
+            z.writestr("3D/3dmodel.model", "<model/>")
         z.writestr("Metadata/model_settings.config", cfg)
+        if project_settings is not None:
+            z.writestr("Metadata/project_settings.config", json.dumps(project_settings))
         if with_objects:
             z.writestr("3D/Objects/object_1.model", "<model/>")
         for pid, layers in sliced:
@@ -103,6 +107,112 @@ def test_slice_file_validates_plates_and_parses_result(tmp_path, monkeypatch):
             raise AssertionError("expected SlicerError for missing preset path")
         except slicer.SlicerError as e:
             assert e.exit_code == 64
+
+
+def test_prepare_3mf_for_cli_rejects_non_canonical_bed_type_and_unsafe_zip(tmp_path):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    # 1. Non-canonical UI bed-type label must fail closed with exit_code=64
+    bad_bed = tmp_path / "bad_bed.3mf"
+    _make_3mf(
+        bad_bed,
+        {1: "Plate 1"},
+        project_settings={"curr_bed_type": "Smooth PEI Plate / High Temp Plate"},
+    )
+    try:
+        slicer.prepare_3mf_for_cli(str(bad_bed), 1, str(work_dir))
+        raise AssertionError("expected SlicerError for non-canonical curr_bed_type")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 64
+        assert "Smooth PEI Plate / High Temp Plate" in str(e)
+
+    # 2. Non-canonical expected_bed_type must also fail closed with exit_code=64
+    good_bed = tmp_path / "good_bed.3mf"
+    _make_3mf(
+        good_bed,
+        {1: "Plate 1"},
+        project_settings={"curr_bed_type": "High Temp Plate"},
+    )
+    try:
+        slicer.prepare_3mf_for_cli(str(good_bed), 1, str(work_dir), expected_bed_type="Smooth PEI Plate / High Temp Plate")
+        raise AssertionError("expected SlicerError for non-canonical expected_bed_type")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 64
+
+    # 3. Missing 3D/3dmodel.model fails closed via archive validator
+    bad_zip = tmp_path / "missing_model.3mf"
+    _make_3mf(bad_zip, {1: "Plate 1"}, include_model=False)
+    try:
+        slicer.prepare_3mf_for_cli(str(bad_zip), 1, str(work_dir))
+        raise AssertionError("expected SlicerError for missing 3D/3dmodel.model")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 64
+
+    # 4. Canonical bed type passes gateway cleanly
+    prep = slicer.prepare_3mf_for_cli(str(good_bed), 1, str(work_dir), expected_bed_type="High Temp Plate")
+    assert prep["cli_plate"] == 1
+    assert os.path.isfile(prep["input_path"])
+
+
+def test_verify_sliced_bed_type_catches_mismatch_and_passes_match(tmp_path, monkeypatch):
+    bad_gcode = tmp_path / "cool_fallback.gcode.3mf"
+    with zipfile.ZipFile(bad_gcode, "w") as z:
+        z.writestr("Metadata/plate_1.gcode", "M140 S35 ;set bed temp\n; curr_bed_type = Cool Plate\n")
+
+    try:
+        slicer.verify_sliced_bed_type(str(bad_gcode), "High Temp Plate")
+        raise AssertionError("expected SlicerError for emitted Cool Plate vs High Temp Plate")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 6
+        assert "Cool Plate" in str(e) and "High Temp Plate" in str(e)
+
+    good_gcode = tmp_path / "high_temp.gcode.3mf"
+    with zipfile.ZipFile(good_gcode, "w") as z:
+        z.writestr("Metadata/plate_1.gcode", "M140 S65 ;set bed temp\n; curr_bed_type = High Temp Plate\n")
+
+    bed, temp = slicer.verify_sliced_bed_type(str(good_gcode), "High Temp Plate")
+    assert bed == "High Temp Plate"
+    assert temp == 65
+
+    # End-to-end inside slice_file(..., expected_bed_type="High Temp Plate")
+    src = tmp_path / "plate.3mf"
+    _make_3mf(src, {1: "Plate 1"}, project_settings={"curr_bed_type": "High Temp Plate"})
+    monkeypatch.setattr(slicer, "BINARY", sys.executable)
+    monkeypatch.setattr(slicer.subprocess, "run", lambda *a, **kw: None)
+
+    emitted_bed = {"val": "Cool Plate", "temp": 35}
+
+    class _BedPopen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kw):
+            odir = cmd[cmd.index("--outputdir") + 1]
+            oname = cmd[cmd.index("--export-3mf") + 1]
+            with zipfile.ZipFile(os.path.join(odir, oname), "w") as z:
+                z.writestr(
+                    "Metadata/plate_1.gcode",
+                    "; total layer number: 12\nM140 S%d\n; curr_bed_type = %s\n"
+                    % (emitted_bed["temp"], emitted_bed["val"]),
+                )
+            with open(os.path.join(odir, "result.json"), "w") as f:
+                json.dump({"return_code": 0, "sliced_plates": [{"id": 1, "total_predication": 120.0}]}, f)
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(slicer.subprocess, "Popen", _BedPopen)
+    out_fail = tmp_path / "out_fail.gcode.3mf"
+    try:
+        slicer.slice_file(str(src), plate=1, out_path=str(out_fail), expected_bed_type="High Temp Plate")
+        raise AssertionError("expected SlicerError when CLI emits Cool Plate")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 6
+    assert not out_fail.exists(), "mismatched gcode.3mf must never be written to out_path"
+
+    emitted_bed.update({"val": "High Temp Plate", "temp": 65})
+    out_ok = tmp_path / "out_ok.gcode.3mf"
+    res = slicer.slice_file(str(src), plate=1, out_path=str(out_ok), expected_bed_type="High Temp Plate")
+    assert res["layers"] == 12
+    assert out_ok.is_file()
 
 
 def test_bsapp_filter_gui_pids_excludes_cli_slicer_invocations():

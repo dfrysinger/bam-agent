@@ -3446,6 +3446,7 @@ class WorkspaceHub:
                     load_filaments=slice_req.get("resolved_filament_profiles") or None,
                     progress_cb=progress_cb,
                     cancel_event=slice_req.get("cancel_event"),
+                    expected_bed_type=want_bed,
                 )
             except gui_slicer.SlicerError as exc:
                 conflict = getattr(exc, "conflict", None)
@@ -3493,11 +3494,7 @@ class WorkspaceHub:
                         "part_bbox": pbb,
                     }
                 raise
-            actual_bed, actual_temp = _read_gcode_bed_type(out_path, plate_num)
-            if actual_bed and actual_bed != want_bed:
-                raise ValueError(
-                    "Slicer emitted %s (%sC) instead of requested %s" % (actual_bed, actual_temp, want_bed)
-                )
+            gui_slicer.verify_sliced_bed_type(out_path, want_bed, plate_num=plate_num)
             saved_g = self._save_disk_slice_cache(req_key, out_path, cli_res, plate_num)
             if saved_g:
                 out_path = saved_g

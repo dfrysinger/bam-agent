@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   acceptRevision,
   escHtml,
+  expandRigidObjectIds,
   safeCssColor,
   safeClassToken,
   fmtDuration,
@@ -107,6 +108,44 @@ import {
   assert.equal(acceptRevision(tracker, 'boot-b', Number.NaN), true);
   assert.equal(acceptRevision(tracker, 'boot-b', '1'), true);
   assert.deepEqual(tracker, { bootId: 'boot-b', rev: 2 });
+}
+
+// 2c. shared/utils.js — expandRigidObjectIds SSOT rigid object_id expansion
+{
+  const parts = [
+    { id: 'base_1', object_id: '5' },
+    { id: 'base_stripe', object_id: '5' },
+    { id: 'base_ring', object_id: 5 },
+    { id: 'lid_1', object_id: '9' },
+    { id: 'loose_null', object_id: null },
+    { id: 'loose_undef', object_id: undefined },
+    { id: 'loose_empty', object_id: '' },
+  ];
+
+  // Multi-subpart object expands to all siblings sharing object_id (deduped, handles numeric/string)
+  assert.deepEqual(expandRigidObjectIds(['base_stripe'], parts), ['base_stripe', 'base_1', 'base_ring']);
+  assert.deepEqual(expandRigidObjectIds(['base_1', 'base_1', 'base_ring'], parts), ['base_1', 'base_ring', 'base_stripe']);
+
+  // Standalone single-part object preserves itself without pulling unrelated objects
+  assert.deepEqual(expandRigidObjectIds(['lid_1'], parts), ['lid_1']);
+
+  // Multi-object selection expands each selected object_id cleanly
+  assert.deepEqual(expandRigidObjectIds(['base_1', 'lid_1'], parts), ['base_1', 'lid_1', 'base_stripe', 'base_ring']);
+
+  // null / undefined / empty object_id parts never get grouped together
+  assert.deepEqual(expandRigidObjectIds(['loose_null'], parts), ['loose_null']);
+  assert.deepEqual(expandRigidObjectIds(['loose_undef'], parts), ['loose_undef']);
+  assert.deepEqual(expandRigidObjectIds(['loose_empty'], parts), ['loose_empty']);
+
+  // Map<partId, { meta: { id, object_id } }> (exact shape of AssemblyView.partMeshes)
+  const partMeshesMap = new Map(parts.map((p) => [p.id, { meta: p }]));
+  assert.deepEqual(expandRigidObjectIds(['base_ring'], partMeshesMap), ['base_ring', 'base_1', 'base_stripe']);
+  assert.deepEqual(expandRigidObjectIds(['loose_null'], partMeshesMap), ['loose_null']);
+
+  // Empty / null safety
+  assert.deepEqual(expandRigidObjectIds([], parts), []);
+  assert.deepEqual(expandRigidObjectIds(null, parts), []);
+  assert.deepEqual(expandRigidObjectIds(['only_id'], null), ['only_id']);
 }
 
 // 3. three/bead_geometry.js — pure miter math (open corner, closed loop, Z-seam snap, hairpin guard)

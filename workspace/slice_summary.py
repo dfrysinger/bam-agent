@@ -39,6 +39,11 @@ MATERIAL_DENSITY = {
 
 SECONDS_PER_SWAP = 26.0  # typical AMS filament swap + purge cycle duration
 
+# Advisory linter boundary: ONLY true physical/hardware impossibilities reported by
+# BambuStudio (currently OUTSIDE_BUILD_PLATE) may enter blocking_errors. Every heuristic
+# gcode_inspect/lint.py finding — even severity=="error" such as AIR_PRINT — stays advisory.
+HARD_BLOCK_LINT_CATEGORIES = frozenset({"OUTSIDE_BUILD_PLATE"})
+
 
 def _hex_for_feature(name):
     rgb = gc_view.FEATURE_COLORS.get(name) or (140, 160, 190)
@@ -376,7 +381,6 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
     if plate_parts:
         blocking_errors.extend(layout.detect_plate_violations(plate_parts, bed_mm=bed_mm, exclude_mm=exclude_mm))
 
-    HARD_BLOCK_LINT_CATEGORIES = frozenset({"OUTSIDE_BUILD_PLATE"})
     rep = lint_report if lint_report is not None else gc_lint.lint(parsed)
     for idx, f in enumerate(rep.get("findings") or (), 1):
         sev = str(f.get("severity") or "warn").lower()

@@ -288,7 +288,51 @@ def _load_bambu_preset_chain(sys_dir, kind, preset_name):
     return merged
 
 
-def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fil_name):
+def _import_workspace_modules():
+    """Lazily import workspace.threemf and workspace.plate_ops (repo-relative fallback if needed)."""
+    try:
+        from workspace import plate_ops, threemf
+        return threemf, plate_ops
+    except ImportError:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        try:
+            from workspace import plate_ops, threemf
+            return threemf, plate_ops
+        except ImportError:
+            return None, None
+
+
+def _fallback_validate_3mf_zip(path):
+    """Minimal fail-closed ZIP safety check when workspace.threemf is unavailable."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(ap) or not zipfile.is_zipfile(ap):
+        raise SlicerError("not a valid .3mf ZIP archive: %s" % path, exit_code=64)
+    with zipfile.ZipFile(ap, "r") as z:
+        infos = z.infolist()
+        if len(infos) > 2000:
+            raise SlicerError("archive exceeds max entry count", exit_code=64)
+        for info in infos:
+            fn = info.filename
+            norm = os.path.normpath(fn).replace("\\", "/")
+            if fn.startswith("/") or fn.startswith("\\") or norm.startswith("..") or "/../" in ("/" + norm + "/"):
+                raise SlicerError("unsafe archive path traversal: %s" % fn, exit_code=64)
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise SlicerError("symlinks forbidden in archive: %s" % fn, exit_code=64)
+        if "3D/3dmodel.model" not in set(z.namelist()):
+            raise SlicerError("invalid .3mf archive: missing 3D/3dmodel.model", exit_code=64)
+
+
+def _validate_bed_type_value(bed_type, valid_bed_types, label):
+    if valid_bed_types is not None and bed_type not in valid_bed_types:
+        raise SlicerError(
+            "non-canonical %s %r; expected one of %s" % (label, bed_type, ", ".join(sorted(valid_bed_types))),
+            exit_code=64,
+        )
+
+
+def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fil_name, default_bed_type=None):
     """Build a complete BambuStudio project_settings.config dict from bundled system preset chains."""
     raw_cols = orig_cfg.get("filament_colour") if isinstance(orig_cfg.get("filament_colour"), list) else []
     raw_types = orig_cfg.get("filament_type") if isinstance(orig_cfg.get("filament_type"), list) else []
@@ -320,10 +364,13 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
             cfg[pt_k] = orig_cfg[pt_k]
     if orig_cfg.get("curr_bed_type"):
         cfg["curr_bed_type"] = orig_cfg["curr_bed_type"]
+    elif default_bed_type:
+        cfg["curr_bed_type"] = default_bed_type
     return cfg, n_slots
 
 
-def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None):
+def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None,
+                                              default_bed_type=None):
     """When a minimal/synthetic .3mf (or raw .stl) lacks BambuStudio machine/filament presets,
     promote it into a complete BambuStudio project .3mf (256x256 bed, full presets, Bambu headers)
     AND supply bundled system defaults so BambuStudio CLI slices with `--arrange 0` at exact
@@ -381,7 +428,9 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
     promoted_path = path
     if is_3mf and mach_pair and proc_pair and fil_pair and (not has_machine or not has_bambu_hdr):
         try:
-            full_cfg, _ = _build_promoted_project_settings(sys_dir, cfg, mach_pair[0], proc_pair[0], fil_pair[0])
+            full_cfg, _ = _build_promoted_project_settings(
+                sys_dir, cfg, mach_pair[0], proc_pair[0], fil_pair[0], default_bed_type=default_bed_type,
+            )
             new_model_xml = model_xml
             if new_model_xml and not has_bambu_hdr:
                 m_start = new_model_xml.find("<model")
@@ -414,6 +463,8 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
                 pdata = json.load(f)
             if cfg.get("curr_bed_type"):
                 pdata["curr_bed_type"] = cfg["curr_bed_type"]
+            elif default_bed_type:
+                pdata["curr_bed_type"] = default_bed_type
             pt_val = cfg.get("enable_prime_tower")
             pdata["enable_prime_tower"] = str(pt_val) if pt_val is not None else "1"
             patched_proc = os.path.join(out_dir, "_default_process.json")
@@ -495,6 +546,92 @@ def _parse_cli_conflict(p_stdout, p_stderr, res=None):
     return None
 
 
+def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_settings=None, load_filaments=None):
+    """Fail-closed gateway preparing an input .3mf/.stl for headless BambuStudio CLI slicing.
+
+    1. Validates .3mf ZIP safety (zip-slip, symlinks, size bounds, 3D/3dmodel.model).
+    2. Validates embedded `curr_bed_type` (and optional `expected_bed_type`) against canonical
+       `workspace.plate_ops.BED_TYPES` so non-canonical UI labels fail closed (`exit_code=64`)
+       instead of silently falling back to BambuStudio's 35 C Cool Plate.
+    3. Sanitizes contiguous plate IDs and promotes minimal/generic .3mf files into full Bambu
+       Studio projects inside `work_dir`.
+    """
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise SlicerError("no such file: %s" % path, exit_code=64)
+
+    threemf, plate_ops = _import_workspace_modules()
+    valid_bed_types = plate_ops.BED_TYPES if plate_ops is not None else None
+    if expected_bed_type:
+        _validate_bed_type_value(expected_bed_type, valid_bed_types, "expected_bed_type")
+
+    is_3mf = str(path).lower().endswith(".3mf")
+    if is_3mf:
+        if threemf is not None:
+            try:
+                threemf.validate_3mf_zip(path)
+            except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+                raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
+        else:
+            _fallback_validate_3mf_zip(path)
+
+        try:
+            with zipfile.ZipFile(path, "r") as zin:
+                if "Metadata/project_settings.config" in zin.namelist():
+                    raw_cfg = zin.read("Metadata/project_settings.config").decode("utf-8", errors="replace")
+                    cfg = json.loads(raw_cfg)
+                    if isinstance(cfg, dict):
+                        embedded_bed = cfg.get("curr_bed_type")
+                        if embedded_bed is not None and str(embedded_bed).strip() != "":
+                            embedded_str = str(embedded_bed).strip()
+                            _validate_bed_type_value(embedded_str, valid_bed_types, "curr_bed_type")
+                            if expected_bed_type and embedded_str != expected_bed_type:
+                                raise SlicerError(
+                                    "embedded curr_bed_type %r does not match expected %r"
+                                    % (embedded_str, expected_bed_type),
+                                    exit_code=64,
+                                )
+        except SlicerError:
+            raise
+        except (ValueError, zipfile.BadZipFile, OSError) as exc:
+            raise SlicerError("invalid Metadata/project_settings.config: %s" % exc, exit_code=64)
+
+    cli_input_path, cli_plate, is_sanitized_copy = _sanitize_3mf_for_cli(path, plate, work_dir)
+    cli_input_path, eff_settings, eff_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
+        cli_input_path,
+        work_dir,
+        load_settings=load_settings,
+        load_filaments=load_filaments,
+        default_bed_type=expected_bed_type,
+    )
+    return {
+        "input_path": cli_input_path,
+        "cli_plate": cli_plate,
+        "is_sanitized_copy": bool(is_sanitized_copy),
+        "load_settings": eff_settings,
+        "load_filaments": eff_filaments,
+        "orig_colors": orig_colors,
+    }
+
+
+def verify_sliced_bed_type(gcode_3mf_path, expected_bed_type, plate_num=1):
+    """Fail closed (`exit_code=6`) if sliced G-code emitted a different bed type than requested."""
+    if not expected_bed_type:
+        return None, None
+    threemf, _ = _import_workspace_modules()
+    if threemf is not None:
+        actual_bed, actual_temp = threemf.read_gcode_bed_type(gcode_3mf_path, plate_num=plate_num)
+    else:
+        actual_bed, actual_temp = None, None
+    if actual_bed and actual_bed != expected_bed_type:
+        temp_str = ("%dC" % actual_temp) if actual_temp is not None else "?C"
+        raise SlicerError(
+            "Slicer emitted %s (%s) instead of requested %s" % (actual_bed, temp_str, expected_bed_type),
+            exit_code=6,
+        )
+    return actual_bed, actual_temp
+
+
 def _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc):
     """Extract a concise, human-readable BambuStudio CLI failure reason (filtering macOS AppKit noise)."""
     conflict = _parse_cli_conflict(p_stdout, p_stderr, res=res)
@@ -564,7 +701,8 @@ def _restore_exported_filament_colours(out_abs, orig_colors):
 
 
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
-               load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None):
+               load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None,
+               expected_bed_type=None):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
 
     Returns dict with output `file`, `plate`, `plate_name`, `layers`, `estimated_seconds`, `estimated_time`,
@@ -612,10 +750,19 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
 
     try:
         with tempfile.TemporaryDirectory(prefix="bam-cli-work-") as work_dir:
-            cli_input_path, cli_plate, _is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, work_dir)
-            cli_input_path, eff_settings, eff_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
-                cli_input_path, work_dir, load_settings=load_settings, load_filaments=load_filaments,
+            prep = prepare_3mf_for_cli(
+                path,
+                target_plate,
+                work_dir,
+                expected_bed_type=expected_bed_type,
+                load_settings=load_settings,
+                load_filaments=load_filaments,
             )
+            cli_input_path = prep["input_path"]
+            cli_plate = prep["cli_plate"]
+            eff_settings = prep["load_settings"]
+            eff_filaments = prep["load_filaments"]
+            orig_colors = prep["orig_colors"]
             cmd = [BINARY]
             # Preserve exact 3MF Model-view coordinates instead of letting BambuStudio CLI auto-repack parts
             if str(cli_input_path).lower().endswith(".3mf"):
@@ -722,6 +869,8 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
                 _restore_exported_filament_colours(work_out, orig_colors)
             if cli_plate != target_plate:
                 _remap_exported_plate_num(work_out, cli_plate, target_plate)
+            if expected_bed_type:
+                verify_sliced_bed_type(work_out, expected_bed_type, plate_num=target_plate)
 
             tmp_final = "%s.tmp.%d.%d" % (out_abs, os.getpid(), threading.get_ident())
             try:

@@ -1,6 +1,6 @@
 // BamStudio Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
 import { openAccordion, closeAccordion, cancelPendingClose } from './ui_motion.js';
-import { escHtml as escapeHtml, showToast } from './shared/utils.js';
+import { escHtml as escapeHtml, expandRigidObjectIds, showToast } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
@@ -224,10 +224,9 @@ export function createPlatesUI(ctx) {
   }
 
   function expandObjectIds(pid) {
-    const parts = getPrintMeta()?.parts || [];
-    const objs = groupPlateObjects(parts);
-    const hit = objs.find((o) => o.part_ids.includes(pid));
-    return hit ? [...hit.part_ids] : (pid ? [pid] : []);
+    if (!pid) return [];
+    const ids = Array.isArray(pid) ? pid : [pid];
+    return expandRigidObjectIds(ids, getPrintMeta()?.parts || []);
   }
 
   function getSelectedObjects(idList = null) {

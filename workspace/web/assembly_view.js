@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { reportTelemetry, setTelemetryBreadcrumb, recordRenderFrame } from './telemetry.js';
+import { expandRigidObjectIds } from './shared/utils.js';
 import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry.js';
 import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods } from './three/slice_engine.js';
@@ -1908,21 +1909,7 @@ export class AssemblyView {
     if (this.buildPlateMode && raw.length) {
       // On a build plate, sub-parts sharing an object_id are one rigid printable object —
       // always expand selection to all sibling sub-parts so highlightViolation or any caller can never split them!
-      const selOids = new Set();
-      for (const id of raw) {
-        const oid = this.partMeshes.get(id)?.meta?.object_id;
-        if (oid != null && String(oid) !== '') selOids.add(String(oid));
-      }
-      if (selOids.size) {
-        const expanded = new Set(raw);
-        for (const [sid, rec] of this.partMeshes) {
-          const oid = rec.meta?.object_id;
-          if (oid != null && selOids.has(String(oid))) expanded.add(sid);
-        }
-        this.selectedIds = expanded;
-      } else {
-        this.selectedIds = new Set(raw);
-      }
+      this.selectedIds = new Set(expandRigidObjectIds(raw, this.partMeshes));
     } else {
       this.selectedIds = new Set(raw);
     }

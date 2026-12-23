@@ -161,6 +161,60 @@ class TestSliceSummary(unittest.TestCase):
         fast_si = slice_summary.fast_slice_filaments(parsed_si, result_json=None)
         self.assertEqual([(f["model_idx"], f["hex"]) for f in fast_si], [(0, "#BCBCBC"), (6, "#4DAFDA")])
 
+    def test_heuristic_lint_errors_stay_advisory_never_blocking(self):
+        # Heuristic gcode_inspect/lint.py findings — even severity=="error" like AIR_PRINT —
+        # must remain strictly advisory in warnings and NEVER leak into blocking_errors.
+        layers = {
+            1: {"z": 0.2, "segs": [_make_seg(100, 100, 140, 100, "Outer wall", fil=0, obj="Bracket")]},
+        }
+        parsed = {
+            "header": {},
+            "config": {"curr_bed_type": "Textured PEI Plate", "filament_type": ["PLA"], "filament_colour": ["#FFFFFF"]},
+            "layer_nums": [1],
+            "layers": layers,
+            "bbox": [100.0, 100.0, 140.0, 120.0],
+            "model_settings": {},
+        }
+        in_bounds_parts = [
+            {"id": "p1", "name": "Bracket", "object_id": "1", "bbox": [100.0, 100.0, 0.0, 140.0, 140.0, 10.0]},
+        ]
+        heuristic_findings = {
+            "findings": [
+                {"severity": "warn", "category": "SPEED_JUMP", "object": "Bracket", "layer": 1, "summary": "Speed jump"},
+                {"severity": "error", "category": "AIR_PRINT", "object": "Bracket", "layer": 2, "summary": "Over air"},
+                {"severity": "error", "category": "UNCLOSED_LOOP", "object": "Bracket", "layer": 1, "summary": "Open loop"},
+                {"severity": "error", "category": "SLICER_WARNING", "object": "", "layer": 1, "summary": "Bambu warning"},
+                {"severity": "error", "category": "LAYER_COUNT_MISMATCH", "object": "", "layer": 1, "summary": "Layer mismatch"},
+                {"severity": "error", "category": "MATERIAL_SUPPORT_CONFLICT", "object": "", "layer": 1, "summary": "Support conflict"},
+            ]
+        }
+        out = slice_summary.summarize_slice(
+            parsed, plate_parts=in_bounds_parts, lint_report=heuristic_findings
+        )
+        self.assertEqual(out["blocking_errors"], [])
+        self.assertEqual(len(out["warnings"]), 6)
+        self.assertTrue(all(w["blocking"] is False for w in out["warnings"]))
+        # High-severity advisory errors sort ahead of warn items
+        self.assertEqual(out["warnings"][-1]["kind"], "SPEED_JUMP")
+        self.assertEqual(
+            {w["kind"] for w in out["warnings"][:5]},
+            {"AIR_PRINT", "UNCLOSED_LOOP", "SLICER_WARNING", "LAYER_COUNT_MISMATCH", "MATERIAL_SUPPORT_CONFLICT"},
+        )
+
+        # Physical OUTSIDE_BUILD_PLATE error from slice_info.config IS a physical impossibility and blocks
+        physical_out = slice_summary.summarize_slice(
+            parsed,
+            plate_parts=in_bounds_parts,
+            lint_report={
+                "findings": [
+                    {"severity": "error", "category": "AIR_PRINT", "object": "Bracket", "layer": 2, "summary": "Over air"},
+                    {"severity": "error", "category": "OUTSIDE_BUILD_PLATE", "object": "", "layer": 1, "summary": "Outside bed"},
+                ]
+            },
+        )
+        self.assertEqual([e["kind"] for e in physical_out["blocking_errors"]], ["OUTSIDE_BUILD_PLATE"])
+        self.assertEqual([w["kind"] for w in physical_out["warnings"]], ["AIR_PRINT"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

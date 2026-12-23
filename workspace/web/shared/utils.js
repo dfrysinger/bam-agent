@@ -86,6 +86,59 @@ export function acceptRevision(tracker, nextBootId, nextRev) {
   return true;
 }
 
+export function expandRigidObjectIds(ids, partsMeta) {
+  const input = [];
+  const seenInput = new Set();
+  if (ids) {
+    for (const id of ids) {
+      if (id == null || id === '' || seenInput.has(id)) continue;
+      seenInput.add(id);
+      input.push(id);
+    }
+  }
+  if (!input.length || !partsMeta) return input;
+
+  const entries = [];
+  if (partsMeta instanceof Map) {
+    for (const [key, val] of partsMeta.entries()) {
+      const m = val && typeof val === 'object' && val.meta ? val.meta : val;
+      const id = m?.id ?? key;
+      if (id != null && id !== '') entries.push([id, m?.object_id]);
+    }
+  } else if (typeof partsMeta[Symbol.iterator] === 'function') {
+    for (const item of partsMeta) {
+      if (!item || typeof item !== 'object') continue;
+      const m = item.meta || item;
+      if (m.id != null && m.id !== '') entries.push([m.id, m.object_id]);
+    }
+  } else if (typeof partsMeta === 'object') {
+    for (const [key, val] of Object.entries(partsMeta)) {
+      const m = val && typeof val === 'object' && val.meta ? val.meta : val;
+      const id = m?.id ?? key;
+      if (id != null && id !== '') entries.push([id, m?.object_id]);
+    }
+  }
+  if (!entries.length) return input;
+
+  const byId = new Map(entries);
+  const selectedOids = new Set();
+  for (const id of input) {
+    const oid = byId.get(id);
+    if (oid != null && String(oid) !== '') selectedOids.add(String(oid));
+  }
+  if (!selectedOids.size) return input;
+
+  const out = [...input];
+  const seen = new Set(input);
+  for (const [id, oid] of entries) {
+    if (oid != null && selectedOids.has(String(oid)) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 export function showToast(msg, opts = 2400) {
   if (typeof document === 'undefined') return;
   const el = document.getElementById('toast');
