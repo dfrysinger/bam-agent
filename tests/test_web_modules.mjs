@@ -4,12 +4,18 @@ import {
   acceptRevision,
   escHtml,
   expandRigidObjectIds,
+  translateCameraTargetRigid,
   safeCssColor,
   safeClassToken,
   fmtDuration,
   fmtBytes,
   fmtRelTime,
 } from '../workspace/web/shared/utils.js';
+import {
+  recordRenderFrame,
+  getRenderTelemetrySnapshot,
+  resetRenderTelemetry,
+} from '../workspace/web/telemetry.js';
 import {
   computeLayerMitersFromCoords,
   _MITER_OPEN_I8,
@@ -146,6 +152,69 @@ import {
   assert.deepEqual(expandRigidObjectIds([], parts), []);
   assert.deepEqual(expandRigidObjectIds(null, parts), []);
   assert.deepEqual(expandRigidObjectIds(['only_id'], null), ['only_id']);
+}
+
+// 2d. shared/utils.js — translateCameraTargetRigid preserves exact Euclidean zoom distance
+{
+  const dist3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const cases = [
+    [{ x: 100, y: 80, z: 120 }, { x: 0, y: 0, z: 0 }, { x: 42.5, y: 12.25, z: -31.75 }],
+    [{ x: -45.2, y: 190.4, z: 62.8 }, { x: 15.1, y: 4.3, z: -22.9 }, { x: -120.7, y: 65.0, z: 98.4 }],
+    [{ x: 12.345, y: 0.5, z: -8.765 }, { x: 12.345, y: 0.5, z: -18.765 }, { x: 256.0, y: 128.0, z: 256.0 }],
+    [{ x: 50, y: 50, z: 50 }, { x: 10, y: 20, z: 30 }, { x: 10, y: 20, z: 30 }], // zero translation
+  ];
+  for (const [camPos, target, nextTarget] of cases) {
+    const beforeDist = dist3(camPos, target);
+    const res = translateCameraTargetRigid(camPos, target, nextTarget);
+    const afterDist = dist3(res.pos, res.target);
+    assert(Math.abs(afterDist - beforeDist) < 1e-9, `Distance drifted: ${beforeDist} -> ${afterDist}`);
+    assert.deepEqual(res.target, nextTarget);
+    assert(Math.abs((res.pos.x - res.target.x) - (camPos.x - target.x)) < 1e-9);
+    assert(Math.abs((res.pos.y - res.target.y) - (camPos.y - target.y)) < 1e-9);
+    assert(Math.abs((res.pos.z - res.target.z) - (camPos.z - target.z)) < 1e-9);
+  }
+
+  // Repeated chained translations (100 nozzle steps) must exhibit zero cumulative zoom drift
+  let curPos = { x: 85.5, y: 64.25, z: 112.75 };
+  let curTgt = { x: 10.0, y: 2.4, z: -15.0 };
+  const initialDist = dist3(curPos, curTgt);
+  for (let step = 1; step <= 100; step++) {
+    const nxt = {
+      x: Math.sin(step * 0.37) * 90,
+      y: 2.4 + step * 0.2,
+      z: Math.cos(step * 0.29) * 90,
+    };
+    const r = translateCameraTargetRigid(curPos, curTgt, nxt);
+    curPos = r.pos;
+    curTgt = r.target;
+  }
+  assert(Math.abs(dist3(curPos, curTgt) - initialDist) < 1e-9, 'Chained rigid reframes drifted zoom distance');
+}
+
+// 2e. telemetry.js — real wall-clock rAF deltas (p50, p95, max, jankFrames > 33.4ms) & renderer.info capture
+{
+  resetRenderTelemetry();
+  // Even when synchronous JS submit time is tiny (2ms), real 42ms / 58ms rAF stalls must be captured as jank!
+  const samples = [16.5, 16.7, 16.6, 16.8, 17.0, 16.7, 16.9, 33.4, 33.5, 44.2, 58.6];
+  for (let i = 0; i < samples.length; i++) {
+    recordRenderFrame(2.1, samples[i], {
+      rendererInfo: {
+        render: { calls: 14 + i, triangles: 120000 + i * 100 },
+        memory: { geometries: 9, textures: 3 },
+      },
+    });
+  }
+  const snap = getRenderTelemetrySnapshot();
+  assert.equal(snap.frames, samples.length);
+  assert.equal(snap.rafSamples, samples.length);
+  assert.equal(snap.jankFrames, 3, 'Only deltas strictly > 33.4ms (33.5, 44.2, 58.6) count as jank');
+  assert.equal(snap.p50Ms, 16.9);
+  assert.equal(snap.p95Ms, 58.6);
+  assert.equal(snap.maxMs, 58.6);
+  assert.equal(snap.lastRenderMs, 2.1);
+  assert.deepEqual(snap.render, { calls: 24, triangles: 121000 });
+  assert.deepEqual(snap.memory, { geometries: 9, textures: 3 });
+  resetRenderTelemetry();
 }
 
 // 3. three/bead_geometry.js — pure miter math (open corner, closed loop, Z-seam snap, hairpin guard)

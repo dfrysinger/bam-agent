@@ -16,6 +16,192 @@ import {
   computeLayerMitersFromCoords,
 } from './bead_geometry.js';
 
+// Single canonical GLSL cutaway, depth-handoff, and 3D brick-mask contract shared across
+// compact-bead (shell + interior), hiResPatch, topMesh, and topJointMesh shaders.
+export const SLICE_CUTAWAY_CONSTS = Object.freeze({
+  MITER_OPEN_THRESHOLD: '0.992',
+  MITER_UNPACK_SCALE: '3.048',
+  CUT_OPEN_EPS: '0.020',
+  CUT_WELD_WIDTH_FACTOR: '0.50',
+  CUT_WELD_EPS: '0.025',
+  CUT_TRIM_MAX_T: '0.995',
+  WELD_OV_FINE: '0.004',
+  WELD_OV_COARSE: '0.010',
+  BOWTIE_HALF_GAP: '0.0005',
+  JOINT_CUT_EPS: '0.005',
+  CUT_NEAR_PAD: 0.65,
+});
+
+const GLSL_CULL_CLIP_POS = 'vec4(2.0, 2.0, 2.0, 1.0)';
+
+const GLSL_SLICE_CUTAWAY_UNIFORMS = `
+uniform float uCutNear;
+`;
+
+const GLSL_SLICE_CUTAWAY_HELPERS = `
+${GLSL_SLICE_CUTAWAY_UNIFORMS}
+float _bamViewDepth(vec3 p) {
+  return -(modelViewMatrix[0].z * p.x + modelViewMatrix[1].z * p.y + modelViewMatrix[2].z * p.z + modelViewMatrix[3].z);
+}
+float _bamCutThreshold(bool isOpen, float m, float segW) {
+  return uCutNear + (isOpen ? ${SLICE_CUTAWAY_CONSTS.CUT_OPEN_EPS} : (${SLICE_CUTAWAY_CONSTS.CUT_WELD_WIDTH_FACTOR} * abs(m) * segW + ${SLICE_CUTAWAY_CONSTS.CUT_WELD_EPS}));
+}
+vec2 _bamMiterNeighborDir(vec2 du, vec2 dp, float m) {
+  float inv = 1.0 / (1.0 + m * m);
+  return ((1.0 - m * m) * inv) * du - ((2.0 * m) * inv) * dp;
+}
+bool _bamEvalBeadCutaway(
+  vec2 p0, vec2 p1, float d0, float d1,
+  bool open0, bool open1, float m0, float m1, float segW,
+  out float tCut0, out float tCut1, out bool cut0, out bool cut1
+) {
+  tCut0 = 0.0;
+  tCut1 = 1.0;
+  cut0 = false;
+  cut1 = false;
+  float t0 = _bamCutThreshold(open0, m0, segW);
+  float t1 = _bamCutThreshold(open1, m1, segW);
+  vec2 delta = p1 - p0;
+  float dLen = max(1e-4, length(delta));
+  vec2 du = delta / dLen;
+  vec2 dp = vec2(-du.y, du.x);
+  vec2 camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
+  if (d0 <= d1) {
+    if (d1 <= t1) return true;
+    if (d0 < uCutNear) {
+      tCut0 = clamp((uCutNear - d0) / max(1e-4, d1 - d0), 0.0, ${SLICE_CUTAWAY_CONSTS.CUT_TRIM_MAX_T});
+      cut0 = true;
+    } else if (d0 <= t0 && !open0) {
+      vec2 uPrev = _bamMiterNeighborDir(du, dp, m0);
+      if (dot(-uPrev, camFwdXZ) <= 0.0) cut0 = true;
+    }
+  } else {
+    if (d0 <= t0) return true;
+    if (d1 < uCutNear) {
+      tCut1 = 1.0 - clamp((uCutNear - d1) / max(1e-4, d0 - d1), 0.0, ${SLICE_CUTAWAY_CONSTS.CUT_TRIM_MAX_T});
+      cut1 = true;
+    } else if (d1 <= t1 && !open1) {
+      vec2 uNext = _bamMiterNeighborDir(du, dp, m1);
+      if (dot(uNext, camFwdXZ) <= 0.0) cut1 = true;
+    }
+  }
+  return false;
+}
+void _bamClampMiterBowtie(inout float x0, inout float x1) {
+  if (x0 > x1) {
+    float xm = 0.5 * (x0 + x1);
+    x0 = xm - ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
+    x1 = xm + ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
+  }
+}
+`;
+
+const GLSL_BRICK_MASK_UNIFORMS = `
+uniform float uMinLayer;
+uniform float uMaxLayer;
+uniform float uPatchTopInclusive;
+uniform float uIsCut;
+uniform float uInteriorBand;
+uniform float uUsePatchMask;
+uniform float uPatchActive;
+uniform float uPatchUseMask;
+uniform sampler2D uPatchMaskTex;
+uniform vec3 uPatchCadOffset;
+uniform vec3 uPatchGridMin;
+uniform vec3 uPatchGridInv;
+uniform float uTotalLayers;
+uniform vec4 uPatchBox;
+uniform vec2 uPatchLayers;
+uniform float uProjScaleY;
+`;
+
+const GLSL_BRICK_MASK_HELPERS = `
+float _bamMaskAt(vec2 wxz, float bz) {
+  vec2 cp = vec2(wxz.x + uPatchCadOffset.x, uPatchCadOffset.y - wxz.y);
+  vec2 gxy = clamp(floor((cp - uPatchGridMin.xy) * uPatchGridInv.xy), vec2(0.0), vec2(15.0));
+  float bid = bz * 256.0 + gxy.y * 16.0 + gxy.x;
+  float tx = mod(bid, 64.0);
+  float ty = floor(bid / 64.0);
+  return texture2D(uPatchMaskTex, vec2((tx + 0.5) / 64.0, (ty + 0.5) / 64.0)).r;
+}
+float _bamBisectBrickEdge(vec2 p0, vec2 p1, float bz, float thr, float lo, float hi, bool clipStart) {
+  for (int bi = 0; bi < 5; bi++) {
+    float tm = 0.5 * (lo + hi);
+    bool inMask = (_bamMaskAt(mix(p0, p1, tm), bz) > thr);
+    if (clipStart) {
+      if (inMask) lo = tm; else hi = tm;
+    } else {
+      if (inMask) hi = tm; else lo = tm;
+    }
+  }
+  return clipStart ? hi : lo;
+}
+bool _bamApplyBrickMaskClip(
+  inout vec2 p0, inout vec2 p1, inout vec2 midXZ, float li,
+  inout bool open0, inout bool open1, inout float m0, inout float m1
+) {
+  if (uUsePatchMask <= 0.5 || uPatchActive <= 0.5 || li < uPatchLayers.x || li > uPatchLayers.y) return false;
+  if (midXZ.x < uPatchBox.x || midXZ.x > uPatchBox.z || midXZ.y < uPatchBox.y || midXZ.y > uPatchBox.w) return false;
+  if (uPatchUseMask <= 0.5) return true;
+  float bz = min(15.0, floor((li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
+  float thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
+  bool mpMid = (_bamMaskAt(midXZ, bz) > thr);
+  bool mp0 = (_bamMaskAt(p0, bz) > thr);
+  bool mp1 = (_bamMaskAt(p1, bz) > thr);
+  if (mpMid) {
+    if (mp0 && mp1) return true;
+    if (mp0 && !mp1) {
+      p0 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.5, 1.0, true));
+      midXZ = (p0 + p1) * 0.5;
+      open0 = true; m0 = 0.0;
+    } else if (!mp0 && mp1) {
+      p1 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.0, 0.5, false));
+      midXZ = (p0 + p1) * 0.5;
+      open1 = true; m1 = 0.0;
+    }
+  } else if (uInteriorBand < 0.5) {
+    if (mp0 && !mp1) {
+      p0 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.0, 0.5, true));
+      midXZ = (p0 + p1) * 0.5;
+      open0 = true; m0 = 0.0;
+    } else if (!mp0 && mp1) {
+      p1 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.5, 1.0, false));
+      midXZ = (p0 + p1) * 0.5;
+      open1 = true; m1 = 0.0;
+    }
+  }
+  return false;
+}
+`;
+
+function createSliceCutUniforms(hdr, patchMaskTex, cadOffset, camNear) {
+  return {
+    uMinLayer: { value: 0.0 },
+    uMaxLayer: { value: Math.max(0, (hdr.layers?.length || 1) - 1) },
+    uPatchTopInclusive: { value: 0.0 },
+    uIsCut: { value: hdr.has_open_shell ? 1.0 : 0.0 },
+    uPatchActive: { value: 0.0 },
+    uPatchUseMask: { value: 0.0 },
+    uPatchMaskTex: { value: patchMaskTex },
+    uPatchCadOffset: { value: cadOffset },
+    uPatchGridMin: { value: new THREE.Vector3(0, 0, 0) },
+    uPatchGridInv: { value: new THREE.Vector3(1, 1, 1) },
+    uTotalLayers: { value: Math.max(1, hdr.layers?.length || 1) },
+    uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uPatchLayers: { value: new THREE.Vector2(0, 0) },
+    uProjScaleY: { value: 900.0 },
+    uCutNear: { value: (camNear || 3.0) + SLICE_CUTAWAY_CONSTS.CUT_NEAR_PAD },
+  };
+}
+
+function bindSliceCutUniforms(shaderUniforms, sliceCutUniforms, keys = null, extra = null) {
+  const list = keys || Object.keys(sliceCutUniforms);
+  for (const k of list) {
+    if (k in sliceCutUniforms) shaderUniforms[k] = sliceCutUniforms[k];
+  }
+  if (extra) Object.assign(shaderUniforms, extra);
+}
+
 export const sliceEngineMethods = {
   _disposeSlice3DMeshes() {
     if (!this.slice3d) return;
@@ -132,12 +318,13 @@ export const sliceEngineMethods = {
     const beadGeo = makeBeadGeometry(THREE);
     const jointGeo = makeJointCapGeometry(THREE, 24);
 
-    // Classify interior-only features (buried inside solid shells when >2..3 layers away from cut planes).
-    // Note: Gap infill is intentionally excluded because slicers place it on exposed Top/Bottom surfaces too!
+    // Classify interior-only features strictly from server-emitted taxonomy SSOT (hdr.interior_features).
+    const interiorFeatNames = new Set(
+      (Array.isArray(hdr.interior_features) ? hdr.interior_features : []).map((nm) => String(nm || '').toLowerCase())
+    );
     const interiorFeatSet = new Set();
     (hdr.feat_names || []).forEach((nm, fi) => {
-      const low = String(nm || '').toLowerCase();
-      if (low.includes('inner wall') || low.includes('sparse infill') || low.includes('internal solid')) {
+      if (interiorFeatNames.has(String(nm || '').toLowerCase())) {
         interiorFeatSet.add(fi);
       }
     });
@@ -152,44 +339,20 @@ export const sliceEngineMethods = {
     patchMaskTex.needsUpdate = true;
 
     // Shared dual-handle range + uncut-interior + zoom-patch 3D brick mask exclusion uniforms
-    const sliceCutUniforms = {
-      uMinLayer: { value: 0.0 },
-      uMaxLayer: { value: Math.max(0, (hdr.layers?.length || 1) - 1) },
-      uPatchTopInclusive: { value: 0.0 },
-      uIsCut: { value: hdr.has_open_shell ? 1.0 : 0.0 },
-      uPatchActive: { value: 0.0 },
-      uPatchUseMask: { value: 0.0 },
-      uPatchMaskTex: { value: patchMaskTex },
-      uPatchCadOffset: { value: new THREE.Vector3(cx - adx, cy - ady, cz) },
-      uPatchGridMin: { value: new THREE.Vector3(0, 0, 0) },
-      uPatchGridInv: { value: new THREE.Vector3(1, 1, 1) },
-      uTotalLayers: { value: Math.max(1, hdr.layers?.length || 1) },
-      uPatchBox: { value: new THREE.Vector4(0, 0, 0, 0) },
-      uPatchLayers: { value: new THREE.Vector2(0, 0) },
-      uProjScaleY: { value: 900.0 },
-      uCutNear: { value: (this.camera?.near || 3.0) + 0.65 },
-    };
+    const sliceCutUniforms = createSliceCutUniforms(
+      hdr,
+      patchMaskTex,
+      new THREE.Vector3(cx - adx, cy - ady, cz),
+      this.camera?.near
+    );
 
     const makeCompactBeadMat = (isInterior, isPatch = false) => {
       const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
       mat.onBeforeCompile = (shader) => {
-        shader.uniforms.uMinLayer = sliceCutUniforms.uMinLayer;
-        shader.uniforms.uMaxLayer = sliceCutUniforms.uMaxLayer;
-        shader.uniforms.uPatchTopInclusive = sliceCutUniforms.uPatchTopInclusive;
-        shader.uniforms.uIsCut = sliceCutUniforms.uIsCut;
-        shader.uniforms.uInteriorBand = { value: isInterior ? 1.0 : 0.0 };
-        shader.uniforms.uUsePatchMask = { value: isPatch ? 0.0 : 1.0 };
-        shader.uniforms.uPatchActive = sliceCutUniforms.uPatchActive;
-        shader.uniforms.uPatchUseMask = sliceCutUniforms.uPatchUseMask;
-        shader.uniforms.uPatchMaskTex = sliceCutUniforms.uPatchMaskTex;
-        shader.uniforms.uPatchCadOffset = sliceCutUniforms.uPatchCadOffset;
-        shader.uniforms.uPatchGridMin = sliceCutUniforms.uPatchGridMin;
-        shader.uniforms.uPatchGridInv = sliceCutUniforms.uPatchGridInv;
-        shader.uniforms.uTotalLayers = sliceCutUniforms.uTotalLayers;
-        shader.uniforms.uPatchBox = sliceCutUniforms.uPatchBox;
-        shader.uniforms.uPatchLayers = sliceCutUniforms.uPatchLayers;
-        shader.uniforms.uProjScaleY = sliceCutUniforms.uProjScaleY;
-        shader.uniforms.uCutNear = sliceCutUniforms.uCutNear;
+        bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, null, {
+          uInteriorBand: { value: isInterior ? 1.0 : 0.0 },
+          uUsePatchMask: { value: isPatch ? 0.0 : 1.0 },
+        });
         shader.vertexShader = shader.vertexShader
           .replace(
             '#include <common>',
@@ -199,31 +362,9 @@ export const sliceEngineMethods = {
             attribute vec4 aCol;
             attribute vec2 aMiter;
             attribute float aCapX;
-            uniform float uMinLayer;
-            uniform float uMaxLayer;
-            uniform float uPatchTopInclusive;
-            uniform float uIsCut;
-            uniform float uInteriorBand;
-            uniform float uUsePatchMask;
-            uniform float uPatchActive;
-            uniform float uPatchUseMask;
-            uniform sampler2D uPatchMaskTex;
-            uniform vec3 uPatchCadOffset;
-            uniform vec3 uPatchGridMin;
-            uniform vec3 uPatchGridInv;
-            uniform float uTotalLayers;
-            uniform vec4 uPatchBox;
-            uniform vec2 uPatchLayers;
-            uniform float uProjScaleY;
-            uniform float uCutNear;
-            float _bamMaskAt(vec2 wxz, float bz) {
-              vec2 cp = vec2(wxz.x + uPatchCadOffset.x, uPatchCadOffset.y - wxz.y);
-              vec2 gxy = clamp(floor((cp - uPatchGridMin.xy) * uPatchGridInv.xy), vec2(0.0), vec2(15.0));
-              float bid = bz * 256.0 + gxy.y * 16.0 + gxy.x;
-              float tx = mod(bid, 64.0);
-              float ty = floor(bid / 64.0);
-              return texture2D(uPatchMaskTex, vec2((tx + 0.5) / 64.0, (ty + 0.5) / 64.0)).r;
-            }`
+            ${GLSL_BRICK_MASK_UNIFORMS}
+            ${GLSL_SLICE_CUTAWAY_HELPERS}
+            ${GLSL_BRICK_MASK_HELPERS}`
           )
           .replace(
             '#include <color_vertex>',
@@ -242,10 +383,10 @@ export const sliceEngineMethods = {
             float _yMid = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
-            bool _open0 = (aMiter.x > 0.992);
-            bool _open1 = (aMiter.y > 0.992);
-            float _m0 = _open0 ? 0.0 : (aMiter.x * 3.048);
-            float _m1 = _open1 ? 0.0 : (aMiter.y * 3.048);
+            bool _open0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            bool _open1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            float _m0 = _open0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
+            float _m1 = _open1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _beadFade = 1.0;
             float _cutSide = 0.0;
             bool _isCutFace = false;
@@ -253,114 +394,25 @@ export const sliceEngineMethods = {
             float _d1 = 0.0;
             bool _cut0 = false;
             bool _cut1 = false;
-            if (!_bamCulled && uUsePatchMask > 0.5 && uPatchActive > 0.5 && _li >= uPatchLayers.x && _li <= uPatchLayers.y) {
-              if (_midXZ.x >= uPatchBox.x && _midXZ.x <= uPatchBox.z && _midXZ.y >= uPatchBox.y && _midXZ.y <= uPatchBox.w) {
-                if (uPatchUseMask > 0.5) {
-                  // Evaluate 3D brick mask BEFORE cutaway trimming (matching server midpoint indexing):
-                  //  - All 3 points patched -> cull completely.
-                  //  - Midpoint unpatched -> hiResPatch does not own this segment -> keep intact (no floating top layers!).
-                  //  - Midpoint patched, one endpoint in unpatched brick -> clip away the patched half right at
-                  //    the brick boundary (5-step bisection) so coarse base chords NEVER poke through smooth
-                  //    hiResPatch curves while unpatched boundary stubs stay 100% hole-free!
-                  float _bz = min(15.0, floor((_li * 16.0 + 0.001) / max(1.0, uTotalLayers)));
-                  float _thr = (uInteriorBand < 0.5) ? 0.25 : 0.75;
-                  bool _mpMid = (_bamMaskAt(_midXZ, _bz) > _thr);
-                  bool _mp0 = (_bamMaskAt(_p0, _bz) > _thr);
-                  bool _mp1 = (_bamMaskAt(_p1, _bz) > _thr);
-                  if (_mpMid) {
-                    if (_mp0 && _mp1) {
-                      _bamCulled = true;
-                    } else if (_mp0 && !_mp1) {
-                      float _lo = 0.5, _hi = 1.0;
-                      for (int _bi = 0; _bi < 5; _bi++) {
-                        float _tm = 0.5 * (_lo + _hi);
-                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _lo = _tm; else _hi = _tm;
-                      }
-                      _p0 = mix(_p0, _p1, _hi);
-                      _midXZ = (_p0 + _p1) * 0.5;
-                      _open0 = true; _m0 = 0.0;
-                    } else if (!_mp0 && _mp1) {
-                      float _lo = 0.0, _hi = 0.5;
-                      for (int _bi = 0; _bi < 5; _bi++) {
-                        float _tm = 0.5 * (_lo + _hi);
-                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _hi = _tm; else _lo = _tm;
-                      }
-                      _p1 = mix(_p0, _p1, _lo);
-                      _midXZ = (_p0 + _p1) * 0.5;
-                      _open1 = true; _m1 = 0.0;
-                    }
-                  } else if (uInteriorBand < 0.5) {
-                    // For curved shell walls whose midpoint sits just outside a patched brick, also clip any
-                    // endpoint poking into the patched brick so coarse chords never bleed through concave walls!
-                    if (_mp0 && !_mp1) {
-                      float _lo = 0.0, _hi = 0.5;
-                      for (int _bi = 0; _bi < 5; _bi++) {
-                        float _tm = 0.5 * (_lo + _hi);
-                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _lo = _tm; else _hi = _tm;
-                      }
-                      _p0 = mix(_p0, _p1, _hi);
-                      _midXZ = (_p0 + _p1) * 0.5;
-                      _open0 = true; _m0 = 0.0;
-                    } else if (!_mp0 && _mp1) {
-                      float _lo = 0.5, _hi = 1.0;
-                      for (int _bi = 0; _bi < 5; _bi++) {
-                        float _tm = 0.5 * (_lo + _hi);
-                        if (_bamMaskAt(mix(_p0, _p1, _tm), _bz) > _thr) _hi = _tm; else _lo = _tm;
-                      }
-                      _p1 = mix(_p0, _p1, _lo);
-                      _midXZ = (_p0 + _p1) * 0.5;
-                      _open1 = true; _m1 = 0.0;
-                    }
-                  }
-                } else {
-                  _bamCulled = true;
-                }
-              }
+            if (!_bamCulled) {
+              _bamCulled = _bamApplyBrickMaskClip(_p0, _p1, _midXZ, _li, _open0, _open1, _m0, _m1);
             }
             if (!_bamCulled) {
-              // 1. Exact synchronized shared-vertex cutaway handoff:
-              //    Both neighbors sharing vertex V evaluate the EXACT SAME depth threshold
-              //    T(V) = uCutNear + 0.5*|m_V|*w + 0.025 (zero angle mismatch -> zero seam cracks!).
-              //    The front neighbor drops iff its far end V satisfies d(V) <= T(V), and the back
-              //    neighbor reconstructs the front neighbor's exact direction from (u, perp, m_V)
-              //    to flip to a crisp flat cut at the exact same float instant (while keeping crests welded!).
-              _d0 = -(modelViewMatrix[0].z * _p0.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p0.y + modelViewMatrix[3].z);
-              _d1 = -(modelViewMatrix[0].z * _p1.x + modelViewMatrix[1].z * _yMid + modelViewMatrix[2].z * _p1.y + modelViewMatrix[3].z);
-              float _t0 = uCutNear + (_open0 ? 0.020 : (0.50 * abs(_m0) * _segW + 0.025));
-              float _t1 = uCutNear + (_open1 ? 0.020 : (0.50 * abs(_m1) * _segW + 0.025));
-              if (_d0 <= _d1) {
-                if (_d1 <= _t1) {
-                  _bamCulled = true;
-                } else if (_d0 < uCutNear) {
-                  float _tCut = clamp((uCutNear - _d0) / max(1e-4, _d1 - _d0), 0.0, 0.995);
-                  _p0 = mix(_p0, _p1, _tCut);
+              // Synchronized shared-vertex cutaway handoff via canonical GLSL_SLICE_CUTAWAY_HELPERS
+              _d0 = _bamViewDepth(vec3(_p0.x, _yMid, _p0.y));
+              _d1 = _bamViewDepth(vec3(_p1.x, _yMid, _p1.y));
+              float _tCut0 = 0.0;
+              float _tCut1 = 1.0;
+              _bamCulled = _bamEvalBeadCutaway(_p0, _p1, _d0, _d1, _open0, _open1, _m0, _m1, _segW, _tCut0, _tCut1, _cut0, _cut1);
+              if (!_bamCulled) {
+                if (_cut0 && _tCut0 > 0.0) {
+                  _p0 = mix(_p0, _p1, _tCut0);
                   _d0 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
-                  _cut0 = true;
-                } else if (_d0 <= _t0 && !_open0) {
-                  vec2 _du = normalize(_p1 - _p0);
-                  vec2 _dp = vec2(-_du.y, _du.x);
-                  float _inv = 1.0 / (1.0 + _m0 * _m0);
-                  vec2 _uPrev = ((1.0 - _m0 * _m0) * _inv) * _du - ((2.0 * _m0) * _inv) * _dp;
-                  vec2 _camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
-                  if (dot(-_uPrev, _camFwdXZ) <= 0.0) _cut0 = true;
-                }
-              } else {
-                if (_d0 <= _t0) {
-                  _bamCulled = true;
-                } else if (_d1 < uCutNear) {
-                  float _tCut = clamp((uCutNear - _d1) / max(1e-4, _d0 - _d1), 0.0, 0.995);
-                  _p1 = mix(_p1, _p0, _tCut);
+                } else if (_cut1 && _tCut1 < 1.0) {
+                  _p1 = mix(_p0, _p1, _tCut1);
                   _d1 = uCutNear;
                   _midXZ = (_p0 + _p1) * 0.5;
-                  _cut1 = true;
-                } else if (_d1 <= _t1 && !_open1) {
-                  vec2 _du = normalize(_p1 - _p0);
-                  vec2 _dp = vec2(-_du.y, _du.x);
-                  float _inv = 1.0 / (1.0 + _m1 * _m1);
-                  vec2 _uNext = ((1.0 - _m1 * _m1) * _inv) * _du - ((2.0 * _m1) * _inv) * _dp;
-                  vec2 _camFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
-                  if (dot(_uNext, _camFwdXZ) <= 0.0) _cut1 = true;
                 }
               }
             }
@@ -419,18 +471,12 @@ export const sliceEngineMethods = {
             if (!_bamCulled) {
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
-              float _weldOv = (uUsePatchMask < 0.5) ? 0.004 : 0.010;
+              float _weldOv = (uUsePatchMask < 0.5) ? ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : ${SLICE_CUTAWAY_CONSTS.WELD_OV_COARSE};
               float _ov0 = (!_cut0 && !_open0) ? -_weldOv : 0.0;
               float _ov1 = (!_cut1 && !_open1) ?  _weldOv : 0.0;
               float _x0 = -0.5 * _segLen + _m0 * _lz;
               float _x1 =  0.5 * _segLen + _m1 * _lz;
-              // Clamp ONLY the retracting concave inner side when short segments cross over —
-              // keeps outer convex miter 100% vertex-welded (zero cracks!) while preventing bow-tie inversion!
-              if (_x0 > _x1) {
-                float _xm = 0.5 * (_x0 + _x1);
-                _x0 = _xm - 0.0005;
-                _x1 = _xm + 0.0005;
-              }
+              _bamClampMiterBowtie(_x0, _x1);
               float _lx = (position.x < 0.0) ? (_x0 + _ov0) : (_x1 + _ov1);
               transformed = vec3(
                 _midXZ.x + _u.x * _lx + _perp.x * _lz,
@@ -442,10 +488,10 @@ export const sliceEngineMethods = {
           .replace(
             '#include <project_vertex>',
             `#include <project_vertex>
-            if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+            if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v29' : (isInterior ? 'compact-bead-int-v29' : 'compact-bead-shell-v29'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v30' : (isInterior ? 'compact-bead-int-v30' : 'compact-bead-shell-v30'));
       return mat;
     };
 
@@ -675,13 +721,13 @@ export const sliceEngineMethods = {
       clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     topMat.onBeforeCompile = (shader) => {
-      shader.uniforms.uCutNear = sliceCutUniforms.uCutNear;
+      bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear']);
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
           attribute vec2 aMiter;
-          uniform float uCutNear;`
+          ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
           '#include <begin_vertex>',
@@ -695,44 +741,17 @@ export const sliceEngineMethods = {
             float _tW = max(0.05, length(instanceMatrix[2].xyz));
             vec3 _tp0 = _tc - _thx;
             vec3 _tp1 = _tc + _thx;
-            float _td0 = -(modelViewMatrix[0].z * _tp0.x + modelViewMatrix[1].z * _tp0.y + modelViewMatrix[2].z * _tp0.z + modelViewMatrix[3].z);
-            float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
-            bool _tOpen0 = (aMiter.x > 0.992);
-            bool _tOpen1 = (aMiter.y > 0.992);
-            float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * 3.048);
-            float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * 3.048);
-            bool _tCut0 = false;
-            bool _tCut1 = false;
+            float _td0 = _bamViewDepth(_tp0);
+            float _td1 = _bamViewDepth(_tp1);
+            bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
+            float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _tu0 = 0.0;
             float _tu1 = 1.0;
-            float _tt0 = uCutNear + (_tOpen0 ? 0.020 : (0.50 * abs(_tm0) * _tW + 0.025));
-            float _tt1 = uCutNear + (_tOpen1 ? 0.020 : (0.50 * abs(_tm1) * _tW + 0.025));
-            vec2 _tdu = _tvx.xz / _tLen;
-            vec2 _tdp = vec2(-_tdu.y, _tdu.x);
-            vec2 _tCamFwdXZ = vec2(-modelViewMatrix[0].z, -modelViewMatrix[2].z);
-            if (_td0 <= _td1) {
-              if (_td1 <= _tt1) {
-                _topCulled = true;
-              } else if (_td0 < uCutNear) {
-                _tu0 = clamp((uCutNear - _td0) / max(1e-4, _td1 - _td0), 0.0, 0.995);
-                _tCut0 = true;
-              } else if (_td0 <= _tt0 && !_tOpen0) {
-                float _inv = 1.0 / (1.0 + _tm0 * _tm0);
-                vec2 _uPrev = ((1.0 - _tm0 * _tm0) * _inv) * _tdu - ((2.0 * _tm0) * _inv) * _tdp;
-                if (dot(-_uPrev, _tCamFwdXZ) <= 0.0) _tCut0 = true;
-              }
-            } else {
-              if (_td0 <= _tt0) {
-                _topCulled = true;
-              } else if (_td1 < uCutNear) {
-                _tu1 = 1.0 - clamp((uCutNear - _td1) / max(1e-4, _td0 - _td1), 0.0, 0.995);
-                _tCut1 = true;
-              } else if (_td1 <= _tt1 && !_tOpen1) {
-                float _inv = 1.0 / (1.0 + _tm1 * _tm1);
-                vec2 _uNext = ((1.0 - _tm1 * _tm1) * _inv) * _tdu - ((2.0 * _tm1) * _inv) * _tdp;
-                if (dot(_uNext, _tCamFwdXZ) <= 0.0) _tCut1 = true;
-              }
-            }
+            bool _tCut0 = false;
+            bool _tCut1 = false;
+            _topCulled = _bamEvalBeadCutaway(_tp0.xz, _tp1.xz, _td0, _td1, _tOpen0, _tOpen1, _tm0, _tm1, _tW, _tu0, _tu1, _tCut0, _tCut1);
             if (!_topCulled) {
               if (_tCut0) _tm0 = 0.0;
               if (_tCut1) _tm1 = 0.0;
@@ -743,17 +762,11 @@ export const sliceEngineMethods = {
             }
             if (!_topCulled) {
               float _tlz = position.z * _tW;
-              float _tOv0 = (!_tCut0 && !_tOpen0) ? -0.004 : 0.0;
-              float _tOv1 = (!_tCut1 && !_tOpen1) ?  0.004 : 0.0;
+              float _tOv0 = (!_tCut0 && !_tOpen0) ? -${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : 0.0;
+              float _tOv1 = (!_tCut1 && !_tOpen1) ?  ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : 0.0;
               float _tx0 = (_tu0 - 0.5) * _tLen + _tm0 * _tlz;
               float _tx1 = (_tu1 - 0.5) * _tLen + _tm1 * _tlz;
-              // Clamp ONLY the retracting concave inner side so short corner bridge segments stay
-              // 100% vertex-welded on their outer convex edge (zero miter cracks!) with zero bow-tie flip!
-              if (_tx0 > _tx1) {
-                float _txm = 0.5 * (_tx0 + _tx1);
-                _tx0 = _txm - 0.0005;
-                _tx1 = _txm + 0.0005;
-              }
+              _bamClampMiterBowtie(_tx0, _tx1);
               float _tlx = (position.x < 0.0) ? (_tx0 + _tOv0) : (_tx1 + _tOv1);
               transformed.x = _tlx / _tLen;
             }
@@ -762,10 +775,10 @@ export const sliceEngineMethods = {
         .replace(
           '#include <project_vertex>',
           `#include <project_vertex>
-          if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+          if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v3';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v4';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
@@ -781,13 +794,13 @@ export const sliceEngineMethods = {
       clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     topJointMat.onBeforeCompile = (shader) => {
-      shader.uniforms.uCutNear = sliceCutUniforms.uCutNear;
+      bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear']);
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
           attribute vec4 aJointAdj;
-          uniform float uCutNear;`
+          ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
           '#include <begin_vertex>',
@@ -797,12 +810,12 @@ export const sliceEngineMethods = {
           #ifdef USE_INSTANCING
             vec3 _jc = instanceMatrix[3].xyz;
             float _jw = max(0.05, length(instanceMatrix[0].xyz));
-            float _jd = -(modelViewMatrix[0].z * _jc.x + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * _jc.z + modelViewMatrix[3].z);
-            if (_jd <= uCutNear + 0.005) {
+            float _jd = _bamViewDepth(_jc);
+            if (_jd <= uCutNear + ${SLICE_CUTAWAY_CONSTS.JOINT_CUT_EPS}) {
               _jointCulled = true;
             } else {
-              float _dPrev = -(modelViewMatrix[0].z * aJointAdj.x + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * aJointAdj.y + modelViewMatrix[3].z);
-              float _dNext = -(modelViewMatrix[0].z * aJointAdj.z + modelViewMatrix[1].z * _jc.y + modelViewMatrix[2].z * aJointAdj.w + modelViewMatrix[3].z);
+              float _dPrev = _bamViewDepth(vec3(aJointAdj.x, _jc.y, aJointAdj.y));
+              float _dNext = _bamViewDepth(vec3(aJointAdj.z, _jc.y, aJointAdj.w));
               if (min(_dPrev, _dNext) < uCutNear) {
                 float _minRem = 1e6;
                 if (_dPrev < uCutNear) {
@@ -837,10 +850,10 @@ export const sliceEngineMethods = {
           if (_jointNearCut && mvPosition.z > -uCutNear) {
             mvPosition.z = -uCutNear;
           }
-          gl_Position = _jointCulled ? vec4(2.0, 2.0, 2.0, 1.0) : (projectionMatrix * mvPosition);`
+          gl_Position = _jointCulled ? ${GLSL_CULL_CLIP_POS} : (projectionMatrix * mvPosition);`
         );
     };
-    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v6';
+    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v7';
     const maxTopJoints = Math.max(1, Math.min(maxLaySegs * 2, isMob ? 75000 : 180000));
     const topJointAdjAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 4), 4);
     jointGeo.setAttribute('aJointAdj', topJointAdjAttr);

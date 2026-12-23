@@ -20,12 +20,65 @@ let currentMeta = {
   ts: Date.now(),
 };
 
+const JANK_FRAME_MS = 33.4;
+const RAF_WINDOW_SIZE = 120;
+
 let lastPersistAt = 0;
 let slowFrames = 0;
 let slowFrameSumMs = 0;
 let slowFrameMaxMs = 0;
 let slowRenderMaxMs = 0;
 let lastSlowReportAt = 0;
+
+const rafWindow = [];
+let rafWriteIdx = 0;
+let totalRenderedFrames = 0;
+let jankFrames = 0;
+let maxRafDeltaMs = 0;
+let lastRenderMs = 0;
+let maxRenderMs = 0;
+let lastGpuRender = { calls: 0, triangles: 0 };
+let lastGpuMemory = { geometries: 0, textures: 0 };
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return Math.round(sorted[idx] * 10) / 10;
+}
+
+export function resetRenderTelemetry() {
+  rafWindow.length = 0;
+  rafWriteIdx = 0;
+  totalRenderedFrames = 0;
+  jankFrames = 0;
+  maxRafDeltaMs = 0;
+  lastRenderMs = 0;
+  maxRenderMs = 0;
+  lastGpuRender = { calls: 0, triangles: 0 };
+  lastGpuMemory = { geometries: 0, textures: 0 };
+  slowFrames = 0;
+  slowFrameSumMs = 0;
+  slowFrameMaxMs = 0;
+  slowRenderMaxMs = 0;
+  lastSlowReportAt = 0;
+}
+
+export function getRenderTelemetrySnapshot() {
+  const sorted = rafWindow.slice().sort((a, b) => a - b);
+  return {
+    frames: totalRenderedFrames,
+    rafSamples: sorted.length,
+    p50Ms: percentile(sorted, 0.5),
+    p95Ms: percentile(sorted, 0.95),
+    maxMs: Math.round(maxRafDeltaMs * 10) / 10,
+    jankFrames,
+    jankThresholdMs: JANK_FRAME_MS,
+    lastRenderMs: Math.round(lastRenderMs * 10) / 10,
+    maxRenderMs: Math.round(maxRenderMs * 10) / 10,
+    render: { calls: lastGpuRender.calls, triangles: lastGpuRender.triangles },
+    memory: { geometries: lastGpuMemory.geometries, textures: lastGpuMemory.textures },
+  };
+}
 
 function persistSession(force = false) {
   const now = Date.now();
@@ -74,25 +127,79 @@ export function setTelemetryBreadcrumb(patch = {}, { forcePersist = false } = {}
 }
 
 export function recordRenderFrame(renderMs, frameDtMs = 0, ctx = null) {
-  const effMs = Math.max(renderMs || 0, frameDtMs || 0);
+  totalRenderedFrames += 1;
+  const rMs = Number.isFinite(renderMs) && renderMs >= 0 ? renderMs : 0;
+  const dtMs = Number.isFinite(frameDtMs) && frameDtMs > 0 ? frameDtMs : 0;
+  lastRenderMs = rMs;
+  if (rMs > maxRenderMs) maxRenderMs = rMs;
+  if (dtMs > 0) {
+    if (rafWindow.length < RAF_WINDOW_SIZE) {
+      rafWindow.push(dtMs);
+    } else {
+      rafWindow[rafWriteIdx] = dtMs;
+      rafWriteIdx = (rafWriteIdx + 1) % RAF_WINDOW_SIZE;
+    }
+    if (dtMs > maxRafDeltaMs) maxRafDeltaMs = dtMs;
+    if (dtMs > JANK_FRAME_MS) jankFrames += 1;
+  }
+
+  const info = ctx?.rendererInfo || null;
+  if (info?.render) {
+    lastGpuRender = {
+      calls: Number(info.render.calls) || 0,
+      triangles: Number(info.render.triangles) || 0,
+    };
+  } else if (ctx && (ctx.draw_calls != null || ctx.triangles != null)) {
+    lastGpuRender = {
+      calls: Number(ctx.draw_calls) || 0,
+      triangles: Number(ctx.triangles) || 0,
+    };
+  }
+  if (info?.memory) {
+    lastGpuMemory = {
+      geometries: Number(info.memory.geometries) || 0,
+      textures: Number(info.memory.textures) || 0,
+    };
+  } else if (ctx && (ctx.geometries != null || ctx.textures != null)) {
+    lastGpuMemory = {
+      geometries: Number(ctx.geometries) || 0,
+      textures: Number(ctx.textures) || 0,
+    };
+  }
+
+  const effMs = Math.max(rMs, dtMs);
   if (effMs >= 48) {
     slowFrames += 1;
     slowFrameSumMs += effMs;
     if (effMs > slowFrameMaxMs) slowFrameMaxMs = effMs;
-    if ((renderMs || 0) > slowRenderMaxMs) slowRenderMaxMs = renderMs || 0;
+    if (rMs > slowRenderMaxMs) slowRenderMaxMs = rMs;
     const now = Date.now();
     if (slowFrames >= 6 && now - lastSlowReportAt > 10000) {
       lastSlowReportAt = now;
       const avgMs = slowFrameSumMs / Math.max(1, slowFrames);
+      const snap = getRenderTelemetrySnapshot();
+      const extra = {};
+      if (ctx) {
+        for (const [k, v] of Object.entries(ctx)) {
+          if (k !== 'rendererInfo') extra[k] = v;
+        }
+      }
       reportTelemetry('slow_frames', {
         count: slowFrames,
         fps: Math.round((1000 / Math.max(1, avgMs)) * 10) / 10,
         avg_frame_ms: Math.round(avgMs),
         max_frame_ms: Math.round(slowFrameMaxMs),
         max_render_ms: Math.round(slowRenderMaxMs),
+        p50_frame_ms: snap.p50Ms,
+        p95_frame_ms: snap.p95Ms,
+        jank_frames: snap.jankFrames,
+        draw_calls: snap.render.calls,
+        triangles: snap.render.triangles,
+        geometries: snap.memory.geometries,
+        textures: snap.memory.textures,
         active_layer: currentMeta.active_layer,
         min_layer: currentMeta.min_layer,
-        ...(ctx || {}),
+        ...extra,
       });
       slowFrames = 0;
       slowFrameSumMs = 0;
@@ -111,6 +218,7 @@ export function recordRenderFrame(renderMs, frameDtMs = 0, ctx = null) {
 
 export function initTelemetry() {
   if (typeof window === 'undefined') return;
+  window.__bamTelemetrySummary = getRenderTelemetrySnapshot;
   // Detect abrupt previous-session termination (classic iOS Safari Jetsam OOM kill)
   try {
     const raw = localStorage.getItem(STORAGE_KEY);

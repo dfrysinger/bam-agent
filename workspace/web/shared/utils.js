@@ -139,6 +139,27 @@ export function expandRigidObjectIds(ids, partsMeta) {
   return out;
 }
 
+export function translateCameraTargetRigid(camPos, target, nextTarget) {
+  const nx = Number(nextTarget.x);
+  const ny = Number(nextTarget.y);
+  const nz = Number(nextTarget.z);
+  const dx = nx - Number(target.x);
+  const dy = ny - Number(target.y);
+  const dz = nz - Number(target.z);
+  return {
+    pos: {
+      x: Number(camPos.x) + dx,
+      y: Number(camPos.y) + dy,
+      z: Number(camPos.z) + dz,
+    },
+    target: {
+      x: nx,
+      y: ny,
+      z: nz,
+    },
+  };
+}
+
 export function showToast(msg, opts = 2400) {
   if (typeof document === 'undefined') return;
   const el = document.getElementById('toast');

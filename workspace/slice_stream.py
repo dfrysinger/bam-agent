@@ -38,11 +38,14 @@ FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
 FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
 FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
 
-_INTERIOR_FEATS = frozenset((
+S3D_SCHEMA_VERSION = "s3d_v5_i16_v2"
+
+INTERIOR_FEATURES = frozenset((
     "Inner wall",
     "Sparse infill",
     "Internal solid infill",
 ))
+_INTERIOR_FEATS = INTERIOR_FEATURES
 _OUTER_FEATS = frozenset((
     "Outer wall",
     "Overhang wall",
@@ -183,6 +186,7 @@ def build_slice_meta(p, rep=None, plate_id=None):
         "filament_vendors": p["config"].get("filament_vendor") or [],
         "feat_names": FEAT_LIST,
         "feat_colors": FEAT_HEX,
+        "interior_features": sorted(INTERIOR_FEATURES),
         "lint": rep,
     }
 
@@ -248,7 +252,7 @@ def _s3d_disk_cache_path(cache_dir, file_sig, plate_num, mesh_bbox):
     if not cache_dir or not file_sig:
         return None
     ab_sig = tuple(round(v, 1) for v in mesh_bbox) if mesh_bbox else None
-    ck_raw = f"s3d_v5_i16|{file_sig}|{plate_num or 1}|{ab_sig}"
+    ck_raw = f"{S3D_SCHEMA_VERSION}|{file_sig}|{plate_num or 1}|{ab_sig}"
     ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
     return os.path.join(cache_dir, f"s3d_{ck_h}.v4.bin")
 
@@ -611,6 +615,7 @@ def pack_slice_3d(
         "width_range": [round(w_lo, 2), round(w_hi, 2)],
         "feat_names": FEAT_LIST,
         "feat_colors": FEAT_HEX,
+        "interior_features": sorted(INTERIOR_FEATURES),
         "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
         "filament_types": p["config"].get("filament_type") or [],
         "filament_vendors": p["config"].get("filament_vendor") or [],
@@ -704,7 +709,7 @@ def ensure_region_grid(p):
                 by = gn - 1
             bid = z_off | (by << 4) | bx
             slen = abs(x1_s - x0_s) + abs(y1_s - y0_s)
-            if feat in _INTERIOR_FEATS:
+            if feat in INTERIOR_FEATURES:
                 bdict = int_bricks[bid]
                 if bdict is None:
                     int_bricks[bid] = {li: [s]}

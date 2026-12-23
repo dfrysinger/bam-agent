@@ -279,6 +279,46 @@ class ArchGuardsTest(unittest.TestCase):
             "workspace.slice_stream.VIEW_SKIP_FEATURES must alias gcode_inspect.parser.VIEW_SKIP_FEATURES",
         )
 
+    def test_guard1_interior_features_ssot(self):
+        from workspace import server as ws_server, slice_stream
+
+        self.assertIsInstance(slice_stream.INTERIOR_FEATURES, frozenset)
+        self.assertTrue(slice_stream.INTERIOR_FEATURES)
+        self.assertIs(
+            slice_stream._INTERIOR_FEATS,
+            slice_stream.INTERIOR_FEATURES,
+            "slice_stream._INTERIOR_FEATS must alias slice_stream.INTERIOR_FEATURES",
+        )
+        self.assertIs(
+            ws_server._INTERIOR_FEATS,
+            slice_stream.INTERIOR_FEATURES,
+            "workspace.server._INTERIOR_FEATS must alias slice_stream.INTERIOR_FEATURES",
+        )
+
+        # Frontend JS must NEVER hardcode a duplicate interiorFeatSet literal list or feature names
+        bad_set_literal = []
+        bad_feat_literal = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            if re.search(r"\binteriorFeatSet\s*=\s*new\s+Set\s*\(\s*\[", clean):
+                bad_set_literal.append(rel)
+            if re.search(r"""['"](?:inner wall|sparse infill|internal solid(?:\s+infill)?)['"]""", clean, re.I):
+                bad_feat_literal.append(rel)
+        self.assertEqual(
+            bad_set_literal,
+            [],
+            f"workspace/web/ must NOT hardcode interiorFeatSet = new Set([...]); use server metadata: {bad_set_literal}",
+        )
+        self.assertEqual(
+            bad_feat_literal,
+            [],
+            f"workspace/web/ must NOT hardcode interior feature-name literals; use hdr.interior_features: {bad_feat_literal}",
+        )
+        with open(os.path.join(WEB_DIR, "three", "slice_engine.js"), "r", encoding="utf-8") as fh:
+            self.assertIn("interior_features", _strip_js_comments(fh.read()))
+
     # ==================== GUARD 2: STYLES.CSS INVARIANTS ====================
 
     def test_guard2_styles_css_z_index_tokens_and_no_fixed_root(self):

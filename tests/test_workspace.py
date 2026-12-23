@@ -930,6 +930,45 @@ def test_webkit_video_head_range_and_cache_headers(tmp_path):
         srv.server_close()
 
 
+def test_s3d_schema_version_and_interior_features_ssot(tmp_path):
+    """H2: S3D_SCHEMA_VERSION drives disk cache path and interior_features is emitted in slice_meta & slice_3d_payload."""
+    import hashlib
+    from workspace import slice_stream
+
+    # 1. _s3d_disk_cache_path must hash S3D_SCHEMA_VERSION (invalidating pre-H2 s3d_v5_i16 cache files)
+    assert slice_stream.S3D_SCHEMA_VERSION == "s3d_v5_i16_v2"
+    cache_dir = str(tmp_path / "cache")
+    file_sig = "demo.3mf:1234:999"
+    mesh_bbox = (10.12, 20.34, 0.0, 50.56, 60.78, 12.0)
+    got_path = slice_stream._s3d_disk_cache_path(cache_dir, file_sig, 2, mesh_bbox)
+    ab_sig = tuple(round(v, 1) for v in mesh_bbox)
+    expected_raw = f"{slice_stream.S3D_SCHEMA_VERSION}|{file_sig}|2|{ab_sig}"
+    expected_h = hashlib.sha256(expected_raw.encode("utf-8")).hexdigest()[:20]
+    assert got_path == os.path.join(cache_dir, f"s3d_{expected_h}.v4.bin")
+
+    legacy_raw = f"s3d_v5_i16|{file_sig}|2|{ab_sig}"
+    legacy_h = hashlib.sha256(legacy_raw.encode("utf-8")).hexdigest()[:20]
+    assert expected_h != legacy_h
+
+    # 2. Both hub.slice_meta() and hub.slice_3d_payload()'s JSON header emit sorted(INTERIOR_FEATURES)
+    f3mf = _make_cube_3mf(tmp_path / "h2_ssot.3mf")
+    hub = ws_server.WorkspaceHub()
+    hub.open_file(f3mf, mode="slice")
+
+    expected_interior = sorted(slice_stream.INTERIOR_FEATURES)
+    assert expected_interior == ["Inner wall", "Internal solid infill", "Sparse infill"]
+
+    meta = hub.slice_meta()
+    assert meta is not None
+    assert meta.get("interior_features") == expected_interior
+
+    raw_3d = hub.slice_3d_payload()
+    assert isinstance(raw_3d, (bytes, bytearray)) and len(raw_3d) > 4
+    hdr_len = struct.unpack_from("<I", raw_3d, 0)[0]
+    hdr_3d = json.loads(raw_3d[4:4 + hdr_len].decode("utf-8"))
+    assert hdr_3d.get("interior_features") == expected_interior
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -944,6 +983,7 @@ if __name__ == "__main__":
         test_printer_dashboard_endpoint_returns_valid_urls,
         test_state_rev_monotonic_and_plate_view_keys_reset,
         test_webkit_video_head_range_and_cache_headers,
+        test_s3d_schema_version_and_interior_features_ssot,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

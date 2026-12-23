@@ -5,10 +5,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { reportTelemetry, setTelemetryBreadcrumb, recordRenderFrame } from './telemetry.js';
-import { expandRigidObjectIds } from './shared/utils.js';
+import { expandRigidObjectIds, translateCameraTargetRigid } from './shared/utils.js';
 import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry.js';
 import { pinLayerMethods } from './three/pin_layer.js';
-import { sliceEngineMethods } from './three/slice_engine.js';
+import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
 
 const DEFAULT_FINISHES = {
@@ -718,8 +718,8 @@ export class AssemblyView {
       this.camera.updateProjectionMatrix();
     }
     if (this.slice3d?.sliceCutUniforms?.uCutNear) {
-      // Keep trimmed solid bead ends 0.65mm past camera.near so NO bead triangle is ever sliced hollow!
-      this.slice3d.sliceCutUniforms.uCutNear.value = this.camera.near + 0.65;
+      // Keep trimmed solid bead ends past camera.near using canonical SLICE_CUTAWAY_CONSTS.CUT_NEAR_PAD
+      this.slice3d.sliceCutUniforms.uCutNear.value = this.camera.near + SLICE_CUTAWAY_CONSTS.CUT_NEAR_PAD;
     }
     // Automatically expose inner walls & infill when the camera cutaway intersects an uncut full slice model!
     const camCutting = (this.view3dMode !== 'model') && !!this.slice3d?.bboxBox && (distToContent <= near + 4.0);
@@ -737,7 +737,7 @@ export class AssemblyView {
       const isCut = Boolean(s.hdr.has_open_shell) || (s.layerIdx < lastIdx) || ((s.minLayerIdx || 0) > 0) || !!this._camCutting;
       s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
       if (s.sliceCutUniforms.uCutNear) {
-        s.sliceCutUniforms.uCutNear.value = (this.camera?.near || 3.0) + 0.65;
+        s.sliceCutUniforms.uCutNear.value = (this.camera?.near || 3.0) + SLICE_CUTAWAY_CONSTS.CUT_NEAR_PAD;
       }
     }
     this.markDirty(2);
@@ -819,8 +819,13 @@ export class AssemblyView {
     const move = new THREE.Vector3()
       .addScaledVector(right, -clampedDx * worldPerPx)
       .addScaledVector(up, clampedDy * worldPerPx);
-    this.camera.position.add(move);
-    this.controls.target.add(move);
+    const rigid = translateCameraTargetRigid(
+      this.camera.position,
+      this.controls.target,
+      this.controls.target.clone().add(move)
+    );
+    this.camera.position.set(rigid.pos.x, rigid.pos.y, rigid.pos.z);
+    this.controls.target.set(rigid.target.x, rigid.target.y, rigid.target.z);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
     this.markDirty(3);
@@ -836,8 +841,13 @@ export class AssemblyView {
     const move = new THREE.Vector3()
       .addScaledVector(right, -dxPx * worldPerPx)
       .addScaledVector(up, dyPx * worldPerPx);
-    const p1 = this.camera.position.clone().add(move);
-    const c1 = this.controls.target.clone().add(move);
+    const rigid = translateCameraTargetRigid(
+      this.camera.position,
+      this.controls.target,
+      this.controls.target.clone().add(move)
+    );
+    const p1 = new THREE.Vector3(rigid.pos.x, rigid.pos.y, rigid.pos.z);
+    const c1 = new THREE.Vector3(rigid.target.x, rigid.target.y, rigid.target.z);
     this._animateTo(p1, c1, dur > 0);
     if (this._anim) this._anim.dur = dur;
   }
@@ -898,10 +908,13 @@ export class AssemblyView {
     this._dirtyFrames = Math.max(this._dirtyFrames || 0, frames);
   }
 
-  _animate() {
+  _animate(rafTs = 0) {
     if (this._disposed) return;
-    this._rafId = requestAnimationFrame(() => this._animate());
-    if (this.host.classList.contains('hidden')) return;
+    this._rafId = requestAnimationFrame((ts) => this._animate(ts));
+    if (this.host.classList.contains('hidden')) {
+      this._lastRenderTs = 0;
+      return;
+    }
     const resized = this.resize();
     let activeMotion = false;
     if (this._anim) {
@@ -993,24 +1006,19 @@ export class AssemblyView {
       this.slice3d.sliceCutUniforms.uProjScaleY.value = (hPx * 0.5) / tanHalf;
     }
     this._syncViewCube();
+    const rafNow = (typeof rafTs === 'number' && rafTs > 0) ? rafTs : performance.now();
+    const frameDtMs = this._lastRenderTs > 0 ? Math.max(0, rafNow - this._lastRenderTs) : 0;
+    this._lastRenderTs = rafNow;
     const _t0 = performance.now();
-    const frameDtMs = ((activeMotion || camMoved) && this._lastRenderTs > 0) ? (_t0 - this._lastRenderTs) : 0;
-    this._lastRenderTs = (activeMotion || camMoved) ? _t0 : 0;
     this.renderer.render(this.scene, this.camera);
     this.cb?.onRender?.();
     const renderMs = performance.now() - _t0;
-    if (renderMs >= 48 || frameDtMs >= 48) {
-      const ri = this.renderer.info?.render;
-      recordRenderFrame(renderMs, frameDtMs, {
-        view_mode: this.view3dMode,
-        cur_dpr: Math.round(this.renderer.getPixelRatio() * 100) / 100,
-        patch_segs: this.slice3d?.hiResPatch?.count || 0,
-        draw_calls: ri?.calls || 0,
-        triangles: ri?.triangles || 0,
-      });
-    } else {
-      recordRenderFrame(renderMs, frameDtMs);
-    }
+    recordRenderFrame(renderMs, frameDtMs, {
+      view_mode: this.view3dMode,
+      cur_dpr: Math.round(this.renderer.getPixelRatio() * 100) / 100,
+      patch_segs: this.slice3d?.hiResPatch?.count || 0,
+      rendererInfo: this.renderer.info,
+    });
   }
 
   _updateSeamScale() {
@@ -1222,15 +1230,16 @@ export class AssemblyView {
     const dur = opts.dur != null ? opts.dur : 280;
     const animate = opts.animate !== false;
 
-    // Pure perspective-preserving pan (no zoom, no rotation, exact same camera height above the layer!)
+    // Pure perspective-preserving rigid translation pan (no zoom, no rotation, exact same |camPos - target| & height!)
     if (opts.spanMm == null && !opts.dir && opts.fov == null) {
-      // Anchor height from any in-flight nozzle reframe's destination so rapid consecutive steps NEVER drift!
+      // Anchor from any in-flight nozzle reframe's destination so rapid consecutive steps NEVER drift!
       const baseCamPos = (this._anim && this._anim.isNozzleReframe && this._anim.p1)
         ? this._anim.p1.clone()
         : this.camera.position.clone();
-      const baseDist = (this._anim && this._anim.isNozzleReframe && this._anim.p1 && this._anim.c1)
-        ? Math.max(0.5, this._anim.p1.distanceTo(this._anim.c1))
-        : keepDist;
+      const baseTarget = (this._anim && this._anim.isNozzleReframe && this._anim.c1)
+        ? this._anim.c1.clone()
+        : this.controls.target.clone();
+      const baseDist = Math.max(0.5, baseCamPos.distanceTo(baseTarget));
 
       // Project optional look-ahead lead horizontally onto the active layer plane (y = worldPt.y) so
       // reframing NEVER shifts vertically toward or away from the camera!
@@ -1248,25 +1257,33 @@ export class AssemblyView {
       }
 
       // Ray direction from camera through the unobstructed visible center (vCx, vCy):
-      // Solving p1 = flatFocus - rayDir * tRay with p1.y === baseCamPos.y keeps zoom & height 100% invariant!
+      // Solving p1Raw = flatFocus - rayDir * tRay with p1Raw.y === baseCamPos.y keeps height invariant,
+      // and translateCameraTargetRigid shifts both camera and target by the exact same Δ so |camPos - target|
+      // is mathematically preserved!
       const rayDir = curFwd.clone()
         .addScaledVector(right1, ndcX * tan0 * aspect)
         .addScaledVector(up1, ndcY * tan0);
-      let p1;
+      let p1Raw;
       if (Math.abs(rayDir.y) > 0.08) {
         const tRay = (flatFocus.y - baseCamPos.y) / rayDir.y;
         if (tRay > 2 && tRay < 4000) {
-          p1 = flatFocus.clone().addScaledVector(rayDir, -tRay);
+          p1Raw = flatFocus.clone().addScaledVector(rayDir, -tRay);
         }
       }
-      if (!p1) {
+      if (!p1Raw) {
         // Near-horizontal side-on view: preserve exact camera height & distance (horizontal translation only)
-        const tSide = Math.max(4, baseDist);
-        p1 = flatFocus.clone().addScaledVector(rayDir, -tSide);
-        p1.y = baseCamPos.y;
+        const tSide = Math.max(4, keepDist || baseDist);
+        p1Raw = flatFocus.clone().addScaledVector(rayDir, -tSide);
+        p1Raw.y = baseCamPos.y;
       }
-      const p1Target = p1.clone().addScaledVector(curFwd, baseDist);
-      const c0Aligned = this.camera.position.clone().addScaledVector(curFwd, baseDist);
+      const nextTarget = {
+        x: baseTarget.x + (p1Raw.x - baseCamPos.x),
+        y: baseTarget.y + (p1Raw.y - baseCamPos.y),
+        z: baseTarget.z + (p1Raw.z - baseCamPos.z),
+      };
+      const rigid = translateCameraTargetRigid(baseCamPos, baseTarget, nextTarget);
+      const p1 = new THREE.Vector3(rigid.pos.x, rigid.pos.y, rigid.pos.z);
+      const p1Target = new THREE.Vector3(rigid.target.x, rigid.target.y, rigid.target.z);
       if (!animate) {
         this._anim = null;
         this.camera.position.copy(p1);
@@ -1279,7 +1296,7 @@ export class AssemblyView {
           dur,
           p0: this.camera.position.clone(),
           p1,
-          c0: c0Aligned,
+          c0: this.controls.target.clone(),
           c1: p1Target,
           isNozzleReframe: !!opts.onlyIfOutOfFrame,
         };
