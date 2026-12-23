@@ -11,10 +11,12 @@ Modes per printer:
 - "off"        : recording disabled
 """
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -39,6 +41,35 @@ def _safe_id(val):
     return "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in str(val or "default"))[:64] or "default"
 
 
+def _to_float(val, ndigits=None):
+    """Coerce int, float, or numeric string to a finite float (or None on empty/bool/invalid)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        val = val.strip()
+        if not val:
+            return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return round(f, ndigits) if ndigits is not None else f
+
+
+def _to_int(val):
+    """Coerce int, finite float, or numeric string to int (or None on empty/bool/invalid)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    f = _to_float(val)
+    if f is None:
+        return None
+    return int(round(f))
+
+
 class VideoRecorderManager:
     """Per-printer rolling ring capture + ffmpeg MP4 renderer + clip library."""
 
@@ -56,6 +87,7 @@ class VideoRecorderManager:
         self._modes = {}
         self._state = {}
         self._pending_stage_jobs = []
+        self._last_tele_err_at = {}
         self._load_modes()
         self._recover_from_disk()
 
@@ -150,40 +182,43 @@ class VideoRecorderManager:
 
     @staticmethod
     def _fnum(val, ndigits=1):
-        if val is None or val == "":
-            return None
-        try:
-            f = float(val)
-        except (TypeError, ValueError):
-            return None
-        if f != f:  # NaN guard
-            return None
-        return round(f, ndigits)
+        return _to_float(val, ndigits=ndigits)
+
+    def _log_telemetry_error(self, printer_id, exc, min_interval_s=30.0):
+        now = time.monotonic()
+        last = self._last_tele_err_at.get(printer_id)
+        if last is None or (now - last) >= min_interval_s:
+            self._last_tele_err_at[printer_id] = now
+            sys.stderr.write("[video_recorder] telemetry sample error (%s): %s\n" % (printer_id, exc))
 
     @classmethod
     def _sample_telemetry(cls, status, frame_idx, started_at):
-        temps = (status or {}).get("temperatures") or {}
-        fans = (status or {}).get("fans") or {}
-        ams0 = ((status or {}).get("ams_units") or [None])[0] or {}
-        t_rel = max(0.0, time.time() - float(started_at or time.time()))
+        st = status if isinstance(status, dict) else {}
+        temps = st.get("temperatures") if isinstance(st.get("temperatures"), dict) else {}
+        fans = st.get("fans") if isinstance(st.get("fans"), dict) else {}
+        ams_units = st.get("ams_units") if isinstance(st.get("ams_units"), list) else []
+        ams0 = ams_units[0] if (ams_units and isinstance(ams_units[0], dict)) else {}
+        now_ts = time.time()
+        started_f = _to_float(started_at)
+        t_rel = max(0.0, now_ts - (started_f if started_f is not None else now_ts))
         raw = {
-            "f": frame_idx,
-            "t": round(t_rel, 1),
-            "l": status.get("layer_num"),
-            "p": cls._fnum(status.get("progress"), 1),
-            "n": cls._fnum(temps.get("nozzle"), 1),
-            "nt": cls._fnum(temps.get("nozzle_target"), 1),
-            "b": cls._fnum(temps.get("bed"), 1),
-            "bt": cls._fnum(temps.get("bed_target"), 1),
-            "c": cls._fnum(temps.get("chamber"), 1),
-            "at": cls._fnum(ams0.get("temp"), 1),
-            "ah": cls._fnum(ams0.get("humidity_pct"), 1),
-            "fp": cls._fnum(fans.get("part"), 1),
-            "fa": cls._fnum(fans.get("aux"), 1),
-            "fc": cls._fnum(fans.get("chamber"), 1),
-            "sp": cls._fnum(status.get("speed_pct"), 1),
-            "sl": status.get("active_slot"),
-            "st": status.get("stage_label"),
+            "f": _to_int(frame_idx),
+            "t": _to_float(t_rel, 1),
+            "l": _to_int(st.get("layer_num")),
+            "p": _to_float(st.get("progress"), 1),
+            "n": _to_float(temps.get("nozzle"), 1),
+            "nt": _to_float(temps.get("nozzle_target"), 1),
+            "b": _to_float(temps.get("bed"), 1),
+            "bt": _to_float(temps.get("bed_target"), 1),
+            "c": _to_float(temps.get("chamber"), 1),
+            "at": _to_float(ams0.get("temp"), 1),
+            "ah": _to_float(ams0.get("humidity_pct"), 1),
+            "fp": _to_float(fans.get("part"), 1),
+            "fa": _to_float(fans.get("aux"), 1),
+            "fc": _to_float(fans.get("chamber"), 1),
+            "sp": _to_float(st.get("speed_pct"), 1),
+            "sl": st.get("active_slot"),
+            "st": st.get("stage_label"),
         }
         return {k: v for k, v in raw.items() if v is not None}
 
@@ -540,8 +575,8 @@ class VideoRecorderManager:
         try:
             self._append_telemetry_line(printer_id, self._sample_telemetry(status, idx, st.get("started_at")))
             st["sample_count"] = int(st.get("sample_count") or 0) + 1
-        except Exception:
-            pass
+        except Exception as e:
+            self._log_telemetry_error(printer_id, e)
         if idx == 0 or (idx % 10 == 0):
             self._save_ring_meta(printer_id, st)
         return True
@@ -582,8 +617,12 @@ class VideoRecorderManager:
                     st["last_failure_clip_id"] = None
                     self._save_ring_meta(pid, st)
                 prev_layer = int(st.get("last_layer") or 0)
-                st["last_layer"] = int(status.get("layer_num") or st.get("last_layer") or 0)
-                st["total_layers"] = int(status.get("total_layers") or st.get("total_layers") or 0)
+                cur_layer = _to_int(status.get("layer_num"))
+                if cur_layer is not None:
+                    st["last_layer"] = cur_layer
+                cur_total_layers = _to_int(status.get("total_layers"))
+                if cur_total_layers is not None:
+                    st["total_layers"] = cur_total_layers
                 if task_name and task_name != st.get("print_name"):
                     st["print_name"] = task_name
                     self._save_ring_meta(pid, st)
@@ -604,8 +643,8 @@ class VideoRecorderManager:
                         f_ref = max(0, int(st.get("frame_count") or 0) - 1) if mode != "off" else None
                         self._append_telemetry_line(pid, self._sample_telemetry(status, f_ref, st.get("started_at")))
                         st["sample_count"] = int(st.get("sample_count") or 0) + 1
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._log_telemetry_error(pid, e)
             elif st["recording"] and prev_state in ACTIVE_STATES:
                 st["recording"] = False
                 want_video = (

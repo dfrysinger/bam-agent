@@ -45,6 +45,8 @@ def _is_ams_busy(status):
     """Return True when the printer is online and the AMS is actively scanning RFID / loading / calibrating."""
     if not isinstance(status, dict) or not status.get("connected"):
         return False
+    if "ams_scanning" in status:
+        return bool(status.get("ams_scanning"))
     try:
         return int(status.get("ams_status_main") or 0) != 0
     except (TypeError, ValueError):

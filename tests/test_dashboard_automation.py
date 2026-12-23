@@ -286,6 +286,116 @@ def test_shared_automation_lock_poster_lock_and_unlocked_camera_io():
     print("PASS test_shared_automation_lock_poster_lock_and_unlocked_camera_io")
 
 
+def test_typed_mqtt_telemetry_coercion_and_error_logging():
+    import io
+    import shutil
+    import time
+
+    # Direct helper checks
+    assert video_recorder._to_float("26.9") == 26.9
+    assert video_recorder._to_float(" 60.5 ", 1) == 60.5
+    assert video_recorder._to_float("NaN") is None
+    assert video_recorder._to_float("inf") is None
+    assert video_recorder._to_float("N/A") is None
+    assert video_recorder._to_float(True) is None
+    assert video_recorder._to_float(None) is None
+    assert video_recorder._to_int("42") == 42
+    assert video_recorder._to_int("42.0") == 42
+    assert video_recorder._to_int("bad") is None
+    assert video_recorder._to_int(False) is None
+
+    class FakePM:
+        printers = [{"id": "p1s-str", "name": "P1S", "gateway_url": "http://127.0.0.1:8010"}]
+        def __init__(self):
+            self.status = {}
+        def get(self, pid):
+            return self.printers[0]
+        def get_status(self, pr, include_plug=False):
+            return self.status
+        def fetch_camera_snapshot(self, pr):
+            return None, None
+
+    tmp = tempfile.mkdtemp(prefix="bam_typed_tele_")
+    try:
+        pm = FakePM()
+        vr = video_recorder.VideoRecorderManager(
+            pm, videos_dir=os.path.join(tmp, "vids"), config_path=os.path.join(tmp, "auto.json")
+        )
+        vr.ffmpeg = None
+        vr.set_mode("p1s-str", "off")
+
+        # Feed string-typed MQTT fields ("26.9", "60.5", "42", etc.) + invalid values into telemetry sampling
+        pm.status = {
+            "connected": True,
+            "state": "RUNNING",
+            "subtask_name": "Typed MQTT Print",
+            "layer_num": "42",
+            "total_layers": "120",
+            "progress": "35.4",
+            "speed_pct": "124",
+            "active_slot": "A2",
+            "stage_label": "Printing",
+            "temperatures": {
+                "nozzle": "219.8",
+                "nozzle_target": "220",
+                "bed": "60.5",
+                "bed_target": "60",
+                "chamber": "26.9",
+            },
+            "fans": {"part": "80.0", "aux": "30", "chamber": "invalid"},
+            "ams_units": [{"temp": "26.9", "humidity_pct": "18.5"}],
+        }
+        vr.tick_printer(pm.printers[0])
+
+        pm.status = dict(pm.status, layer_num="43.0", progress="36.0")
+        vr.tick_printer(pm.printers[0])
+
+        pm.status = dict(pm.status, state="FINISH", layer_num="120", progress="100")
+        vr.tick_printer(pm.printers[0])
+        time.sleep(0.15)
+
+        hist = vr.list_history(printer_id="p1s-str")
+        assert len(hist) == 1
+        assert hist[0]["layer_num"] == 43
+        assert hist[0]["total_layers"] == 120
+        detail = vr.get_history_detail("p1s-str", hist[0]["clip_id"])
+        samples = detail["telemetry"]["samples"]
+        assert len(samples) == 2
+        s0 = samples[0]
+        assert s0["l"] == 42 and type(s0["l"]) is int
+        assert s0["p"] == 35.4 and type(s0["p"]) is float
+        assert s0["n"] == 219.8 and s0["nt"] == 220.0
+        assert s0["b"] == 60.5 and s0["bt"] == 60.0
+        assert s0["c"] == 26.9
+        assert s0["at"] == 26.9 and s0["ah"] == 18.5
+        assert s0["fp"] == 80.0 and s0["fa"] == 30.0
+        assert "fc" not in s0  # invalid string cleanly dropped
+        assert s0["sp"] == 124.0
+        assert samples[1]["l"] == 43 and type(samples[1]["l"]) is int
+
+        # Verify telemetry write errors are logged to stderr (throttled), never silently swallowed
+        orig_append = vr._append_telemetry_line
+        orig_stderr = sys.stderr
+        buf = io.StringIO()
+        try:
+            def _boom(*_a, **_kw):
+                raise RuntimeError("disk full simulated")
+            vr._append_telemetry_line = _boom
+            sys.stderr = buf
+            pm.status = dict(pm.status, state="RUNNING", subtask_name="ErrTest")
+            vr.tick_printer(pm.printers[0])
+            vr.tick_printer(pm.printers[0])  # second immediate failure should be throttled
+        finally:
+            vr._append_telemetry_line = orig_append
+            sys.stderr = orig_stderr
+        err_out = buf.getvalue()
+        assert "disk full simulated" in err_out
+        assert err_out.count("disk full simulated") == 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS test_typed_mqtt_telemetry_coercion_and_error_logging")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -293,3 +403,4 @@ if __name__ == "__main__":
     test_gcode_bed_type_verification()
     test_history_telemetry_capture_and_detail()
     test_shared_automation_lock_poster_lock_and_unlocked_camera_io()
+    test_typed_mqtt_telemetry_coercion_and_error_logging()

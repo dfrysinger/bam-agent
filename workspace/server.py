@@ -574,11 +574,19 @@ class WorkspaceHub:
             self._slice_3d_gz_cache = gz_buf
         return gz_buf
 
-    def set_manual_ams_pick(self, plate_id, model_idx, slot, printer_id=None):
+    def set_manual_ams_pick(self, plate_id, model_idx=None, slot=None, printer_id=None, slot_key=None, filament_id=None):
         """Record a manual AMS slot override for a plate's model filament and return updated print context."""
+        fid, skey, midx = filaments.filament_identity({
+            "slot_key": slot_key,
+            "filament_id": filament_id,
+            "model_idx": model_idx if model_idx is not None else 0,
+        })
         with self.lock:
             pl_id = plate_id or self.state.get("active_plate_id") or ""
-            self._manual_ams_picks.setdefault(pl_id, {})[str(model_idx)] = str(slot).upper()
+            picks = self._manual_ams_picks.setdefault(pl_id, {})
+            picks.pop(str(midx), None)
+            picks.pop(midx, None)
+            picks[skey] = str(slot).upper()
         return self.get_print_context(plate_id=pl_id, printer_id=printer_id)
 
     _PLATE_VIEW_KEYS = (
@@ -3624,6 +3632,9 @@ class WorkspaceHub:
             ext = int(p.get("extruder") or 1)
             if ext not in seen_ext:
                 seen_ext[ext] = {
+                    "slot_key": "fil_%d" % ext,
+                    "filament_id": ext,
+                    "extruder": ext,
                     "model_idx": ext - 1,
                     "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
                     "material": p.get("material") or "PLA",
@@ -3637,6 +3648,8 @@ class WorkspaceHub:
         for m in matched:
             tray = m.get("tray") or {}
             out.append({
+                "slot_key": m["slot_key"],
+                "filament_id": m["filament_id"],
                 "model_idx": m["model_idx"],
                 "slot": "EXT" if ams_off else (m.get("slot") or "EXT"),
                 "expected_material": tray.get("material") or m.get("model_material") or "PLA",
@@ -3794,6 +3807,9 @@ class WorkspaceHub:
                     ext = int(p.get("extruder") or 1)
                     if ext not in seen_ext:
                         seen_ext[ext] = {
+                            "slot_key": "fil_%d" % ext,
+                            "filament_id": ext,
+                            "extruder": ext,
                             "model_idx": ext - 1,
                             "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
                             "material": p.get("material") or "PLA",

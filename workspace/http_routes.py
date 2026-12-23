@@ -802,9 +802,11 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 ctx = hub.set_manual_ams_pick(
                     plate_id=body.get("plate_id"),
-                    model_idx=body["model_idx"],
+                    model_idx=body.get("model_idx"),
                     slot=body["slot"],
                     printer_id=body.get("printer_id"),
+                    slot_key=body.get("slot_key"),
+                    filament_id=body.get("filament_id"),
                 )
                 self._send_json(200, ctx)
                 return

@@ -46,7 +46,7 @@ export function createPrintUI(ctx) {
   let warningsOpen = false;
   const openIssueClusters = new Set();
   const showAllClusters = new Set();
-  let openAmsDropdownIdx = null;
+  let openAmsDropdownKey = null;
   let openOptPop = null; // null | 'video' | 'auto_power' | 'calib' | 'preheat' | 'plate'
   let animateOptPop = null; // tracks freshly opened tile for smooth enter animation without re-animating on inner clicks
   let wakingManual = false;
@@ -169,34 +169,44 @@ export function createPrintUI(ctx) {
     return `pipe:${job?.id || job?.printer_id || 'job'}`;
   }
 
+  function filamentSlotKey(m) {
+    if (m?.slot_key) return String(m.slot_key);
+    const fid = m?.filament_id != null ? Number(m.filament_id) : (Number(m?.model_idx ?? 0) + 1);
+    return `fil_${Number.isFinite(fid) && fid >= 1 ? Math.trunc(fid) : 1}`;
+  }
+
+  function filamentIdFor(m) {
+    if (m?.filament_id != null && Number.isFinite(Number(m.filament_id))) return Math.trunc(Number(m.filament_id));
+    return Math.max(1, Math.trunc(Number(m?.model_idx ?? 0)) + 1);
+  }
+
   const opts = {
-    video: { hifps: true, fail_only: true, timelapse: false },
+    video: { mode: 'off', hifps: false, fail_only: false, timelapse: false },
     auto_power: { enabled: false, delay_min: 60, cool_nozzle_c: 50 },
     calib: { bed_leveling: true, flow_calibration: false },
     preheat: { enabled: false, temp_c: 100, duration_min: 30, touched: false },
   };
 
   function hydratePrinterAutomationOpts(ctx) {
-    const vMode = String(ctx?.video?.mode || '').toLowerCase();
-    if (vMode === 'hifps') {
-      opts.video.hifps = true;
-      opts.video.fail_only = false;
-    } else if (vMode === 'hifps_fail') {
-      opts.video.hifps = true;
-      opts.video.fail_only = true;
-    } else if (vMode === 'off') {
-      opts.video.hifps = false;
-      opts.video.fail_only = false;
+    const rawMode = ctx?.video?.mode;
+    const vMode = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : '';
+    if (vMode === 'hifps' || vMode === 'hifps_fail' || vMode === 'off') {
+      opts.video.mode = vMode;
+      opts.video.hifps = vMode !== 'off';
+      opts.video.fail_only = vMode === 'hifps_fail';
     }
     if (ctx?.auto_power && typeof ctx.auto_power === 'object') {
       opts.auto_power = {
-        ...opts.auto_power,
         ...ctx.auto_power,
         enabled: Boolean(ctx.auto_power.enabled),
-        delay_min: Number(ctx.auto_power.delay_min || 60),
-        cool_nozzle_c: Number(ctx.auto_power.cool_nozzle_c || 50),
+        delay_min: Number(ctx.auto_power.delay_min ?? 60),
+        cool_nozzle_c: Number(ctx.auto_power.cool_nozzle_c ?? 50),
       };
     }
+  }
+
+  function hasHostVideoCapability() {
+    return Boolean(printCtx?.printer?.capabilities?.host_video_capture || printCtx?.video?.ffmpeg_available);
   }
 
   function autoPowerClosedLabel() {
@@ -206,7 +216,7 @@ export function createPrintUI(ctx) {
   // ==================== CLOSED-FORM OPTION SUMMARIES (AC-8) ====================
 
   function videoClosedLabel() {
-    const hostCap = Boolean(printCtx?.printer?.capabilities?.host_video_capture);
+    const hostCap = hasHostVideoCapability();
     return videoSummaryLabel({
       mode: normalizeVideoMode(opts.video),
       timelapse: opts.video.timelapse,
@@ -417,7 +427,7 @@ export function createPrintUI(ctx) {
   async function openDrawer({ speculative = true } = {}) {
     drawerOpen = true;
     subView = 'main';
-    openAmsDropdownIdx = null;
+    openAmsDropdownKey = null;
     openOptPop = null;
     // Never render a previous plate's retained Print context while fetching the newly active plate!
     const curPlateId = getState()?.active_plate_id || null;
@@ -442,7 +452,7 @@ export function createPrintUI(ctx) {
   function closeDrawer() {
     drawerOpen = false;
     subView = 'main';
-    openAmsDropdownIdx = null;
+    openAmsDropdownKey = null;
     openOptPop = null;
     closeSheet($('print-drawer'), $('print-drawer-scrim'));
     stopPolling();
@@ -550,6 +560,8 @@ export function createPrintUI(ctx) {
       const slot = amsOff ? 'EXT' : (m.slot || 'EXT');
       const tray = m.tray || {};
       return {
+        slot_key: filamentSlotKey(m),
+        filament_id: filamentIdFor(m),
         model_idx: m.model_idx,
         slot,
         expected_material: tray.material || m.model_material || 'PLA',
@@ -709,22 +721,23 @@ export function createPrintUI(ctx) {
     const lintWarnings = [...(sum?.warnings || [])];
     // Include AMS mismatch / low-weight items inside collapsible warnings count for visibility
     for (const m of (printCtx.mappings || [])) {
+      const mKey = filamentSlotKey(m);
       if (m.low_weight_warn) {
         lintWarnings.push({
-          id: `ams_low_${m.model_idx}`,
+          id: `ams_low_${mKey}`,
           kind: 'LOW_FILAMENT',
           title: `${m.slot} ${m.tray?.name || ''} low`,
           detail: `~${m.tray?.remain_g}g left · needs ${m.needed_g}g`,
-          swapIdx: m.model_idx,
+          swapKey: mKey,
         });
       }
       if (m.color_mismatch_warn) {
         lintWarnings.push({
-          id: `ams_col_${m.model_idx}`,
+          id: `ams_col_${mKey}`,
           kind: 'COLOR_MATCH',
           title: `${m.model_name} → ${m.tray?.name || m.slot}`,
           detail: `Auto-picked closest ${m.model_material}`,
-          swapIdx: m.model_idx,
+          swapKey: mKey,
         });
       }
     }
@@ -749,7 +762,7 @@ export function createPrintUI(ctx) {
     const isOffline = !isCheckingStatus && !st.connected && !isBooting;
     const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
     const isBusy = Boolean(st.connected && (st.busy || st.drying));
-    const isAmsBusy = Boolean(st.connected && !isBusy && Number(st.ams_status_main || 0) !== 0);
+    const isAmsBusy = Boolean(st.connected && !isBusy && (st.ams_scanning ?? (Number(st.ams_status_main || 0) !== 0)));
     const amsOffline = Boolean(st.connected && !st.ams_online && !isAmsBusy);
     const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
       label: 'Textured PEI', asset: 'plate-textured-pei.png', default_temp_c: 55,
@@ -957,7 +970,7 @@ export function createPrintUI(ctx) {
             renderPanel: () => renderVideoOptionPanel({
               mode: normalizeVideoMode(opts.video),
               timelapse: opts.video.timelapse,
-              hostCap: Boolean(printCtx?.printer?.capabilities?.host_video_capture),
+              hostCap: hasHostVideoCapability(),
               includeTimelapse: true,
               ffmpegAvailable: printCtx?.video?.ffmpeg_available !== false,
               recording: Boolean(printCtx?.video?.recording),
@@ -1046,7 +1059,7 @@ export function createPrintUI(ctx) {
         const fix = item.autofix_kind === 'move_inside' ? `<button class="pd-strip-btn primary" data-fix-err="${idx}">Auto-Fix</button>` : '';
         return `${show}${fix}`;
       }
-      if (item.swapIdx != null) return `<button class="pd-strip-btn" data-swap-warn="${item.swapIdx}">Swap</button>`;
+      if (item.swapKey != null) return `<button class="pd-strip-btn" data-swap-warn="${esc(item.swapKey)}">Swap</button>`;
       if (item.bbox) return `<button class="pd-strip-btn" data-show-warn="${idx}">Show</button>`;
       return '';
     };
@@ -1071,7 +1084,7 @@ export function createPrintUI(ctx) {
       const layerSpan = layers.length > 1
         ? `Layers ${layers[0]}–${layers[layers.length - 1]}`
         : (layers.length === 1 ? `Layer ${layers[0]}` : `${g.entries.length} occurrences`);
-      const firstShowable = g.entries.find((e) => e.item.clip_bbox || e.item.bbox || e.item.swapIdx != null) || g.entries[0];
+      const firstShowable = g.entries.find((e) => e.item.clip_bbox || e.item.bbox || e.item.swapKey != null) || g.entries[0];
       const MAX_PREVIEW = 8;
       const visibleEntries = showAll ? g.entries : g.entries.slice(0, MAX_PREVIEW);
       const hiddenCount = g.entries.length - visibleEntries.length;
@@ -1172,17 +1185,18 @@ export function createPrintUI(ctx) {
   }
 
   function renderAmsMappingCardHtml(m, amsOffline) {
+    const skey = filamentSlotKey(m);
     const slot = amsOffline ? 'EXT' : (m.slot || 'EXT');
     const tray = m.tray || {};
     const trayLabel = amsOffline ? 'External Spool' : amsSpoolLabel(tray, slot);
-    const isOpen = openAmsDropdownIdx === m.model_idx;
+    const isOpen = openAmsDropdownKey === skey;
     const remTxt = (!amsOffline && tray.remain_g != null) ? `${m.low_weight_warn ? '⚠ ' : ''}~${tray.remain_g}g` : '';
     const compatOpts = (m.options || []).filter((o) => o.compatible);
     const otherOpts = (m.options || []).filter((o) => !o.compatible);
 
     return `
       <div class="pd-ams-card ${isOpen ? 'open' : ''}">
-        <div class="pd-ams-row" data-ams-toggle="${m.model_idx}">
+        <div class="pd-ams-row" data-ams-toggle="${esc(skey)}">
           <span class="pd-slot-tag ${slot === 'EXT' ? 'ext' : ''}">${esc(slot)}</span>
           <span class="pd-sw" style="background:${tray.color_hex || '#5a6578'}"></span>
           <span class="pd-name-mat">
@@ -1203,13 +1217,13 @@ export function createPrintUI(ctx) {
           <span class="ui-chev-spacer"></span>
         </div>
         ${isOpen ? `
-          <div class="ui-acc" data-acc-enter="ams-${m.model_idx}">
+          <div class="ui-acc" data-acc-enter="ams-${esc(skey)}">
             <div class="ui-acc-inner">
               <div class="pd-ams-dd">
                 ${compatOpts.length ? `<div class="pd-dd-sec">Matching ${esc(m.model_material)}</div>` : ''}
-                ${compatOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, false)).join('')}
+                ${compatOpts.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, false)).join('')}
                 ${otherOpts.length ? `<div class="pd-dd-sec">Other Materials (Requires Re-Slice)</div>` : ''}
-                ${otherOpts.map((o) => renderAmsDropdownItemHtml(m.model_idx, o, o.slot === slot, true)).join('')}
+                ${otherOpts.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, true)).join('')}
                 <button class="pd-dd-foot" data-open-ams-edit="1"><span>Edit AMS Spools &amp; Profiles…</span>${chevronHtml(false, 'ui-chev-right')}</button>
               </div>
             </div>
@@ -1219,11 +1233,13 @@ export function createPrintUI(ctx) {
     `;
   }
 
-  function renderAmsDropdownItemHtml(modelIdx, o, isSel, dimmed) {
+  function renderAmsDropdownItemHtml(m, o, isSel, dimmed) {
+    const skey = filamentSlotKey(m);
+    const fid = filamentIdFor(m);
     const remTxt = o.remain_g != null ? `~${o.remain_g}g` : '';
     const optLabel = amsSpoolLabel(o, o.slot);
     return `
-      <button class="pd-dd-item ${isSel ? 'sel' : ''} ${dimmed ? 'dimmed' : ''}" data-pick-midx="${modelIdx}" data-pick-slot="${esc(o.slot)}">
+      <button class="pd-dd-item ${isSel ? 'sel' : ''} ${dimmed ? 'dimmed' : ''}" data-pick-slot-key="${esc(skey)}" data-pick-fid="${fid}" data-pick-midx="${esc(String(m.model_idx ?? 0))}" data-pick-slot="${esc(o.slot)}">
         <span class="pd-sel-chk">${isSel ? '✓' : ''}</span>
         <span class="pd-slot-tag ${o.slot === 'EXT' ? 'ext' : ''}">${esc(o.slot)}</span>
         <span class="pd-sw-sm" style="background:${o.color_hex || '#5a6578'}"></span>
@@ -1364,7 +1380,7 @@ export function createPrintUI(ctx) {
       }
     });
     el.querySelectorAll('[data-swap-warn]').forEach((b) => {
-      b.onclick = () => { openAmsDropdownIdx = Number(b.dataset.swapWarn); renderDrawer(); };
+      b.onclick = () => { openAmsDropdownKey = b.dataset.swapWarn; renderDrawer(); };
     });
     el.querySelectorAll('[data-show-warn]').forEach((b) => {
       b.onclick = (e) => {
@@ -1471,31 +1487,35 @@ export function createPrintUI(ctx) {
     el.querySelector('#pd-edit-ams').onclick = () => { subView = 'ams_list'; renderDrawer(); };
     el.querySelectorAll('[data-ams-toggle]').forEach((row) => {
       row.onclick = () => {
-        const idx = Number(row.dataset.amsToggle);
-        openAmsDropdownIdx = openAmsDropdownIdx === idx ? null : idx;
+        const key = row.dataset.amsToggle;
+        openAmsDropdownKey = openAmsDropdownKey === key ? null : key;
         renderDrawer();
       };
     });
     el.querySelectorAll('[data-pick-slot]').forEach((b) => {
       b.onclick = async () => {
+        const slotKey = b.dataset.pickSlotKey;
+        const fid = Number(b.dataset.pickFid);
         const midx = Number(b.dataset.pickMidx);
         const slot = b.dataset.pickSlot;
-        openAmsDropdownIdx = null;
+        openAmsDropdownKey = null;
         try {
           const data = await apiPost('/api/print/manual-pick', {
             plate_id: printCtx.plate?.id || getState()?.active_plate_id,
             printer_id: printCtx.printer.id,
-            model_idx: midx,
+            slot_key: slotKey,
+            filament_id: Number.isFinite(fid) ? fid : undefined,
+            model_idx: Number.isFinite(midx) ? midx : undefined,
             slot,
           });
           applyPrintContext(data, printCtx?.printer?.id || null);
-          const m = (data.mappings || []).find((x) => x.model_idx === midx);
+          const m = (data.mappings || []).find((x) => filamentSlotKey(x) === slotKey);
           if (m && m.material_mismatch_warn) triggerSpeculativeSlice({ force: true });
         } catch (e) { toast(`Tray pick failed: ${e.message}`, 2800); }
       };
     });
     el.querySelectorAll('[data-open-ams-edit]').forEach((b) => {
-      b.onclick = () => { openAmsDropdownIdx = null; subView = 'ams_list'; renderDrawer(); };
+      b.onclick = () => { openAmsDropdownKey = null; subView = 'ams_list'; renderDrawer(); };
     });
 
     // Shared Animated 2x2 Options Grid
@@ -1522,6 +1542,7 @@ export function createPrintUI(ctx) {
         renderDrawer();
       },
       onVideoMode: async (mode) => {
+        opts.video.mode = mode;
         opts.video.hifps = mode !== 'off';
         opts.video.fail_only = mode === 'hifps_fail';
         renderDrawer();
@@ -1529,7 +1550,10 @@ export function createPrintUI(ctx) {
         if (pid) {
           try {
             const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/video/config`, { mode });
-            if (res.video && printCtx) printCtx.video = res.video;
+            if (res.video && printCtx) {
+              printCtx.video = res.video;
+              hydratePrinterAutomationOpts(printCtx);
+            }
           } catch (e) { toast(`Video save failed: ${e.message}`, 2800); }
         }
       },

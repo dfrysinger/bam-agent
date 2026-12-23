@@ -635,6 +635,34 @@ def _color_delta_e(h1, h2):
     return ((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2) ** 0.5
 
 
+def filament_identity(mf):
+    """Return canonical (filament_id, slot_key, model_idx) derived from 1-indexed extruder/filament ID."""
+    fid = None
+    for k in ("filament_id", "extruder"):
+        val = (mf or {}).get(k)
+        if val is not None and not isinstance(val, bool):
+            try:
+                n = int(val)
+                if n >= 1:
+                    fid = n
+                    break
+            except (TypeError, ValueError):
+                pass
+    raw_sk = str((mf or {}).get("slot_key") or "").strip()
+    if fid is None and raw_sk:
+        m = re.match(r"^fil_(\d+)$", raw_sk)
+        if m and int(m.group(1)) >= 1:
+            fid = int(m.group(1))
+    if fid is None:
+        raw_midx = (mf or {}).get("model_idx", 0)
+        try:
+            fid = max(1, int(raw_midx) + 1)
+        except (TypeError, ValueError):
+            fid = 1
+    slot_key = raw_sk or ("fil_%d" % fid)
+    return fid, slot_key, fid - 1
+
+
 def auto_match_filaments(model_filaments, trays, manual_picks=None):
     """Map each model filament to its best AMS/EXT tray with Gestalt warning flags.
 
@@ -647,12 +675,14 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
     manual = manual_picks or {}
     results = []
     for mf in model_filaments:
-        midx = mf.get("model_idx", 0)
+        filament_id, slot_key, midx = filament_identity(mf)
         m_mat = str(mf.get("material") or "PLA").upper()
         m_hex = normalize_hex(mf.get("hex") or mf.get("color_hex") or "#888888")
         needed_g = float(mf.get("total_g") or mf.get("needed_g") or 0.0)
 
-        picked_slot = manual.get(str(midx)) or manual.get(midx)
+        picked_slot = manual.get(slot_key)
+        if not picked_slot:
+            picked_slot = manual.get(str(midx)) or manual.get(midx)
         is_manual = bool(picked_slot)
 
         ranked = []
@@ -681,6 +711,8 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
         material_mismatch_warn = not mat_match
 
         results.append({
+            "slot_key": slot_key,
+            "filament_id": filament_id,
             "model_idx": midx,
             "model_name": mf.get("name") or m_mat,
             "model_material": m_mat,

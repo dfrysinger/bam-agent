@@ -129,6 +129,254 @@ class TestPrintDrawerContext(unittest.TestCase):
             finally:
                 filaments.resolve_tray_info_profile = orig_resolve
 
+    def test_reconcile_power_and_cloud_status_truth_table(self):
+        now = 1_700_000_500.0
+
+        # Row 1: plug_state == "OFF" ALWAYS forces OFFLINE even when Cloud MQTT reports stale IDLE or RUNNING
+        cloud_stale_idle = {
+            "connected": True,
+            "state": "IDLE",
+            "status_age_s": 400.0,
+            "ams_status_main": 512,
+        }
+        snapshot_copy = dict(cloud_stale_idle)
+        r1 = printers.reconcile_power_and_cloud_status(cloud_stale_idle, "OFF", plug_on_since=None, now=now)
+        self.assertEqual(cloud_stale_idle, snapshot_copy, "reconcile helper must be side-effect free")
+        self.assertFalse(r1["connected"])
+        self.assertFalse(r1["online"])
+        self.assertEqual(r1["state"], "OFFLINE")
+        self.assertFalse(r1["busy"])
+        self.assertFalse(r1["stale_pre_wake"])
+        self.assertFalse(r1["ams_scanning"])
+        self.assertEqual(r1["plug_state"], "OFF")
+
+        r1_run = printers.reconcile_power_and_cloud_status(
+            {"connected": True, "state": "RUNNING", "ams_status_main": 256}, "off", now=now
+        )
+        self.assertFalse(r1_run["connected"])
+        self.assertFalse(r1_run["online"])
+        self.assertEqual(r1_run["state"], "OFFLINE")
+        self.assertFalse(r1_run["busy"])
+        self.assertFalse(r1_run["ams_scanning"])
+
+        # Row 2: plug_state == "ON" with recent plug_on_since and pre-wake status_age_s -> stale_pre_wake=True
+        r2 = printers.reconcile_power_and_cloud_status(
+            {"connected": True, "state": "IDLE", "status_age_s": "180.0", "ams_status_main": 512},
+            "ON",
+            plug_on_since=now - 5.0,
+            now=now,
+        )
+        self.assertFalse(r2["connected"])
+        self.assertFalse(r2["online"])
+        self.assertEqual(r2["state"], "OFFLINE")
+        self.assertFalse(r2["busy"])
+        self.assertTrue(r2["stale_pre_wake"])
+        self.assertFalse(r2["ams_scanning"])
+        self.assertEqual(r2["plug_state"], "ON")
+
+        # Row 3: plug_state == "ON" with fresh post-wake cloud report -> preserves live state & ams_scanning
+        r3_scan = printers.reconcile_power_and_cloud_status(
+            {"connected": True, "state": "IDLE", "status_age_s": 0.5, "ams_status_main": 512},
+            "ON",
+            plug_on_since=now - 15.0,
+            now=now,
+        )
+        self.assertTrue(r3_scan["connected"])
+        self.assertTrue(r3_scan["online"])
+        self.assertEqual(r3_scan["state"], "IDLE")
+        self.assertFalse(r3_scan["busy"])
+        self.assertFalse(r3_scan["stale_pre_wake"])
+        self.assertTrue(r3_scan["ams_scanning"])
+
+        r3_busy = printers.reconcile_power_and_cloud_status(
+            {"connected": True, "state": "RUNNING", "status_age_s": 1.0, "ams_status_main": 0},
+            "ON",
+            plug_on_since=None,
+            now=now,
+        )
+        self.assertTrue(r3_busy["connected"])
+        self.assertTrue(r3_busy["online"])
+        self.assertEqual(r3_busy["state"], "RUNNING")
+        self.assertTrue(r3_busy["busy"])
+        self.assertFalse(r3_busy["ams_scanning"])
+
+        # Row 4: plug_state unknown/unavailable -> preserves live cloud report without false offline override
+        for unknown_plug in (None, "", "UNKNOWN", "unavailable"):
+            r4 = printers.reconcile_power_and_cloud_status(
+                {"connected": True, "state": "RUNNING", "ams_status_main": 256},
+                unknown_plug,
+                plug_on_since=now - 2.0,
+                now=now,
+            )
+            self.assertTrue(r4["connected"])
+            self.assertTrue(r4["online"])
+            self.assertEqual(r4["state"], "RUNNING")
+            self.assertTrue(r4["busy"])
+            self.assertFalse(r4["stale_pre_wake"])
+            self.assertTrue(r4["ams_scanning"])
+            self.assertIsNone(r4["plug_state"])
+
+        r4_off = printers.reconcile_power_and_cloud_status({"connected": False, "state": "IDLE"}, None, now=now)
+        self.assertFalse(r4_off["connected"])
+        self.assertFalse(r4_off["online"])
+        self.assertEqual(r4_off["state"], "OFFLINE")
+
+    def test_print_drawer_stable_filament_keys_resolved_profiles_and_automation_ssot(self):
+        import json as _json
+        import tempfile as _tempfile
+        from workspace import assembly, server as ws_server
+
+        with _tempfile.TemporaryDirectory(prefix="bam_h4_ctx_") as td:
+            printers_cfg = os.path.join(td, "printers.json")
+            auto_cfg = os.path.join(td, "automation.json")
+            ov_cfg = os.path.join(td, "ams_overrides.json")
+            ams_cache = os.path.join(td, "ams_cache.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "printers": [{
+                        "id": "p1s-h4",
+                        "name": "P1S",
+                        "model": "P1S",
+                        "bed_mm": [256, 256],
+                        "gateway_url": "",
+                        "smart_plug_id": None,
+                    }]
+                }, fh)
+            with open(auto_cfg, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "video_mode": {"p1s-h4": "hifps"},
+                    "auto_power": {"p1s-h4": {"enabled": True, "delay_min": 90, "cool_nozzle_c": 45}},
+                }, fh)
+            with open(ov_cfg, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "p1s-h4": {
+                        "A2": {"profile_id": "user-pla-aux", "profile_name": "Bambu PLA Basic (Aux Off)"},
+                    }
+                }, fh)
+
+            env_keys = (
+                "BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG",
+                "BAM_AUTOMATION_CONFIG", "BAM_AMS_OVERRIDES", "BAM_AMS_CACHE",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            os.environ["BAM_AUTOMATION_CONFIG"] = auto_cfg
+            os.environ["BAM_AMS_OVERRIDES"] = ov_cfg
+            os.environ["BAM_AMS_CACHE"] = ams_cache
+
+            orig_resolve = filaments.resolve_tray_info_profile
+            filaments.resolve_tray_info_profile = lambda fid, **kw: "SUNLU PLA+ 2.0" if fid == "GFSNL04" else None
+            try:
+                hub = ws_server.WorkspaceHub()
+                hub.printer_mgr.refresh_status_async = lambda pr: True
+                hub.printer_mgr._last_status["p1s-h4"] = (
+                    time.time(),
+                    {
+                        "printer_id": "p1s-h4",
+                        "name": "P1S",
+                        "model": "P1S",
+                        "connected": True,
+                        "online": True,
+                        "stale_pre_wake": False,
+                        "ams_scanning": False,
+                        "state": "IDLE",
+                        "busy": False,
+                        "drying": False,
+                        "ams_online": True,
+                        "trays": [
+                            {"slot": "A1", "name": "PETG", "material": "PETG", "color_hex": "#FFFFFF", "remain_pct": 80},
+                            {"slot": "A2", "name": "PLA", "material": "PLA", "color_hex": "#D1D3D5", "remain_pct": 90, "tray_info_idx": "GFSNL04"},
+                            {"slot": "A4", "name": "PLA", "material": "PLA", "color_hex": "#161616", "remain_pct": 75, "tray_info_idx": "GFSNL04"},
+                        ],
+                    },
+                )
+
+                # Build a tiny plate whose single mesh part uses extruder 2 (PLA), while extruder 1 is unused pre-slice
+                src_3mf = os.path.join(td, "part_ext2.3mf")
+                verts = [
+                    (110, 110, 0), (140, 110, 0), (140, 140, 0), (110, 140, 0),
+                    (110, 110, 10), (140, 110, 10), (140, 140, 10), (110, 140, 10),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "Body", "vertices": verts, "triangles": tris, "color_hex": "#D1D3D5", "extruder": 2}],
+                    src_3mf,
+                    title="H4StableKeys",
+                )
+                hub.open_file(src_3mf, world="print")
+                pl_id = hub.snapshot_state()["active_plate_id"]
+                with hub.lock:
+                    hub.print_loaded_mesh["parts"][0]["extruder"] = 2
+                    hub.print_loaded_mesh["parts"][0]["material"] = "PLA"
+
+                # 1. Pre-slice context: single filament at array index 0 has stable slot_key="fil_2", filament_id=2
+                ctx_pre = hub.get_print_context(plate_id=pl_id, printer_id="p1s-h4")
+                self.assertEqual(len(ctx_pre["mappings"]), 1)
+                self.assertEqual(ctx_pre["mappings"][0]["slot_key"], "fil_2")
+                self.assertEqual(ctx_pre["mappings"][0]["filament_id"], 2)
+
+                # Automation SSOT initialized directly from automation.json
+                self.assertEqual(ctx_pre["video"]["mode"], "hifps")
+                self.assertTrue(ctx_pre["auto_power"]["enabled"])
+                self.assertEqual(ctx_pre["auto_power"]["delay_min"], 90)
+                self.assertEqual(ctx_pre["auto_power"]["cool_nozzle_c"], 45)
+
+                # AMS slots expose resolved display_profile via filaments.py (override + tray_info_idx)
+                trays_by_slot = {t["slot"]: t for t in ctx_pre["status"]["trays"]}
+                self.assertEqual(trays_by_slot["A2"]["display_profile"], "Bambu PLA Basic (Aux Off)")
+                self.assertEqual(trays_by_slot["A4"]["display_profile"], "SUNLU PLA+ 2.0")
+
+                # 2. User manually picks A4 for the PLA filament (fil_2) BEFORE slice_summary resolves
+                ctx_picked = hub.set_manual_ams_pick(plate_id=pl_id, slot_key="fil_2", slot="A4", printer_id="p1s-h4")
+                self.assertEqual(ctx_picked["mappings"][0]["slot_key"], "fil_2")
+                self.assertEqual(ctx_picked["mappings"][0]["slot"], "A4")
+                self.assertTrue(ctx_picked["mappings"][0]["manual"])
+
+                # 3. Async slice_summary resolves adding PETG support interface at extruder 1 (fil_1),
+                #    shifting PLA (fil_2) from array position 0 -> 1. Manual pick MUST stay on fil_2!
+                pl_rec = hub._active_plate_record_locked(pl_id)
+                with hub.lock:
+                    hub.slice_summaries[(pl_rec["file"], pl_rec["plate_num"])] = {
+                        "estimated": False,
+                        "time_s": 1200,
+                        "total_g": 120.9,
+                        "model_g": 115.0,
+                        "flushed_g": 4.9,
+                        "tower_g": 1.0,
+                        "swaps": 2,
+                        "layers": 50,
+                        "by_filament": [
+                            {"slot_key": "fil_1", "filament_id": 1, "model_idx": 0, "extruder": 1,
+                             "name": "Bambu PETG Basic", "material": "PETG", "hex": "#FFFFFF", "total_g": 1.6},
+                            {"slot_key": "fil_2", "filament_id": 2, "model_idx": 1, "extruder": 2,
+                             "name": "Bambu PLA Basic", "material": "PLA", "hex": "#D1D3D5", "total_g": 119.3},
+                        ],
+                        "by_feature": [],
+                        "blocking_errors": [],
+                        "warnings": [],
+                    }
+                ctx_post = hub.get_print_context(plate_id=pl_id, printer_id="p1s-h4")
+                self.assertEqual([m["slot_key"] for m in ctx_post["mappings"]], ["fil_1", "fil_2"])
+                self.assertEqual([m["filament_id"] for m in ctx_post["mappings"]], [1, 2])
+                by_key = {m["slot_key"]: m for m in ctx_post["mappings"]}
+                self.assertEqual(by_key["fil_1"]["slot"], "A1")
+                self.assertFalse(by_key["fil_1"]["manual"])
+                self.assertEqual(by_key["fil_2"]["slot"], "A4")
+                self.assertTrue(by_key["fil_2"]["manual"])
+            finally:
+                filaments.resolve_tray_info_profile = orig_resolve
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

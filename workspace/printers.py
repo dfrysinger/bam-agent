@@ -176,6 +176,63 @@ def slot_to_gateway_index(slot):
     return 254
 
 
+def reconcile_power_and_cloud_status(status, plug_state, plug_on_since=None, now=None):
+    """Single-source-of-truth hardware reconciliation: physical smart plug beats stale Cloud MQTT.
+
+    Truth table:
+      Row 1: plug_state == "OFF" -> ALWAYS force connected=False, online=False, state="OFFLINE", busy=False.
+      Row 2: plug_state == "ON" and recent plug_on_since where cloud status_age_s predates wake (+2s guard)
+             -> connected=False, online=False, state="OFFLINE", busy=False, stale_pre_wake=True.
+      Row 3: plug_state == "ON" and fresh cloud report -> preserve live cloud state & derive ams_scanning.
+      Row 4: plug_state unknown/unavailable -> preserve cloud report without false offline overrides.
+    """
+    src = dict(status) if isinstance(status, dict) else {}
+    now_ts = time.time() if now is None else float(now)
+
+    raw_plug = str(plug_state).strip().upper() if plug_state is not None else ""
+    norm_plug = raw_plug if raw_plug in ("ON", "OFF") else None
+
+    connected = bool(src.get("connected"))
+    stale_pre_wake = False
+
+    if norm_plug == "OFF":
+        # Row 1: Physical mains power OFF always overrides stale Cloud MQTT IDLE/RUNNING.
+        connected = False
+    elif norm_plug == "ON" and connected and plug_on_since is not None:
+        # Row 2: Reject stale pre-power-off Cloud MQTT snapshots while freshly woken printer boots.
+        raw_age = src.get("status_age_s")
+        if raw_age is not None:
+            try:
+                if (now_ts - float(raw_age)) < (float(plug_on_since) + 2.0):
+                    connected = False
+                    stale_pre_wake = True
+            except (TypeError, ValueError):
+                pass
+
+    if connected:
+        # Row 3 (plug ON + fresh cloud) & Row 4 (plug unknown/unavailable + live cloud)
+        state = str(src.get("state") or "IDLE").upper()
+        busy = state in BUSY_STATES
+        try:
+            ams_scanning = int(src.get("ams_status_main") or 0) != 0
+        except (TypeError, ValueError):
+            ams_scanning = False
+    else:
+        state = "OFFLINE"
+        busy = False
+        ams_scanning = False
+
+    out = dict(src)
+    out["connected"] = connected
+    out["online"] = connected
+    out["state"] = state
+    out["busy"] = busy
+    out["stale_pre_wake"] = stale_pre_wake
+    out["ams_scanning"] = ams_scanning
+    out["plug_state"] = norm_plug
+    return out
+
+
 class DefaultHttpClient:
     """Thin stdlib HTTP JSON client (swappable in tests)."""
 
@@ -492,30 +549,28 @@ class PrinterManager:
             plug_state = pinfo.get("state") or ("ON" if connected else None)
             plug_power_w = pinfo.get("power_w")
         pid = printer["id"]
+        now_ts = time.time()
         if plug_state == "OFF":
             self._last_plug_state[pid] = "OFF"
             self._plug_on_since.pop(pid, None)
-            connected = False
         elif plug_state == "ON":
             if self._last_plug_state.get(pid) == "OFF":
-                self._plug_on_since[pid] = time.time()
+                self._plug_on_since[pid] = now_ts
             self._last_plug_state[pid] = "ON"
-        # Reject stale pre-power-off cloud MQTT reports while waiting for a freshly powered-on printer to boot!
+
         plug_on_ts = self._plug_on_since.get(pid)
-        if connected and plug_on_ts is not None:
-            raw_age = (live or {}).get("status_age_s")
-            if raw_age is not None:
-                try:
-                    report_ts = time.time() - float(raw_age)
-                    if report_ts < plug_on_ts + 2.0:
-                        connected = False
-                    else:
-                        self._plug_on_since.pop(pid, None)
-                except (TypeError, ValueError):
-                    pass
-        state = "OFFLINE" if not connected else str((live or {}).get("state") or "IDLE").upper()
+        reconciled = reconcile_power_and_cloud_status(
+            live, plug_state, plug_on_since=plug_on_ts, now=now_ts
+        )
+        connected = reconciled["connected"]
+        if connected and plug_on_ts is not None and (live or {}).get("status_age_s") is not None:
+            self._plug_on_since.pop(pid, None)
+        state = reconciled["state"]
         temps = (live or {}).get("temperatures") or {}
-        busy = state in BUSY_STATES
+        busy = reconciled["busy"]
+        stale_pre_wake = reconciled["stale_pre_wake"]
+        ams_scanning = reconciled["ams_scanning"]
+        plug_state = reconciled["plug_state"]
         ams_units_raw = (live or {}).get("ams") or []
         ams_units = []
         for u in ams_units_raw:
@@ -595,6 +650,8 @@ class PrinterManager:
             "name": printer["name"],
             "model": printer.get("model") or "P1S",
             "connected": connected,
+            "online": reconciled["online"],
+            "stale_pre_wake": stale_pre_wake,
             "state": state,
             "subtask_name": str((live or {}).get("subtask_name") or "").strip() if connected else "",
             "stg_cur": stg_cur,
@@ -614,6 +671,7 @@ class PrinterManager:
             "tray_now": tray_now,
             "active_slot": active_slot,
             "ams_status_main": (live or {}).get("ams_status_main") if connected else None,
+            "ams_scanning": ams_scanning,
             "ams_units": ams_units,
             "ext_tray": ext_tray,
             "temperatures": {
@@ -673,6 +731,10 @@ class PrinterManager:
             if stale:
                 self.refresh_status_async(printer)
             out = dict(cached_st)
+            out["trays"] = filaments.apply_ams_overrides(out.get("trays") or [], pid, overrides=overrides)
+            out.setdefault("online", bool(out.get("connected")))
+            out.setdefault("stale_pre_wake", False)
+            out.setdefault("ams_scanning", False)
             # Warm cache already has a real printer reading; never blank the UI back to "Checking…"
             # during quiet background refreshes — use status_refreshing instead.
             out["status_pending"] = False
@@ -687,6 +749,8 @@ class PrinterManager:
             "name": printer["name"],
             "model": printer.get("model") or "P1S",
             "connected": False,
+            "online": False,
+            "stale_pre_wake": False,
             "state": "CHECKING",
             "subtask_name": "",
             "stg_cur": None,
@@ -706,6 +770,7 @@ class PrinterManager:
             "tray_now": None,
             "active_slot": None,
             "ams_status_main": None,
+            "ams_scanning": False,
             "ams_units": [],
             "ext_tray": None,
             "temperatures": {"bed": None, "bed_target": None, "nozzle": None, "nozzle_target": None, "chamber": None},

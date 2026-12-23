@@ -198,6 +198,8 @@ def fast_slice_filaments(parsed, result_json=None, source_path=None, plate_num=1
         if not hx.startswith("#"):
             hx = "#" + hx[:6]
         out.append({
+            "slot_key": "fil_%d" % (fi + 1),
+            "filament_id": fi + 1,
             "model_idx": fi,
             "extruder": fi + 1,
             "name": name,
@@ -322,6 +324,8 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
         if not hx.startswith("#"):
             hx = "#" + hx[:6]
         by_filament.append({
+            "slot_key": "fil_%d" % (fi + 1),
+            "filament_id": fi + 1,
             "model_idx": fi,
             "extruder": fi + 1,
             "name": name,
