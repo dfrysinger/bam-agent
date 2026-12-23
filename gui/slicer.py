@@ -11,9 +11,11 @@ selection and GUI Cmd+R slicing.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -36,7 +38,8 @@ class SliceCancelledError(SlicerError):
 def plate_names(path):
     """{plate number: name} from the 3MF's model_settings.config (names may be empty)."""
     try:
-        cfg = zipfile.ZipFile(path).read("Metadata/model_settings.config").decode("utf-8", "replace")
+        with zipfile.ZipFile(path) as z:
+            cfg = z.read("Metadata/model_settings.config").decode("utf-8", "replace")
     except (KeyError, zipfile.BadZipFile, OSError):
         return {}
     out = {}
@@ -52,15 +55,15 @@ def sliced_plates(path):
     """{plate number: total_layers_or_None} for every plate gcode already embedded in the 3MF."""
     out = {}
     try:
-        z = zipfile.ZipFile(path)
-        for n in z.namelist():
-            m = re.fullmatch(r"Metadata/plate_(\d+)\.gcode", n)
-            if not m:
-                continue
-            pid = int(m.group(1))
-            with z.open(n) as f:
-                lm = re.search(rb"; total layer number: (\d+)", f.read(8192))
-            out[pid] = int(lm.group(1)) if lm else None
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                m = re.fullmatch(r"Metadata/plate_(\d+)\.gcode", n)
+                if not m:
+                    continue
+                pid = int(m.group(1))
+                with z.open(n) as f:
+                    lm = re.search(rb"; total layer number: (\d+)", f.read(8192))
+                out[pid] = int(lm.group(1)) if lm else None
     except (zipfile.BadZipFile, OSError):
         pass
     return out
@@ -70,7 +73,8 @@ def is_min_save(path):
     """True when `path` is a pure sliced `.gcode.3mf` (no 3D/Objects/* and exactly one embedded plate gcode).
     Bambu Studio opens these directly on Preview with "Print plate" already enabled."""
     try:
-        names = zipfile.ZipFile(path).namelist()
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
     except (zipfile.BadZipFile, OSError):
         return False
     has_objects = any(n.startswith("3D/Objects/") for n in names)
@@ -396,6 +400,15 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
     if not os.path.isfile(BINARY):
         raise SlicerError("Bambu Studio CLI binary not found at %s" % BINARY, exit_code=3)
 
+    if load_settings:
+        for p in load_settings:
+            if not p or not os.path.isfile(p):
+                raise SlicerError("settings file not found: %r" % (p,), exit_code=64)
+    if load_filaments:
+        for p in load_filaments:
+            if not p or not os.path.isfile(p):
+                raise SlicerError("filament file not found: %r" % (p,), exit_code=64)
+
     names = plate_names(path)
     if len(names) > 1:
         if plate is None:
@@ -421,115 +434,129 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         out_name = "%s.gcode.3mf" % stem
         out_abs = os.path.join(out_dir, out_name)
 
-    cli_input_path, cli_plate, is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, out_dir)
-    load_settings, load_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
-        cli_input_path, out_dir, load_settings=load_settings, load_filaments=load_filaments,
-    )
-    cmd = [BINARY, "--slice", str(cli_plate), "--outputdir", out_dir, "--export-3mf", out_name]
-    if min_save:
-        cmd.append("--min-save")
-    if timelapse:
-        cmd.append("--enable-timelapse")
-    if skip_objects:
-        ids = ",".join(str(x).strip() for x in skip_objects if str(x).strip())
-        if ids:
-            cmd += ["--skip-objects", ids]
-    if load_settings:
-        s_paths = [os.path.abspath(x) for x in load_settings if x and os.path.isfile(x)]
-        if s_paths:
-            cmd += ["--load-settings", ";".join(s_paths)]
-    if load_filaments:
-        f_paths = [os.path.abspath(x) for x in load_filaments if x and os.path.isfile(x)]
-        if f_paths:
-            cmd += ["--load-filaments", ";".join(f_paths)]
-    cmd.append(cli_input_path)
-
-    if cancel_event is not None and cancel_event.is_set():
-        raise SliceCancelledError("Slice cancelled before start")
-    # Prevent macOS AppKit from blocking headless BambuStudio CLI inside glfwCreateWindow with an
-    # invisible "Reopen windows?" crash-history NSAlert after any previously cancelled/killed slice.
-    if sys.platform == "darwin" and not getattr(slice_file, "_mac_persist_disabled", False):
-        try:
-            subprocess.run(
-                ["defaults", "write", "com.bambulab.bambu-studio", "ApplePersistenceIgnoreState", "-bool", "true"],
-                capture_output=True, timeout=3.0,
+    try:
+        with tempfile.TemporaryDirectory(prefix="bam-cli-work-") as work_dir:
+            cli_input_path, cli_plate, _is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, work_dir)
+            eff_settings, eff_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
+                cli_input_path, work_dir, load_settings=load_settings, load_filaments=load_filaments,
             )
-            slice_file._mac_persist_disabled = True
-        except Exception:
-            pass
-    if progress_cb:
-        progress_cb(10, "Preparing slicer")
-    out_log = os.path.join(out_dir, "cli_stdout.log")
-    err_log = os.path.join(out_dir, "cli_stderr.log")
-    p_stdout, p_stderr, p_rc = "", "", -1
-    with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
-        proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err)
-        deadline = time.monotonic() + float(timeout)
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                p_rc = rc
-                break
+            cmd = [BINARY, "--slice", str(cli_plate), "--outputdir", work_dir, "--export-3mf", out_name]
+            if min_save:
+                cmd.append("--min-save")
+            if timelapse:
+                cmd.append("--enable-timelapse")
+            if skip_objects:
+                ids = ",".join(str(x).strip() for x in skip_objects if str(x).strip())
+                if ids:
+                    cmd += ["--skip-objects", ids]
+            if eff_settings:
+                s_paths = [os.path.abspath(x) for x in eff_settings if x and os.path.isfile(x)]
+                if s_paths:
+                    cmd += ["--load-settings", ";".join(s_paths)]
+            if eff_filaments:
+                f_paths = [os.path.abspath(x) for x in eff_filaments if x and os.path.isfile(x)]
+                if f_paths:
+                    cmd += ["--load-filaments", ";".join(f_paths)]
+            cmd.append(cli_input_path)
+
             if cancel_event is not None and cancel_event.is_set():
+                raise SliceCancelledError("Slice cancelled before start")
+            # Prevent macOS AppKit from blocking headless BambuStudio CLI inside glfwCreateWindow with an
+            # invisible "Reopen windows?" crash-history NSAlert after any previously cancelled/killed slice.
+            if sys.platform == "darwin" and not getattr(slice_file, "_mac_persist_disabled", False):
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
+                    subprocess.run(
+                        ["defaults", "write", "com.bambulab.bambu-studio", "ApplePersistenceIgnoreState", "-bool", "true"],
+                        capture_output=True, timeout=3.0,
+                    )
+                    slice_file._mac_persist_disabled = True
                 except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                    pass
+            if progress_cb:
+                progress_cb(10, "Preparing slicer")
+            out_log = os.path.join(work_dir, "cli_stdout.log")
+            err_log = os.path.join(work_dir, "cli_stderr.log")
+            p_stdout, p_stderr, p_rc = "", "", -1
+            with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
+                proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err)
+                deadline = time.monotonic() + float(timeout)
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        p_rc = rc
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        raise SliceCancelledError("Slice cancelled")
+                    if time.monotonic() > deadline:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        raise SlicerError("BambuStudio CLI slice timed out after %ds" % timeout, exit_code=6)
+                    time.sleep(0.12)
+            try:
+                with open(out_log, "r", encoding="utf-8", errors="replace") as f:
+                    p_stdout = f.read()
+            except OSError:
+                pass
+            try:
+                with open(err_log, "r", encoding="utf-8", errors="replace") as f:
+                    p_stderr = f.read()
+            except OSError:
+                pass
+            if cancel_event is not None and cancel_event.is_set():
                 raise SliceCancelledError("Slice cancelled")
-            if time.monotonic() > deadline:
+            if progress_cb:
+                progress_cb(85, "Parsing slice output")
+
+            res_path = os.path.join(work_dir, "result.json")
+            res = {}
+            res_err = None
+            try:
+                with open(res_path) as f:
+                    res = json.load(f)
+            except (OSError, ValueError) as e:
+                res_err = str(e)
+
+            work_out = os.path.join(work_dir, out_name)
+            if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(work_out):
+                err = _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc)
+                raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
+
+            if orig_colors:
+                _restore_exported_filament_colours(work_out, orig_colors)
+            if cli_plate != target_plate:
+                _remap_exported_plate_num(work_out, cli_plate, target_plate)
+
+            tmp_final = "%s.tmp.%d.%d" % (out_abs, os.getpid(), threading.get_ident())
+            try:
+                shutil.copy2(work_out, tmp_final)
+                os.replace(tmp_final, out_abs)
+            except Exception:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-                raise SlicerError("BambuStudio CLI slice timed out after %ds" % timeout, exit_code=6)
-            time.sleep(0.12)
-    try:
-        with open(out_log, "r", encoding="utf-8", errors="replace") as f:
-            p_stdout = f.read()
-    except OSError:
-        pass
-    try:
-        with open(err_log, "r", encoding="utf-8", errors="replace") as f:
-            p_stderr = f.read()
-    except OSError:
-        pass
-    if cancel_event is not None and cancel_event.is_set():
-        raise SliceCancelledError("Slice cancelled")
-    if progress_cb:
-        progress_cb(85, "Parsing slice output")
-
-    res_path = os.path.join(out_dir, "result.json")
-    res = {}
-    res_err = None
-    try:
-        with open(res_path) as f:
-            res = json.load(f)
-    except (OSError, ValueError) as e:
-        res_err = str(e)
-
-    if is_sanitized_copy:
-        try:
-            os.remove(cli_input_path)
-        except OSError:
-            pass
-    if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
-        err = _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc)
-        raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
-
-    if orig_colors:
-        _restore_exported_filament_colours(out_abs, orig_colors)
-    if cli_plate != target_plate:
-        _remap_exported_plate_num(out_abs, cli_plate, target_plate)
+                    if os.path.isfile(tmp_final):
+                        os.remove(tmp_final)
+                except OSError:
+                    pass
+                raise
+    except Exception:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
 
     sp = next((x for x in res.get("sliced_plates") or [] if x.get("id") in (cli_plate, target_plate)), None)
     if sp is None and res.get("sliced_plates"):

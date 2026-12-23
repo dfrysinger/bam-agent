@@ -632,6 +632,9 @@ export class AssemblyView {
     this._modelBox = null;           // cached visible model Box3 for cutaway interior detection
     this._camCutting = false;        // true when camera inspection cutaway intersects uncut model bbox
     this._lastRenderTs = 0;
+    this._disposed = false;
+    this._rafId = null;
+    this._onWindowBlur = null;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
     this.selectedPartId = null;
     this.selectedIds = new Set();
@@ -2526,7 +2529,8 @@ export class AssemblyView {
         endPointer(e, true);
       }
     });
-    window.addEventListener('blur', resetNav);
+    this._onWindowBlur = resetNav;
+    window.addEventListener('blur', this._onWindowBlur);
 
     // Double-click any pin to zoom into it (+ jump to its layer/timeline!), or double-click a part to frame it
     dom.addEventListener('dblclick', (e) => {
@@ -2574,7 +2578,8 @@ export class AssemblyView {
   }
 
   _animate() {
-    requestAnimationFrame(() => this._animate());
+    if (this._disposed) return;
+    this._rafId = requestAnimationFrame(() => this._animate());
     if (this.host.classList.contains('hidden')) return;
     const resized = this.resize();
     let activeMotion = false;
@@ -2671,6 +2676,7 @@ export class AssemblyView {
     const frameDtMs = ((activeMotion || camMoved) && this._lastRenderTs > 0) ? (_t0 - this._lastRenderTs) : 0;
     this._lastRenderTs = (activeMotion || camMoved) ? _t0 : 0;
     this.renderer.render(this.scene, this.camera);
+    this.cb?.onRender?.();
     const renderMs = performance.now() - _t0;
     if (renderMs >= 48 || frameDtMs >= 48) {
       const ri = this.renderer.info?.render;
@@ -6022,7 +6028,31 @@ export class AssemblyView {
     return { layer: lay.layer, z: lay.z, seg: idx + 1, total: src.count, feature: featName, hex: featHex };
   }
 
+  _disposeMaterial(mat) {
+    if (!mat) return;
+    if (Array.isArray(mat)) {
+      for (const m of mat) m?.dispose?.();
+    } else {
+      mat.dispose?.();
+    }
+  }
+
+  _disposeObject3D(root, { disposeGeos = true, skipGeos = null } = {}) {
+    if (!root) return;
+    root.traverse((obj) => {
+      if (disposeGeos && obj.geometry && (!skipGeos || !skipGeos.has(obj.geometry))) {
+        obj.geometry.dispose?.();
+      }
+      if (obj.material) {
+        this._disposeMaterial(obj.material);
+      }
+    });
+  }
+
   setPins(pins) {
+    for (const ch of this.pinGroup.children) {
+      this._disposeObject3D(ch, { disposeGeos: false });
+    }
     this.pinGroup.clear();
     for (const pin of pins || []) {
       if ((pin.mode !== 'assembly' && pin.mode !== 'print') || pin.x == null || pin.y == null || pin.z == null) continue;
@@ -6273,8 +6303,7 @@ export class AssemblyView {
     if (!this.ghostGroup) return;
     while (this.ghostGroup.children.length) {
       const ch = this.ghostGroup.children.pop();
-      if (ch.geometry) ch.geometry.dispose();
-      if (ch.material) ch.material.dispose();
+      this._disposeObject3D(ch, { disposeGeos: true });
     }
     this.markDirty(2);
   }
@@ -6641,18 +6670,66 @@ export class AssemblyView {
   }
 
   dispose() {
+    this._disposed = true;
     this._anim = null;
     this._dirtyFrames = 0;
     this._rafScheduled = false;
+    if (this._rafId != null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    if (this._onWindowBlur) {
+      window.removeEventListener('blur', this._onWindowBlur);
+      this._onWindowBlur = null;
+    }
+    for (const tk of ['_dragResRestoreTimer', '_singleTapTimer', '_longPressTimer', '_pivotHideTimer']) {
+      if (this[tk]) {
+        clearTimeout(this[tk]);
+        this[tk] = null;
+      }
+    }
     try { this.clearSlice3D?.(); } catch (_) {}
     try { this.clearRegionPatch?.(); } catch (_) {}
+    try { this.clearViolationHighlight?.(); } catch (_) {}
+    try { this.clearDuplicateGhosts?.(); } catch (_) {}
+    try { this.setPins?.([]); } catch (_) {}
     try {
       for (const rec of this.partMeshes.values()) {
         rec.mesh?.geometry?.dispose?.();
-        rec.mesh?.material?.dispose?.();
+        this._disposeMaterial(rec.mesh?.material);
         rec.edgesGeo?.dispose?.();
       }
       this.partMeshes.clear();
+    } catch (_) {}
+    try {
+      const sharedPinGeoSet = new Set(Object.values(this._pinGeos || {}).filter(Boolean));
+      for (const obj of [
+        this.nozzleGroup,
+        this.pinGroup,
+        this.ghostGroup,
+        this.violationGroup,
+        this.findingHighlightGroup,
+        this.ground,
+        this.grid,
+        this.pivotDot,
+        this.previewPinMesh,
+        this._transitionTrail,
+        this._amsStations,
+        this.selectionHelpers,
+        this.plateGroup,
+      ]) {
+        this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
+      }
+      for (const g of sharedPinGeoSet) g?.dispose?.();
+      this._pinGeos = null;
+      this._pinEnvMap?.dispose?.();
+      this._pinEnvMap = null;
+      this._selRimMat?.dispose?.();
+      this._selRimMat = null;
+      this._ghostMat?.dispose?.();
+      this._ghostMat = null;
+      this._transitionTrailMat?.dispose?.();
+      this._transitionTrailMat = null;
     } catch (_) {}
     try { this.controls?.dispose?.(); } catch (_) {}
     try {

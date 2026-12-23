@@ -1269,6 +1269,8 @@ class PlateWorkingSession:
                 raise
 
             notify_after = None
+            err_status = None
+            replace_exc = None
             with self._io_lock:
                 if self.revision == snap_rev:
                     try:
@@ -1283,19 +1285,20 @@ class PlateWorkingSession:
                         self.save_state = "error"
                         self.save_error = str(exc)
                         err_status = self.get_save_status()
-                        self._notify_save_state(err_status)
-                        raise
-                    self._dirty_overrides.clear()
-                    self._dirty_drops.clear()
-                    self._remove_journal_locked()
-                    self._save_history_locked()
-                    was_not_saved = (self.save_state != "saved" or self.save_error is not None)
-                    self.save_state = "saved"
-                    self.save_error = None
-                    self._flush_retry_count = 0
-                    if was_not_saved:
-                        notify_after = self.get_save_status()
-                    done_now = True
+                        replace_exc = exc
+                        done_now = False
+                    else:
+                        self._dirty_overrides.clear()
+                        self._dirty_drops.clear()
+                        self._remove_journal_locked()
+                        self._save_history_locked()
+                        was_not_saved = (self.save_state != "saved" or self.save_error is not None)
+                        self.save_state = "saved"
+                        self.save_error = None
+                        self._flush_retry_count = 0
+                        if was_not_saved:
+                            notify_after = self.get_save_status()
+                        done_now = True
                 else:
                     # Another edit arrived while writing: discard stale tmp and retry (or reschedule if async)
                     try:
@@ -1308,6 +1311,9 @@ class PlateWorkingSession:
                     if not wait:
                         self._schedule_flush_locked()
                         return False
+            if replace_exc is not None:
+                self._notify_save_state(err_status)
+                raise replace_exc
             if done_now:
                 if notify_after is not None:
                     self._notify_save_state(notify_after)

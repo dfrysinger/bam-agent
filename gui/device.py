@@ -148,12 +148,12 @@ class Device:
                 if n == "Configuration update":     # OK: install Bambu's preset update so it stops asking
                     xy = self._find_in_window(w, r"^OK$", (w["w"] - 123, w["h"] - 47),
                                               region=(0, w["h"] * 0.6, w["w"], w["h"]),
-                                              what="Configuration update OK")
+                                              what="Configuration update OK", allow_fallback=True)
                     bsapp.click(*xy, origin=(w["x"], w["y"]))
                 else:                               # Cancel: do not replace the open project
                     xy = self._find_in_window(w, r"^Cancel$", (w["w"] - 62, w["h"] - 22),
                                               region=(0, w["h"] * 0.6, w["w"], w["h"]),
-                                              what="Restore Cancel")
+                                              what="Restore Cancel", allow_fallback=True)
                     bsapp.click(*xy, origin=(w["x"], w["y"]))
                 time.sleep(0.8)
 
@@ -535,12 +535,27 @@ class Device:
         self._claim_state("lamp is %s" % ("on" if on else "off"), lamp_box, light=on, cloud_verified=use_cloud)
         return {"changed": True, "light": on, "cloud_verified": use_cloud}
 
+    TEMP_BOUNDS = {"bed": (0, 110), "nozzle": (0, 300)}
+
     def set_temp(self, which, target, dry_run=False):
+        if which not in self.TEMP_BOUNDS:
+            raise bsapp.GuiError("heater must be 'bed' or 'nozzle', got %r" % (which,), exit_code=64)
+        if isinstance(target, bool):
+            raise bsapp.GuiError("temperature target must be an integer", exit_code=64)
+        try:
+            target = int(target)
+        except (TypeError, ValueError):
+            raise bsapp.GuiError("temperature target must be an integer", exit_code=64)
+        lo, hi = self.TEMP_BOUNDS[which]
+        if not (lo <= target <= hi):
+            raise bsapp.GuiError(
+                "%s temperature %d °C is outside safe range %d..%d °C" % (which, target, lo, hi),
+                exit_code=64,
+            )
         self.show_device_tab()
         g = self.geom()
         c = cloud.read()
         use_cloud = c is not None
-        target = int(target)
         key = "%s_target" % which
         if dry_run:
             return {"dry_run": True, "which": which, "now": self._pair(self.text(g["%s_region" % which])),
@@ -588,7 +603,7 @@ class Device:
             if not pop:
                 raise bsapp.GuiError("speed slider did not open", exit_code=3)
             sp_xy = self._find_in_window(pop, r"(^|\b)(%s|%d%%)(\b|$)" % (level, pct), (px, 40),
-                                         what="speed %s" % level)
+                                         what="speed %s" % level, allow_fallback=True)
             bsapp.click(*sp_xy, origin=(pop["x"], pop["y"]))
             time.sleep(0.4)
             if self.stuck_popovers():          # close it before focus leaves, or it becomes a zombie
@@ -671,7 +686,8 @@ class Device:
             d = self.dialog("Cancel print")
             if not d:
                 raise bsapp.GuiError("stop confirmation did not appear", exit_code=3)
-            yes_xy = self._find_in_window(d, r"^Yes$", (d["w"] - 92, d["h"] - 32), what="Cancel print Yes")
+            yes_xy = self._find_in_window(d, r"^Yes$", (d["w"] - 92, d["h"] - 32),
+                                          what="Cancel print Yes", allow_fallback=False)
             bsapp.click(*yes_xy, origin=(d["x"], d["y"]))
             time.sleep(0.5)
         evidence.step("clicked stop, confirmed Cancel print")
@@ -833,8 +849,9 @@ class Device:
         return {"filament": within(self.MAT["filament_field"]), "colour": hx.group(1).upper() if hx else None,
                 "k": float(k.group(1)) if k else None}
 
-    def _find_in_window(self, w, pattern, fallback, region=None, what=None):
-        """Find a button/label inside a dialog window by OCR; fall back to measured dialog-relative coords."""
+    def _find_in_window(self, w, pattern, fallback=None, region=None, what=None, allow_fallback=False):
+        """Find a button/label inside a dialog window by OCR. Fails closed unless allow_fallback=True."""
+        im = None
         try:
             im = bsapp.capture(w["id"])
             if im is not None:
@@ -852,13 +869,20 @@ class Device:
                     return (cx, cy)
         except Exception:                       # noqa: BLE001
             pass
+        if not allow_fallback or fallback is None:
+            shot = bsapp.save_shot(im, "missing-btn") if im is not None else None
+            raise bsapp.GuiError(
+                "could not find %s by OCR (refusing blind fallback click)" % (what or pattern),
+                exit_code=3,
+                shot=shot,
+            )
         evidence.step("dialog button by fallback coords", button=what or pattern, at=fallback)
         return fallback
 
     def _close_dialog(self, w, button="close"):
         pat = r"^Confirm$" if button == "confirm" else r"^Close$"
         xy = self._find_in_window(w, pat, self.MAT[button], region=(0, w["h"] * 0.75, w["w"], w["h"]),
-                                  what="Materials Setting %s" % button)
+                                  what="Materials Setting %s" % button, allow_fallback=(button != "confirm"))
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*xy, origin=(w["x"], w["y"]))
@@ -915,14 +939,14 @@ class Device:
             if not p:
                 cancel_xy = self._find_in_window(pk, r"^Cancel$", (436, 532),
                                                  region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
-                                                 what="Select Filament Cancel")
+                                                 what="Select Filament Cancel", allow_fallback=True)
                 bsapp.click(*cancel_xy, origin=(pk["x"], pk["y"]))
                 raise bsapp.GuiError("preset %r not found under %s" % (preset, vendor), exit_code=4)
             bsapp.click(p[0], p[1], origin=(pk["x"], pk["y"]))
             time.sleep(0.4)
             ok_xy = self._find_in_window(pk, r"^Confirm$", (326, 532),
                                          region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
-                                         what="Select Filament Confirm")
+                                         what="Select Filament Confirm", allow_fallback=False)
             bsapp.click(*ok_xy, origin=(pk["x"], pk["y"]))
             time.sleep(1.0)
 

@@ -55,6 +55,8 @@ def test_build_argv_and_validation():
     assert mcp.build_argv("printer_ams_get", {"slot": "a2"}) == (["ams-get", "A2"], None)
     assert mcp.build_argv("printer_light", {"on": True, "dry_run": True}) == (["--dry-run", "light", "on"], None)
     assert mcp.build_argv("printer_temp", {"which": "bed", "target_c": 60}) == (["temp", "bed", "60"], None)
+    assert mcp.build_argv("printer_temp", {"which": "bed", "target_c": 110}) == (["temp", "bed", "110"], None)
+    assert mcp.build_argv("printer_temp", {"which": "nozzle", "target_c": 300}) == (["temp", "nozzle", "300"], None)
     assert mcp.build_argv("printer_speed", {"level": "sport"}) == (["speed", "sport"], None)
     assert mcp.build_argv("printer_pause", {}) == (["pause"], None)
     assert mcp.build_argv("printer_unload", {}) == (["unload"], None)
@@ -129,7 +131,11 @@ def test_build_argv_and_validation():
         ("printer_ams_get", {"slot": "A9"}),
         ("printer_light", {"on": "yes"}),
         ("printer_temp", {"which": "bed", "target_c": True}),
+        ("printer_temp", {"which": "bed", "target_c": -1}),
+        ("printer_temp", {"which": "bed", "target_c": 111}),
         ("printer_temp", {"which": "bed", "target_c": 500}),
+        ("printer_temp", {"which": "nozzle", "target_c": -5}),
+        ("printer_temp", {"which": "nozzle", "target_c": 301}),
         ("printer_speed", {"level": "warp"}),
         ("printer_ams_set", {"slot": "A1", "vendor": "SUNLU"}),
         ("printer_ams_set", {"slot": "A1"}),

@@ -407,8 +407,8 @@ class WorkspaceHub:
                 "orchestrator": self.orchestrator.export_persisted_state(),
             }
             try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = path + ".tmp"
+                os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+                tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(data, f, separators=(",", ":"))
                 os.replace(tmp, path)
@@ -3657,9 +3657,9 @@ class WorkspaceHub:
             except Exception as exc:
                 sys.stderr.write("[server] shutdown flush failed for %s: %s\n" % (s.working_path, exc))
         try:
-            self._save_session_now(strict=False)
-        except Exception:
-            pass
+            self.save_session(strict=False)
+        except Exception as exc:
+            sys.stderr.write("[server] shutdown session save failed: %s\n" % exc)
 
     def _ensure_plate_session_locked(self, plate_id=None):
         pl = self._active_plate_record_locked(plate_id, strict_id=bool(plate_id))
@@ -4995,6 +4995,16 @@ class WorkspaceHub:
             cache_dir = os.path.expanduser("~/.bam-agent/active_print_cache")
             arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
             if arch_path and os.path.isfile(arch_path):
+                try:
+                    plate_ops.validate_3mf_zip(arch_path)
+                except (plate_ops.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+                    sys.stderr.write("[server] rejected unsafe archive %r: %s\n" % (aid, exc))
+                    try:
+                        os.remove(arch_path)
+                    except OSError:
+                        pass
+                    arch_path = None
+            if arch_path and os.path.isfile(arch_path):
                 hg, hm = _detect_capabilities(arch_path)
                 return {
                     "gcode_path": arch_path if hg else None,
@@ -5397,6 +5407,10 @@ class WorkspaceHub:
 HUB = WorkspaceHub()
 
 
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds the configured size limit."""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -5441,9 +5455,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_body(self):
+    MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
+    MAX_UPLOAD_BODY_BYTES = 256 * 1024 * 1024
+
+    def _read_body(self, max_bytes=None):
         self._body_read = True
-        n = int(self.headers.get("Content-Length") or 0)
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or str(raw_cl).strip() == "":
+            n = 0
+        else:
+            try:
+                n = int(str(raw_cl).strip())
+            except ValueError:
+                raise ValueError("invalid Content-Length")
+            if n < 0:
+                raise ValueError("negative Content-Length")
+        limit = self.MAX_JSON_BODY_BYTES if max_bytes is None else int(max_bytes)
+        if n > limit:
+            self.close_connection = True
+            raise _PayloadTooLargeError("request body exceeds %d bytes limit" % limit)
         return self.rfile.read(n) if n > 0 else b""
 
     def _drain_unread_body(self):
@@ -5589,8 +5619,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_static(self, rel_path):
         rel = rel_path.lstrip("/") or "index.html"
-        target = os.path.realpath(os.path.join(WEB_DIR, rel))
-        if not target.startswith(os.path.realpath(WEB_DIR)) or not os.path.isfile(target):
+        web_root = os.path.realpath(WEB_DIR)
+        target = os.path.realpath(os.path.join(web_root, rel))
+        try:
+            in_root = os.path.commonpath([web_root, target]) == web_root
+        except ValueError:
+            in_root = False
+        if not in_root or not os.path.isfile(target):
             self._send_json(404, {"ok": False, "error": "not found"})
             return
         ctype, _ = mimetypes.guess_type(target)
@@ -6175,7 +6210,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ext not in (".3mf", ".stl", ".obj", ".glb", ".gltf"):
                     self._send_json(400, {"ok": False, "error": "unsupported file type: %s" % (ext or safe_name)})
                     return
-                data = self._read_body()
+                data = self._read_body(max_bytes=self.MAX_UPLOAD_BODY_BYTES)
                 if not data:
                     self._send_json(400, {"ok": False, "error": "empty upload"})
                     return
@@ -6292,6 +6327,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
             self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+        except _PayloadTooLargeError as e:
+            self._send_json(413, {"ok": False, "error": str(e)})
         except (FileNotFoundError, ValueError, KeyError) as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         except Exception as e:  # noqa: BLE001
@@ -6322,6 +6359,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "state": st})
                 return
             self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+        except _PayloadTooLargeError as e:
+            self._send_json(413, {"ok": False, "error": str(e)})
+        except (FileNotFoundError, ValueError, KeyError) as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
         finally:
             self._drain_unread_body()
 

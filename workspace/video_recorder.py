@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
-from workspace.auto_power import _load_automation_store, _save_automation_store
+from workspace.auto_power import _load_automation_store, update_automation_store
 
 DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bam-agent/videos")
 ACTIVE_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED"})
@@ -50,6 +50,7 @@ class VideoRecorderManager:
         self.ffmpeg = _find_ffmpeg()
         self._lock = threading.Lock()
         self._render_lock = threading.Lock()
+        self._poster_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self._modes = {}
@@ -91,9 +92,7 @@ class VideoRecorderManager:
         }
 
     def _save_modes_locked(self):
-        store = _load_automation_store(self.config_path)
-        store["video_mode"] = dict(self._modes)
-        _save_automation_store(store, self.config_path)
+        update_automation_store("video_mode", dict(self._modes), path=self.config_path)
 
     def _printer_dir(self, printer_id):
         return os.path.join(self.videos_dir, _safe_id(printer_id))
@@ -311,9 +310,9 @@ class VideoRecorderManager:
         if not (mp4.startswith(base + os.sep) and os.path.isfile(mp4) and self.ffmpeg):
             return None
         # Lazily extract a single poster frame near the end of an existing MP4 clip
-        tmp_jpg = jpg + ".tmp.jpg"
+        tmp_jpg = "%s.tmp.%d.%d.jpg" % (jpg, os.getpid(), threading.get_ident())
         try:
-            with self._render_lock:
+            with self._poster_lock:
                 if os.path.isfile(jpg) and os.path.getsize(jpg) > 0:
                     return jpg
                 proc = subprocess.run(
@@ -352,7 +351,7 @@ class VideoRecorderManager:
             "last_stamp": st.get("last_stamp"),
         }
         dst = self._ring_meta_path(printer_id)
-        tmp = dst + ".tmp"
+        tmp = "%s.tmp.%d.%d" % (dst, os.getpid(), threading.get_ident())
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, separators=(",", ":"))
@@ -519,8 +518,11 @@ class VideoRecorderManager:
         with open(tlog, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
 
-    def _capture_frame(self, pr, printer_id, st, status):
-        jpg, stamp = self.printer_mgr.fetch_camera_snapshot(pr)
+    def _capture_frame(self, pr, printer_id, st, status, snap=None):
+        if snap is None:
+            jpg, stamp = self.printer_mgr.fetch_camera_snapshot(pr)
+        else:
+            jpg, stamp = snap
         if not jpg:
             return False
         if stamp and stamp == st.get("last_stamp"):
@@ -529,7 +531,7 @@ class VideoRecorderManager:
         os.makedirs(rdir, exist_ok=True)
         idx = int(st.get("frame_count") or 0)
         fname = os.path.join(rdir, "f_%06d.jpg" % idx)
-        tmp_f = fname + ".tmp"
+        tmp_f = "%s.tmp.%d.%d" % (fname, os.getpid(), threading.get_ident())
         with open(tmp_f, "wb") as fh:
             fh.write(jpg)
         os.replace(tmp_f, fname)
@@ -552,6 +554,15 @@ class VideoRecorderManager:
             return
         cur_state = str(status.get("state") or "").upper()
         task_name = str(status.get("subtask_name") or "").strip()
+
+        # Perform camera snapshot HTTP I/O outside self._lock so status/API readers never stall.
+        snap = None
+        snap_err = None
+        if cur_state in ACTIVE_STATES and mode != "off":
+            try:
+                snap = self.printer_mgr.fetch_camera_snapshot(pr)
+            except Exception as e:
+                snap_err = e
 
         render_job = None
         with self._lock:
@@ -580,10 +591,13 @@ class VideoRecorderManager:
                     self._save_ring_meta(pid, st)
                 captured = False
                 if mode != "off":
-                    try:
-                        captured = self._capture_frame(pr, pid, st, status)
-                    except Exception as e:
-                        st["last_error"] = str(e)
+                    if snap_err is not None:
+                        st["last_error"] = str(snap_err)
+                    elif snap is not None:
+                        try:
+                            captured = self._capture_frame(pr, pid, st, status, snap=snap)
+                        except Exception as e:
+                            st["last_error"] = str(e)
                 if not captured:
                     # Still record telemetry sample even when video mode is off or frame stamp didn't advance
                     try:

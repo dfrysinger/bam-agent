@@ -90,3 +90,35 @@ def test_slice_file_validates_plates_and_parses_result(tmp_path, monkeypatch):
     assert r["plate"] == 2 and r["plate_name"] == "Two" and r["layers"] == 42
     assert r["estimated_time"] == "10m5s" and r["filaments"][0]["used_g"] == 12.35
     assert r["objects"][0]["name"] == "gear" and r["temp_dir"] is None
+    # Scratch CLI files must stay in per-call TemporaryDirectory and never pollute out_path's directory
+    assert out.is_file()
+    for scratch in ("result.json", "cli_stdout.log", "cli_stderr.log", "_cli_sanitized_input.3mf"):
+        assert not (tmp_path / scratch).exists(), f"unexpected scratch file left behind: {scratch}"
+
+    # Explicit missing load_settings or load_filaments must fail closed with exit_code=64
+    for kw in ({"load_settings": [str(tmp_path / "missing_settings.json")]},
+               {"load_filaments": [str(tmp_path / "missing_filament.json")]}):
+        try:
+            slicer.slice_file(str(src), plate=2, out_path=str(out), **kw)
+            raise AssertionError("expected SlicerError for missing preset path")
+        except slicer.SlicerError as e:
+            assert e.exit_code == 64
+
+
+def test_bsapp_filter_gui_pids_excludes_cli_slicer_invocations():
+    import bsapp
+
+    exe = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
+    ps_sample = "\n".join([
+        f"  101 {exe} --slice 1 --outputdir /tmp/work --export-3mf out.gcode.3mf /tmp/in.3mf",
+        f"  102 {exe} --info /tmp/in.3mf",
+        f"  103 {exe} --arrange 1 --outputdir=/tmp/work /tmp/in.3mf",
+        f"  104 {exe} --export-slicedata /tmp/out /tmp/in.3mf",
+        f"  205 {exe} -psn_0_123456",
+        f"  206 {exe}",
+        "  307 /Applications/BambuStudio.app/Contents/MacOS/BambuStudioHelper --type=renderer",
+    ])
+    assert bsapp._filter_gui_pids(ps_sample, exe) == [205, 206]
+    # When only CLI slicer processes are running, GUI PID list is empty
+    cli_only = f"  999 {exe} --slice 2 --export-3mf plate.gcode.3mf model.3mf\n"
+    assert bsapp._filter_gui_pids(cli_only, exe) == []

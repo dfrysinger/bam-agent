@@ -45,7 +45,7 @@ def open_file(d, path, timeout=90):
         if save:
             no_xy = d._find_in_window(save, r"^No$", (524, 138),
                                       region=(0, save["h"] * 0.5, save["w"], save["h"]),
-                                      what="Save dialog No")
+                                      what="Save dialog No", allow_fallback=True)
             with bsapp.Foreground(d.pid):
                 time.sleep(0.3)
                 bsapp.click(*no_xy, origin=(save["x"], save["y"]))    # "No": don't save the scratch project
@@ -381,7 +381,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
                 if not pop:
                     raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
-                slot_xy = d._find_in_window(pop[0], r"^%s$" % slot, MAP_POPUP[slot], what="AMS map %s" % slot)
+                slot_xy = d._find_in_window(pop[0], r"^%s$" % slot, MAP_POPUP[slot],
+                                            what="AMS map %s" % slot, allow_fallback=True)
                 bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
                 time.sleep(0.8)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
@@ -423,7 +424,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 return out
             send_xy = d._find_in_window(w, r"^Send$", SEND["send"],
                                         region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
-                                        what="Send print job Send")
+                                        what="Send print job Send", allow_fallback=False)
             bsapp.click(*send_xy, origin=(w["x"], w["y"]))
         pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
         r = confirm_sent(d, w, open_path, cli_info["plate"] if cli_info else plate, pname, out.get("before"))

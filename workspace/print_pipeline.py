@@ -12,6 +12,7 @@ Enforces Critical-lane invariants:
       _cleanup_after_heat resets bed=0 C FIRST then deletes queue hold on EVERY
       non-printing exit and startup crash recovery).
 """
+import collections
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ from workspace import filaments, printers, slice_summary
 NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheating", "sending"})
 TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle"})
 HOT_PREHEAT_MATERIALS = frozenset({"ASA", "ABS", "PA", "PA-CF", "PAHT-CF", "PC"})
+MAX_SLICE_CACHE_ENTRIES = 4
 _HASH_CACHE_NAME_RE = re.compile(r"^[0-9a-f]{16,40}\.gcode\.3mf$", re.I)
 _TRANSIENT_SEND_TOKENS = (
     "printer must be online",
@@ -144,7 +146,8 @@ class PrintOrchestrator:
         self.jobs = {}                # printer_id -> current job dict
         self._cancel_events = {}      # job_id -> threading.Event
         self._workers = {}            # printer_id -> threading.Thread
-        self._slice_cache = {}        # slice_key -> slice_result_dict
+        self._slice_cache = collections.OrderedDict()  # slice_key -> slice_result_dict (LRU bounded)
+        self._max_slice_cache_entries = MAX_SLICE_CACHE_ENTRIES
         self._slice_inflight = {}     # slice_key -> job dict (running or queued)
         self._active_slice_keys = {}  # scope_key (plate_id or plate_num) -> latest desired slice_key
         self._slice_running = None    # currently executing single-lane job dict or None
@@ -433,6 +436,18 @@ class PrintOrchestrator:
 
     # --- Single-Lane Server-Owned Slice Queue (§5.3 / CHK-06(i)) ---
 
+    def _put_slice_cache_locked(self, key, res):
+        self._slice_cache[key] = res
+        self._slice_cache.move_to_end(key)
+        while len(self._slice_cache) > self._max_slice_cache_entries:
+            self._slice_cache.popitem(last=False)
+
+    def _get_slice_cache_locked(self, key):
+        if key not in self._slice_cache:
+            return None
+        self._slice_cache.move_to_end(key)
+        return self._slice_cache[key]
+
     def _public_slice_job_locked(self, job, position=0):
         now = self.clock()
         started_at = job.get("started_at")
@@ -535,7 +550,7 @@ class PrintOrchestrator:
                         job["result"] = res
                         job["pct"] = 100
                         job["state"] = "done"
-                        self._slice_cache[key] = res
+                        self._put_slice_cache_locked(key, res)
                     is_current = (not was_cancelled) and (self._active_slice_keys.get(scope_key) == key)
                 if is_current:
                     self.emit_cb("slice_progress", {
@@ -606,7 +621,7 @@ class PrintOrchestrator:
             # 1. Exact cache hit -> supersede stale jobs for this plate and return immediately
             if key in self._slice_cache:
                 emit_after = self._cancel_jobs_for_scope_locked(scope_key, keep_key=key)
-                cached = self._slice_cache[key]
+                cached = self._get_slice_cache_locked(key)
                 res_out = {"ok": True, "state": "done", "cached": True, "result": cached}
             else:
                 # 2. Exact match already running -> join without restarting!
@@ -731,12 +746,14 @@ class PrintOrchestrator:
         """Join ONLY an exact slice_key match (never stale options/mapping), promoting & preempting speculative work."""
         key = slice_req["slice_key"]
         with self.lock:
-            if key in self._slice_cache:
-                return self._slice_cache[key]
+            cached = self._get_slice_cache_locked(key)
+            if cached is not None:
+                return cached
         self.start_slice(slice_req, priority=True, preempt=True)
         with self.lock:
-            if key in self._slice_cache:
-                return self._slice_cache[key]
+            cached = self._get_slice_cache_locked(key)
+            if cached is not None:
+                return cached
             job = self._slice_inflight.get(key)
         if job is not None:
             job["done_event"].wait(timeout=320.0)
@@ -747,8 +764,9 @@ class PrintOrchestrator:
             if job.get("result") is not None:
                 return job["result"]
         with self.lock:
-            if key in self._slice_cache:
-                return self._slice_cache[key]
+            cached = self._get_slice_cache_locked(key)
+            if cached is not None:
+                return cached
         raise RuntimeError("slice did not produce a result")
 
     # --- Host-Owned Print Pipeline (§5.5 / I2 / I4 / CHK-06) ---

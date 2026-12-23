@@ -44,12 +44,54 @@ def app_pid():
     return process_pid()
 
 
+_CLI_SLICER_FLAGS = (
+    "--slice",
+    "--info",
+    "--arrange",
+    "--export-3mf",
+    "--export-slicedata",
+    "--outputdir",
+)
+
+
+def _filter_gui_pids(ps_output, exe_path):
+    """Return PIDs from `ps -axo pid=,args=` matching `exe_path` while excluding headless CLI slicer invocations."""
+    pids = []
+    for raw_line in (ps_output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_str, args = parts
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if not args.startswith(exe_path):
+            continue
+        rest = args[len(exe_path):]
+        if rest and not rest[0].isspace():
+            continue
+        tokens = rest.split()
+        is_cli = any(
+            tok in _CLI_SLICER_FLAGS or any(tok.startswith(flag + "=") for flag in _CLI_SLICER_FLAGS)
+            for tok in tokens
+        )
+        if is_cli:
+            continue
+        pids.append(pid)
+    return pids
+
+
 def process_pid():
-    """The app's process from the process table. NSWorkspace drops an app as soon as it starts terminating —
-    even while its Save dialog is still up and it never exits (2026-12-17) — so "is it gone?" asks this."""
+    """The app's GUI process from the process table. NSWorkspace drops an app as soon as it starts terminating —
+    even while its Save dialog is still up and it never exits (2026-12-17) — so "is it gone?" asks this.
+    Excludes headless CLI slicer invocations (--slice/--info/--arrange/etc.)."""
     exe = os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
-    r = subprocess.run(["/usr/bin/pgrep", "-f", "^" + exe], capture_output=True, text=True)
-    pids = [int(x) for x in r.stdout.split()]
+    r = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True)
+    pids = _filter_gui_pids(r.stdout, exe)
     return pids[0] if pids else None
 
 
@@ -120,7 +162,7 @@ def ensure_running(timeout=120):
     pid = app_pid()
     if pid:
         return pid
-    os.system("/usr/bin/open -g -a '%s'" % APP_PATH)
+    subprocess.run(["/usr/bin/open", "-g", "-a", APP_PATH], check=False)
     end = time.time() + timeout
     while time.time() < end:
         pid = app_pid()
@@ -361,7 +403,8 @@ def front_pid():
         err, p = AXUIElementGetPid(app, None)
         if err == 0:
             return p
-    return NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier()
+    fa = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return fa.processIdentifier() if fa is not None else None
 
 
 def is_front(pid):

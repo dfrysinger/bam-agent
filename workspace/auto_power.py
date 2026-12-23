@@ -26,26 +26,45 @@ TERMINAL_QUEUE = frozenset({"completed", "cancelled", "failed", "skipped"})
 USER_CANCEL_HMS = "0500400E"
 
 DEFAULT_AUTOMATION_PATH = os.path.expanduser("~/.bam-agent/automation.json")
+_AUTOMATION_STORE_LOCK = threading.RLock()
 
 
 def _load_automation_store(path=None):
     p = os.path.expanduser(path or os.environ.get("BAM_AUTOMATION_CONFIG") or DEFAULT_AUTOMATION_PATH)
-    try:
-        with open(p, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with _AUTOMATION_STORE_LOCK:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
 
 def _save_automation_store(data, path=None):
     p = os.path.expanduser(path or os.environ.get("BAM_AUTOMATION_CONFIG") or DEFAULT_AUTOMATION_PATH)
-    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
-    tmp = p + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, p)
+    with _AUTOMATION_STORE_LOCK:
+        os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, p)
+
+
+def update_automation_store(key, value, path=None, subkey=None):
+    """Atomically read-modify-write automation.json under the shared store lock."""
+    with _AUTOMATION_STORE_LOCK:
+        store = _load_automation_store(path)
+        if subkey is not None:
+            section = store.get(key)
+            if not isinstance(section, dict):
+                section = {}
+                store[key] = section
+            section[str(subkey)] = value
+        else:
+            store[key] = value
+        _save_automation_store(store, path)
+        return store
 
 
 def _http_json(method, url, body=None, timeout=5.0):
@@ -386,13 +405,7 @@ class AutoPowerManager:
             self._watchers[pid] = PrinterPowerWatcher(pid, policy=pol)
 
     def _save_policy_locked(self, printer_id, policy):
-        store = _load_automation_store(self.config_path)
-        ap_map = store.get("auto_power")
-        if not isinstance(ap_map, dict):
-            ap_map = {}
-            store["auto_power"] = ap_map
-        ap_map[str(printer_id)] = dict(policy)
-        _save_automation_store(store, self.config_path)
+        update_automation_store("auto_power", dict(policy), path=self.config_path, subkey=str(printer_id))
 
     def _ensure_watcher_locked(self, printer_id):
         w = self._watchers.get(printer_id)

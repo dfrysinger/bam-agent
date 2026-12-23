@@ -13,6 +13,26 @@ import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 
 const $ = (id) => document.getElementById(id);
 
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeCssColor(val, fallback = '#888888') {
+  const s = String(val ?? '').trim();
+  if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+  if (/^linear-gradient\(135deg,\s*#[0-9a-fA-F]{3,8},\s*#[0-9a-fA-F]{3,8}\)$/.test(s)) return s;
+  return fallback;
+}
+
+function safeClassToken(val) {
+  return String(val ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
 let state = null;
 let sliceMeta = null;
 let asmMeta = null;
@@ -67,7 +87,8 @@ let partCategory = 'printed'; // 'printed' | 'hardware'
 let expandedFamilies = new Set();
 let undoStack = [];
 let redoStack = [];
-let suppressPush = false;
+let suppressPushDepth = 0;
+const isPushSuppressed = () => suppressPushDepth > 0;
 let pushTimer = null;
 let lastAppliedFocusSeq = 0;
 let mobDrawer = null; // 'left' | 'right' | null
@@ -466,7 +487,7 @@ function cancelPendingPushState() {
   pendingPushPatch = {};
 }
 function pushStateDebounced(patch, delay = 140) {
-  if (suppressPush || plateSwitchPending) return;
+  if (isPushSuppressed() || plateSwitchPending) return;
   pendingPushPatch = { ...pendingPushPatch, ...patch };
   clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
@@ -477,7 +498,7 @@ function pushStateDebounced(patch, delay = 140) {
 }
 
 async function pushState(patch) {
-  if (suppressPush || plateSwitchPending) return;
+  if (isPushSuppressed() || plateSwitchPending) return;
   try {
     const body = { ...patch, source: 'browser' };
     if (state?.active_plate_id && !body.for_plate_id) {
@@ -538,7 +559,7 @@ function enrichAmsSpool(s) {
 }
 
 function amsBadgeHtml(slot) {
-  return slot ? `<span class="ams-tag">${slot}</span>` : '';
+  return slot ? `<span class="ams-tag">${escHtml(slot)}</span>` : '';
 }
 
 // Unified filament display model for any part: Color name first, Filament type second, optional AMS badge
@@ -779,6 +800,7 @@ let platesUI = null;
 let printUI = null;
 
 const printView = new AssemblyView($('print-host'), {
+  onRender: () => platesUI?.updateZHandlePosition?.(),
   onCameraChange: (cam) => {
     pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200);
     scheduleRegionPatchFetch();
@@ -1121,6 +1143,7 @@ function closePinPopover({ skipFlush = false, keepPreview = false } = {}) {
   asmView.setActivePin(null);
   printView.setActivePin(null);
   renderPins();
+  platesUI?.updateZHandlePosition?.();
 }
 
 function beginPinMoveFromView(pin) {
@@ -1195,6 +1218,7 @@ function openPinPopover(pin) {
 
   const anchorNow = (finalX, finalY) => {
     pop.classList.remove('hidden');
+    platesUI?.updateZHandlePosition?.();
     const vw = Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth);
     const actualW = Math.min(pop.offsetWidth || popW, vw - 24);
     const actualH = pop.offsetHeight || popH;
@@ -1417,15 +1441,15 @@ function renderPopoverBody() {
     const row = document.createElement('div');
     row.className = 'pop-item';
     row.innerHTML = `
-      <span class="swatch-chip" style="background:${hex}"></span>
+      <span class="swatch-chip" style="background:${safeCssColor(hex)}"></span>
       <div class="cat-info">
         <div class="fil-name-row">
-          <span class="cat-title fil-name-text">${title}</span>
+          <span class="cat-title fil-name-text">${escHtml(title)}</span>
           ${amsBadgeHtml(amsSlot)}
         </div>
-        ${sub ? `<div class="cat-sub">${sub}</div>` : ''}
+        ${sub ? `<div class="cat-sub">${escHtml(sub)}</div>` : ''}
       </div>
-      ${badge ? `<span class="badge">${badge}</span>` : ''}
+      ${badge ? `<span class="badge">${escHtml(badge)}</span>` : ''}
       ${starRec ? `<button class="star-btn ${mineIds.has(starRec.id) ? 'starred' : ''}" title="Toggle in My Spools">${mineIds.has(starRec.id) ? '★' : '☆'}</button>` : ''}
     `;
     row.onclick = (e) => {
@@ -1553,9 +1577,9 @@ async function loadFilaments() {
 
 function populatePopoverFilters() {
   $('pop-brand').innerHTML = '<option value="">All Brands</option>' +
-    (filData.catalog.brands || []).map((b) => `<option value="${b}">${b}</option>`).join('');
+    (filData.catalog.brands || []).map((b) => `<option value="${escHtml(b)}">${escHtml(b)}</option>`).join('');
   $('pop-mat').innerHTML = '<option value="">All Materials</option>' +
-    (filData.catalog.materials || []).map((m) => `<option value="${m}">${m}</option>`).join('');
+    (filData.catalog.materials || []).map((m) => `<option value="${escHtml(m)}">${escHtml(m)}</option>`).join('');
 }
 
 function renderAmsSwatches() {
@@ -1570,7 +1594,7 @@ function renderAmsSwatches() {
     const el = document.createElement('button');
     el.className = 'swatch-pill';
     el.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
-    el.innerHTML = `<span class="swatch-chip" style="background:${s.color_hex}"></span><span class="fil-name-text">${s.colorName}</span><span class="muted">${s.typeLabel}</span>${amsBadgeHtml(s.ams_slot)}`;
+    el.innerHTML = `<span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span><span class="fil-name-text">${escHtml(s.colorName)}</span><span class="muted">${escHtml(s.typeLabel)}</span>${amsBadgeHtml(s.ams_slot)}`;
     el.onclick = () => {
       const ids = [...asmView.selectedIds];
       if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
@@ -1594,13 +1618,13 @@ function renderMySpools() {
     const row = document.createElement('div');
     row.className = 'cat-item';
     row.innerHTML = `
-      <span class="swatch-chip" style="background:${s.color_hex}"></span>
+      <span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span>
       <div class="cat-info">
         <div class="fil-name-row">
-          <span class="cat-title fil-name-text">${s.color}</span>
+          <span class="cat-title fil-name-text">${escHtml(s.color)}</span>
           ${amsBadgeHtml(amsHit?.ams_slot)}
         </div>
-        <div class="cat-sub">${s.filament} · ${s.brand}</div>
+        <div class="cat-sub">${escHtml(s.filament)} · ${escHtml(s.brand)}</div>
       </div>
       <button class="star-btn starred" title="Remove from My Spools">★</button>
     `;
@@ -1645,15 +1669,15 @@ function renderColorGroups() {
 
     row.innerHTML = `
       <button class="fil-group-swatch" title="Click to change or merge all ${g.ids.length} parts">
-        <span class="swatch-chip" style="background:${g.hex}"></span>
+        <span class="swatch-chip" style="background:${safeCssColor(g.hex)}"></span>
         <span class="caret">▾</span>
       </button>
       <div class="fil-group-info">
         <div class="fil-name-row">
-          <span class="fil-group-name fil-name-text">${g.colorName}</span>
+          <span class="fil-group-name fil-name-text">${escHtml(g.colorName)}</span>
           ${amsBadgeHtml(g.ams_slot)}
         </div>
-        <div class="fil-group-sub">${g.typeLabel} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}</div>
+        <div class="fil-group-sub">${escHtml(g.typeLabel)} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}</div>
       </div>
       <span class="badge">${g.ids.length}</span>
     `;
@@ -1757,8 +1781,8 @@ function renderPartList() {
     if (hidden.has(p.id)) row.classList.add('hidden-part');
     row.innerHTML = `
       ${isSub ? '' : '<span class="part-exp"></span>'}
-      <button class="part-swatch-btn" style="background:${info.hex}" title="Change filament (${info.label})"></button>
-      <span class="part-name" title="${p.name} — ${info.label} (Cmd-click to multi-select, double-click to frame)">${p.name}</span>
+      <button class="part-swatch-btn" style="background:${safeCssColor(info.hex)}" title="Change filament (${escHtml(info.label)})"></button>
+      <span class="part-name" title="${escHtml(p.name)} — ${escHtml(info.label)} (Cmd-click to multi-select, double-click to frame)">${escHtml(p.name)}</span>
       <button class="part-eye" title="Click: hide/show · Option-click: solo">${hidden.has(p.id) ? '○' : '●'}</button>
     `;
     const toggleId = (id) => {
@@ -1837,8 +1861,8 @@ function renderPartList() {
     const bg = allSame ? infos[0].hex : 'linear-gradient(135deg,#888,#3da5ff)';
     row.innerHTML = `
       <button class="part-exp" title="Expand individual parts">${isExp ? '▾' : '▸'}</button>
-      <button class="part-swatch-btn" style="background:${bg}" title="Change filament for all ${ids.length} ${fam.name}"></button>
-      <span class="part-name" title="${fam.name} (${ids.length} parts) — click to select all, Cmd-click to add">${fam.name}</span>
+      <button class="part-swatch-btn" style="background:${safeCssColor(bg)}" title="Change filament for all ${ids.length} ${escHtml(fam.name)}"></button>
+      <span class="part-name" title="${escHtml(fam.name)} (${ids.length} parts) — click to select all, Cmd-click to add">${escHtml(fam.name)}</span>
       <span class="badge">${ids.length}</span>
       <button class="part-eye" title="Click: hide/show group · Option-click: solo">${allHid ? '○' : '●'}</button>
     `;
@@ -2121,10 +2145,10 @@ function renderSelectedPartControls() {
   infoEl.textContent = titleText;
   btn.classList.remove('hidden');
   btn.innerHTML = `
-    <span class="swatch-chip" style="background:${swatchBg}"></span>
+    <span class="swatch-chip" style="background:${safeCssColor(swatchBg)}"></span>
     <span class="fil-name-row" style="flex:1">
-      <span class="fil-name-text">${allSame ? first.colorName : 'Mixed filaments — pick one'}</span>
-      ${allSame ? `<span class="muted">${first.typeLabel}</span>${amsBadgeHtml(first.ams_slot)}` : ''}
+      <span class="fil-name-text">${allSame ? escHtml(first.colorName) : 'Mixed filaments — pick one'}</span>
+      ${allSame ? `<span class="muted">${escHtml(first.typeLabel)}</span>${amsBadgeHtml(first.ams_slot)}` : ''}
     </span>
     <span class="caret">▾</span>
   `;
@@ -2157,7 +2181,7 @@ function renderPlateList() {
     if (pl.id === state?.active_plate_id) el.classList.add('active');
     const thumbHtml = pl.has_thumb
       ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb" alt="" />`
-      : `P${pl.plate_num}`;
+      : `P${escHtml(pl.plate_num)}`;
     const metaBits = [];
     if (pl.has_gcode) {
       metaBits.push('Sliced');
@@ -2171,12 +2195,12 @@ function renderPlateList() {
       <div class="plate-thumb">${thumbHtml}</div>
       <div class="plate-info">
         <div class="plate-name-row">
-          <span class="plate-num">P${pl.plate_num}</span>
-          <span class="plate-name" title="${pl.name}">${pl.name}</span>
+          <span class="plate-num">P${escHtml(pl.plate_num)}</span>
+          <span class="plate-name" title="${escHtml(pl.name)}">${escHtml(pl.name)}</span>
         </div>
         <div class="plate-sub">
           <span class="plate-dot ${pl.has_gcode ? 'sliced' : ''}"></span>
-          <span>${metaBits.join(' · ')}</span>
+          <span>${escHtml(metaBits.join(' · '))}</span>
         </div>
       </div>
       <button class="plate-del" title="Remove plate">×</button>
@@ -2262,12 +2286,12 @@ function renderFindingList() {
   }
   for (const f of findings) {
     const el = document.createElement('div');
-    el.className = `finding-card ${f.severity}`;
+    el.className = `finding-card ${safeClassToken(f.severity)}`;
     if (state?.selection?.finding_id === f.id) el.classList.add('selected');
     const heading = f.title || String(f.category || 'Lint').replace(/_/g, ' ');
     const objTag = f.object ? `${f.object} · ` : '';
-    const hintHtml = f.hint ? `<div class="finding-hint">${f.hint}</div>` : '';
-    el.innerHTML = `<div class="finding-meta">${objTag}${heading} · L${f.layer} (z=${f.z}mm)</div><div>${f.summary}</div>${hintHtml}`;
+    const hintHtml = f.hint ? `<div class="finding-hint">${escHtml(f.hint)}</div>` : '';
+    el.innerHTML = `<div class="finding-meta">${escHtml(objTag)}${escHtml(heading)} · L${escHtml(f.layer)} (z=${escHtml(f.z)}mm)</div><div>${escHtml(f.summary)}</div>${hintHtml}`;
     el.onclick = async () => {
       if (isMobileViewport()) setMobDrawer(null);
       if (state?.selection?.finding_id === f.id) {
@@ -2370,7 +2394,7 @@ function renderPins() {
   const sidebarPins = state?.world === 'assembly' ? asmPins : pins;
   for (const pin of sidebarPins) {
     const el = document.createElement('div');
-    el.className = `pin-row ${pin.author}`;
+    el.className = `pin-row ${safeClassToken(pin.author)}`;
     if (pendingPin?.id === pin.id) el.classList.add('active-pin');
     const pinPlate = pin.plate_id ? (state?.plates || []).find((p) => p.id === pin.plate_id) : null;
     const plLabel = pinPlate
@@ -2384,9 +2408,9 @@ function renderPins() {
     const heading = pin.title || pin.part_name || pin.part_id || loc;
     el.innerHTML = `
       <div class="pin-body">
-        <div class="pin-title" title="${heading}">${heading}</div>
-        ${pin.note ? `<div class="pin-note">${pin.note}</div>` : ''}
-        <div class="pin-meta">${pin.id} · ${plateTag}${loc}</div>
+        <div class="pin-title" title="${escHtml(heading)}">${escHtml(heading)}</div>
+        ${pin.note ? `<div class="pin-note">${escHtml(pin.note)}</div>` : ''}
+        <div class="pin-meta">${escHtml(pin.id)} · ${escHtml(plateTag)}${escHtml(loc)}</div>
       </div>
       <button class="pin-del" title="Remove">×</button>
     `;
@@ -2515,10 +2539,6 @@ function featColorForName(featName) {
 }
 
 let gcodeSelectedTokEl = null;
-
-function escHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
 
 function tokenizeGcodeLine(rawText) {
   const s = String(rawText || '');
@@ -4747,131 +4767,142 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     // Keep the centered slicer progress card seamlessly running through step 2 ('load_3d')!
     printUI?.beginSlice3DLoad?.(st.active_plate_id);
   }
-  suppressPush = true;
-  closePopover();
-  closeColorMenu();
-  state = st;
-  optimisticPlateCanUndo = false;
-  updateUndoRedoBtns();
-  renderSaveStatusBar();
-  closePinPopover();
-  // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
-  renderPlateList();
-
-  const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
-  const plateKey = buildPlateKey(st);
-  const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
-  const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
-
-  // Seed instant portal thumbnails from localStorage so both world squares look crisp on frame 1!
-  if (!worldThumbs.assembly && st.assembly_sig) {
-    const cachedT = loadCachedThumb('assembly', st.assembly_sig);
-    if (cachedT) worldThumbs.assembly = cachedT;
-  }
-  if (!worldThumbs.print && st.print_sig) {
-    const cachedT = loadCachedThumb('print', st.print_sig);
-    if (cachedT) worldThumbs.print = cachedT;
-  }
-
-  if (!st.has_assembly_world) {
-    asmMeta = null;
-    loadedAsmFile = null;
-  }
-  if (!st.has_print_world) {
-    loadedPlateKey = null;
-    loadedPrintSig = null;
-    loadedGeometrySig = null;
-    sliceMeta = null;
-    printMeta = null;
-    printView.clearModel();
-    printView.clearSlice3D();
-    printView.selectParts([]);
-    renderFindingList();
-    renderContextChip();
-  }
-
-  // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
-  // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
-  if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
-    const bootCam = targetWorld === 'print'
-      ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
-      : (st.camera_assembly?.pos ? st.camera_assembly : null);
-    if (targetWorld === 'print' && bootCam) printView.setCameraState(bootCam);
-    if (targetWorld === 'assembly' && bootCam) asmView.setCameraState(bootCam);
-    await switchWorld(targetWorld, false, { skipLoad: true });
-    dismissLaunchCurtain();
-  }
-
-  // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,
-  // then warm the inactive world quietly in the background!
-  const loadPrintFirst = targetWorld === 'print' && needPrint;
-  const loadAsmFirst = targetWorld === 'assembly' && needAsm;
-
-  // Decoupled background catch-up: when switching plates from the Left Panel (nonBlocking or drawer open),
-  // let the 3D canvas catch up independently while Left Panel stays 100% responsive!
-  if ((nonBlocking || mobDrawer === 'left') && loadPrintFirst) {
-    suppressPush = false;
-    loadPrintWorld(st, plateKey, { showUi: false })
-      .then(async (stillLatest) => {
-        if (!stillLatest) return;
-        suppressPush = true;
-        try {
-          renderPlateList();
-          await switchWorld(targetWorld, false);
-          renderPins();
-        } finally {
-          suppressPush = false;
-        }
-      })
-      .catch((err) => { console.warn('loadPrintWorld failed:', err); });
-    return;
-  }
-
+  suppressPushDepth += 1;
+  let suppressReleased = false;
+  const releaseSuppress = () => {
+    if (!suppressReleased) {
+      suppressReleased = true;
+      suppressPushDepth = Math.max(0, suppressPushDepth - 1);
+    }
+  };
   try {
-    if (loadPrintFirst) {
-      if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
-      await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
-    } else if (loadAsmFirst) {
-      if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
-      await loadAssemblyWorld(st, { showUi: !hideOverlay });
-    } else if (needPrint) {
-      if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
-      await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
-    } else if (needAsm) {
-      if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
-      await loadAssemblyWorld(st, { showUi: !hideOverlay });
-    }
-
+    closePopover();
+    closeColorMenu();
+    state = st;
+    optimisticPlateCanUndo = false;
+    updateUndoRedoBtns();
+    renderSaveStatusBar();
+    closePinPopover();
+    // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
     renderPlateList();
-    await switchWorld(targetWorld, false);
-    renderPins();
-  } finally {
-    if (wasWaitingSliced && st?.has_slice) {
-      printUI?.finishSlice3DLoad?.(st.active_plate_id);
-    }
-    if (hadPlateSwitchPending && plateSwitchPending && !platesUI?.getDesiredPlateId?.() && !pendingSwitchTargetId) {
-      plateSwitchPending = false;
-      updatePlateViewControls();
-    }
-    if (!hideOverlay || hadPlateSwitchPending) hideLoading();
-    suppressPush = false;
-  }
 
-  // On desktop, warm the inactive world silently in the background.
-  // On mobile (<=900px), keep RAM lean for 1M+ segment prints and lazy-load the inactive world when tapped!
-  const isMob = window.innerWidth <= 900;
-  if (!isMob && loadPrintFirst && needAsm) {
-    bgWorldName = 'assembly';
-    bgWorldPromise = loadAssemblyWorld(st, { showUi: false })
-      .then(() => { updateWorldPip(); })
-      .catch(() => {})
-      .finally(() => { bgWorldPromise = null; bgWorldName = null; });
-  } else if (!isMob && loadAsmFirst && needPrint) {
-    bgWorldName = 'print';
-    bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false })
-      .then(() => { updateWorldPip(); renderPlateList(); })
-      .catch(() => {})
-      .finally(() => { bgWorldPromise = null; bgWorldName = null; });
+    const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
+    const plateKey = buildPlateKey(st);
+    const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
+    const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
+
+    // Seed instant portal thumbnails from localStorage so both world squares look crisp on frame 1!
+    if (!worldThumbs.assembly && st.assembly_sig) {
+      const cachedT = loadCachedThumb('assembly', st.assembly_sig);
+      if (cachedT) worldThumbs.assembly = cachedT;
+    }
+    if (!worldThumbs.print && st.print_sig) {
+      const cachedT = loadCachedThumb('print', st.print_sig);
+      if (cachedT) worldThumbs.print = cachedT;
+    }
+
+    if (!st.has_assembly_world) {
+      asmMeta = null;
+      loadedAsmFile = null;
+    }
+    if (!st.has_print_world) {
+      loadedPlateKey = null;
+      loadedPrintSig = null;
+      loadedGeometrySig = null;
+      sliceMeta = null;
+      printMeta = null;
+      printView.clearModel();
+      printView.clearSlice3D();
+      printView.selectParts([]);
+      renderFindingList();
+      renderContextChip();
+    }
+
+    // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
+    // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
+    if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
+      const bootCam = targetWorld === 'print'
+        ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
+        : (st.camera_assembly?.pos ? st.camera_assembly : null);
+      if (targetWorld === 'print' && bootCam) printView.setCameraState(bootCam);
+      if (targetWorld === 'assembly' && bootCam) asmView.setCameraState(bootCam);
+      await switchWorld(targetWorld, false, { skipLoad: true });
+      dismissLaunchCurtain();
+    }
+
+    // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,
+    // then warm the inactive world quietly in the background!
+    const loadPrintFirst = targetWorld === 'print' && needPrint;
+    const loadAsmFirst = targetWorld === 'assembly' && needAsm;
+
+    // Decoupled background catch-up: when switching plates from the Left Panel (nonBlocking or drawer open),
+    // let the 3D canvas catch up independently while Left Panel stays 100% responsive!
+    if ((nonBlocking || mobDrawer === 'left') && loadPrintFirst) {
+      releaseSuppress();
+      loadPrintWorld(st, plateKey, { showUi: false })
+        .then(async (stillLatest) => {
+          if (!stillLatest) return;
+          suppressPushDepth += 1;
+          try {
+            renderPlateList();
+            await switchWorld(targetWorld, false);
+            renderPins();
+          } finally {
+            suppressPushDepth = Math.max(0, suppressPushDepth - 1);
+          }
+        })
+        .catch((err) => { console.warn('loadPrintWorld failed:', err); });
+      return;
+    }
+
+    try {
+      if (loadPrintFirst) {
+        if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+        await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
+      } else if (loadAsmFirst) {
+        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+        await loadAssemblyWorld(st, { showUi: !hideOverlay });
+      } else if (needPrint) {
+        if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
+        await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
+      } else if (needAsm) {
+        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+        await loadAssemblyWorld(st, { showUi: !hideOverlay });
+      }
+
+      renderPlateList();
+      await switchWorld(targetWorld, false);
+      renderPins();
+    } finally {
+      if (wasWaitingSliced && st?.has_slice) {
+        printUI?.finishSlice3DLoad?.(st.active_plate_id);
+      }
+      if (hadPlateSwitchPending && plateSwitchPending && !platesUI?.getDesiredPlateId?.() && !pendingSwitchTargetId) {
+        plateSwitchPending = false;
+        updatePlateViewControls();
+      }
+      if (!hideOverlay || hadPlateSwitchPending) hideLoading();
+      releaseSuppress();
+    }
+
+    // On desktop, warm the inactive world silently in the background.
+    // On mobile (<=900px), keep RAM lean for 1M+ segment prints and lazy-load the inactive world when tapped!
+    const isMob = window.innerWidth <= 900;
+    if (!isMob && loadPrintFirst && needAsm) {
+      bgWorldName = 'assembly';
+      bgWorldPromise = loadAssemblyWorld(st, { showUi: false })
+        .then(() => { updateWorldPip(); })
+        .catch(() => {})
+        .finally(() => { bgWorldPromise = null; bgWorldName = null; });
+    } else if (!isMob && loadAsmFirst && needPrint) {
+      bgWorldName = 'print';
+      bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false })
+        .then(() => { updateWorldPip(); renderPlateList(); })
+        .catch(() => {})
+        .finally(() => { bgWorldPromise = null; bgWorldName = null; });
+    }
+  } finally {
+    releaseSuppress();
   }
 
   // Keep IndexedDB tidy in the background (retains current assembly, active plate, and active slice)
@@ -4952,78 +4983,81 @@ async function applyRemoteState(st) {
     await handleLoaded(st);
     return;
   }
-  suppressPush = true;
-  const prevWorld = state.world;
-  const prevPv = state.plate_view;
-  state = st;
-  updateUndoRedoBtns();
-  renderSaveStatusBar();
-  renderPlateList();
-  if (st.world !== prevWorld) {
-    await switchWorld(st.world, false);
-  } else if (st.world === 'print' && st.plate_view !== prevPv) {
-    await setPlateView(st.plate_view, false);
-  }
-  if (state.world === 'print' && printView.slice3d) {
-    if (st.layer != null && sliceMeta) {
-      const idx = sliceMeta.layers.indexOf(st.layer);
-      if (idx >= 0 && (idx !== activeLayerIdx || (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg))) {
-        await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined, avoidClipping: false });
+  suppressPushDepth += 1;
+  try {
+    const prevWorld = state.world;
+    const prevPv = state.plate_view;
+    state = st;
+    updateUndoRedoBtns();
+    renderSaveStatusBar();
+    renderPlateList();
+    if (st.world !== prevWorld) {
+      await switchWorld(st.world, false);
+    } else if (st.world === 'print' && st.plate_view !== prevPv) {
+      await setPlateView(st.plate_view, false);
+    }
+    if (state.world === 'print' && printView.slice3d) {
+      if (st.layer != null && sliceMeta) {
+        const idx = sliceMeta.layers.indexOf(st.layer);
+        if (idx >= 0 && (idx !== activeLayerIdx || (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg))) {
+          await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined, avoidClipping: false });
+        }
+      } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
+        setLayerProgression(st.seg_in_layer);
       }
-    } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
-      setLayerProgression(st.seg_in_layer);
-    }
-    if (st.color_mode && activeColorMode !== st.color_mode) {
-      setSliceColorMode(st.color_mode, false);
-    }
-    if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
-      setSeamsVisible(st.show_seams);
-    }
-    if (st.below_mode) {
-      const normBelow = st.below_mode === 'single' ? 'single' : 'solid';
-      if (BELOW_MODES[belowModeIdx]?.id !== normBelow) {
-        setBelowLayerMode(normBelow, false);
+      if (st.color_mode && activeColorMode !== st.color_mode) {
+        setSliceColorMode(st.color_mode, false);
       }
-    }
-    if (typeof st.gcode_open === 'boolean' && gcodeOpen !== st.gcode_open) {
-      setGcodeOpen(st.gcode_open);
-    }
-    if (st.camera_3d?.pos && !st.focus?.seq) {
-      printView.setCameraState(st.camera_3d);
-    }
-    if (st.selection?.finding_id && sliceMeta?.lint?.findings) {
-      const f = sliceMeta.lint.findings.find((x) => x.id === st.selection.finding_id);
-      if (f && printView.highlightedFinding?.id !== f.id) {
-        printView.setHighlightedFinding(f);
+      if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
+        setSeamsVisible(st.show_seams);
+      }
+      if (st.below_mode) {
+        const normBelow = st.below_mode === 'single' ? 'single' : 'solid';
+        if (BELOW_MODES[belowModeIdx]?.id !== normBelow) {
+          setBelowLayerMode(normBelow, false);
+        }
+      }
+      if (typeof st.gcode_open === 'boolean' && gcodeOpen !== st.gcode_open) {
+        setGcodeOpen(st.gcode_open);
+      }
+      if (st.camera_3d?.pos && !st.focus?.seq) {
+        printView.setCameraState(st.camera_3d);
+      }
+      if (st.selection?.finding_id && sliceMeta?.lint?.findings) {
+        const f = sliceMeta.lint.findings.find((x) => x.id === st.selection.finding_id);
+        if (f && printView.highlightedFinding?.id !== f.id) {
+          printView.setHighlightedFinding(f);
+          paintProgMinimap();
+        }
+      } else if (!st.selection?.finding_id && printView.highlightedFinding) {
+        printView.setHighlightedFinding(null);
         paintProgMinimap();
       }
-    } else if (!st.selection?.finding_id && printView.highlightedFinding) {
-      printView.setHighlightedFinding(null);
-      paintProgMinimap();
+      renderFindingList();
     }
-    renderFindingList();
-  }
-  if (asmMeta && state.world === 'assembly') {
-    asmView.applyPalette(st.palette);
-    asmView.setHiddenParts(st.hidden_parts);
-    if (typeof st.explode === 'number') {
-      $('explode-slider').value = String(Math.round(st.explode * 100));
-      $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
-      asmView.setExplode(st.explode);
+    if (asmMeta && state.world === 'assembly') {
+      asmView.applyPalette(st.palette);
+      asmView.setHiddenParts(st.hidden_parts);
+      if (typeof st.explode === 'number') {
+        $('explode-slider').value = String(Math.round(st.explode * 100));
+        $('explode-val').textContent = `${Math.round(st.explode * 100)}%`;
+        asmView.setExplode(st.explode);
+      }
+      if (st.camera_3d?.pos && !st.focus?.seq) asmView.setCameraState(st.camera_3d);
+      if (st.selection?.part_id !== undefined) asmView.selectPart(st.selection.part_id);
+      renderColorGroups();
+      renderPartList();
+      renderSelectedPartControls();
     }
-    if (st.camera_3d?.pos && !st.focus?.seq) asmView.setCameraState(st.camera_3d);
-    if (st.selection?.part_id !== undefined) asmView.selectPart(st.selection.part_id);
-    renderColorGroups();
-    renderPartList();
-    renderSelectedPartControls();
+    if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
+      await applyRemoteFocus(st.focus, st);
+    }
+    renderPins();
+    updateWorldPip();
+    if (st.note) toast(`Agent: ${st.note}`, 3200);
+  } finally {
+    suppressPushDepth = Math.max(0, suppressPushDepth - 1);
   }
-  if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
-    await applyRemoteFocus(st.focus, st);
-  }
-  renderPins();
-  updateWorldPip();
-  if (st.note) toast(`Agent: ${st.note}`, 3200);
-  suppressPush = false;
 }
 
 async function handleCaptureRequest(req) {
@@ -5041,6 +5075,17 @@ function connectSSE() {
   const dot = $('sync-dot');
   let offlineTimer = null;
   let curState = 'reconnecting';
+  let es = null;
+  let reconnectTimer = null;
+  let reconnectDelayMs = 1000;
+  let sseEventChain = Promise.resolve();
+
+  const enqueueSseEvent = (fn) => {
+    sseEventChain = sseEventChain
+      .then(fn)
+      .catch((err) => { console.warn('SSE event handler failed:', err); });
+  };
+
   const setSyncState = (next) => {
     curState = next;
     if (!dot) return;
@@ -5063,53 +5108,110 @@ function connectSSE() {
     }
   };
 
-  setSyncState('reconnecting');
-  const es = new EventSource('/api/events');
-  es.onopen = () => setSyncState('online');
-  es.onerror = () => {
-    if (curState === 'online') setSyncState('reconnecting');
+  const scheduleReconnect = () => {
+    if (reconnectTimer) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      openStream();
+    }, delay);
   };
+
+  const openStream = () => {
+    if (es) {
+      try { es.close(); } catch (_) {}
+      es = null;
+    }
+    setSyncState('reconnecting');
+    const curEs = new EventSource('/api/events');
+    es = curEs;
+    curEs.onopen = () => {
+      if (es !== curEs) return;
+      reconnectDelayMs = 1000;
+      setSyncState('online');
+    };
+    curEs.onerror = () => {
+      if (es !== curEs) return;
+      if (curState === 'online') setSyncState('reconnecting');
+      if (curEs.readyState === EventSource.CLOSED) {
+        try { curEs.close(); } catch (_) {}
+        es = null;
+        scheduleReconnect();
+      }
+    };
+    curEs.addEventListener('loaded', (e) => {
+      if (es !== curEs) return;
+      setSyncState('online');
+      const payload = JSON.parse(e.data);
+      enqueueSseEvent(() => handleLoaded(payload));
+    });
+    curEs.addEventListener('state', (e) => {
+      if (es !== curEs) return;
+      setSyncState('online');
+      const payload = JSON.parse(e.data);
+      enqueueSseEvent(() => applyRemoteState(payload));
+    });
+    curEs.addEventListener('capture_request', (e) => {
+      if (es !== curEs) return;
+      handleCaptureRequest(JSON.parse(e.data));
+    });
+    curEs.addEventListener('slice_progress', (e) => {
+      if (es !== curEs) return;
+      printUI?.onSliceProgressEvent(JSON.parse(e.data));
+    });
+    curEs.addEventListener('slice_queue', (e) => {
+      if (es !== curEs) return;
+      const sq = JSON.parse(e.data);
+      if (state) state.slice_queue = sq;
+      printUI?.onSliceQueueEvent(sq);
+      platesUI?.renderPlatesDrawer();
+    });
+    curEs.addEventListener('lint_ready', async (e) => {
+      if (es !== curEs) return;
+      try {
+        const info = JSON.parse(e.data || '{}');
+        const targetPid = info.plate_id || state?.active_plate_id || '';
+        const stRes = await fetch('/api/state');
+        if (stRes.ok) {
+          const fresh = await stRes.json();
+          if (state && fresh.projects) {
+            state.projects = fresh.projects;
+            state.plates = fresh.plates || state.plates;
+            platesUI?.renderPlatesDrawer();
+          }
+        }
+        if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
+        const pq = targetPid ? `?plate_id=${encodeURIComponent(targetPid)}` : '';
+        const r = await fetch(`/api/slice/meta${pq}`);
+        if (r.ok) {
+          const nextMeta = await r.json();
+          if (targetPid && state?.active_plate_id && targetPid !== state.active_plate_id) return;
+          sliceMeta = nextMeta;
+          renderFindingList();
+        }
+        printUI?.onLintReady?.();
+      } catch (_) {}
+    });
+    curEs.addEventListener('print_job', (e) => {
+      if (es !== curEs) return;
+      printUI?.onPrintJobEvent(JSON.parse(e.data));
+    });
+  };
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && es.readyState !== EventSource.OPEN) {
+    if (document.visibilityState !== 'visible') return;
+    if (!es || es.readyState === EventSource.CLOSED) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      reconnectDelayMs = 1000;
+      openStream();
+    } else if (es.readyState !== EventSource.OPEN) {
       setSyncState('reconnecting');
     }
   });
-  es.addEventListener('loaded', (e) => { setSyncState('online'); handleLoaded(JSON.parse(e.data)); });
-  es.addEventListener('state', (e) => { setSyncState('online'); applyRemoteState(JSON.parse(e.data)); });
-  es.addEventListener('capture_request', (e) => handleCaptureRequest(JSON.parse(e.data)));
-  es.addEventListener('slice_progress', (e) => printUI?.onSliceProgressEvent(JSON.parse(e.data)));
-  es.addEventListener('slice_queue', (e) => {
-    const sq = JSON.parse(e.data);
-    if (state) state.slice_queue = sq;
-    printUI?.onSliceQueueEvent(sq);
-    platesUI?.renderPlatesDrawer();
-  });
-  es.addEventListener('lint_ready', async (e) => {
-    try {
-      const info = JSON.parse(e.data || '{}');
-      const targetPid = info.plate_id || state?.active_plate_id || '';
-      const stRes = await fetch('/api/state');
-      if (stRes.ok) {
-        const fresh = await stRes.json();
-        if (state && fresh.projects) {
-          state.projects = fresh.projects;
-          state.plates = fresh.plates || state.plates;
-          platesUI?.renderPlatesDrawer();
-        }
-      }
-      if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
-      const pq = targetPid ? `?plate_id=${encodeURIComponent(targetPid)}` : '';
-      const r = await fetch(`/api/slice/meta${pq}`);
-      if (r.ok) {
-        const nextMeta = await r.json();
-        if (targetPid && state?.active_plate_id && targetPid !== state.active_plate_id) return;
-        sliceMeta = nextMeta;
-        renderFindingList();
-      }
-      printUI?.onLintReady?.();
-    } catch (_) {}
-  });
-  es.addEventListener('print_job', (e) => printUI?.onPrintJobEvent(JSON.parse(e.data)));
+
+  openStream();
 }
 
 // --- UI Event Bindings ---
@@ -6244,11 +6346,12 @@ async function refreshSidebarPrinters() {
       const prs = data.printers || [];
       listEl.innerHTML = prs.map((p) => {
         const sm = sidebarPrinterStatusMeta(p);
-        const safeName = String(p.name || p.id).replace(/&/g, '&amp;').replace(/</g, '&lt;');
-        const safeLbl = String(sm.label).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        const safeName = escHtml(p.name || p.id);
+        const safeLbl = escHtml(sm.label);
+        const safeCls = safeClassToken(sm.cls);
         return `<button class="sb-printer-row" data-sb-printer="${encodeURIComponent(p.id)}">`
-          + `<span class="sb-pr-left"><span class="db-status-dot ${sm.cls}"></span><span class="sb-pr-name">${safeName}</span></span>`
-          + `<span class="sb-pr-right"><span class="sb-pr-state ${sm.cls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
+          + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-name">${safeName}</span></span>`
+          + `<span class="sb-pr-right"><span class="sb-pr-state ${safeCls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
           + `</button>`;
       }).join('');
       listEl.querySelectorAll('[data-sb-printer]').forEach((b) => {

@@ -85,7 +85,7 @@ def fake_device(icon="idle", light=False, nozzle_t=0, bed_t=0, speed_txt="100%",
     d.popup = lambda timeout=3.0: {"x": 100, "y": 100, "w": 360, "h": 80}
     d.stuck_popovers = lambda: []
     d.dialog = lambda name, timeout=5.0: {"x": 100, "y": 100, "w": 300, "h": 150, "id": 2} if name == "Cancel print" else None
-    d._find_in_window = lambda w, pat, fallback, region=None, what=None: fallback
+    d._find_in_window = lambda w, pat, fallback=None, region=None, what=None, allow_fallback=False: fallback
     d.need = lambda pat, what=None: {"x": 50, "y": 50, "box": (40, 40, 60, 60), "text": pat}
     d._button_enabled = lambda lbl: st["load_en"] if lbl == "Load" else st["unload_en"]
     d.read_ams = lambda: {"slots": [{"id": i, "exists": i == 0, "xy": (50, 50)} for i in range(4)]}
@@ -332,7 +332,12 @@ def test_find_in_window_ocr_and_fallback():
         bsapp.capture = lambda wid: Image.new("RGB", (400, 500))
         device.screen_status.ocr = lambda im: [("Title", (10, 10, 80, 30)), ("Confirm", (240, 440, 300, 470))]
         assert d._find_in_window(w, r"^Confirm$", (261, 456), region=(0, 375, 400, 500)) == (270.0, 455.0)
-        assert d._find_in_window(w, r"^Missing$", (261, 456)) == (261, 456)
+        assert d._find_in_window(w, r"^Missing$", (261, 456), allow_fallback=True) == (261, 456)
+        try:
+            d._find_in_window(w, r"^Missing$", (261, 456), allow_fallback=False)
+            raise AssertionError("expected GuiError when allow_fallback=False")
+        except bsapp.GuiError as e:
+            assert e.exit_code == 3
     finally:
         bsapp.capture, device.screen_status.ocr = old_cap, old_ocr
 
@@ -381,6 +386,71 @@ def test_ellipsized_plate_title_matching():
     ) is False
     assert printjob._job_matches(title, "p3c_replacement_plate.gcode", want) is True
     assert printjob._job_matches(title, "p3c_replacement_plate.gcode", "Other Plate") is False
+
+
+def test_set_temp_safety_bounds():
+    d = fake_device()
+    for which, bad_val in (("bed", -1), ("bed", 111), ("bed", 250), ("nozzle", -10), ("nozzle", 301), ("bed", True), ("chamber", 50)):
+        try:
+            d.set_temp(which, bad_val, dry_run=True)
+            raise AssertionError("expected GuiError for set_temp(%r, %r)" % (which, bad_val))
+        except bsapp.GuiError as e:
+            assert e.exit_code == 64
+    # Valid edge bounds still work in dry_run
+    assert d.set_temp("bed", 110, dry_run=True)["would_type"] == 110
+    assert d.set_temp("nozzle", 300, dry_run=True)["would_type"] == 300
+    assert d.set_temp("bed", 0, dry_run=True)["would_type"] == 0
+
+
+def test_find_in_window_refuses_blind_fallback():
+    d = device.Device.__new__(device.Device)
+    orig_cap = bsapp.capture
+    bsapp.capture = lambda wid: None
+    try:
+        try:
+            d._find_in_window({"id": 1, "w": 400, "h": 300}, r"^Send$", (100, 200), what="Send button", allow_fallback=False)
+            raise AssertionError("expected GuiError when allow_fallback=False and capture fails")
+        except bsapp.GuiError as e:
+            assert e.exit_code == 3
+        # Explicit allow_fallback=True still returns measured fallback coordinates
+        assert d._find_in_window({"id": 1, "w": 400, "h": 300}, r"^Cancel$", (100, 200), what="Cancel", allow_fallback=True) == (100, 200)
+    finally:
+        bsapp.capture = orig_cap
+
+
+def test_agentctl_server_timeout_does_not_fallback():
+    import importlib.machinery
+    import importlib.util
+    import urllib.error
+
+    ctl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agentctl")
+    loader = importlib.machinery.SourceFileLoader("agentctl_mod", ctl_path)
+    spec = importlib.util.spec_from_loader("agentctl_mod", loader)
+    ctl = importlib.util.module_from_spec(spec)
+    loader.exec_module(ctl)
+
+    orig_urlopen = ctl.urllib.request.urlopen
+    try:
+        # ConnectionRefusedError -> None (server down, safe to run in-process)
+        def _refused(*a, **kw):
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        ctl.urllib.request.urlopen = _refused
+        assert ctl.server("POST", "/action", {"cmd": "light"}) is None
+
+        # TimeoutError -> error dict with exit_code=6 (MUST NOT return None / drive GUI in-process)
+        def _timeout(*a, **kw):
+            raise TimeoutError("timed out")
+        ctl.urllib.request.urlopen = _timeout
+        res = ctl.server("POST", "/action", {"cmd": "light"})
+        assert isinstance(res, dict) and res.get("ok") is False and res.get("exit_code") == 6
+
+        def _url_timeout(*a, **kw):
+            raise urllib.error.URLError(TimeoutError("read timed out"))
+        ctl.urllib.request.urlopen = _url_timeout
+        res2 = ctl.server("POST", "/action", {"cmd": "light"})
+        assert isinstance(res2, dict) and res2.get("ok") is False and res2.get("exit_code") == 6
+    finally:
+        ctl.urllib.request.urlopen = orig_urlopen
 
 
 if __name__ == "__main__":

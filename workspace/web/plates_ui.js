@@ -1620,14 +1620,7 @@ export function createPlatesUI(ctx) {
     zHandle.classList.remove('hidden');
   }
 
-  // Keep Z-rotate handle synced with camera orbit/zoom smoothly
-  function tickZHandle() {
-    if (inPrintModelView() && !dupBarOpen && !scaleBarOpen && printView.selectedIds.size > 0 && !zRotState) {
-      updateZHandlePosition();
-    }
-    requestAnimationFrame(tickZHandle);
-  }
-  requestAnimationFrame(tickZHandle);
+  // Z-rotate handle position is synced on-demand via printView's onRender callback & selection/transform changes.
 
   function initZRotateHandle() {
     const handle = $('z-rot-handle');
@@ -2465,6 +2458,7 @@ export function createPlatesUI(ctx) {
     getDesiredPlateId() {
       return desiredPlateId || null;
     },
+    updateZHandlePosition,
   };
 }
 

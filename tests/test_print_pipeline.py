@@ -891,6 +891,36 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertTrue(d_res["ok"])
         self.assertIsNone(self.orch.get_job("p1s-a"))
 
+    def test_p_slice_cache_lru_eviction(self):
+        """PrintOrchestrator._slice_cache must stay bounded to MAX_SLICE_CACHE_ENTRIES with LRU eviction."""
+        self.assertEqual(print_pipeline.MAX_SLICE_CACHE_ENTRIES, 4)
+        keys = [
+            print_pipeline.build_slice_key(f"sig-{i}", i + 1, "Textured PEI Plate", False, (), ())
+            for i in range(6)
+        ]
+        for idx in range(4):
+            self.orch._join_or_run_exact_slice({
+                "slice_key": keys[idx],
+                "plate_id": f"pl_{idx}",
+                "plate_num": idx + 1,
+                "plate_label": f"Plate {idx + 1}",
+            })
+        self.assertEqual(len(self.orch._slice_cache), 4)
+        # Touch keys[0] so keys[1] becomes the least-recently-used entry
+        hit = self.orch.start_slice({"slice_key": keys[0], "plate_id": "pl_0", "plate_num": 1})
+        self.assertTrue(hit.get("cached"))
+        # Insert keys[4] -> keys[1] must be evicted while keys[0] remains cached
+        self.orch._join_or_run_exact_slice({
+            "slice_key": keys[4],
+            "plate_id": "pl_4",
+            "plate_num": 5,
+            "plate_label": "Plate 5",
+        })
+        self.assertEqual(len(self.orch._slice_cache), 4)
+        self.assertIn(keys[0], self.orch._slice_cache)
+        self.assertNotIn(keys[1], self.orch._slice_cache)
+        self.assertIn(keys[4], self.orch._slice_cache)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

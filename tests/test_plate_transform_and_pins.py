@@ -1,8 +1,10 @@
 """Regression tests for plate transforms (off-plate rotation, multi-subpart dedup) and pin view/camera persistence."""
+import json
 import math
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1021,7 +1023,9 @@ class PlateTransformAndPinTests(unittest.TestCase):
             orig_work_dir = os.environ.get("BAM_WORK_DIR")
             os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
             try:
+                sess_path = os.path.join(td, "workspace_session.json")
                 hub = server.WorkspaceHub()
+                hub._persist_path = sess_path
                 hub._schedule_save_session = lambda immediate=False: None
                 hub.broadcast = lambda *a, **kw: None
                 hub.orchestrator.cancel_slice = lambda **kw: None
@@ -1038,6 +1042,7 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 if sess._flush_timer is not None:
                     sess._flush_timer.cancel()
                 self.assertTrue(sess.is_dirty())
+                self.assertFalse(os.path.isfile(sess_path))
                 # Before flush_all_sessions, working.3mf on disk still has the original coordinates
                 pre_disk = assembly.load(sess.working_path, plate_num=1)
                 self.assertAlmostEqual(pre_disk["parts"][0]["center"][0], 128.0, places=2)
@@ -1045,9 +1050,72 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 hub.flush_all_sessions()
                 self.assertFalse(sess.is_dirty())
                 self.assertTrue(os.path.isfile(sess.history_path))
+                self.assertTrue(os.path.isfile(sess_path))
+                with open(sess_path, "r", encoding="utf-8") as sf:
+                    persisted = json.load(sf)
+                self.assertEqual(len(persisted.get("plates") or []), 1)
+                self.assertEqual(persisted["plates"][0].get("id"), pid)
+                self.assertEqual(persisted.get("active_plate_file"), sess.working_path)
                 post_disk = assembly.load(sess.working_path, plate_num=1)
                 self.assertAlmostEqual(post_disk["parts"][0]["center"][0], 152.0, places=2)
                 self.assertAlmostEqual(post_disk["parts"][0]["center"][1], 112.0, places=2)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
+    def test_flush_error_does_not_hold_io_lock_during_notify(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "deadlock_check.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                lock_held_from_other_thread = []
+                sess_ref = [None]
+
+                def _on_save_change(session_obj, status):
+                    if status.get("state") != "error":
+                        return
+                    # RLock is reentrant on the same thread; probe from a sibling thread to prove it is NOT held.
+                    result = []
+
+                    def _probe():
+                        acquired = session_obj._io_lock.acquire(blocking=False)
+                        if acquired:
+                            session_obj._io_lock.release()
+                        result.append(not acquired)
+
+                    th = threading.Thread(target=_probe)
+                    th.start()
+                    th.join(timeout=2.0)
+                    lock_held_from_other_thread.append(result[0] if result else True)
+
+                sess = plate_ops.PlateWorkingSession(src, on_save_state_change=_on_save_change)
+                sess_ref[0] = sess
+                sess.transform_parts(
+                    1,
+                    [{"object_id": "10", "instance_id": "0", "dx_mm": 10.0, "dy_mm": 0.0}],
+                    defer_disk=True,
+                )
+                if sess._flush_timer is not None:
+                    sess._flush_timer.cancel()
+
+                orig_replace = plate_ops.os.replace
+                def _boom_replace(a, b):
+                    if b == sess.working_path:
+                        raise OSError("simulated atomic replace failure")
+                    return orig_replace(a, b)
+                plate_ops.os.replace = _boom_replace
+                try:
+                    with self.assertRaises(OSError):
+                        sess.flush_to_disk(wait=True)
+                finally:
+                    plate_ops.os.replace = orig_replace
+
+                self.assertEqual(lock_held_from_other_thread, [False])
+                self.assertEqual(sess.save_state, "error")
             finally:
                 if orig_work_dir is None:
                     os.environ.pop("BAM_WORK_DIR", None)

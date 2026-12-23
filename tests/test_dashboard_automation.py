@@ -206,9 +206,90 @@ def test_history_telemetry_capture_and_detail():
     print("PASS test_history_telemetry_capture_and_detail")
 
 
+def test_shared_automation_lock_poster_lock_and_unlocked_camera_io():
+    import threading
+    from workspace import printers
+
+    class FakePM:
+        printers = [{"id": "p1", "name": "P1S", "gateway_url": "http://127.0.0.1:8010"}]
+        def __init__(self):
+            self.st = _mk_status("RUNNING")
+            self.vr_ref = None
+            self.lock_was_free = None
+        def get(self, pid):
+            return self.printers[0]
+        def get_status(self, pr, include_plug=False):
+            return self.st
+        def fetch_camera_snapshot(self, pr):
+            # Verify VideoRecorderManager._lock is NOT held during network camera snapshot I/O
+            acquired = self.vr_ref._lock.acquire(blocking=False)
+            if acquired:
+                self.vr_ref._lock.release()
+            self.lock_was_free = acquired
+            return (b"\xff\xd8\xff\xe0FAKEJPEG", "123.0")
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = os.path.join(td, "automation.json")
+        pm = FakePM()
+        vr = video_recorder.VideoRecorderManager(pm, videos_dir=os.path.join(td, "vids"), config_path=cfg)
+        ap = auto_power.AutoPowerManager(pm, video_mgr=vr, config_path=cfg)
+        pm.vr_ref = vr
+
+        # 1. Concurrent automation.json writes from AutoPowerManager and VideoRecorderManager preserve both keys
+        errors = []
+        def _w1():
+            try:
+                for i in range(15):
+                    ap.configure("p1", {"enabled": (i % 2 == 0), "delay_min": 30 + i})
+            except Exception as e:
+                errors.append(e)
+        def _w2():
+            try:
+                for i in range(15):
+                    vr.set_mode("p1", "hifps" if (i % 2 == 0) else "hifps_fail")
+            except Exception as e:
+                errors.append(e)
+        t1 = threading.Thread(target=_w1)
+        t2 = threading.Thread(target=_w2)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        assert not errors, f"concurrent automation.json write errors: {errors}"
+        store = auto_power._load_automation_store(cfg)
+        assert "auto_power" in store and "p1" in store["auto_power"]
+        assert "video_mode" in store and "p1" in store["video_mode"]
+
+        # 2. tick_printer must NOT hold self._lock during fetch_camera_snapshot
+        vr.set_mode("p1", "hifps")
+        vr.tick_printer(pm.printers[0])
+        assert pm.lock_was_free is True
+
+        # 3. resolve_poster_path must NOT block behind self._render_lock
+        pdir = vr._printer_dir("p1")
+        os.makedirs(pdir, exist_ok=True)
+        mp4 = os.path.join(pdir, "clip1.mp4")
+        with open(mp4, "wb") as f:
+            f.write(b"fake-mp4")
+        vr.ffmpeg = "/bin/echo"  # non-blocking stub
+        done = threading.Event()
+        with vr._render_lock:
+            def _poster():
+                vr.resolve_poster_path("p1", "clip1")
+                done.set()
+            tp = threading.Thread(target=_poster)
+            tp.start()
+            assert done.wait(timeout=3.0), "resolve_poster_path blocked on _render_lock!"
+            tp.join(timeout=1.0)
+
+        # 4. PrinterManager.fetch_archive_source rejects unsafe archive_id values
+        real_pm = printers.PrinterManager(printers=[{"id": "p1", "name": "P1S", "gateway_url": "http://127.0.0.1:8010"}])
+        for bad_id in ("", "   ", "../secret", "foo/bar", "foo\\bar", "a..b", "id with spaces"):
+            assert real_pm.fetch_archive_source(real_pm.printers[0], bad_id, td) is None, f"expected None for {bad_id!r}"
+    print("PASS test_shared_automation_lock_poster_lock_and_unlocked_camera_io")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
     test_video_recorder_dedup_and_clip_safety()
     test_gcode_bed_type_verification()
     test_history_telemetry_capture_and_detail()
+    test_shared_automation_lock_poster_lock_and_unlocked_camera_io()

@@ -43,8 +43,10 @@ the outcome was not confirmed | 8 the Mac was in continuous use and the app coul
 Actions go to the bsgui server (127.0.0.1:8011, gui/server.py) when it is up, otherwise run in-process.
 """
 import argparse
+import errno
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -88,8 +90,23 @@ def server(method, path, body=None, timeout=900):
             return json.loads(e.read() or b"{}")
         except ValueError:
             return {"ok": False, "error": "HTTP %d" % e.code, "exit_code": 6}
-    except (urllib.error.URLError, ConnectionError, OSError):
+    except (TimeoutError, socket.timeout) as e:
+        return {"ok": False, "error": "bsgui server timed out: %s" % e, "exit_code": 6}
+    except (ConnectionRefusedError, FileNotFoundError):
         return None
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, (ConnectionRefusedError, FileNotFoundError)) or (
+            isinstance(reason, OSError) and getattr(reason, "errno", None) in (errno.ECONNREFUSED, errno.ENOENT)
+        ):
+            return None
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return {"ok": False, "error": "bsgui server timed out: %s" % reason, "exit_code": 6}
+        return {"ok": False, "error": "bsgui server error: %s" % e, "exit_code": 6}
+    except OSError as e:
+        if getattr(e, "errno", None) in (errno.ECONNREFUSED, errno.ENOENT):
+            return None
+        return {"ok": False, "error": "bsgui server error: %s" % e, "exit_code": 6}
 
 
 def action(cmd, args, dry):

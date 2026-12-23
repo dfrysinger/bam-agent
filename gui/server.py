@@ -28,6 +28,7 @@ import printjob   # noqa: E402
 import evidence   # noqa: E402
 
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap for /action JSON payloads
 
 lock = threading.RLock()                      # held for every GUI touch, reads included
 state = {"busy": None}
@@ -52,22 +53,7 @@ ACTIONS = {
 
 
 def run_action(cmd, args, dry):
-    code, r = _run_action(cmd, args, dry)
-    # A popover left open when the app loses focus becomes a zombie that only a restart clears (2026-12-17,
-    # the speed slider). Speed opens one; a failed action may have left one. Check those, not every action
-    # (the check brings the app forward).
-    if not dry and (cmd == "speed" or code != 0):
-        with lock:
-            try:
-                d = device.Device.__new__(device.Device)
-                d.pid = bsapp.app_pid()
-                if d.pid:
-                    did = d.close_popovers(opener="speed" if cmd == "speed" else None)
-                    if did:
-                        r["popover_cleanup"] = did
-            except Exception as e:      # noqa: BLE001 -- cleanup must not mask the action's result
-                log("popover cleanup failed:", e)
-    return code, r
+    return _run_action(cmd, args, dry)
 
 
 def _run_action(cmd, args, dry):
@@ -89,16 +75,30 @@ def _run_action(cmd, args, dry):
                 if ev.data["claim"] is None:
                     ev.claim("%s returned without error (this action does not state a claim yet)" % cmd,
                              **{k: v for k, v in r.items() if isinstance(v, (str, int, float, bool, type(None)))})
-            return 0, dict(ok=True, evidence=ev.dir, **r)
+            code, res = 0, dict(ok=True, evidence=ev.dir, **r)
         except bsapp.GuiError as e:
-            return e.exit_code, {"ok": False, "error": str(e), "exit_code": e.exit_code,
-                                 "shot": getattr(e, "shot", None), "evidence": ev.dir if ev else None}
+            code, res = e.exit_code, {"ok": False, "error": str(e), "exit_code": e.exit_code,
+                                      "shot": getattr(e, "shot", None), "evidence": ev.dir if ev else None}
         except Exception as e:
             log("action %s failed: %s" % (cmd, traceback.format_exc()))
-            return 6, {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "exit_code": 6,
-                       "evidence": ev.dir if ev else None}
+            code, res = 6, {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "exit_code": 6,
+                            "evidence": ev.dir if ev else None}
         finally:
             state["busy"] = None
+
+        # A popover left open when the app loses focus becomes a zombie that only a restart clears (2026-12-17,
+        # the speed slider). Clean it up while STILL holding `lock` so no queued /action can interleave.
+        if not dry and (cmd == "speed" or code != 0):
+            try:
+                d = device.Device.__new__(device.Device)
+                d.pid = bsapp.app_pid()
+                if d.pid:
+                    did = d.close_popovers(opener="speed" if cmd == "speed" else None)
+                    if did:
+                        res["popover_cleanup"] = did
+            except Exception as e:      # noqa: BLE001 -- cleanup must not mask the action's result
+                log("popover cleanup failed:", e)
+        return code, res
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -121,8 +121,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/action":
             return self.send_json(404, {"ok": False, "error": "not found"})
+        raw_cl = self.headers.get("Content-Length")
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            cl = int(str(raw_cl).strip()) if raw_cl is not None and str(raw_cl).strip() != "" else 0
+            if cl < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            return self.send_json(400, {"ok": False, "error": "bad Content-Length", "exit_code": 64})
+        if cl > MAX_BODY_BYTES:
+            self.close_connection = True
+            return self.send_json(413, {"ok": False, "error": "request body too large", "exit_code": 64})
+        try:
+            body = json.loads((self.rfile.read(cl) if cl > 0 else b"") or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("body must be JSON object")
         except ValueError:
             return self.send_json(400, {"ok": False, "error": "bad json", "exit_code": 64})
         cmd = body.get("cmd")

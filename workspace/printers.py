@@ -6,6 +6,7 @@ defaults). Never hardcodes personal hostnames, entity IDs, paths, or secrets.
 """
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -19,6 +20,7 @@ DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bam-agent/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bam-agent/ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
+_SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 STAGE_NAMES = {
     0: "Printing",
@@ -711,12 +713,21 @@ class PrinterManager:
         """Download and cache a gateway archive's .gcode.3mf source file locally."""
         if not printer.get("gateway_url") or archive_id is None:
             return None
-        os.makedirs(cache_dir, exist_ok=True)
-        dest = os.path.join(cache_dir, "archive_%s.gcode.3mf" % str(archive_id))
+        aid = str(archive_id).strip()
+        if not aid or "/" in aid or "\\" in aid or ".." in aid or not _SAFE_ARCHIVE_ID_RE.fullmatch(aid):
+            return None
+        cache_root = os.path.realpath(cache_dir)
+        os.makedirs(cache_root, exist_ok=True)
+        dest = os.path.realpath(os.path.join(cache_root, "archive_%s.gcode.3mf" % aid))
+        try:
+            if os.path.commonpath([cache_root, dest]) != cache_root:
+                return None
+        except ValueError:
+            return None
         if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
             return dest
-        url = "%s/api/v1/archives/%s/source" % (printer["gateway_url"], urllib.parse.quote(str(archive_id)))
-        tmp = dest + ".tmp.%d" % os.getpid()
+        url = "%s/api/v1/archives/%s/source" % (printer["gateway_url"], urllib.parse.quote(aid, safe=""))
+        tmp = "%s.tmp.%d.%d" % (dest, os.getpid(), threading.get_ident())
         try:
             with urllib.request.urlopen(url, timeout=30.0) as resp:
                 if resp.getcode() != 200:
@@ -800,7 +811,7 @@ class PrinterManager:
             "printer_id": printer["id"],
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        tmp = vpath + ".tmp.%d" % os.getpid()
+        tmp = "%s.tmp.%d.%d" % (vpath, os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")

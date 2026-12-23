@@ -12,6 +12,7 @@ Live AMS slots A1..A4 are read from cloud-status.json without touching Bambu Stu
 import json
 import os
 import re
+import threading
 import time
 
 DEFAULT_SPOOLS_PATH = os.path.expanduser("~/.config/bam-agent/my-spools.json")
@@ -266,8 +267,8 @@ def load_my_spools(path=None):
 
 def save_my_spools(spools, path=None):
     p = path or spools_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
+    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+    tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"spools": spools, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2)
         f.write("\n")
@@ -513,7 +514,7 @@ def write_resolved_filament_json(profile, out_path):
     resolved.pop("inherits", None)
     resolved.pop("include", None)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    tmp = out_path + ".tmp"
+    tmp = "%s.tmp.%d.%d" % (out_path, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(resolved, f, indent=2)
     os.replace(tmp, out_path)
@@ -545,7 +546,7 @@ def save_ams_override(printer_id, slot, override_data, path=None):
     rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     pr_map[slot_key] = rec
     os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
-    tmp = p + ".tmp"
+    tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(all_ov, f, indent=2)
         f.write("\n")

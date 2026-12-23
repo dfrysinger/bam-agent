@@ -576,8 +576,49 @@ def test_static_path_traversal_and_slice_region_3d(tmp_path):
             ok_resp = conn.getresponse()
             ok_resp.read()
             assert ok_resp.status == 200
+
+            # Sibling-directory prefix bypass (e.g. web_sibling next to web) must also return 404
+            sib_dir = tmp_path / "web_secret"
+            sib_dir.mkdir()
+            (sib_dir / "leak.txt").write_text("TOP_SECRET", encoding="utf-8")
+            fake_web = tmp_path / "web"
+            fake_web.mkdir()
+            orig_web_dir = ws_server.WEB_DIR
+            ws_server.WEB_DIR = str(fake_web)
+            try:
+                conn.request("GET", "/../web_secret/leak.txt")
+                sib_resp = conn.getresponse()
+                sib_body = sib_resp.read()
+                assert sib_resp.status == 404, f"expected 404 for sibling prefix bypass, got {sib_resp.status}"
+                assert b"TOP_SECRET" not in sib_body
+            finally:
+                ws_server.WEB_DIR = orig_web_dir
+
+            # Invalid / negative / oversized Content-Length must return 400 / 413
+            conn.request("POST", "/api/state", body=b"", headers={"Content-Length": "notanint"})
+            r_bad = conn.getresponse(); r_bad.read()
+            assert r_bad.status == 400, f"expected 400 for non-int Content-Length, got {r_bad.status}"
         finally:
             conn.close()
+
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn2.request("POST", "/api/state", body=b"", headers={"Content-Length": "-5"})
+            r_neg = conn2.getresponse(); r_neg.read()
+            assert r_neg.status == 400, f"expected 400 for negative Content-Length, got {r_neg.status}"
+        finally:
+            conn2.close()
+
+        conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn3.request(
+                "POST", "/api/state", body=b"",
+                headers={"Content-Length": str(ws_server.Handler.MAX_JSON_BODY_BYTES + 1)},
+            )
+            r_big = conn3.getresponse(); r_big.read()
+            assert r_big.status == 413, f"expected 413 for oversized Content-Length, got {r_big.status}"
+        finally:
+            conn3.close()
 
         # 2. Direct & HTTP slice_region_3d_payload on a sliced plate returns valid header + packed buffers + 4096B brick mask
         hub.open_file(f3mf, mode="slice")

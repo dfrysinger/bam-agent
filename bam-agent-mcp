@@ -96,12 +96,12 @@ TOOLS = [
     },
     {
         "name": "printer_temp",
-        "description": "Set target temperature (°C) for the bed or nozzle (0 turns the heater off).",
+        "description": "Set target temperature (°C) for the bed (0..110 °C) or nozzle (0..300 °C); 0 turns the heater off.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "which": {"type": "string", "enum": ["bed", "nozzle"], "description": "Heater to set."},
-                "target_c": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Target temperature in °C."},
+                "target_c": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Target temperature in °C (bed 0..110, nozzle 0..300)."},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "required": ["which", "target_c"],
@@ -550,8 +550,9 @@ def build_argv(name, args):
         if which not in ("bed", "nozzle"):
             raise ValueError("which must be 'bed' or 'nozzle'")
         tc = args.get("target_c")
-        if isinstance(tc, bool) or not isinstance(tc, int) or not (0 <= tc <= 300):
-            raise ValueError("target_c must be an integer between 0 and 300")
+        max_c = 110 if which == "bed" else 300
+        if isinstance(tc, bool) or not isinstance(tc, int) or not (0 <= tc <= max_c):
+            raise ValueError("%s target_c must be an integer between 0 and %d" % (which, max_c))
         return pre + ["temp", which, str(tc)], None
     if name == "printer_speed":
         lvl = str(args.get("level") or "").lower()
