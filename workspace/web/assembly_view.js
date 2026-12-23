@@ -282,9 +282,10 @@ function makeLeanBeadGeometry() {
 //     snapping <=0.12mm forward Z-seam coast/wipe gaps to their midpoint so loops close watertight!
 //   - Encodes m0 = +t at start (x=-0.5) and m1 = -t at end (x=+0.5) in [-125..+125], and reserves
 //     +127 (_MITER_OPEN_I8) to mark true unmatched open extrusion ends (so internal end-caps stay hidden).
-const _MITER_MAX = 1.25;
+const _MITER_MAX = 3.0;
 const _MITER_I8_MAX = 125;
 const _MITER_OPEN_I8 = 127;
+const _MITER_COS_LIMIT = -0.80; // Exact vertex-welded miters up to ~143 deg; extreme hairpins stay closed-capped
 function _packMiterI8(m) {
   const q = Math.round((m / _MITER_MAX) * _MITER_I8_MAX);
   return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
@@ -300,12 +301,10 @@ function _featHyBias(featIdx) {
 
 function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
+  if (cos <= _MITER_COS_LIMIT) return null;
   const sin = u0x * u1z - u0z * u1x;
-  if (cos > -0.26) {
-    const t = sin / (1.0 + cos);
-    return t < -1.20 ? -1.20 : (t > 1.20 ? 1.20 : t);
-  }
-  return sin >= 0 ? 1.15 : -1.15;
+  const t = sin / (1.0 + cos);
+  return t < -_MITER_MAX ? -_MITER_MAX : (t > _MITER_MAX ? _MITER_MAX : t);
 }
 function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null) {
   outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
@@ -343,8 +342,10 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
         x0Arr[i] = mx;     z0Arr[i] = mz;
       }
       const t = _miterTanFromDirs(ux[i - 1], uz[i - 1], ux[i], uz[i]);
-      outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
-      outI8[i * 2] = _packMiterI8(t);
+      if (t !== null) {
+        outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
+        outI8[i * 2] = _packMiterI8(t);
+      }
       matchedEnd[i - 1] = 1;
       matchedStart[i] = 1;
     }
@@ -412,8 +413,10 @@ function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, out
         x0Arr[bestJ] = mx; z0Arr[bestJ] = mz;
       }
       const t = _miterTanFromDirs(ux[i], uz[i], ux[bestJ], uz[bestJ]);
-      outI8[i * 2 + 1] = _packMiterI8(-t);
-      outI8[bestJ * 2] = _packMiterI8(t);
+      if (t !== null) {
+        outI8[i * 2 + 1] = _packMiterI8(-t);
+        outI8[bestJ * 2] = _packMiterI8(t);
+      }
       matchedEnd[i] = 1;
       matchedStart[bestJ] = 1;
     }
@@ -3347,8 +3350,8 @@ export class AssemblyView {
             float _segHy = max(0.01, aSeg1.z * 0.005);
             bool _open0 = (aMiter.x > 0.992);
             bool _open1 = (aMiter.y > 0.992);
-            float _m0 = _open0 ? 0.0 : (aMiter.x * 1.27);
-            float _m1 = _open1 ? 0.0 : (aMiter.y * 1.27);
+            float _m0 = _open0 ? 0.0 : (aMiter.x * 3.048);
+            float _m1 = _open1 ? 0.0 : (aMiter.y * 3.048);
             float _beadFade = 1.0;
             float _cutSide = 0.0;
             bool _isCutFace = false;
@@ -3520,21 +3523,21 @@ export class AssemblyView {
             '#include <begin_vertex>',
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
-              // Prevent bow-tie quad inversion on short/hairpin/cutaway-trimmed segments (which flips winding -> back-face culled clear beads!)
-              float _miterSpan = 0.50 * abs(_m0 - _m1) * _segW;
-              if (_miterSpan > _segLen * 0.96) {
-                float _ms = (_segLen * 0.96) / max(1e-4, _miterSpan);
-                _m0 *= _ms;
-                _m1 *= _ms;
-              }
               float _ly = position.y * _segHy;
               float _lz = position.z * _segW;
-              float _m = (position.x < 0.0) ? _m0 : _m1;
-              float _weldOv = (uUsePatchMask < 0.5) ? 0.003 : 0.009;
-              float _ov = (position.x < 0.0)
-                ? ((!_cut0 && !_open0) ? -_weldOv : 0.0)
-                : ((!_cut1 && !_open1) ?  _weldOv : 0.0);
-              float _lx = position.x * _segLen + _m * _lz + _ov;
+              float _weldOv = (uUsePatchMask < 0.5) ? 0.004 : 0.010;
+              float _ov0 = (!_cut0 && !_open0) ? -_weldOv : 0.0;
+              float _ov1 = (!_cut1 && !_open1) ?  _weldOv : 0.0;
+              float _x0 = -0.5 * _segLen + _m0 * _lz;
+              float _x1 =  0.5 * _segLen + _m1 * _lz;
+              // Clamp ONLY the retracting concave inner side when short segments cross over —
+              // keeps outer convex miter 100% vertex-welded (zero cracks!) while preventing bow-tie inversion!
+              if (_x0 > _x1) {
+                float _xm = 0.5 * (_x0 + _x1);
+                _x0 = _xm - 0.0005;
+                _x1 = _xm + 0.0005;
+              }
+              float _lx = (position.x < 0.0) ? (_x0 + _ov0) : (_x1 + _ov1);
               transformed = vec3(
                 _midXZ.x + _u.x * _lx + _perp.x * _lz,
                 _yMid + _ly,
@@ -3548,7 +3551,7 @@ export class AssemblyView {
             if (_bamCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v28' : (isInterior ? 'compact-bead-int-v28' : 'compact-bead-shell-v28'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v29' : (isInterior ? 'compact-bead-int-v29' : 'compact-bead-shell-v29'));
       return mat;
     };
 
@@ -3802,8 +3805,8 @@ export class AssemblyView {
             float _td1 = -(modelViewMatrix[0].z * _tp1.x + modelViewMatrix[1].z * _tp1.y + modelViewMatrix[2].z * _tp1.z + modelViewMatrix[3].z);
             bool _tOpen0 = (aMiter.x > 0.992);
             bool _tOpen1 = (aMiter.y > 0.992);
-            float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * 1.27);
-            float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * 1.27);
+            float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * 3.048);
+            float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * 3.048);
             bool _tCut0 = false;
             bool _tCut1 = false;
             float _tu0 = 0.0;
@@ -3845,18 +3848,20 @@ export class AssemblyView {
               }
             }
             if (!_topCulled) {
-              float _remL = max(0.001, (_tu1 - _tu0) * _tLen);
-              float _mSpan = 0.50 * abs(_tm0 - _tm1) * _tW;
-              if (_mSpan > _remL * 0.96) {
-                float _ms = (_remL * 0.96) / max(1e-4, _mSpan);
-                _tm0 *= _ms;
-                _tm1 *= _ms;
+              float _tlz = position.z * _tW;
+              float _tOv0 = (!_tCut0 && !_tOpen0) ? -0.004 : 0.0;
+              float _tOv1 = (!_tCut1 && !_tOpen1) ?  0.004 : 0.0;
+              float _tx0 = (_tu0 - 0.5) * _tLen + _tm0 * _tlz;
+              float _tx1 = (_tu1 - 0.5) * _tLen + _tm1 * _tlz;
+              // Clamp ONLY the retracting concave inner side so short corner bridge segments stay
+              // 100% vertex-welded on their outer convex edge (zero miter cracks!) with zero bow-tie flip!
+              if (_tx0 > _tx1) {
+                float _txm = 0.5 * (_tx0 + _tx1);
+                _tx0 = _txm - 0.0005;
+                _tx1 = _txm + 0.0005;
               }
-              float _tm = (position.x < 0.0) ? _tm0 : _tm1;
-              float _tOv = (position.x < 0.0)
-                ? ((!_tCut0 && !_tOpen0) ? -0.003 : 0.0)
-                : ((!_tCut1 && !_tOpen1) ?  0.003 : 0.0);
-              transformed.x = mix(_tu0 - 0.5, _tu1 - 0.5, position.x + 0.5) + (_tm * position.z * _tW + _tOv) / _tLen;
+              float _tlx = (position.x < 0.0) ? (_tx0 + _tOv0) : (_tx1 + _tOv1);
+              transformed.x = _tlx / _tLen;
             }
           #endif`
         )
@@ -3866,7 +3871,7 @@ export class AssemblyView {
           if (_topCulled) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v2';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v3';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
@@ -4446,19 +4451,22 @@ export class AssemblyView {
           topMat[m16 + 8] = px * w * puff; topMat[m16 + 9] = 0;   topMat[m16 + 10] = pz * w * puff; topMat[m16 + 11] = 0;
           topMat[m16 + 12] = mx;      topMat[m16 + 13] = yMid;    topMat[m16 + 14] = mz;       topMat[m16 + 15] = 1;
 
-          // Curves & corners (<105 deg) are seamlessly miter-welded by aMiter -> only emit rounded joint
-          // pucks on true open extrusion ends (unmatched starts/ends) and extreme >105 deg hairpins!
+          // Curves & sharp corners (<=143 deg) are seamlessly miter-welded by aMiter -> only emit rounded
+          // joint pucks on true open non-scarf extrusion ends and extreme >143 deg foldback hairpins!
+          // (Skipping scarf ramp endpoints stops buried white scarf floor pucks from poking through miter walls!)
           const disconnected = Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08;
-          if (!tMatchedS[si]) {
-            pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, x0, z0, x1, z1);
-          } else if (!disconnected) {
-            const dot = prevUx * ux + prevUz * uz;
-            if (dot < -0.26) {
-              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
+          if (!isScarfAny) {
+            if (!tMatchedS[si]) {
+              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, x0, z0, x1, z1);
+            } else if (!disconnected) {
+              const dot = prevUx * ux + prevUz * uz;
+              if (dot <= _MITER_COS_LIMIT) {
+                pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
+              }
             }
-          }
-          if (!tMatchedE[si]) {
-            pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi, x0, z0, x1, z1);
+            if (!tMatchedE[si]) {
+              pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi, x0, z0, x1, z1);
+            }
           }
           prevX0 = x0; prevZ0 = z0; prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
           topSegJ[si] = jCur;
