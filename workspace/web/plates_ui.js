@@ -36,6 +36,10 @@ export function createPlatesUI(ctx) {
   let dupPrevSelected = [];
   let scaleBarOpen = false;
   let scalePct = 100;
+  let scaleX = 1.0;
+  let scaleY = 1.0;
+  let scaleZ = 1.0;
+  let scaleUniform = true;
   let scaleSelectedIds = [];
   let scaleBaseDims = null;
   let ctxMenuOpen = false;
@@ -1623,36 +1627,108 @@ export function createPlatesUI(ctx) {
     return { w: Math.max(0.1, bb[3] - bb[0]), d: Math.max(0.1, bb[4] - bb[1]), h: Math.max(0.1, bb[5] - bb[2]) };
   }
 
-  function formatScaledDims(pct) {
-    if (!scaleBaseDims) return `${pct}%`;
-    const f = pct / 100;
-    const fmt = (v) => (v * f >= 100 ? Math.round(v * f) : (v * f).toFixed(1));
-    return `${fmt(scaleBaseDims.w)} × ${fmt(scaleBaseDims.d)} × ${fmt(scaleBaseDims.h)} mm`;
+  function formatDimInput(v) {
+    if (!Number.isFinite(v)) return '';
+    return v >= 100 ? v.toFixed(1) : v.toFixed(1);
   }
 
-  function updateScaleDockReadout() {
+  function isScaleIdentity() {
+    return Math.abs(scaleX - 1.0) < 0.0005 && Math.abs(scaleY - 1.0) < 0.0005 && Math.abs(scaleZ - 1.0) < 0.0005;
+  }
+
+  function isScaleUniformValues() {
+    return Math.abs(scaleX - scaleY) < 0.0005 && Math.abs(scaleX - scaleZ) < 0.0005;
+  }
+
+  function updateScaleDockReadout(skipAxis = null) {
     const dock = $('scale-dock');
     if (!dock) return;
+    const pctX = Math.round(scaleX * 100);
+    const pctY = Math.round(scaleY * 100);
+    const pctZ = Math.round(scaleZ * 100);
+    scalePct = pctX;
+
     const pctEl = dock.querySelector('#scale-pct-val');
     if (pctEl) pctEl.textContent = `${scalePct}%`;
     const slider = dock.querySelector('#scale-range');
-    if (slider && Number(slider.value) !== scalePct) slider.value = String(scalePct);
-    const dimsEl = dock.querySelector('#scale-dims-meta');
-    if (dimsEl) dimsEl.textContent = formatScaledDims(scalePct);
+    if (slider) {
+      const clamped = Math.max(25, Math.min(300, scalePct));
+      if (Number(slider.value) !== clamped) slider.value = String(clamped);
+    }
+
+    if (scaleBaseDims) {
+      const axes = [
+        ['w', '#scale-dim-w', '#scale-pct-w', scaleBaseDims.w * scaleX, pctX],
+        ['d', '#scale-dim-d', '#scale-pct-d', scaleBaseDims.d * scaleY, pctY],
+        ['h', '#scale-dim-h', '#scale-pct-h', scaleBaseDims.h * scaleZ, pctZ],
+      ];
+      for (const [ax, sel, pctSel, mmVal, pVal] of axes) {
+        const inp = dock.querySelector(sel);
+        if (inp && skipAxis !== ax && document.activeElement !== inp) {
+          inp.value = formatDimInput(mmVal);
+        }
+        const pLbl = dock.querySelector(pctSel);
+        if (pLbl) pLbl.textContent = `${pVal}%`;
+      }
+    }
+
+    const metaEl = dock.querySelector('#scale-dims-meta');
+    if (metaEl) {
+      if (isScaleUniformValues()) {
+        metaEl.textContent = scaleUniform ? 'Uniform lock on' : `${pctX}% uniform`;
+      } else {
+        metaEl.textContent = `X ${pctX}% · Y ${pctY}% · Z ${pctZ}%`;
+      }
+    }
+    const resetBtn = dock.querySelector('#scale-reset');
+    if (resetBtn) resetBtn.classList.toggle('hidden', isScaleIdentity());
+
     const applyBtn = dock.querySelector('#scale-apply');
     if (applyBtn) {
-      applyBtn.disabled = scalePct === 100;
-      applyBtn.textContent = `Apply ${scalePct}%`;
+      const ident = isScaleIdentity();
+      applyBtn.disabled = ident;
+      applyBtn.textContent = ident
+        ? 'Apply Scale'
+        : (isScaleUniformValues() ? `Apply ${pctX}%` : 'Apply Scale');
     }
     dock.querySelectorAll('.scale-qchip').forEach((b) => {
-      b.classList.toggle('on', Number(b.dataset.pct) === scalePct);
+      b.classList.toggle('on', isScaleUniformValues() && Number(b.dataset.pct) === scalePct);
     });
   }
 
+  function applyLiveScalePreview(skipAxis = null) {
+    printView.setLivePartScale(scaleSelectedIds, scaleX, scaleY, scaleZ);
+    updateScaleDockReadout(skipAxis);
+  }
+
   function setScalePctLive(nextPct) {
-    scalePct = Math.max(25, Math.min(300, Math.round(Number(nextPct) || 100)));
-    printView.setLivePartScale(scaleSelectedIds, scalePct / 100);
-    updateScaleDockReadout();
+    const pct = Math.max(5, Math.min(2000, Math.round(Number(nextPct) || 100)));
+    const f = pct / 100;
+    scaleX = f;
+    scaleY = f;
+    scaleZ = f;
+    applyLiveScalePreview();
+  }
+
+  function setScaleDimLive(axis, rawVal) {
+    if (!scaleBaseDims) return;
+    const mm = Number(rawVal);
+    if (!Number.isFinite(mm) || mm <= 0.1) return;
+    const base = axis === 'w' ? scaleBaseDims.w : (axis === 'd' ? scaleBaseDims.d : scaleBaseDims.h);
+    if (!base || base <= 0) return;
+    const f = Math.max(0.05, Math.min(20.0, mm / base));
+    if (scaleUniform) {
+      scaleX = f;
+      scaleY = f;
+      scaleZ = f;
+    } else if (axis === 'w') {
+      scaleX = f;
+    } else if (axis === 'd') {
+      scaleY = f;
+    } else {
+      scaleZ = f;
+    }
+    applyLiveScalePreview(axis);
   }
 
   function openScaleDock(ids) {
@@ -1660,6 +1736,10 @@ export function createPlatesUI(ctx) {
     scaleSelectedIds = ids && ids.length ? [...ids] : [...printView.selectedIds];
     if (!scaleSelectedIds.length) return;
     scalePct = 100;
+    scaleX = 1.0;
+    scaleY = 1.0;
+    scaleZ = 1.0;
+    scaleUniform = true;
     scaleBaseDims = computeBaseDims(scaleSelectedIds);
     scaleBarOpen = true;
     $('sel-float-chip')?.classList.add('hidden');
@@ -1668,10 +1748,14 @@ export function createPlatesUI(ctx) {
 
   function closeScaleDock(returnToSelection = true, { revert = true } = {}) {
     if (revert && scaleSelectedIds.length) {
-      printView.setLivePartScale(scaleSelectedIds, 1.0);
+      printView.setLivePartScale(scaleSelectedIds, 1.0, 1.0, 1.0);
     }
     scaleBarOpen = false;
     scalePct = 100;
+    scaleX = 1.0;
+    scaleY = 1.0;
+    scaleZ = 1.0;
+    scaleUniform = true;
     $('scale-dock')?.classList.add('hidden');
     if (!returnToSelection) {
       printView.selectParts([]);
@@ -1691,6 +1775,12 @@ export function createPlatesUI(ctx) {
     const title = objCount > 1
       ? `Scale · ${objCount} parts`
       : `Scale · ${obj0?.name || p0?.name || 'Part'}`;
+    const lockSvg = scaleUniform
+      ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
+      : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg>';
+    const wVal = scaleBaseDims ? formatDimInput(scaleBaseDims.w * scaleX) : '';
+    const dVal = scaleBaseDims ? formatDimInput(scaleBaseDims.d * scaleY) : '';
+    const hVal = scaleBaseDims ? formatDimInput(scaleBaseDims.h * scaleZ) : '';
 
     dock.innerHTML = `
       <div class="dup-head">
@@ -1699,33 +1789,113 @@ export function createPlatesUI(ctx) {
         <strong>${escapeHtml(title)}</strong>
         <button class="dup-ico-btn" id="scale-close" title="Close" aria-label="Close">×</button>
       </div>
+      ${scaleBaseDims ? `
+      <div class="scale-dims-row">
+        <label class="scale-dim-field">
+          <span class="scale-dim-lbl"><span>X · W</span><em id="scale-pct-w">${Math.round(scaleX * 100)}%</em></span>
+          <div class="scale-dim-inp-wrap">
+            <input type="number" id="scale-dim-w" class="scale-dim-inp" inputmode="decimal" step="0.1" min="0.5" value="${wVal}" aria-label="Width in mm" />
+            <span>mm</span>
+          </div>
+        </label>
+        <label class="scale-dim-field">
+          <span class="scale-dim-lbl"><span>Y · D</span><em id="scale-pct-d">${Math.round(scaleY * 100)}%</em></span>
+          <div class="scale-dim-inp-wrap">
+            <input type="number" id="scale-dim-d" class="scale-dim-inp" inputmode="decimal" step="0.1" min="0.5" value="${dVal}" aria-label="Depth in mm" />
+            <span>mm</span>
+          </div>
+        </label>
+        <label class="scale-dim-field">
+          <span class="scale-dim-lbl"><span>Z · H</span><em id="scale-pct-h">${Math.round(scaleZ * 100)}%</em></span>
+          <div class="scale-dim-inp-wrap">
+            <input type="number" id="scale-dim-h" class="scale-dim-inp" inputmode="decimal" step="0.1" min="0.5" value="${hVal}" aria-label="Height in mm" />
+            <span>mm</span>
+          </div>
+        </label>
+        <button class="scale-lock-btn ${scaleUniform ? 'locked' : 'unlocked'}" id="scale-lock" aria-pressed="${scaleUniform ? 'true' : 'false'}" title="${scaleUniform ? 'Proportional lock ON — tap to unlock independent axes' : 'Axes unlocked — tap to lock proportions'}">
+          ${lockSvg}
+          <span>${scaleUniform ? 'Lock' : 'Free'}</span>
+        </button>
+      </div>` : ''}
+      ${scaleUniform ? `
       <div class="scale-slider-row">
-        <input type="range" id="scale-range" class="scale-slider" min="25" max="300" step="1" value="${scalePct}" aria-label="Scale percentage" />
+        <input type="range" id="scale-range" class="scale-slider" min="25" max="300" step="1" value="${Math.max(25, Math.min(300, scalePct))}" aria-label="Scale percentage" />
         <span class="scale-pct-badge" id="scale-pct-val">${scalePct}%</span>
       </div>
       <div class="scale-chips-row">
-        ${[50, 75, 100, 125, 150, 200].map((v) => `<button class="dup-qchip scale-qchip ${scalePct === v ? 'on' : ''}" data-pct="${v}">${v}%</button>`).join('')}
-      </div>
+        ${[50, 75, 100, 125, 150, 200].map((v) => `<button class="dup-qchip scale-qchip ${isScaleUniformValues() && scalePct === v ? 'on' : ''}" data-pct="${v}">${v}%</button>`).join('')}
+      </div>` : ''}
       <div class="dup-foot">
-        <span class="scale-dims-meta" id="scale-dims-meta">${escapeHtml(formatScaledDims(scalePct))}</span>
-        <button class="dup-cta" id="scale-apply" ${scalePct === 100 ? 'disabled' : ''}>Apply ${scalePct}%</button>
+        <div class="scale-foot-left">
+          <span class="scale-dims-meta" id="scale-dims-meta"></span>
+          <button class="scale-reset-btn ${isScaleIdentity() ? 'hidden' : ''}" id="scale-reset" type="button">Reset</button>
+        </div>
+        <button class="dup-cta" id="scale-apply" ${isScaleIdentity() ? 'disabled' : ''}>Apply Scale</button>
       </div>
     `;
+    updateScaleDockReadout();
+
     dock.querySelector('#scale-back').onclick = () => closeScaleDock(true, { revert: true });
     dock.querySelector('#scale-close').onclick = () => closeScaleDock(false, { revert: true });
-    dock.querySelector('#scale-range').oninput = (e) => setScalePctLive(e.target.value);
+    dock.querySelector('#scale-reset').onclick = () => setScalePctLive(100);
+    const lockBtn = dock.querySelector('#scale-lock');
+    if (lockBtn) {
+      lockBtn.onclick = () => {
+        scaleUniform = !scaleUniform;
+        if (scaleUniform && !isScaleUniformValues()) {
+          scaleY = scaleX;
+          scaleZ = scaleX;
+          printView.setLivePartScale(scaleSelectedIds, scaleX, scaleY, scaleZ);
+        }
+        renderScaleDock();
+      };
+    }
+    const bindDimInput = (sel, axis) => {
+      const inp = dock.querySelector(sel);
+      if (!inp) return;
+      inp.addEventListener('focus', () => { try { inp.select(); } catch (_) {} });
+      inp.addEventListener('input', () => setScaleDimLive(axis, inp.value));
+      inp.addEventListener('blur', () => {
+        if (!scaleBaseDims) return;
+        const f = axis === 'w' ? scaleX : (axis === 'd' ? scaleY : scaleZ);
+        const base = axis === 'w' ? scaleBaseDims.w : (axis === 'd' ? scaleBaseDims.d : scaleBaseDims.h);
+        inp.value = formatDimInput(base * f);
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          inp.blur();
+        }
+      });
+    };
+    bindDimInput('#scale-dim-w', 'w');
+    bindDimInput('#scale-dim-d', 'd');
+    bindDimInput('#scale-dim-h', 'h');
+
+    const rangeEl = dock.querySelector('#scale-range');
+    if (rangeEl) rangeEl.oninput = (e) => setScalePctLive(e.target.value);
     dock.querySelectorAll('.scale-qchip').forEach((b) => {
       b.onclick = () => setScalePctLive(Number(b.dataset.pct));
     });
     dock.querySelector('#scale-apply').onclick = async () => {
-      if (scalePct === 100) return;
-      const factor = Number((scalePct / 100).toFixed(4));
-      const appliedPct = scalePct;
+      if (isScaleIdentity()) return;
+      const sx = Number(scaleX.toFixed(5));
+      const sy = Number(scaleY.toFixed(5));
+      const sz = Number(scaleZ.toFixed(5));
+      const uniform = isScaleUniformValues();
       const targetIds = [...scaleSelectedIds];
       const objs = getSelectedObjects(targetIds);
+      const scalePatch = uniform
+        ? { scale: sx }
+        : { scale_x: sx, scale_y: sy, scale_z: sz };
       const transforms = objs.length
-        ? objs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, scale: factor }))
-        : [{ part_id: targetIds[0], scale: factor }];
+        ? objs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, ...scalePatch }))
+        : [{ part_id: targetIds[0], ...scalePatch }];
+      const toastMsg = uniform
+        ? `Scaled to ${Math.round(sx * 100)}%`
+        : (scaleBaseDims
+          ? `Scaled to ${formatDimInput(scaleBaseDims.w * sx)} × ${formatDimInput(scaleBaseDims.d * sy)} × ${formatDimInput(scaleBaseDims.h * sz)} mm`
+          : `Scaled (${Math.round(sx * 100)}% / ${Math.round(sy * 100)}% / ${Math.round(sz * 100)}%)`);
       const applyBtn = dock.querySelector('#scale-apply');
       if (applyBtn) applyBtn.disabled = true;
       const runScale = async () => {
@@ -1737,14 +1907,14 @@ export function createPlatesUI(ctx) {
         closeScaleDock(true, { revert: false });
         if (res.state) await onStateUpdated(res.state);
         syncViolations(res.violations);
-        toast(`Scaled to ${appliedPct}%`, 1800);
+        toast(toastMsg, 2000);
       };
       try {
         const p = runScale();
         if (onBeforePlateEdit) onBeforePlateEdit(p);
         await p;
       } catch (err) {
-        printView.setLivePartScale(targetIds, 1.0);
+        printView.setLivePartScale(targetIds, 1.0, 1.0, 1.0);
         if (applyBtn) applyBtn.disabled = false;
         toast(`Scale failed: ${err.message}`, 2800);
       }

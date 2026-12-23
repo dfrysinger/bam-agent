@@ -836,6 +836,86 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertAlmostEqual(pin_r["x"], 15.0, places=2)
             self.assertAlmostEqual(pin_r["z"], 15.0, places=2)
 
+    def test_non_uniform_scale_rot90_pins_undo_redo_and_flush(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "non_uniform_scale.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            hub.open_file(src, world="print")
+            pid = hub.plates[0]["id"]
+            p0 = hub.print_meta(pid)["parts"][0]
+            part_id = p0["id"]
+            geo_sig0 = hub.snapshot_state()["geometry_sig"]
+            w0 = p0["bbox"][3] - p0["bbox"][0]
+            d0 = p0["bbox"][4] - p0["bbox"][1]
+            h0 = p0["bbox"][5] - p0["bbox"][2]
+
+            pin = hub.add_pin({
+                "mode": "print",
+                "plate_id": pid,
+                "plate_view": "3d_model",
+                "x": 10.0, "y": 5.0, "z": 10.0,
+                "part_id": part_id,
+                "title": "Fit pin",
+            })
+
+            # Non-uniform scale: X * 1.25, Y * 0.8, Z * 1.5
+            res = hub.plate_edit("transform", {
+                "plate_id": pid,
+                "transforms": [{"part_id": part_id, "scale_x": 1.25, "scale_y": 0.8, "scale_z": 1.5}],
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["state"]["geometry_sig"], geo_sig0)
+            p1 = hub.print_meta(pid)["parts"][0]
+            self.assertAlmostEqual(p1["pose"]["scale_x"], 1.25, places=4)
+            self.assertAlmostEqual(p1["pose"]["scale_y"], 0.8, places=4)
+            self.assertAlmostEqual(p1["pose"]["scale_z"], 1.5, places=4)
+            self.assertAlmostEqual(p1["bbox"][3] - p1["bbox"][0], w0 * 1.25, places=2)
+            self.assertAlmostEqual(p1["bbox"][4] - p1["bbox"][1], d0 * 0.8, places=2)
+            self.assertAlmostEqual(p1["bbox"][5] - p1["bbox"][2], h0 * 1.5, places=2)
+            pin1 = next(x for x in hub.state["pins"] if x["id"] == pin["id"])
+            self.assertAlmostEqual(pin1["x"], 12.5, places=2)
+            self.assertAlmostEqual(pin1["y"], 4.0, places=2)
+            self.assertAlmostEqual(pin1["z"], 15.0, places=2)
+
+            # Rotate +90° then scale world X by 1.2 -> commutes via local Y swap with zero geometry reload!
+            hub.plate_edit("transform", {
+                "plate_id": pid,
+                "transforms": [{"part_id": part_id, "rot_z_deg": 90.0}],
+            })
+            res2 = hub.plate_edit("transform", {
+                "plate_id": pid,
+                "transforms": [{"part_id": part_id, "scale_x": 1.2, "scale_y": 1.0, "scale_z": 1.0}],
+            })
+            self.assertEqual(res2["state"]["geometry_sig"], geo_sig0)
+            p2 = hub.print_meta(pid)["parts"][0]
+            # After rot 90°, world W was d0 * 0.8 -> now d0 * 0.8 * 1.2; world D was w0 * 1.25 -> unchanged!
+            self.assertAlmostEqual(p2["bbox"][3] - p2["bbox"][0], d0 * 0.8 * 1.2, places=2)
+            self.assertAlmostEqual(p2["bbox"][4] - p2["bbox"][1], w0 * 1.25, places=2)
+            self.assertAlmostEqual(p2["pose"]["scale_x"], 1.25, places=4)
+            self.assertAlmostEqual(p2["pose"]["scale_y"], 0.8 * 1.2, places=4)
+
+            # Flush & reload from disk -> exact match!
+            sess = hub.plate_sessions[src]
+            sess.flush_to_disk(wait=True)
+            reloaded = assembly.load(sess.working_path, plate_num=1)
+            rp0 = reloaded["parts"][0]
+            self.assertAlmostEqual(rp0["bbox"][3] - rp0["bbox"][0], d0 * 0.8 * 1.2, places=2)
+            self.assertAlmostEqual(rp0["bbox"][4] - rp0["bbox"][1], w0 * 1.25, places=2)
+            self.assertAlmostEqual(rp0["bbox"][5] - rp0["bbox"][2], h0 * 1.5, places=2)
+
+            # Undo 3x restores original 1.0/1.0/1.0 pose & pin without reload
+            for _ in range(3):
+                u = hub.plate_edit("undo", {"plate_id": pid})
+                self.assertEqual(u["state"]["geometry_sig"], geo_sig0)
+            p_back = hub.print_meta(pid)["parts"][0]
+            self.assertAlmostEqual(p_back["pose"]["scale_x"], 1.0, places=4)
+            self.assertAlmostEqual(p_back["pose"]["scale_y"], 1.0, places=4)
+            self.assertAlmostEqual(p_back["pose"]["scale_z"], 1.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

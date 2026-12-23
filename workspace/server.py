@@ -3180,11 +3180,18 @@ class WorkspaceHub:
 
     @staticmethod
     def _ensure_mesh_poses(mesh):
-        """Ensure every part in `mesh['parts']` carries an authoritative object `pose` ({cx, cy, rot_z_deg, scale})."""
+        """Ensure every part in `mesh['parts']` carries an authoritative object `pose` ({cx, cy, rot_z_deg, scale, scale_x, scale_y, scale_z})."""
         if not mesh or not mesh.get("parts"):
             return mesh
         parts = mesh["parts"]
-        if all(isinstance(p.get("pose"), dict) and "scale" in p["pose"] for p in parts):
+        if all(
+            isinstance(p.get("pose"), dict)
+            and "scale" in p["pose"]
+            and "scale_x" in p["pose"]
+            and "scale_y" in p["pose"]
+            and "scale_z" in p["pose"]
+            for p in parts
+        ):
             return mesh
         grouped_bb = {}
         for p in parts:
@@ -3203,7 +3210,10 @@ class WorkspaceHub:
                 ]
         for p in parts:
             if isinstance(p.get("pose"), dict):
-                p["pose"].setdefault("scale", 1.0)
+                sc = float(p["pose"].setdefault("scale", 1.0))
+                p["pose"].setdefault("scale_x", sc)
+                p["pose"].setdefault("scale_y", sc)
+                p["pose"].setdefault("scale_z", sc)
                 continue
             oid = str(p.get("object_id") or "")
             key = ("oid", oid) if oid else ("id", p["id"])
@@ -3216,7 +3226,10 @@ class WorkspaceHub:
                 ucy = round(float(p["center"][1]), 3)
             else:
                 ucx, ucy = 128.0, 128.0
-            p["pose"] = {"cx": ucx, "cy": ucy, "rot_z_deg": 0.0, "scale": 1.0}
+            p["pose"] = {
+                "cx": ucx, "cy": ucy, "rot_z_deg": 0.0,
+                "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0,
+            }
         return mesh
 
     @classmethod
@@ -3275,6 +3288,9 @@ class WorkspaceHub:
             if mv:
                 rot_deg = float(mv.get("rot_z_deg") or 0.0)
                 sc = float(mv.get("scale") or 1.0)
+                sx = float(mv["scale_x"]) if mv.get("scale_x") is not None else sc
+                sy = float(mv["scale_y"]) if mv.get("scale_y") is not None else sc
+                sz = float(mv["scale_z"]) if mv.get("scale_z") is not None else sc
                 rad = _math.radians(rot_deg)
                 c, s = _math.cos(rad), _math.sin(rad)
                 ocx, ocy = float(mv["old_cx"]), float(mv["old_cy"])
@@ -3282,35 +3298,50 @@ class WorkspaceHub:
                 old_pose = np.get("pose") if isinstance(np.get("pose"), dict) else {}
                 old_rot = float(old_pose.get("rot_z_deg") or 0.0)
                 old_scale = float(old_pose.get("scale") or 1.0)
+                old_sx = float(old_pose.get("scale_x") or old_scale)
+                old_sy = float(old_pose.get("scale_y") or old_scale)
+                old_sz = float(old_pose.get("scale_z") or old_scale)
+                # World-axis non-uniform XY scale on an object rotated 90°/270° commutes with R(90°/270°) by swapping local X/Y;
+                # oblique non-90° rotation + non-uniform XY scale introduces shear and falls back to exact structural reload.
+                rot_mod = old_rot % 90.0
+                if abs(sx - sy) > 1e-6 and rot_mod > 0.1 and rot_mod < 89.9:
+                    return None
+                swap_xy = abs(((old_rot % 180.0) - 90.0)) < 0.1
+                new_sx = old_sx * (sy if swap_xy else sx)
+                new_sy = old_sy * (sx if swap_xy else sy)
+                new_sz = old_sz * sz
                 np["pose"] = {
                     "cx": round(ncx, 3),
                     "cy": round(ncy, 3),
                     "rot_z_deg": round((old_rot + rot_deg) % 360.0, 3),
                     "scale": round(old_scale * sc, 5),
+                    "scale_x": round(new_sx, 5),
+                    "scale_y": round(new_sy, 5),
+                    "scale_z": round(new_sz, 5),
                 }
                 hull = np.get("hull_2d")
                 if hull and len(hull) >= 3:
                     nh = []
                     for pt in hull:
-                        dx, dy = (float(pt[0]) - ocx) * sc, (float(pt[1]) - ocy) * sc
+                        dx, dy = (float(pt[0]) - ocx) * sx, (float(pt[1]) - ocy) * sy
                         nh.append([round(dx * c - dy * s + ncx, 2), round(dx * s + dy * c + ncy, 2)])
                     np["hull_2d"] = nh
                     xs = [pt[0] for pt in nh]
                     ys = [pt[1] for pt in nh]
-                    z0 = round(float(np["bbox"][2]) * sc, 3) if np.get("bbox") else 0.0
-                    z1 = round(float(np["bbox"][5]) * sc, 3) if np.get("bbox") else 0.0
+                    z0 = round(float(np["bbox"][2]) * sz, 3) if np.get("bbox") else 0.0
+                    z1 = round(float(np["bbox"][5]) * sz, 3) if np.get("bbox") else 0.0
                     np["bbox"] = [round(min(xs), 3), round(min(ys), 3), z0, round(max(xs), 3), round(max(ys), 3), z1]
                 elif np.get("bbox") and len(np["bbox"]) == 6:
                     b = np["bbox"]
                     corners = [(b[0], b[1]), (b[3], b[1]), (b[3], b[4]), (b[0], b[4])]
                     xs, ys = [], []
                     for px, py in corners:
-                        dx, dy = (px - ocx) * sc, (py - ocy) * sc
+                        dx, dy = (px - ocx) * sx, (py - ocy) * sy
                         xs.append(dx * c - dy * s + ncx)
                         ys.append(dx * s + dy * c + ncy)
                     np["bbox"] = [
-                        round(min(xs), 3), round(min(ys), 3), round(float(b[2]) * sc, 3),
-                        round(max(xs), 3), round(max(ys), 3), round(float(b[5]) * sc, 3),
+                        round(min(xs), 3), round(min(ys), 3), round(float(b[2]) * sz, 3),
+                        round(max(xs), 3), round(max(ys), 3), round(float(b[5]) * sz, 3),
                     ]
                 if np.get("bbox") and len(np["bbox"]) == 6:
                     b = np["bbox"]
@@ -3481,20 +3512,34 @@ class WorkspaceHub:
 
             rad = math.radians(float(matched.get("rot_z_deg") or 0.0))
             sc = float(matched.get("scale") or 1.0)
+            sx = float(matched["scale_x"]) if matched.get("scale_x") is not None else sc
+            sy = float(matched["scale_y"]) if matched.get("scale_y") is not None else sc
+            sz = float(matched["scale_z"]) if matched.get("scale_z") is not None else sc
             c, s = math.cos(rad), math.sin(rad)
-            dx = (px_cad - float(matched["old_cx"])) * sc
-            dy = (py_cad - float(matched["old_cy"])) * sc
+            dx = (px_cad - float(matched["old_cx"])) * sx
+            dy = (py_cad - float(matched["old_cy"])) * sy
             new_x_cad = dx * c - dy * s + float(matched["new_cx"])
             new_y_cad = dx * s + dy * c + float(matched["new_cy"])
             pin["x"] = round(new_x_cad - 128.0, 3)
             pin["y"] = round(new_y_cad - 128.0, 3)
-            if pin.get("z") is not None and abs(sc - 1.0) > 1e-6:
-                pin["z"] = round(float(pin["z"]) * sc, 3)
-            if pin.get("nx") is not None and pin.get("ny") is not None and abs(rad) > 1e-6:
-                rnx = float(pin["nx"]) * c - float(pin["ny"]) * s
-                rny = float(pin["nx"]) * s + float(pin["ny"]) * c
-                pin["nx"] = round(rnx, 4)
-                pin["ny"] = round(rny, 4)
+            if pin.get("z") is not None and abs(sz - 1.0) > 1e-6:
+                pin["z"] = round(float(pin["z"]) * sz, 3)
+            if pin.get("nx") is not None and pin.get("ny") is not None:
+                nnx = float(pin["nx"]) / sx
+                nny = float(pin["ny"]) / sy
+                nnz = float(pin["nz"]) / sz if pin.get("nz") is not None else None
+                if abs(rad) > 1e-6:
+                    rnx = nnx * c - nny * s
+                    rny = nnx * s + nny * c
+                else:
+                    rnx, rny = nnx, nny
+                if abs(rad) > 1e-6 or abs(sx - sy) > 1e-6 or abs(sx - sz) > 1e-6:
+                    nlen = math.sqrt(rnx * rnx + rny * rny + ((nnz * nnz) if nnz is not None else 0.0))
+                    if nlen > 1e-6:
+                        pin["nx"] = round(rnx / nlen, 4)
+                        pin["ny"] = round(rny / nlen, 4)
+                        if nnz is not None:
+                            pin["nz"] = round(nnz / nlen, 4)
             cam = pin.get("camera")
             if isinstance(cam, dict):
                 for ck in ("pos", "target"):
@@ -3502,11 +3547,11 @@ class WorkspaceHub:
                     if isinstance(vec, list) and len(vec) == 3:
                         cx_cad = float(vec[0]) + 128.0
                         cy_cad = -float(vec[2]) + 128.0
-                        cdx = (cx_cad - float(matched["old_cx"])) * sc
-                        cdy = (cy_cad - float(matched["old_cy"])) * sc
+                        cdx = (cx_cad - float(matched["old_cx"])) * sx
+                        cdy = (cy_cad - float(matched["old_cy"])) * sy
                         ncx = cdx * c - cdy * s + float(matched["new_cx"])
                         ncy = cdx * s + cdy * c + float(matched["new_cy"])
-                        ny_cam = float(vec[1]) * sc if abs(sc - 1.0) > 1e-6 else float(vec[1])
+                        ny_cam = float(vec[1]) * sz if abs(sz - 1.0) > 1e-6 else float(vec[1])
                         cam[ck] = [round(ncx - 128.0, 2), round(ny_cam, 2), round(-(ncy - 128.0), 2)]
             new_pid = new_plate_id_by_pnum.get(matched["new_plate_num"])
             if new_pid:
@@ -3548,6 +3593,10 @@ class WorkspaceHub:
                 if fast_mesh is not None:
                     fast_xml_mesh = fast_mesh
                     fast_xml_mode = True
+                elif res.get("moved_objects"):
+                    sess.flush_to_disk(wait=True)
+                    sess.geometry_rev += 1
+                    fast_xml_mode = False
                 elif prev_mesh is not None:
                     fast_xml_mesh = prev_mesh
                     fast_xml_mode = True
@@ -3793,6 +3842,10 @@ class WorkspaceHub:
                 if fast_mesh is not None:
                     fast_xml_mesh = fast_mesh
                     fast_xml_mode = True
+                elif res.get("moved_objects"):
+                    sess.flush_to_disk(wait=True)
+                    sess.geometry_rev += 1
+                    fast_xml_mode = False
                 elif prev_mesh is not None:
                     fast_xml_mesh = prev_mesh
                     fast_xml_mode = True

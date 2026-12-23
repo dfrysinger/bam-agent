@@ -1733,15 +1733,19 @@ class PlateWorkingSession:
             target_y = float(tr["y_mm"]) if tr.get("y_mm") is not None else (cy + float(tr.get("dy_mm") or 0.0))
             rot_z = float(tr.get("rot_z_deg") or 0.0)
             sc = float(tr.get("scale") or 1.0)
-            if sc <= 0.05 or sc > 20.0:
-                raise ValueError("scale out of range: %s" % sc)
+            sx = float(tr["scale_x"]) if tr.get("scale_x") is not None else sc
+            sy = float(tr["scale_y"]) if tr.get("scale_y") is not None else sc
+            sz = float(tr["scale_z"]) if tr.get("scale_z") is not None else sc
+            for sval in (sx, sy, sz):
+                if sval <= 0.05 or sval > 20.0:
+                    raise ValueError("scale out of range: %s" % sval)
 
             # Rotate/scale about part's current world XY center (cx + po_x, cy + po_y), then translate to target
             w_cx, w_cy = cx + po_x, cy + po_y
             w_tx, w_ty = target_x + po_x, target_y + po_y
             m = assembly._mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), cur_m)
-            if abs(sc - 1.0) > 1e-6:
-                m = assembly._mat_mul(_mat_scale(sc, sc, sc), m)
+            if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
+                m = assembly._mat_mul(_mat_scale(sx, sy, sz), m)
             if abs(rot_z) > 1e-6:
                 m = assembly._mat_mul(_mat_rot_z(rot_z), m)
             m = assembly._mat_mul(_mat_translate(w_tx, w_ty, 0.0), m)
@@ -1763,13 +1767,18 @@ class PlateWorkingSession:
                 "new_cy": target_y,
                 "rot_z_deg": rot_z,
                 "scale": sc,
+                "scale_x": sx,
+                "scale_y": sy,
+                "scale_z": sz,
                 "old_plate_num": int(plate_num),
                 "new_plate_num": int(plate_num),
             })
             updated += 1
 
         is_pure_scale = bool(moved_objects) and all(
-            abs(float(m.get("scale", 1.0)) - 1.0) > 1e-6
+            (abs(float(m.get("scale_x", m.get("scale", 1.0))) - 1.0) > 1e-6
+             or abs(float(m.get("scale_y", m.get("scale", 1.0))) - 1.0) > 1e-6
+             or abs(float(m.get("scale_z", m.get("scale", 1.0))) - 1.0) > 1e-6)
             and abs(float(m.get("rot_z_deg", 0.0))) <= 1e-6
             and abs(float(m["new_cx"]) - float(m["old_cx"])) <= 1e-4
             and abs(float(m["new_cy"]) - float(m["old_cy"])) <= 1e-4

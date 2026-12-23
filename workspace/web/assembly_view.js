@@ -3252,15 +3252,23 @@ export class AssemblyView {
       const poseObjCy = Number(p.pose?.cy ?? pCy);
       const poseRotZ = Number(p.pose?.rot_z_deg ?? 0);
       const poseScale = Number(p.pose?.scale ?? 1.0);
+      const poseScaleX = Number(p.pose?.scale_x ?? poseScale);
+      const poseScaleY = Number(p.pose?.scale_y ?? poseScale);
+      const poseScaleZ = Number(p.pose?.scale_z ?? poseScale);
       const loadPose = this.buildPlateMode ? {
         objCx: poseObjCx,
         objCy: poseObjCy,
         rotZDeg: poseRotZ,
         scale: poseScale,
+        scaleX: poseScaleX,
+        scaleY: poseScaleY,
+        scaleZ: poseScaleZ,
         localOx: mesh.position.x - (poseObjCx - cx),
         localOz: mesh.position.z - (-(poseObjCy - cy)),
         meshRotY: mesh.rotation.y,
-        meshScale: mesh.scale.x,
+        meshScaleX: mesh.scale.x,
+        meshScaleY: mesh.scale.y,
+        meshScaleZ: mesh.scale.z,
       } : null;
       this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
@@ -6438,9 +6446,12 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
-  setLivePartScale(partIds, factor) {
+  setLivePartScale(partIds, scaleX, scaleY = null, scaleZ = null) {
     const ids = Array.isArray(partIds) ? partIds : [];
-    const sc = Math.max(0.1, Math.min(10.0, Number(factor || 1.0)));
+    const clampS = (v) => Math.max(0.05, Math.min(20.0, Number(v || 1.0)));
+    const sx = clampS(scaleX);
+    const sy = clampS(scaleY == null ? sx : scaleY);
+    const sz = clampS(scaleZ == null ? sx : scaleZ);
     const key = ids.join('|');
     if (!this._liveScaleOrigin || this._liveScaleOrigin.key !== key) {
       const entries = new Map();
@@ -6449,7 +6460,12 @@ export class AssemblyView {
         const rec = this.partMeshes.get(sid);
         if (!rec) continue;
         const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
-        entries.set(sid, { oidKey, pos: rec.mesh.position.clone(), scale: rec.mesh.scale.x });
+        entries.set(sid, {
+          oidKey,
+          pos: rec.mesh.position.clone(),
+          scale: rec.mesh.scale.clone(),
+          rotY: rec.mesh.rotation.y,
+        });
         const box = groupBoxes.get(oidKey) || new THREE.Box3();
         box.expandByObject(rec.mesh);
         groupBoxes.set(oidKey, box);
@@ -6468,20 +6484,26 @@ export class AssemblyView {
       if (!rec) continue;
       const piv = this._liveScaleOrigin.pivots.get(orig.oidKey);
       if (piv) {
-        rec.mesh.position.x = piv.x + (orig.pos.x - piv.x) * sc;
-        rec.mesh.position.z = piv.z + (orig.pos.z - piv.z) * sc;
+        rec.mesh.position.x = piv.x + (orig.pos.x - piv.x) * sx;
+        rec.mesh.position.z = piv.z + (orig.pos.z - piv.z) * sy;
       }
-      rec.mesh.scale.setScalar(orig.scale * sc);
+      // Map world XY scale onto local mesh axes (swapping X/Y when rotated ~90° or ~270°)
+      const rotDeg = ((THREE.MathUtils.radToDeg(orig.rotY) % 360) + 360) % 360;
+      const swapXY = Math.abs((rotDeg % 180) - 90) < 45;
+      const localSx = swapXY ? sy : sx;
+      const localSy = swapXY ? sx : sy;
+      // Three.js Y = CAD Z (height), Three.js Z = CAD -Y (depth)
+      rec.mesh.scale.set(orig.scale.x * localSx, orig.scale.y * sz, orig.scale.z * localSy);
     }
     for (const sp of (this._liveScaleOrigin.attachedPins || [])) {
       const piv = this._liveScaleOrigin.pivots.get(sp.oidKey);
       if (piv) {
-        sp.mesh.position.x = piv.x + (sp.pos.x - piv.x) * sc;
-        sp.mesh.position.z = piv.z + (sp.pos.z - piv.z) * sc;
+        sp.mesh.position.x = piv.x + (sp.pos.x - piv.x) * sx;
+        sp.mesh.position.z = piv.z + (sp.pos.z - piv.z) * sy;
       }
-      sp.mesh.position.y = sp.pos.y * sc;
+      sp.mesh.position.y = sp.pos.y * sz;
     }
-    if (Math.abs(sc - 1.0) < 1e-6) {
+    if (Math.abs(sx - 1.0) < 1e-6 && Math.abs(sy - 1.0) < 1e-6 && Math.abs(sz - 1.0) < 1e-6) {
       this._liveScaleOrigin = null;
     }
     this._updatePinScales();
@@ -6545,17 +6567,25 @@ export class AssemblyView {
       // (zero cumulative drift across drag, rotate, scale, autofix, hide/show, Undo, and Redo!)
       if (this.buildPlateMode && rec.loadPose && p.pose && typeof p.pose === 'object') {
         const dRad = THREE.MathUtils.degToRad(Number(p.pose.rot_z_deg || 0) - rec.loadPose.rotZDeg);
-        const relScale = Number(p.pose.scale || 1.0) / (rec.loadPose.scale || 1.0);
+        const pScale = Number(p.pose.scale || 1.0);
+        const relSx = Number(p.pose.scale_x ?? pScale) / (rec.loadPose.scaleX || rec.loadPose.scale || 1.0);
+        const relSy = Number(p.pose.scale_y ?? pScale) / (rec.loadPose.scaleY || rec.loadPose.scale || 1.0);
+        const relSz = Number(p.pose.scale_z ?? pScale) / (rec.loadPose.scaleZ || rec.loadPose.scale || 1.0);
         const cos = Math.cos(dRad);
         const sin = Math.sin(dRad);
         const pivX = Number(p.pose.cx) - cx;
         const pivZ = -(Number(p.pose.cy) - cy);
-        const sx = rec.loadPose.localOx * relScale;
-        const sz = rec.loadPose.localOz * relScale;
+        const sx = rec.loadPose.localOx * relSx;
+        const sz = rec.loadPose.localOz * relSy;
         rec.mesh.position.x = pivX + sx * cos + sz * sin;
         rec.mesh.position.z = pivZ - sx * sin + sz * cos;
         rec.mesh.rotation.y = rec.loadPose.meshRotY + dRad;
-        rec.mesh.scale.setScalar((rec.loadPose.meshScale || 1.0) * relScale);
+        // Three.js Y = CAD Z (height), Three.js Z = CAD -Y (depth)
+        rec.mesh.scale.set(
+          (rec.loadPose.meshScaleX || 1.0) * relSx,
+          (rec.loadPose.meshScaleY || 1.0) * relSz,
+          (rec.loadPose.meshScaleZ || 1.0) * relSy,
+        );
       }
       rec.mesh.visible = !p.hidden;
       rec.basePos = rec.mesh.position.clone();
