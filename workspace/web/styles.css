@@ -53,7 +53,7 @@ body {
 button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
   touch-action: manipulation;
 }
-#topbar, #violation-bar, #save-error-bar, #context-chip, #toast, #print-bulk-chip, #dup-dock, #z-rot-handle,
+#topbar, #violation-bar, #save-error-bar, #context-chip, #toast, #print-bulk-chip, #dup-dock, #scale-dock, #z-rot-handle,
 .canvas-hud-cluster, .canvas-portal, .canvas-tools-pill, #plate-view-switcher, #slice-v-rail, #slice-prog-bar, #cp-center-bar {
   touch-action: none;
 }
@@ -1573,6 +1573,9 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   #stage:has(#sel-float-chip:not(.hidden), #print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-edge-b) + 60px);
   }
+  #stage:has(#dup-dock:not(.hidden), #scale-dock:not(.hidden)) .canvas-hud {
+    bottom: calc(var(--mob-edge-b) + 168px);
+  }
   #stage.slicer-rails-active:has(#sel-float-chip:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-edge-b) + 104px);
   }
@@ -2227,6 +2230,19 @@ html.pwa-standalone body {
 .dup-cta {
   height: 34px; padding: 0 14px; border-radius: 9px;
   background: #2368b5; border: 1px solid var(--accent); color: #fff; font-size: 12.5px; font-weight: 700;
+}
+.dup-cta:disabled { opacity: 0.45; cursor: default; }
+.scale-slider-row { display: flex; align-items: center; gap: 8px; }
+.scale-slider { flex: 1; accent-color: var(--accent); height: 26px; margin: 0; cursor: pointer; }
+.scale-pct-badge {
+  min-width: 50px; text-align: right; font-size: 13px; font-weight: 700;
+  font-variant-numeric: tabular-nums; color: #fff;
+}
+.scale-chips-row { display: flex; align-items: center; gap: 5px; }
+.scale-chips-row .dup-qchip { font-size: 11.5px; height: 30px; padding: 0 4px; }
+.scale-dims-meta {
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
 .print-bulk-chip {

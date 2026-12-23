@@ -1605,6 +1605,41 @@ class WorkspaceHub:
             for k in ("title", "note", "side", "part_name"):
                 if k in patch:
                     target[k] = str(patch[k] or "")
+            if "part_id" in patch:
+                target["part_id"] = patch["part_id"]
+            for k in ("x", "y", "z"):
+                if k in patch:
+                    v = patch[k]
+                    target[k] = None if v is None else round(float(v), 3)
+            for k in ("nx", "ny", "nz"):
+                if k in patch:
+                    v = patch[k]
+                    target[k] = None if v is None else round(float(v), 4)
+            if "plate_view" in patch and patch["plate_view"] in ("3d_model", "3d_sliced", None):
+                target["plate_view"] = patch["plate_view"]
+            if "layer" in patch:
+                v = patch["layer"]
+                target["layer"] = None if v is None else int(v)
+            if "seg_in_layer" in patch:
+                v = patch["seg_in_layer"]
+                target["seg_in_layer"] = None if v is None else int(v)
+            if "camera" in patch:
+                raw_cam = patch["camera"]
+                if raw_cam is None:
+                    target["camera"] = None
+                elif (
+                    isinstance(raw_cam, dict)
+                    and isinstance(raw_cam.get("pos"), list) and len(raw_cam["pos"]) == 3
+                    and isinstance(raw_cam.get("target"), list) and len(raw_cam["target"]) == 3
+                ):
+                    try:
+                        target["camera"] = {
+                            "pos": [round(float(v), 2) for v in raw_cam["pos"]],
+                            "target": [round(float(v), 2) for v in raw_cam["target"]],
+                            "fov": round(float(raw_cam.get("fov") or 38), 2),
+                        }
+                    except (TypeError, ValueError):
+                        pass
             self.state["version"] += 1
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
@@ -3145,11 +3180,11 @@ class WorkspaceHub:
 
     @staticmethod
     def _ensure_mesh_poses(mesh):
-        """Ensure every part in `mesh['parts']` carries an authoritative rigid object `pose` ({cx, cy, rot_z_deg})."""
+        """Ensure every part in `mesh['parts']` carries an authoritative object `pose` ({cx, cy, rot_z_deg, scale})."""
         if not mesh or not mesh.get("parts"):
             return mesh
         parts = mesh["parts"]
-        if all(isinstance(p.get("pose"), dict) for p in parts):
+        if all(isinstance(p.get("pose"), dict) and "scale" in p["pose"] for p in parts):
             return mesh
         grouped_bb = {}
         for p in parts:
@@ -3168,6 +3203,7 @@ class WorkspaceHub:
                 ]
         for p in parts:
             if isinstance(p.get("pose"), dict):
+                p["pose"].setdefault("scale", 1.0)
                 continue
             oid = str(p.get("object_id") or "")
             key = ("oid", oid) if oid else ("id", p["id"])
@@ -3180,7 +3216,7 @@ class WorkspaceHub:
                 ucy = round(float(p["center"][1]), 3)
             else:
                 ucx, ucy = 128.0, 128.0
-            p["pose"] = {"cx": ucx, "cy": ucy, "rot_z_deg": 0.0}
+            p["pose"] = {"cx": ucx, "cy": ucy, "rot_z_deg": 0.0, "scale": 1.0}
         return mesh
 
     @classmethod
@@ -3238,38 +3274,44 @@ class WorkspaceHub:
             mv = mv_by_oid.get(oid)
             if mv:
                 rot_deg = float(mv.get("rot_z_deg") or 0.0)
+                sc = float(mv.get("scale") or 1.0)
                 rad = _math.radians(rot_deg)
                 c, s = _math.cos(rad), _math.sin(rad)
                 ocx, ocy = float(mv["old_cx"]), float(mv["old_cy"])
                 ncx, ncy = float(mv["new_cx"]), float(mv["new_cy"])
                 old_pose = np.get("pose") if isinstance(np.get("pose"), dict) else {}
                 old_rot = float(old_pose.get("rot_z_deg") or 0.0)
+                old_scale = float(old_pose.get("scale") or 1.0)
                 np["pose"] = {
                     "cx": round(ncx, 3),
                     "cy": round(ncy, 3),
                     "rot_z_deg": round((old_rot + rot_deg) % 360.0, 3),
+                    "scale": round(old_scale * sc, 5),
                 }
                 hull = np.get("hull_2d")
                 if hull and len(hull) >= 3:
                     nh = []
                     for pt in hull:
-                        dx, dy = float(pt[0]) - ocx, float(pt[1]) - ocy
+                        dx, dy = (float(pt[0]) - ocx) * sc, (float(pt[1]) - ocy) * sc
                         nh.append([round(dx * c - dy * s + ncx, 2), round(dx * s + dy * c + ncy, 2)])
                     np["hull_2d"] = nh
                     xs = [pt[0] for pt in nh]
                     ys = [pt[1] for pt in nh]
-                    z0 = float(np["bbox"][2]) if np.get("bbox") else 0.0
-                    z1 = float(np["bbox"][5]) if np.get("bbox") else 0.0
+                    z0 = round(float(np["bbox"][2]) * sc, 3) if np.get("bbox") else 0.0
+                    z1 = round(float(np["bbox"][5]) * sc, 3) if np.get("bbox") else 0.0
                     np["bbox"] = [round(min(xs), 3), round(min(ys), 3), z0, round(max(xs), 3), round(max(ys), 3), z1]
                 elif np.get("bbox") and len(np["bbox"]) == 6:
                     b = np["bbox"]
                     corners = [(b[0], b[1]), (b[3], b[1]), (b[3], b[4]), (b[0], b[4])]
                     xs, ys = [], []
                     for px, py in corners:
-                        dx, dy = px - ocx, py - ocy
+                        dx, dy = (px - ocx) * sc, (py - ocy) * sc
                         xs.append(dx * c - dy * s + ncx)
                         ys.append(dx * s + dy * c + ncy)
-                    np["bbox"] = [round(min(xs), 3), round(min(ys), 3), b[2], round(max(xs), 3), round(max(ys), 3), b[5]]
+                    np["bbox"] = [
+                        round(min(xs), 3), round(min(ys), 3), round(float(b[2]) * sc, 3),
+                        round(max(xs), 3), round(max(ys), 3), round(float(b[5]) * sc, 3),
+                    ]
                 if np.get("bbox") and len(np["bbox"]) == 6:
                     b = np["bbox"]
                     np["center"] = [
@@ -3438,13 +3480,16 @@ class WorkspaceHub:
                 continue
 
             rad = math.radians(float(matched.get("rot_z_deg") or 0.0))
+            sc = float(matched.get("scale") or 1.0)
             c, s = math.cos(rad), math.sin(rad)
-            dx = px_cad - float(matched["old_cx"])
-            dy = py_cad - float(matched["old_cy"])
+            dx = (px_cad - float(matched["old_cx"])) * sc
+            dy = (py_cad - float(matched["old_cy"])) * sc
             new_x_cad = dx * c - dy * s + float(matched["new_cx"])
             new_y_cad = dx * s + dy * c + float(matched["new_cy"])
             pin["x"] = round(new_x_cad - 128.0, 3)
             pin["y"] = round(new_y_cad - 128.0, 3)
+            if pin.get("z") is not None and abs(sc - 1.0) > 1e-6:
+                pin["z"] = round(float(pin["z"]) * sc, 3)
             if pin.get("nx") is not None and pin.get("ny") is not None and abs(rad) > 1e-6:
                 rnx = float(pin["nx"]) * c - float(pin["ny"]) * s
                 rny = float(pin["nx"]) * s + float(pin["ny"]) * c
@@ -3457,11 +3502,12 @@ class WorkspaceHub:
                     if isinstance(vec, list) and len(vec) == 3:
                         cx_cad = float(vec[0]) + 128.0
                         cy_cad = -float(vec[2]) + 128.0
-                        cdx = cx_cad - float(matched["old_cx"])
-                        cdy = cy_cad - float(matched["old_cy"])
+                        cdx = (cx_cad - float(matched["old_cx"])) * sc
+                        cdy = (cy_cad - float(matched["old_cy"])) * sc
                         ncx = cdx * c - cdy * s + float(matched["new_cx"])
                         ncy = cdx * s + cdy * c + float(matched["new_cy"])
-                        cam[ck] = [round(ncx - 128.0, 2), round(float(vec[1]), 2), round(-(ncy - 128.0), 2)]
+                        ny_cam = float(vec[1]) * sc if abs(sc - 1.0) > 1e-6 else float(vec[1])
+                        cam[ck] = [round(ncx - 128.0, 2), round(ny_cam, 2), round(-(ncy - 128.0), 2)]
             new_pid = new_plate_id_by_pnum.get(matched["new_plate_num"])
             if new_pid:
                 pin["plate_id"] = new_pid

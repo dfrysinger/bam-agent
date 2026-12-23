@@ -694,6 +694,9 @@ export class AssemblyView {
     this._singleTapTimer = null;
     this._longPressTimer = null;
     this._longPressFired = false;
+    this._holdPartId = null;
+    this._holdPointerId = null;
+    this._liveScaleOrigin = null;
     this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
     this._nozzleKeepVisibleAtEnd = false;
@@ -1389,6 +1392,79 @@ export class AssemblyView {
     return info;
   }
 
+  showPreviewPin(pin, { animateDrop = true } = {}) {
+    if (!pin || pin.x == null || pin.y == null || pin.z == null) return null;
+    const wp = this._pinWorldPos(pin);
+    const wn = this._pinWorldNormal(pin);
+    const s = this._placePreviewPin(wp, wn, animateDrop ? 2.8 : 0, true);
+    if (animateDrop) {
+      this._pinDropAnim = { t0: performance.now(), dur: 220, h0: 2.8 };
+    } else {
+      this._pinDropAnim = null;
+    }
+    return this._pinHeadScreenPos(wp, wn, s, 0);
+  }
+
+  pickPinOnPart(partId, { animateDrop = true } = {}) {
+    const rec0 = this.partMeshes.get(partId);
+    if (!rec0) return null;
+    const oid0 = rec0.meta?.object_id != null ? String(rec0.meta.object_id) : null;
+    const targets = [];
+    const box = new THREE.Box3();
+    for (const [sid, rec] of this.partMeshes) {
+      if (!rec.mesh.visible) continue;
+      if (sid === partId || (oid0 != null && String(rec.meta?.object_id ?? '') === oid0)) {
+        rec.mesh.updateMatrixWorld();
+        targets.push(rec.mesh);
+        box.expandByObject(rec.mesh);
+      }
+    }
+    if (!targets.length || box.isEmpty()) return null;
+    const cx = (box.min.x + box.max.x) * 0.5;
+    const cz = (box.min.z + box.max.z) * 0.5;
+    let wp = new THREE.Vector3(cx, box.max.y, cz);
+    let wn = new THREE.Vector3(0, 1, 0);
+    let hitPid = partId;
+    this._raycaster.set(new THREE.Vector3(cx, box.max.y + 10, cz), new THREE.Vector3(0, -1, 0));
+    const hits = this._raycaster.intersectObjects(targets, false);
+    if (hits.length > 0) {
+      const h = hits[0];
+      wp = h.point.clone();
+      hitPid = h.object.userData.partId || partId;
+      if (h.face) {
+        wn = h.face.normal.clone().transformDirection(h.object.matrixWorld).normalize();
+        if (wn.y < 0) wn.negate();
+      }
+    }
+    const s = this._placePreviewPin(wp, wn, animateDrop ? 2.8 : 0, true);
+    if (animateDrop) {
+      this._pinDropAnim = { t0: performance.now(), dur: 220, h0: 2.8 };
+    } else {
+      this._pinDropAnim = null;
+    }
+    const anchor = this._pinHeadScreenPos(wp, wn, s, 0);
+    const metaRec = this.partMeshes.get(hitPid) || rec0;
+    const rawName = metaRec?.meta?.name || hitPid;
+    const cleanName = rawName.replace(/\.step$/i, '').replace(/[_-]+/g, ' ').trim();
+    return {
+      mode: this.buildPlateMode ? 'print' : 'assembly',
+      part_id: hitPid,
+      part_name: rawName,
+      side: 'Top',
+      title: cleanName ? `Top of ${cleanName}` : rawName,
+      x: +wp.x.toFixed(2),
+      y: +(-wp.z).toFixed(2),
+      z: +wp.y.toFixed(2),
+      nx: +wn.x.toFixed(3),
+      ny: +(-wn.z).toFixed(3),
+      nz: +wn.y.toFixed(3),
+      screenX: anchor.screenX,
+      screenY: anchor.screenY,
+      tipX: anchor.tipX,
+      tipY: anchor.tipY,
+    };
+  }
+
   clearPinPreview() {
     this._pinDropAnim = null;
     this.previewPinMesh.visible = false;
@@ -1802,11 +1878,42 @@ export class AssemblyView {
 
     const resetNav = () => {
       clearLongPress();
+      if (this._nav?.mode === 'pin_drag' && this._nav.pinMesh) {
+        this._nav.pinMesh.userData._moving = false;
+        this._nav.pinMesh.visible = true;
+        this.clearPinPreview();
+        this._updatePinScales();
+      }
       this._touches.clear();
       this._nav = null;
       this._longPressFired = false;
+      this._holdPartId = null;
+      this._holdPointerId = null;
       this._hidePivotDot();
       setGestureBadge('');
+    };
+
+    const startPinDrag = (pinHit, pointerId, isTouch, sx, sy) => {
+      if (!pinHit?.mesh || !pinHit?.pin) return;
+      if (isTouch && navigator.vibrate) navigator.vibrate(15);
+      if (this.cb.onStartMovePin) this.cb.onStartMovePin(pinHit.pin);
+      pinHit.mesh.userData._moving = true;
+      pinHit.mesh.visible = false;
+      this._hidePivotDot();
+      this._nav = {
+        mode: 'pin_drag',
+        pointerId,
+        isTouch,
+        pin: pinHit.pin,
+        pinMesh: pinHit.mesh,
+        x0: sx, y0: sy,
+        x: sx, y: sy,
+        lastInfo: null,
+        moved: true,
+      };
+      const info = this.previewPinAtClient(sx, sy, true);
+      this._nav.lastInfo = info;
+      setGestureBadge('Move Pin — drag & release');
     };
 
     const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
@@ -1870,7 +1977,7 @@ export class AssemblyView {
         this._setDragQuality(true);
         const now = performance.now();
         for (const [tid, t] of this._touches) {
-          if (now - t.ts > 2500) this._touches.delete(tid);
+          if (tid !== this._holdPointerId && now - t.ts > 2500) this._touches.delete(tid);
         }
         if (this._touches.size === 0 && this._nav?.mode === 'pinch') {
           this._nav = null;
@@ -1880,19 +1987,29 @@ export class AssemblyView {
         if (e.isPrimary && this._nav?.mode !== 'pinch' && this._touches.size > 0) {
           this._touches.clear();
           this._nav = null;
+          this._longPressFired = false;
+          this._holdPartId = null;
+          this._holdPointerId = null;
         }
         this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: now });
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
 
         // 2-finger pinch (or hold+tap multi-select ONLY after stationary hold has fired on finger 1!)
         if (this._touches.size === 2) {
-          if (this.buildPlateMode && this.view3dMode === 'model' && this._holdPartId && this._longPressFired && this.cb.onHoldTapMultiSelect) {
+          if (this.buildPlateMode && this.view3dMode === 'model' && this._holdPartId && this._longPressFired
+              && this._holdPointerId != null && this._touches.has(this._holdPointerId) && this.cb.onHoldTapMultiSelect) {
+            const held = this._touches.get(this._holdPointerId);
+            if (held) held.ts = now;
+            clearLongPress();
             const tapPid = pickAssemblyPartAt(e.clientX, e.clientY);
-            if (tapPid && tapPid !== this._holdPartId) {
-              clearLongPress();
+            const holdOid = this.partMeshes.get(this._holdPartId)?.meta?.object_id;
+            const tapOid = tapPid ? this.partMeshes.get(tapPid)?.meta?.object_id : null;
+            const sameHeldObj = tapPid === this._holdPartId || (holdOid != null && tapOid != null && String(holdOid) === String(tapOid));
+            if (tapPid && !sameHeldObj) {
               this.cb.onHoldTapMultiSelect(tapPid, e.clientX, e.clientY);
-              return;
             }
+            // Never fall through into pinch while finger 1 is holding for multi-select (e.g. tapping empty space to dismiss menu!)
+            return;
           }
           clearLongPress();
           clearSingleTap();
@@ -1908,44 +2025,7 @@ export class AssemblyView {
         }
         if (this._touches.size > 2) return;
 
-        // Direct XY drag on already-selected part in Print Model view (no Edit Plate mode needed!)
-        const hitSelTouch = (this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0)
-          ? pickAssemblyPartAt(e.clientX, e.clientY)
-          : null;
-        if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
-          this._longPressFired = false;
-          this._holdPartId = hitSelTouch;
-          const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
-          const startPositions = new Map();
-          for (const sid of this.selectedIds) {
-            const rec = this.partMeshes.get(sid);
-            if (rec) startPositions.set(sid, rec.mesh.position.clone());
-          }
-          this._nav = {
-            mode: 'part_drag',
-            pointerId: e.pointerId,
-            isTouch: true,
-            x0: e.clientX, y0: e.clientY,
-            x: e.clientX, y: e.clientY,
-            startBedPt,
-            startPositions,
-            moved: false,
-          };
-          clearLongPress();
-          const sx = e.clientX, sy = e.clientY;
-          this._longPressTimer = setTimeout(() => {
-            this._longPressTimer = null;
-            if (this._touches.size === 1 && this._nav?.mode === 'part_drag' && !this._nav.moved) {
-              this._longPressFired = true;
-              if (navigator.vibrate) navigator.vibrate(15);
-              if (this.cb.onPartContextMenu) this.cb.onPartContextMenu(hitSelTouch, sx, sy, { isHolding: true });
-            }
-          }, 450);
-          return;
-        }
-        this._holdPartId = null;
-
-        // 1-handed Tap + Tap-Hold-Drag (within ±24° of vertical = zoom, diagonals & horizontal = free 2D pan; quick release = double-tap zoom)
+        // 1-handed Tap + Tap-Hold-Drag (check BEFORE pin/part hold so double-tap on a pin or part still works cleanly)
         const isSecondTap = (now - this._lastTap.t) < 320
           && Math.hypot(e.clientX - this._lastTap.x, e.clientY - this._lastTap.y) < 44;
         if (isSecondTap) {
@@ -1965,7 +2045,78 @@ export class AssemblyView {
           return;
         }
 
-        // 1-finger touch orbit + 500ms stationary hold to drop a pin
+        // Tap-and-hold an existing 3D pin to pick it up and reposition it
+        const touchPinHit = this.cb.onMovePin ? this._hitPinAtClient(e.clientX, e.clientY, 28) : null;
+        if (touchPinHit) {
+          this._longPressFired = false;
+          this._holdPartId = null;
+          this._holdPointerId = null;
+          const sx = e.clientX, sy = e.clientY;
+          const pivot = this._smartPivotPoint(e);
+          this._nav = {
+            mode: 'orbit',
+            pointerId: e.pointerId,
+            isTouch: true,
+            button: 0,
+            x0: sx, y0: sy,
+            x: sx, y: sy,
+            pivot,
+            moved: false,
+          };
+          clearLongPress();
+          this._longPressTimer = setTimeout(() => {
+            this._longPressTimer = null;
+            if (this._touches.size === 1 && this._nav?.mode === 'orbit' && !this._nav.moved) {
+              startPinDrag(touchPinHit, e.pointerId, true, sx, sy);
+            }
+          }, 350);
+          return;
+        }
+
+        // Direct XY drag on already-selected part in Print Model view (no Edit Plate mode needed!)
+        const hitSelTouch = (this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0)
+          ? pickAssemblyPartAt(e.clientX, e.clientY)
+          : null;
+        if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
+          this._longPressFired = false;
+          this._holdPartId = hitSelTouch;
+          this._holdPointerId = null;
+          const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+          const startPositions = new Map();
+          for (const sid of this.selectedIds) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) startPositions.set(sid, rec.mesh.position.clone());
+          }
+          const startPins = this._attachedPinsForPartIds(this.selectedIds);
+          this._nav = {
+            mode: 'part_drag',
+            pointerId: e.pointerId,
+            isTouch: true,
+            x0: e.clientX, y0: e.clientY,
+            x: e.clientX, y: e.clientY,
+            startBedPt,
+            startPositions,
+            startPins,
+            moved: false,
+          };
+          clearLongPress();
+          const sx = e.clientX, sy = e.clientY;
+          this._longPressTimer = setTimeout(() => {
+            this._longPressTimer = null;
+            if (this._touches.size === 1 && this._nav?.mode === 'part_drag' && !this._nav.moved) {
+              this._longPressFired = true;
+              this._holdPointerId = e.pointerId;
+              this._nav = null;
+              if (navigator.vibrate) navigator.vibrate(15);
+              if (this.cb.onPartContextMenu) this.cb.onPartContextMenu(hitSelTouch, sx, sy, { isHolding: true });
+            }
+          }, 450);
+          return;
+        }
+        this._holdPartId = null;
+        this._holdPointerId = null;
+
+        // 1-finger touch orbit + 450ms stationary hold for part context menu or dropping a pin
         this._longPressFired = false;
         const sx = e.clientX, sy = e.clientY;
         const pivot = this._smartPivotPoint(e);
@@ -1984,6 +2135,7 @@ export class AssemblyView {
           this._longPressTimer = null;
           if (this._touches.size === 1 && this._nav?.mode === 'orbit' && !this._nav.moved) {
             this._longPressFired = true;
+            this._holdPointerId = e.pointerId;
             this._nav = null;
             this._hidePivotDot();
             if (this.buildPlateMode && this.view3dMode === 'model' && this.cb.onPartContextMenu) {
@@ -2005,6 +2157,34 @@ export class AssemblyView {
         return;
       }
 
+      // Desktop mouse: Press-and-hold an existing 3D pin to reposition it
+      if (e.button === 0 && !e.shiftKey && this.cb.onMovePin) {
+        const mousePinHit = this._hitPinAtClient(e.clientX, e.clientY, 22);
+        if (mousePinHit) {
+          const sx = e.clientX, sy = e.clientY;
+          const pivot = this._smartPivotPoint(e);
+          this._nav = {
+            mode: 'orbit',
+            pointerId: e.pointerId,
+            isTouch: false,
+            button: 0,
+            x0: sx, y0: sy,
+            x: sx, y: sy,
+            pivot,
+            moved: false,
+          };
+          try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+          clearLongPress();
+          this._longPressTimer = setTimeout(() => {
+            this._longPressTimer = null;
+            if (this._nav?.mode === 'orbit' && !this._nav.moved && this._nav.pointerId === e.pointerId) {
+              startPinDrag(mousePinHit, e.pointerId, false, sx, sy);
+            }
+          }, 320);
+          return;
+        }
+      }
+
       // Desktop mouse: Direct XY drag on already-selected part in Print Model view (plain Left drag)
       if (e.button === 0 && !e.shiftKey && this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0) {
         const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
@@ -2015,6 +2195,7 @@ export class AssemblyView {
             const rec = this.partMeshes.get(sid);
             if (rec) startPositions.set(sid, rec.mesh.position.clone());
           }
+          const startPins = this._attachedPinsForPartIds(this.selectedIds);
           this._nav = {
             mode: 'part_drag',
             pointerId: e.pointerId,
@@ -2024,6 +2205,7 @@ export class AssemblyView {
             x: e.clientX, y: e.clientY,
             startBedPt,
             startPositions,
+            startPins,
             moved: false,
           };
           try { dom.setPointerCapture(e.pointerId); } catch (_) {}
@@ -2087,6 +2269,15 @@ export class AssemblyView {
 
       if (nav.pointerId !== e.pointerId) return;
 
+      if (nav.mode === 'pin_drag') {
+        nav.x = e.clientX;
+        nav.y = e.clientY;
+        const info = this.previewPinAtClient(e.clientX, e.clientY, true);
+        nav.lastInfo = info;
+        setGestureBadge(info?.overModel ? (info.title || 'Move Pin') : 'Drop pin on model');
+        return;
+      }
+
       if (nav.mode === 'part_drag') {
         const thresh = nav.isTouch ? 8 : 4;
         if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
@@ -2104,6 +2295,13 @@ export class AssemblyView {
               rec.mesh.position.x = p0.x + dx;
               rec.mesh.position.z = p0.z + dz;
             }
+          }
+          if (nav.startPins?.length) {
+            for (const sp of nav.startPins) {
+              sp.mesh.position.x = sp.pos.x + dx;
+              sp.mesh.position.z = sp.pos.z + dz;
+            }
+            this._updatePinScales();
           }
           this._refreshSelectionBoxes();
           if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
@@ -2162,9 +2360,17 @@ export class AssemblyView {
 
       const nav = this._nav;
       if (e.pointerType === 'touch' && this._longPressFired) {
+        if (this._holdPointerId != null && e.pointerId !== this._holdPointerId && this._touches.has(this._holdPointerId)) {
+          // Finger 2 lifted while finger 1 stays held for multi-select — keep hold-multi-select active!
+          return;
+        }
         this._longPressFired = false;
-        this._nav = null;
-        return;
+        this._holdPointerId = null;
+        this._holdPartId = null;
+        if (!nav || nav.mode !== 'pin_drag') {
+          this._nav = null;
+          return;
+        }
       }
       if (!nav) return;
 
@@ -2182,6 +2388,29 @@ export class AssemblyView {
       this._hidePivotDot();
       setGestureBadge('');
 
+      if (nav.mode === 'pin_drag') {
+        const restoreOrigPin = () => {
+          if (nav.pinMesh) {
+            nav.pinMesh.userData._moving = false;
+            nav.pinMesh.visible = true;
+          }
+          this.clearPinPreview();
+          this._updatePinScales();
+          this.markDirty(2);
+        };
+        if (cancelled) {
+          restoreOrigPin();
+          return;
+        }
+        const dropInfo = this.pickPinAtClient(nav.x, nav.y, { animateDrop: true });
+        if (dropInfo && this.cb.onMovePin) {
+          this.cb.onMovePin(nav.pin, dropInfo, restoreOrigPin);
+        } else {
+          restoreOrigPin();
+        }
+        return;
+      }
+
       if (cancelled) {
         if (nav.moved && nav.mode !== 'part_drag') {
           this.cb.onCameraChange(this.getCameraState());
@@ -2191,6 +2420,7 @@ export class AssemblyView {
 
       if (nav.mode === 'part_drag') {
         this._holdPartId = null;
+        this._holdPointerId = null;
         if (nav.moved) {
           const transforms = [];
           const seenOids = new Set();
@@ -2218,6 +2448,7 @@ export class AssemblyView {
               const rec = this.partMeshes.get(sid);
               if (rec) snapEntries.push([sid, rec.mesh, p0.clone(), rec.mesh.position.clone()]);
             }
+            const snapPins = (nav.startPins || []).map((sp) => [sp.mesh, sp.pos.clone(), sp.mesh.position.clone()]);
             const rollbackFn = () => {
               let changed = false;
               for (const [sid, meshRef, p0, pEnd] of snapEntries) {
@@ -2227,7 +2458,14 @@ export class AssemblyView {
                   changed = true;
                 }
               }
+              for (const [pm, p0, pEnd] of snapPins) {
+                if (pm.parent === this.pinGroup && pm.position.distanceToSquared(pEnd) < 1e-4) {
+                  pm.position.copy(p0);
+                  changed = true;
+                }
+              }
               if (changed) {
+                this._updatePinScales();
                 this._refreshSelectionBoxes();
                 if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
                 this.markDirty(2);
@@ -3013,13 +3251,16 @@ export class AssemblyView {
       const poseObjCx = Number(p.pose?.cx ?? pCx);
       const poseObjCy = Number(p.pose?.cy ?? pCy);
       const poseRotZ = Number(p.pose?.rot_z_deg ?? 0);
+      const poseScale = Number(p.pose?.scale ?? 1.0);
       const loadPose = this.buildPlateMode ? {
         objCx: poseObjCx,
         objCy: poseObjCy,
         rotZDeg: poseRotZ,
+        scale: poseScale,
         localOx: mesh.position.x - (poseObjCx - cx),
         localOz: mesh.position.z - (-(poseObjCy - cy)),
         meshRotY: mesh.rotation.y,
+        meshScale: mesh.scale.x,
       } : null;
       this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
@@ -5632,7 +5873,7 @@ export class AssemblyView {
         if (score < bestScore) {
           bestScore = score;
           const anchor = this._pinHeadScreenPos(m.position, n, s);
-          best = { pin, screenX: anchor.screenX, screenY: anchor.screenY };
+          best = { pin, mesh: m, screenX: anchor.screenX, screenY: anchor.screenY };
         }
       }
     }
@@ -5647,6 +5888,10 @@ export class AssemblyView {
 
     for (const m of this.pinGroup.children) {
       const ud = m.userData;
+      if (ud?._moving) {
+        m.visible = false;
+        continue;
+      }
       const pin = ud?.pin;
       if (inSliced && activeLay != null && pin?.layer != null) {
         if (pin.layer > activeLay || (minLay != null && pin.layer < minLay) || (activeOnly && pin.layer !== activeLay)) {
@@ -6064,6 +6309,65 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  _attachedPinsForPartIds(partIds) {
+    if (!this.pinGroup?.children?.length) return [];
+    const idSet = new Set(partIds || []);
+    if (!idSet.size) return [];
+    const oidKeys = new Set();
+    const pidToOid = new Map();
+    const groupBoxes = new Map();
+    for (const sid of idSet) {
+      const rec = this.partMeshes.get(sid);
+      if (!rec) continue;
+      const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+      oidKeys.add(oidKey);
+      pidToOid.set(sid, oidKey);
+      const box = groupBoxes.get(oidKey) || new THREE.Box3();
+      box.expandByObject(rec.mesh);
+      groupBoxes.set(oidKey, box);
+    }
+    // Also include sibling sub-parts sharing the same object_id
+    for (const [sid, rec] of this.partMeshes) {
+      const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+      if (oidKeys.has(oidKey) && !idSet.has(sid)) {
+        idSet.add(sid);
+        pidToOid.set(sid, oidKey);
+      }
+    }
+    const out = [];
+    for (const m of this.pinGroup.children) {
+      if (!m.visible || m.userData?._moving) continue;
+      const pin = m.userData?.pin;
+      if (!pin) continue;
+      let matchedOid = null;
+      if (pin.part_id && idSet.has(pin.part_id)) {
+        matchedOid = pidToOid.get(pin.part_id) || null;
+      }
+      if (!matchedOid) {
+        let bestDist = 8.0;
+        for (const [oidKey, box] of groupBoxes) {
+          if (box.isEmpty()) continue;
+          const dx = Math.max(box.min.x - m.position.x, 0, m.position.x - box.max.x);
+          const dz = Math.max(box.min.z - m.position.z, 0, m.position.z - box.max.z);
+          const d = Math.hypot(dx, dz);
+          if (d <= bestDist) {
+            bestDist = d;
+            matchedOid = oidKey;
+          }
+        }
+      }
+      if (matchedOid) {
+        out.push({
+          mesh: m,
+          oidKey: matchedOid,
+          pos: m.position.clone(),
+          normal: (m.userData.baseNormal || m.userData.normal || this._pinUpVec).clone(),
+        });
+      }
+    }
+    return out;
+  }
+
   setLivePartRotation(partIds, deg) {
     const ids = Array.isArray(partIds) ? partIds : [];
     const angleDeg = Number(deg || 0);
@@ -6088,7 +6392,8 @@ export class AssemblyView {
         box.getCenter(ctr);
         pivots.set(oidKey, { x: ctr.x, z: ctr.z });
       }
-      this._liveRotOrigin = { key, entries, pivots };
+      const attachedPins = this._attachedPinsForPartIds(ids);
+      this._liveRotOrigin = { key, entries, pivots, attachedPins };
     }
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -6104,9 +6409,22 @@ export class AssemblyView {
       }
       rec.mesh.rotation.y = orig.rotY + rad;
     }
+    for (const sp of (this._liveRotOrigin.attachedPins || [])) {
+      const piv = this._liveRotOrigin.pivots.get(sp.oidKey);
+      if (piv) {
+        const ox = sp.pos.x - piv.x;
+        const oz = sp.pos.z - piv.z;
+        sp.mesh.position.x = piv.x + ox * cos + oz * sin;
+        sp.mesh.position.z = piv.z - ox * sin + oz * cos;
+      }
+      const n0 = sp.normal;
+      const rn = new THREE.Vector3(n0.x * cos + n0.z * sin, n0.y, -n0.x * sin + n0.z * cos);
+      this._applyPinNormal(sp.mesh, rn);
+    }
     if (Math.abs(angleDeg) < 1e-6) {
       this._liveRotOrigin = null;
     }
+    this._updatePinScales();
     this._refreshSelectionBoxes();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
@@ -6114,6 +6432,66 @@ export class AssemblyView {
 
   commitLivePartRotation() {
     this._liveRotOrigin = null;
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  setLivePartScale(partIds, factor) {
+    const ids = Array.isArray(partIds) ? partIds : [];
+    const sc = Math.max(0.1, Math.min(10.0, Number(factor || 1.0)));
+    const key = ids.join('|');
+    if (!this._liveScaleOrigin || this._liveScaleOrigin.key !== key) {
+      const entries = new Map();
+      const groupBoxes = new Map();
+      for (const sid of ids) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec) continue;
+        const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+        entries.set(sid, { oidKey, pos: rec.mesh.position.clone(), scale: rec.mesh.scale.x });
+        const box = groupBoxes.get(oidKey) || new THREE.Box3();
+        box.expandByObject(rec.mesh);
+        groupBoxes.set(oidKey, box);
+      }
+      const pivots = new Map();
+      for (const [oidKey, box] of groupBoxes) {
+        const ctr = new THREE.Vector3();
+        box.getCenter(ctr);
+        pivots.set(oidKey, { x: ctr.x, z: ctr.z });
+      }
+      const attachedPins = this._attachedPinsForPartIds(ids);
+      this._liveScaleOrigin = { key, entries, pivots, attachedPins };
+    }
+    for (const [sid, orig] of this._liveScaleOrigin.entries) {
+      const rec = this.partMeshes.get(sid);
+      if (!rec) continue;
+      const piv = this._liveScaleOrigin.pivots.get(orig.oidKey);
+      if (piv) {
+        rec.mesh.position.x = piv.x + (orig.pos.x - piv.x) * sc;
+        rec.mesh.position.z = piv.z + (orig.pos.z - piv.z) * sc;
+      }
+      rec.mesh.scale.setScalar(orig.scale * sc);
+    }
+    for (const sp of (this._liveScaleOrigin.attachedPins || [])) {
+      const piv = this._liveScaleOrigin.pivots.get(sp.oidKey);
+      if (piv) {
+        sp.mesh.position.x = piv.x + (sp.pos.x - piv.x) * sc;
+        sp.mesh.position.z = piv.z + (sp.pos.z - piv.z) * sc;
+      }
+      sp.mesh.position.y = sp.pos.y * sc;
+    }
+    if (Math.abs(sc - 1.0) < 1e-6) {
+      this._liveScaleOrigin = null;
+    }
+    this._updatePinScales();
+    this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  commitLivePartScale() {
+    this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
@@ -6164,16 +6542,20 @@ export class AssemblyView {
       if (!p) continue;
       rec.meta = p;
       // Deterministically place every GPU mesh from authoritative absolute pose relative to loadPose
-      // (zero cumulative drift across drag, rotate, autofix, hide/show, Undo, and Redo!)
+      // (zero cumulative drift across drag, rotate, scale, autofix, hide/show, Undo, and Redo!)
       if (this.buildPlateMode && rec.loadPose && p.pose && typeof p.pose === 'object') {
         const dRad = THREE.MathUtils.degToRad(Number(p.pose.rot_z_deg || 0) - rec.loadPose.rotZDeg);
+        const relScale = Number(p.pose.scale || 1.0) / (rec.loadPose.scale || 1.0);
         const cos = Math.cos(dRad);
         const sin = Math.sin(dRad);
         const pivX = Number(p.pose.cx) - cx;
         const pivZ = -(Number(p.pose.cy) - cy);
-        rec.mesh.position.x = pivX + rec.loadPose.localOx * cos + rec.loadPose.localOz * sin;
-        rec.mesh.position.z = pivZ - rec.loadPose.localOx * sin + rec.loadPose.localOz * cos;
+        const sx = rec.loadPose.localOx * relScale;
+        const sz = rec.loadPose.localOz * relScale;
+        rec.mesh.position.x = pivX + sx * cos + sz * sin;
+        rec.mesh.position.z = pivZ - sx * sin + sz * cos;
         rec.mesh.rotation.y = rec.loadPose.meshRotY + dRad;
+        rec.mesh.scale.setScalar((rec.loadPose.meshScale || 1.0) * relScale);
       }
       rec.mesh.visible = !p.hidden;
       rec.basePos = rec.mesh.position.clone();
@@ -6185,6 +6567,7 @@ export class AssemblyView {
       }
     }
     this._liveRotOrigin = null;
+    this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;

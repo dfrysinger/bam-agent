@@ -1733,6 +1733,8 @@ class PlateWorkingSession:
             target_y = float(tr["y_mm"]) if tr.get("y_mm") is not None else (cy + float(tr.get("dy_mm") or 0.0))
             rot_z = float(tr.get("rot_z_deg") or 0.0)
             sc = float(tr.get("scale") or 1.0)
+            if sc <= 0.05 or sc > 20.0:
+                raise ValueError("scale out of range: %s" % sc)
 
             # Rotate/scale about part's current world XY center (cx + po_x, cy + po_y), then translate to target
             w_cx, w_cy = cx + po_x, cy + po_y
@@ -1760,12 +1762,21 @@ class PlateWorkingSession:
                 "new_cx": target_x,
                 "new_cy": target_y,
                 "rot_z_deg": rot_z,
+                "scale": sc,
                 "old_plate_num": int(plate_num),
                 "new_plate_num": int(plate_num),
             })
             updated += 1
 
-        rev = self._commit_xml("Transform %d part(s)" % updated, model_root=model_root, ms_root=ms_root,
+        is_pure_scale = bool(moved_objects) and all(
+            abs(float(m.get("scale", 1.0)) - 1.0) > 1e-6
+            and abs(float(m.get("rot_z_deg", 0.0))) <= 1e-6
+            and abs(float(m["new_cx"]) - float(m["old_cx"])) <= 1e-4
+            and abs(float(m["new_cy"]) - float(m["old_cy"])) <= 1e-4
+            for m in moved_objects
+        )
+        op_label = ("Scale %d part(s)" if is_pure_scale else "Transform %d part(s)") % updated
+        rev = self._commit_xml(op_label, model_root=model_root, ms_root=ms_root,
                                invalidate_plates=[plate_num], refresh_thumbs=refresh_thumbs,
                                defer_disk=defer_disk, structural=False)
         return {"ok": True, "updated": updated, "moved_objects": moved_objects, "revision": rev}

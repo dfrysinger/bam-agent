@@ -762,6 +762,8 @@ const asmView = new AssemblyView($('assembly-host'), {
   },
   onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly', camera: asmView.getCameraState(), _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onStartMovePin: (pin) => { if (pendingPin?.id === pin?.id) closePinPopover(); },
+  onMovePin: (pin, dropInfo, rollbackFn) => commitPinReposition(asmView, pin, dropInfo, rollbackFn),
   onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
@@ -813,6 +815,8 @@ const printView = new AssemblyView($('print-host'), {
     });
   },
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
+  onStartMovePin: (pin) => { if (pendingPin?.id === pin?.id) closePinPopover(); },
+  onMovePin: (pin, dropInfo, rollbackFn) => commitPinReposition(printView, pin, dropInfo, rollbackFn),
   onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
@@ -1160,6 +1164,50 @@ function openPinPopover(pin) {
     anchorNow(sx, sy);
   }
   return { finalX: sx, finalY: sy, shiftX, shiftY };
+}
+
+async function commitPinReposition(view, pin, dropInfo, rollbackFn) {
+  if (!pin?.id || !dropInfo) {
+    if (typeof rollbackFn === 'function') rollbackFn();
+    return;
+  }
+  const isPrint = view === printView;
+  const pv = isPrint ? (state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model') : null;
+  const curLay = pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null;
+  const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+  const payload = {
+    x: dropInfo.x,
+    y: dropInfo.y,
+    z: dropInfo.z,
+    nx: dropInfo.nx ?? null,
+    ny: dropInfo.ny ?? null,
+    nz: dropInfo.nz ?? null,
+    part_id: dropInfo.part_id ?? null,
+    part_name: dropInfo.part_name ?? '',
+    side: dropInfo.side ?? '',
+    camera: view.getCameraState(),
+  };
+  if (isPrint) {
+    payload.plate_view = pv;
+    payload.layer = pv === '3d_sliced' ? (dropInfo.layer ?? curLay) : null;
+    payload.seg_in_layer = pv === '3d_sliced' ? (dropInfo.seg_in_layer ?? curSeg) : null;
+  }
+  try {
+    const r = await fetch(`/api/pins/${encodeURIComponent(pin.id)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    if (d.state) state = d.state;
+    view.clearPinPreview();
+    renderPins();
+    toast(`Moved ${pin.id}`, 1500);
+  } catch (err) {
+    if (typeof rollbackFn === 'function') rollbackFn();
+    toast(`Move pin failed: ${err.message}`, 2400);
+  }
 }
 
 async function savePendingPin() {
@@ -1924,7 +1972,7 @@ function renderContextChip() {
   if (state.world === 'print' && state.plate_view === '3d_model') {
     const ids = [...printView.selectedIds];
     const selObjs = platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
-    if (platesUI?.isDupDockOpen() || platesUI?.hasActiveViolation() || selObjs.length > 1 || (selObjs.length === 0 && ids.length > 1)) {
+    if (platesUI?.isDupDockOpen() || platesUI?.isScaleDockOpen() || platesUI?.hasActiveViolation() || selObjs.length > 1 || (selObjs.length === 0 && ids.length > 1)) {
       chip.classList.add('hidden');
       return;
     }
@@ -5742,6 +5790,7 @@ window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
+    if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
     platesUI?.closeContextMenu();
     if (pendingPin) { closePinPopover(); return; }
     if (activePop) { closePopover(); return; }
@@ -5954,7 +6003,27 @@ platesUI = createPlatesUI({
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),
   onBeforePlateEdit: (p) => trackPlateEdit(p),
   onUpdateUndoRedoBtns: () => updateUndoRedoBtns(),
-  onDropPinFromMenu: (pid) => {
+  onDropPinFromMenu: (pid, menuX, menuY) => {
+    const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
+    const curLay = pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null;
+    const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+    let picked = (menuX > 0 && menuY > 0) ? printView.pickPinAtClient(menuX, menuY, { animateDrop: true }) : null;
+    if (!picked) {
+      picked = printView.pickPinOnPart(pid, { animateDrop: true });
+    }
+    if (picked) {
+      openPinPopover({
+        ...picked,
+        mode: 'print',
+        plate_id: state?.active_plate_id || null,
+        plate_view: pv,
+        layer: pv === '3d_sliced' ? (picked.layer ?? curLay) : null,
+        seg_in_layer: pv === '3d_sliced' ? (picked.seg_in_layer ?? curSeg) : null,
+        camera: printView.getCameraState(),
+        _animateDropDelayMs: 175,
+      });
+      return;
+    }
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;
     const ox = printView.originOffset?.cx ?? 128.0;
@@ -5962,20 +6031,27 @@ platesUI = createPlatesUI({
     const cx = (p.bbox[0] + p.bbox[3]) * 0.5 - ox;
     const cy = (p.bbox[1] + p.bbox[4]) * 0.5 - oy;
     const cz = p.bbox[5];
-    const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
-    openPinPopover({
+    const draft = {
       mode: 'print',
       plate_id: state?.active_plate_id || null,
       plate_view: pv,
-      layer: pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null,
-      seg_in_layer: null,
+      layer: curLay,
+      seg_in_layer: curSeg,
       x: Math.round(cx * 10) / 10,
       y: Math.round(cy * 10) / 10,
       z: Math.round(cz * 10) / 10,
+      nx: 0, ny: 0, nz: 1,
       camera: printView.getCameraState(),
       part_id: p.id,
       part_name: p.name,
       title: p.name,
+    };
+    const anchor = printView.showPreviewPin(draft, { animateDrop: true });
+    openPinPopover({
+      ...draft,
+      screenX: anchor?.screenX,
+      screenY: anchor?.screenY,
+      _animateDropDelayMs: 175,
     });
   },
 });

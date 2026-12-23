@@ -34,6 +34,10 @@ export function createPlatesUI(ctx) {
   let dupCount = 3;
   let dupAutoPack = true;
   let dupPrevSelected = [];
+  let scaleBarOpen = false;
+  let scalePct = 100;
+  let scaleSelectedIds = [];
+  let scaleBaseDims = null;
   let ctxMenuOpen = false;
   let activeViolation = null;
   let dragPayload = null;
@@ -1196,6 +1200,7 @@ export function createPlatesUI(ctx) {
   function renderSelectionUI() {
     const zHandle = $('z-rot-handle');
     const dupDock = $('dup-dock');
+    const scaleDock = $('scale-dock');
     const violBar = $('violation-bar');
     const bulkChip = $('print-bulk-chip');
 
@@ -1212,7 +1217,9 @@ export function createPlatesUI(ctx) {
     if (!inPrintModelView()) {
       if (zHandle) zHandle.classList.add('hidden');
       if (dupDock) dupDock.classList.add('hidden');
+      if (scaleDock) scaleDock.classList.add('hidden');
       if (bulkChip) bulkChip.classList.add('hidden');
+      if (scaleBarOpen) closeScaleDock(false, { revert: true });
       closeContextMenu();
       return;
     }
@@ -1221,6 +1228,7 @@ export function createPlatesUI(ctx) {
     if (dupBarOpen) {
       if (zHandle) zHandle.classList.add('hidden');
       if (bulkChip) bulkChip.classList.add('hidden');
+      if (scaleDock) scaleDock.classList.add('hidden');
       if (dupDock) {
         dupDock.classList.remove('hidden');
         renderDupDock();
@@ -1228,6 +1236,17 @@ export function createPlatesUI(ctx) {
       return;
     }
     if (dupDock) dupDock.classList.add('hidden');
+
+    if (scaleBarOpen) {
+      if (zHandle) zHandle.classList.add('hidden');
+      if (bulkChip) bulkChip.classList.add('hidden');
+      if (scaleDock) {
+        scaleDock.classList.remove('hidden');
+        renderScaleDock();
+      }
+      return;
+    }
+    if (scaleDock) scaleDock.classList.add('hidden');
 
     if (selObjs.length > 1) {
       if (bulkChip) {
@@ -1244,7 +1263,7 @@ export function createPlatesUI(ctx) {
   function updateZHandlePosition() {
     const zHandle = $('z-rot-handle');
     if (!zHandle) return;
-    if (!inPrintModelView() || dupBarOpen || printView.selectedIds.size === 0 || zRotState) {
+    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || printView.selectedIds.size === 0 || zRotState) {
       zHandle.classList.add('hidden');
       return;
     }
@@ -1260,7 +1279,7 @@ export function createPlatesUI(ctx) {
 
   // Keep Z-rotate handle synced with camera orbit/zoom smoothly
   function tickZHandle() {
-    if (inPrintModelView() && !dupBarOpen && printView.selectedIds.size > 0 && !zRotState) {
+    if (inPrintModelView() && !dupBarOpen && !scaleBarOpen && printView.selectedIds.size > 0 && !zRotState) {
       updateZHandlePosition();
     }
     requestAnimationFrame(tickZHandle);
@@ -1353,7 +1372,7 @@ export function createPlatesUI(ctx) {
 
   // ==================== LONG-PRESS / ⋯ CONTEXT MENU (OUTSIDE-TAP DISMISS WHILE HOLDING!) ====================
 
-  function openContextMenu(partId, _x, _y) {
+  function openContextMenu(partId, menuX, menuY) {
     const menu = $('part-ctx-menu');
     if (!menu) return;
     const meta = getPrintMeta();
@@ -1370,6 +1389,7 @@ export function createPlatesUI(ctx) {
     menu.innerHTML = `
       <div class="pcm-head"><strong>${escapeHtml(title)}</strong><span>Plate ${getState()?.plate || 1}</span></div>
       <button class="pcm-item" data-act="dup"><span>Duplicate ×N…</span><span class="pcm-hint">›</span></button>
+      <button class="pcm-item" data-act="scale"><span>Scale…</span><span class="pcm-hint">⤢</span></button>
       <button class="pcm-item" data-act="move"><span>Move to New Plate</span><span class="pcm-hint">›</span></button>
       <button class="pcm-item" data-act="selall"><span>Select All on Plate</span><span class="pcm-hint">All</span></button>
       <button class="pcm-item" data-act="arrange"><span>Auto-Arrange Plate</span><span class="pcm-hint">⊞</span></button>
@@ -1389,6 +1409,8 @@ export function createPlatesUI(ctx) {
         try {
           if (act === 'dup') {
             openDupDock(ids);
+          } else if (act === 'scale') {
+            openScaleDock(ids);
           } else if (act === 'move') {
             const res = await apiPost('/api/plates/move-parts', {
               plate_id: activePlateId(), part_ids: ids, target_plate_id: 'new',
@@ -1427,7 +1449,7 @@ export function createPlatesUI(ctx) {
               throw err;
             }
           } else if (act === 'pin') {
-            if (onDropPinFromMenu) onDropPinFromMenu(ids[0]);
+            if (onDropPinFromMenu) onDropPinFromMenu(ids[0], menuX, menuY);
           } else if (act === 'hide') {
             const res = await apiPost('/api/plates/parts/visibility', {
               plate_id: activePlateId(), part_ids: ids, hidden: !p0?.hidden,
@@ -1490,6 +1512,7 @@ export function createPlatesUI(ctx) {
   }
 
   function openDupDock(ids) {
+    if (scaleBarOpen) closeScaleDock(true, { revert: true });
     dupPrevSelected = ids && ids.length ? [...ids] : [...printView.selectedIds];
     if (!dupPrevSelected.length) return;
     dupBarOpen = true;
@@ -1575,6 +1598,156 @@ export function createPlatesUI(ctx) {
           toast(`Duplicate failed: ${err.message}`, 3000);
         }
       });
+    };
+  }
+
+  // ==================== COMPACT BOTTOM SCALE DOCK (LIVE 60 FPS 3D PREVIEW!) ====================
+
+  function computeBaseDims(ids) {
+    const idSet = new Set(ids || []);
+    const parts = getPrintMeta()?.parts || [];
+    let bb = null;
+    for (const p of parts) {
+      if (!idSet.has(p.id)) continue;
+      const b = p.bbox;
+      if (!b || b.length < 6) continue;
+      if (!bb) bb = [...b];
+      else {
+        bb = [
+          Math.min(bb[0], b[0]), Math.min(bb[1], b[1]), Math.min(bb[2], b[2]),
+          Math.max(bb[3], b[3]), Math.max(bb[4], b[4]), Math.max(bb[5], b[5]),
+        ];
+      }
+    }
+    if (!bb) return null;
+    return { w: Math.max(0.1, bb[3] - bb[0]), d: Math.max(0.1, bb[4] - bb[1]), h: Math.max(0.1, bb[5] - bb[2]) };
+  }
+
+  function formatScaledDims(pct) {
+    if (!scaleBaseDims) return `${pct}%`;
+    const f = pct / 100;
+    const fmt = (v) => (v * f >= 100 ? Math.round(v * f) : (v * f).toFixed(1));
+    return `${fmt(scaleBaseDims.w)} × ${fmt(scaleBaseDims.d)} × ${fmt(scaleBaseDims.h)} mm`;
+  }
+
+  function updateScaleDockReadout() {
+    const dock = $('scale-dock');
+    if (!dock) return;
+    const pctEl = dock.querySelector('#scale-pct-val');
+    if (pctEl) pctEl.textContent = `${scalePct}%`;
+    const slider = dock.querySelector('#scale-range');
+    if (slider && Number(slider.value) !== scalePct) slider.value = String(scalePct);
+    const dimsEl = dock.querySelector('#scale-dims-meta');
+    if (dimsEl) dimsEl.textContent = formatScaledDims(scalePct);
+    const applyBtn = dock.querySelector('#scale-apply');
+    if (applyBtn) {
+      applyBtn.disabled = scalePct === 100;
+      applyBtn.textContent = `Apply ${scalePct}%`;
+    }
+    dock.querySelectorAll('.scale-qchip').forEach((b) => {
+      b.classList.toggle('on', Number(b.dataset.pct) === scalePct);
+    });
+  }
+
+  function setScalePctLive(nextPct) {
+    scalePct = Math.max(25, Math.min(300, Math.round(Number(nextPct) || 100)));
+    printView.setLivePartScale(scaleSelectedIds, scalePct / 100);
+    updateScaleDockReadout();
+  }
+
+  function openScaleDock(ids) {
+    if (dupBarOpen) closeDupDock(true);
+    scaleSelectedIds = ids && ids.length ? [...ids] : [...printView.selectedIds];
+    if (!scaleSelectedIds.length) return;
+    scalePct = 100;
+    scaleBaseDims = computeBaseDims(scaleSelectedIds);
+    scaleBarOpen = true;
+    $('sel-float-chip')?.classList.add('hidden');
+    renderSelectionUI();
+  }
+
+  function closeScaleDock(returnToSelection = true, { revert = true } = {}) {
+    if (revert && scaleSelectedIds.length) {
+      printView.setLivePartScale(scaleSelectedIds, 1.0);
+    }
+    scaleBarOpen = false;
+    scalePct = 100;
+    $('scale-dock')?.classList.add('hidden');
+    if (!returnToSelection) {
+      printView.selectParts([]);
+    }
+    renderSelectionUI();
+    if (ctx.renderContextChip) ctx.renderContextChip();
+  }
+
+  function renderScaleDock() {
+    const dock = $('scale-dock');
+    if (!dock) return;
+    const meta = getPrintMeta();
+    const selObjs = getSelectedObjects(scaleSelectedIds);
+    const obj0 = selObjs[0];
+    const p0 = (meta?.parts || []).find((p) => p.id === scaleSelectedIds[0]);
+    const objCount = Math.max(1, selObjs.length);
+    const title = objCount > 1
+      ? `Scale · ${objCount} parts`
+      : `Scale · ${obj0?.name || p0?.name || 'Part'}`;
+
+    dock.innerHTML = `
+      <div class="dup-head">
+        <button class="dup-ico-btn" id="scale-back" title="Back to selection" aria-label="Back">‹</button>
+        <span class="pl-sw" style="background:${p0?.color_hex || '#3da5ff'}"></span>
+        <strong>${escapeHtml(title)}</strong>
+        <button class="dup-ico-btn" id="scale-close" title="Close" aria-label="Close">×</button>
+      </div>
+      <div class="scale-slider-row">
+        <input type="range" id="scale-range" class="scale-slider" min="25" max="300" step="1" value="${scalePct}" aria-label="Scale percentage" />
+        <span class="scale-pct-badge" id="scale-pct-val">${scalePct}%</span>
+      </div>
+      <div class="scale-chips-row">
+        ${[50, 75, 100, 125, 150, 200].map((v) => `<button class="dup-qchip scale-qchip ${scalePct === v ? 'on' : ''}" data-pct="${v}">${v}%</button>`).join('')}
+      </div>
+      <div class="dup-foot">
+        <span class="scale-dims-meta" id="scale-dims-meta">${escapeHtml(formatScaledDims(scalePct))}</span>
+        <button class="dup-cta" id="scale-apply" ${scalePct === 100 ? 'disabled' : ''}>Apply ${scalePct}%</button>
+      </div>
+    `;
+    dock.querySelector('#scale-back').onclick = () => closeScaleDock(true, { revert: true });
+    dock.querySelector('#scale-close').onclick = () => closeScaleDock(false, { revert: true });
+    dock.querySelector('#scale-range').oninput = (e) => setScalePctLive(e.target.value);
+    dock.querySelectorAll('.scale-qchip').forEach((b) => {
+      b.onclick = () => setScalePctLive(Number(b.dataset.pct));
+    });
+    dock.querySelector('#scale-apply').onclick = async () => {
+      if (scalePct === 100) return;
+      const factor = Number((scalePct / 100).toFixed(4));
+      const appliedPct = scalePct;
+      const targetIds = [...scaleSelectedIds];
+      const objs = getSelectedObjects(targetIds);
+      const transforms = objs.length
+        ? objs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, scale: factor }))
+        : [{ part_id: targetIds[0], scale: factor }];
+      const applyBtn = dock.querySelector('#scale-apply');
+      if (applyBtn) applyBtn.disabled = true;
+      const runScale = async () => {
+        const res = await apiPost('/api/plates/transform', {
+          plate_id: activePlateId(),
+          transforms,
+        });
+        printView.commitLivePartScale();
+        closeScaleDock(true, { revert: false });
+        if (res.state) await onStateUpdated(res.state);
+        syncViolations(res.violations);
+        toast(`Scaled to ${appliedPct}%`, 1800);
+      };
+      try {
+        const p = runScale();
+        if (onBeforePlateEdit) onBeforePlateEdit(p);
+        await p;
+      } catch (err) {
+        printView.setLivePartScale(targetIds, 1.0);
+        if (applyBtn) applyBtn.disabled = false;
+        toast(`Scale failed: ${err.message}`, 2800);
+      }
     };
   }
 
@@ -1708,6 +1881,9 @@ export function createPlatesUI(ctx) {
     openDupDock,
     closeDupDock,
     isDupDockOpen: () => dupBarOpen,
+    openScaleDock,
+    closeScaleDock,
+    isScaleDockOpen: () => scaleBarOpen,
     hasActiveViolation: () => Boolean(activeViolation),
     expandObjectIds,
     getSelectedObjects,
