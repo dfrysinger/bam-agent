@@ -60,9 +60,11 @@ export function makeBeadGeometry(THREE) {
     [ 0.49,  0.28,  0.94,  0.34, 0.86], // right inner shoulder
     [ 0.34,  0.44,  0.62,  0.78, 0.52], // right outer shoulder
     [ 0.00,  0.50,  0.00,  1.00, 0.22], // right inter-bead weld valley
-    [-0.50,  0.30, -0.86,  0.50, 0.72], // right bottom shoulder
-    [-0.50,  0.00, -1.00,  0.00, 0.92], // flat bottom center
-    [-0.50, -0.30, -0.86, -0.50, 0.72], // left bottom shoulder
+    [-0.44,  0.48, -0.36,  0.93, 0.24], // right bottom weld valley
+    [-0.50,  0.32, -0.90,  0.44, 0.94], // right bottom shoulder
+    [-0.50,  0.00, -1.00,  0.00, 0.98], // flat bottom center
+    [-0.50, -0.32, -0.90, -0.44, 0.94], // left bottom shoulder
+    [-0.44, -0.48, -0.36, -0.93, 0.24], // left bottom weld valley
     [ 0.00, -0.50,  0.00, -1.00, 0.22], // left inter-bead weld valley
     [ 0.34, -0.44,  0.62, -0.78, 0.52], // left outer shoulder
   ];
@@ -94,34 +96,39 @@ export function makeBeadGeometry(THREE) {
   return geo;
 }
 
-// Ultra-lean indexed closed trapezoidal stadium bead (12 tris, 20 verts vs 30 tris / 90 verts):
-// Used for massive >200k-segment base stacks while close-up hiResPatch & active topMesh keep full rounded caps!
-// Cuts base triangles by 2.5x and vertex-shader invocations by 4.5x with identical crown/groove shading & solid underside.
+// Lean indexed closed hexagonal bead (20 tris, 28 verts vs 36 tris / 108 verts):
+// Used for base stacks and close-up hiResPatch — gives BOTH top crown AND first-layer underside
+// crisp bright centers + dark inter-bead weld valleys so inspecting Layer 1 from underneath
+// resolves every individual extruded bead just as sharply as looking from above!
 export function makeLeanBeadGeometry(THREE) {
   const pos = [
-    // Shaft ring at x = -0.5 (verts 0..3) & x = +0.5 (verts 4..7): top crown + dark weld-valley side walls
-    -0.5, -0.50, -0.46,  -0.5,  0.48, -0.38,  -0.5,  0.48,  0.38,  -0.5, -0.50,  0.46,
-     0.5, -0.50, -0.46,   0.5,  0.48, -0.38,   0.5,  0.48,  0.38,   0.5, -0.50,  0.46,
-    // Flat underside (verts 8..11)
-    -0.5, -0.50,  0.46,  -0.5, -0.50, -0.46,   0.5, -0.50, -0.46,   0.5, -0.50,  0.46,
-    // +X end cap (verts 12..15)
-     0.5, -0.50, -0.46,   0.5,  0.48, -0.38,   0.5,  0.48,  0.38,   0.5, -0.50,  0.46,
-    // -X end cap (verts 16..19)
-    -0.5, -0.50, -0.46,  -0.5,  0.48, -0.38,  -0.5,  0.48,  0.38,  -0.5, -0.50,  0.46,
+    // Top + side shaft at x = -0.5 (verts 0..3) & x = +0.5 (verts 4..7)
+    -0.5, -0.44, -0.48,  -0.5,  0.48, -0.36,  -0.5,  0.48,  0.36,  -0.5, -0.44,  0.48,
+     0.5, -0.44, -0.48,   0.5,  0.48, -0.36,   0.5,  0.48,  0.36,   0.5, -0.44,  0.48,
+    // Contoured 3-strip underside at x = -0.5 (verts 8..11) & x = +0.5 (verts 12..15):
+    // dark right/left bottom weld grooves + bright flat-pressed center so every bottom bead reads distinctly
+    -0.5, -0.44,  0.48,  -0.5, -0.50,  0.34,  -0.5, -0.50, -0.34,  -0.5, -0.44, -0.48,
+     0.5, -0.44,  0.48,   0.5, -0.50,  0.34,   0.5, -0.50, -0.34,   0.5, -0.44, -0.48,
+    // +X end cap (verts 16..21)
+     0.5, -0.44, -0.48,   0.5,  0.48, -0.36,   0.5,  0.48,  0.36,   0.5, -0.44,  0.48,   0.5, -0.50,  0.34,   0.5, -0.50, -0.34,
+    // -X end cap (verts 22..27)
+    -0.5, -0.44, -0.48,  -0.5,  0.48, -0.36,  -0.5,  0.48,  0.36,  -0.5, -0.44,  0.48,  -0.5, -0.50,  0.34,  -0.5, -0.50, -0.34,
   ];
   const norm = [
-    0, 0, -1,   0, 0.88, -0.47,   0, 0.88, 0.47,   0, 0, 1,
-    0, 0, -1,   0, 0.88, -0.47,   0, 0.88, 0.47,   0, 0, 1,
-    0, -1, 0,   0, -1, 0,         0, -1, 0,        0, -1, 0,
-    1, 0, 0,    1, 0, 0,          1, 0, 0,         1, 0, 0,
-   -1, 0, 0,   -1, 0, 0,         -1, 0, 0,        -1, 0, 0,
+    0,  0.00, -1.00,   0,  0.88, -0.47,   0,  0.88,  0.47,   0,  0.00,  1.00,
+    0,  0.00, -1.00,   0,  0.88, -0.47,   0,  0.88,  0.47,   0,  0.00,  1.00,
+    0, -0.36,  0.93,   0, -0.90,  0.44,   0, -0.90, -0.44,   0, -0.36, -0.93,
+    0, -0.36,  0.93,   0, -0.90,  0.44,   0, -0.90, -0.44,   0, -0.36, -0.93,
+    1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,
+   -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
   ];
   const aoVals = [
-    0.24, 0.92, 0.92, 0.24,
-    0.24, 0.92, 0.92, 0.24,
-    0.72, 0.72, 0.72, 0.72,
-    0.24, 0.92, 0.92, 0.24,
-    0.24, 0.92, 0.92, 0.24,
+    0.24, 0.94, 0.94, 0.24,
+    0.24, 0.94, 0.94, 0.24,
+    0.24, 0.96, 0.96, 0.24,
+    0.24, 0.96, 0.96, 0.24,
+    0.24, 0.94, 0.94, 0.24, 0.92, 0.92,
+    0.24, 0.94, 0.94, 0.24, 0.92, 0.92,
   ];
   const col = new Float32Array(aoVals.length * 3);
   for (let i = 0; i < aoVals.length; i++) {
@@ -131,20 +138,22 @@ export function makeLeanBeadGeometry(THREE) {
   }
   const idx = [
     // Shaft: left wall, top crown, right wall
-    0, 1, 5,  0, 5, 4,
-    1, 2, 6,  1, 6, 5,
-    2, 3, 7,  2, 7, 6,
-    // Underside
-    8, 9, 10,  8, 10, 11,
-    // +X cap
-    12, 13, 14,  12, 14, 15,
-    // -X cap
-    16, 18, 17,  16, 19, 18,
+    0, 1, 5,   0, 5, 4,
+    1, 2, 6,   1, 6, 5,
+    2, 3, 7,   2, 7, 6,
+    // Contoured 3-strip underside: right groove bevel, flat center, left groove bevel
+    8, 9, 13,   8, 13, 12,
+    9, 10, 14,  9, 14, 13,
+    10, 11, 15, 10, 15, 14,
+    // +X cap (6-point watertight fan)
+    16, 17, 18,  16, 18, 19,  16, 19, 20,  16, 20, 21,
+    // -X cap (6-point watertight fan)
+    22, 24, 23,  22, 25, 24,  22, 26, 25,  22, 27, 26,
   ];
-  const capXArr = new Float32Array(20);
-  // Tag +X (verts 12..15) and -X (verts 16..19) flat end caps with tiny sign sentinel for cut-face shading
-  capXArr.fill( 0.0001, 12, 16);
-  capXArr.fill(-0.0001, 16, 20);
+  const capXArr = new Float32Array(28);
+  // Tag +X (verts 16..21) and -X (verts 22..27) flat end caps with tiny sign sentinel for cut-face shading
+  capXArr.fill( 0.0001, 16, 22);
+  capXArr.fill(-0.0001, 22, 28);
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
@@ -170,11 +179,12 @@ function _packMiterI8(m) {
   return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
 }
 // Visual-priority height bias (5-micron Int16 steps matching hy*200 packing) so coplanar overlapping
-// Outer Wall > Inner Wall > Floating Shell/Bridge > Infill cleanly win depth tests with zero Z-fighting!
+// Outer Wall > Inner/Overhang Wall > Top/Bottom Surface/Bridge/Gap > Infill cleanly win depth tests
+// with zero Z-fighting on BOTH top crowns and first-layer undersides!
 export function _featHyBias(featIdx) {
   if (featIdx === 0) return 0.0;
-  if (featIdx === 1 || featIdx === 2 || featIdx === 4 || featIdx === 5) return -0.005;
-  if (featIdx === 3 || featIdx === 6 || featIdx === 9 || featIdx === 10) return -0.010;
+  if (featIdx === 1 || featIdx === 2) return -0.005;
+  if (featIdx === 3 || featIdx === 4 || featIdx === 5 || featIdx === 6 || featIdx === 9 || featIdx === 10) return -0.010;
   return -0.015;
 }
 

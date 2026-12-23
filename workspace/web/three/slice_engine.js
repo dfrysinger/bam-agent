@@ -428,7 +428,11 @@ export const sliceEngineMethods = {
               _isCutFace = (_cut0 && aCapX < 0.0) || (_cut1 && aCapX > 0.0);
               _cutSide = (aCapX < 0.0) ? -1.0 : 1.0;
               float _viewDepth = (_d0 + _d1) * 0.5;
-              float _pxPerBead = (_segHy / max(1.0, _viewDepth)) * uProjScaleY;
+              // Use bead width (_segW) for top/bottom horizontal faces (including bottom weld bevels)
+              // and layer height (_segHy) for vertical side walls so undersides keep crisp bead grooves!
+              float _isHoriz = step(0.30, abs(normal.y));
+              float _pitchMm = mix(_segHy, _segW, _isHoriz);
+              float _pxPerBead = (_pitchMm / max(1.0, _viewDepth)) * uProjScaleY;
               // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
               // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
               _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
@@ -453,9 +457,9 @@ export const sliceEngineMethods = {
               } else {
                 // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
                 vec3 _softN = normal;
-                float _isTop = step(0.5, normal.y);
-                float _isSide = (1.0 - _isTop) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
-                _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isTop);
+                float _isHorizN = step(0.5, abs(normal.y));
+                float _isSide = (1.0 - _isHorizN) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
+                _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isHorizN);
                 _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
                 objectNormal = normalize(vec3(
                   _u.x * _softN.x + _perp.x * _softN.z,
@@ -491,7 +495,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v30' : (isInterior ? 'compact-bead-int-v30' : 'compact-bead-shell-v30'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v31' : (isInterior ? 'compact-bead-int-v31' : 'compact-bead-shell-v31'));
       return mat;
     };
 
