@@ -66,7 +66,10 @@ def _parse_time_str(s):
 
 def _parse_gcode_header_extras(path, plate_num):
     """Extract flushed/prime tower/swap/per-filament stats from plate G-code comments when present."""
-    out = {"flushed_g": None, "model_g": None, "tower_g": None, "swaps": None, "per_fil_g": [], "total_g": None, "time_s": None}
+    out = {
+        "flushed_g": None, "model_g": None, "tower_g": None, "swaps": None,
+        "per_fil_g": [], "fil_ids": [], "total_g": None, "time_s": None,
+    }
     try:
         if path.lower().endswith(".3mf") and zipfile.is_zipfile(path):
             with zipfile.ZipFile(path, "r") as z:
@@ -88,6 +91,11 @@ def _parse_gcode_header_extras(path, plate_num):
         if vals:
             out["per_fil_g"] = vals
             out["total_g"] = round(sum(vals), 2)
+    m = re.search(r"(?m)^;\s*filament\s*:\s*([0-9,\s]+)\s*$", head)
+    if m:
+        ids = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        if ids:
+            out["fil_ids"] = ids
     m = re.search(r";\s*flush_filament_weight \[g\]\s*:\s*([0-9.,\s]+)", head)
     if m:
         vals = [float(x) for x in re.findall(r"[0-9]+(?:\.[0-9]+)?", m.group(1))]
@@ -121,6 +129,46 @@ def pre_slice_estimate(path, plate_num=1):
     return {"estimated": True, "time_s": time_s, "total_g": total_g, "swaps": swaps}
 
 
+def _resolve_per_fil_totals(parsed, result_json, extras):
+    """Map 0-based project filament index -> total grams using authoritative sparse slot IDs."""
+    per_fil_total = {}
+    if result_json and result_json.get("filaments"):
+        for fl in result_json["filaments"]:
+            try:
+                idx = max(0, int(fl.get("id", 1)) - 1)
+            except (TypeError, ValueError):
+                idx = 0
+            if fl.get("used_g") is not None and float(fl["used_g"]) > 0:
+                per_fil_total[idx] = float(fl["used_g"])
+        if per_fil_total:
+            return per_fil_total
+
+    si_fils = ((parsed or {}).get("slice_info") or {}).get("filaments") or []
+    for fl in si_fils:
+        try:
+            idx = max(0, int(fl.get("id", 1)) - 1)
+        except (TypeError, ValueError):
+            continue
+        if fl.get("used_g") is not None and float(fl["used_g"]) > 0:
+            per_fil_total[idx] = float(fl["used_g"])
+    if per_fil_total:
+        return per_fil_total
+
+    hdr = (parsed or {}).get("header") or {}
+    vals = (extras or {}).get("per_fil_g") or hdr.get("filament_weights_g") or []
+    fil_ids = (extras or {}).get("fil_ids") or hdr.get("filaments_used") or []
+    if vals:
+        if len(fil_ids) == len(vals):
+            for fid, g in zip(fil_ids, vals):
+                if float(g) > 0:
+                    per_fil_total[max(0, int(fid) - 1)] = float(g)
+        else:
+            for idx, g in enumerate(vals):
+                if float(g) > 0:
+                    per_fil_total[idx] = float(g)
+    return per_fil_total
+
+
 def fast_slice_filaments(parsed, result_json=None, source_path=None, plate_num=1):
     """Derive the authoritative used-filament list in <1ms from slice metadata/header (no segment scan)."""
     if not parsed:
@@ -132,19 +180,7 @@ def fast_slice_filaments(parsed, result_json=None, source_path=None, plate_num=1
     fil_ids = cfg.get("filament_settings_id") or []
     extras = _parse_gcode_header_extras(source_path, plate_num) if source_path else {}
 
-    per_fil_total = {}
-    if result_json and result_json.get("filaments"):
-        for fl in result_json["filaments"]:
-            try:
-                idx = int(fl.get("id", 1)) - 1
-            except (TypeError, ValueError):
-                idx = 0
-            if fl.get("used_g") is not None and float(fl["used_g"]) > 0:
-                per_fil_total[idx] = float(fl["used_g"])
-    elif extras.get("per_fil_g"):
-        for idx, g in enumerate(extras["per_fil_g"]):
-            if g > 0:
-                per_fil_total[idx] = float(g)
+    per_fil_total = _resolve_per_fil_totals(parsed, result_json, extras)
 
     out = []
     for fi in sorted(per_fil_total.keys()):
@@ -226,20 +262,8 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
     if extras.get("swaps") is not None:
         swaps = max(swaps, int(extras["swaps"]))
 
-    # Determine authoritative total weight & per-filament totals (result_json > gcode header > segment sum)
-    per_fil_total = {}
-    if result_json and result_json.get("filaments"):
-        for fl in result_json["filaments"]:
-            try:
-                idx = int(fl.get("id", 1)) - 1
-            except (TypeError, ValueError):
-                idx = 0
-            if fl.get("used_g") is not None:
-                per_fil_total[idx] = float(fl["used_g"])
-    elif extras.get("per_fil_g"):
-        for idx, g in enumerate(extras["per_fil_g"]):
-            if g > 0:
-                per_fil_total[idx] = float(g)
+    # Determine authoritative total weight & per-filament totals (result_json > slice_info > gcode header > segment sum)
+    per_fil_total = _resolve_per_fil_totals(parsed, result_json, extras)
 
     seg_model_total = sum(fil_model_wt.values())
     seg_tower_total = sum(fil_tower_wt.values())

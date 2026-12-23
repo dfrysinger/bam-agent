@@ -2,7 +2,9 @@
 """Deterministic checks for workspace/slice_summary.py (CHK-04 / AC-5 / AC-6)."""
 import os
 import sys
+import tempfile
 import unittest
+import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if REPO not in sys.path:
@@ -110,6 +112,54 @@ class TestSliceSummary(unittest.TestCase):
         out = slice_summary.summarize_slice(parsed, result_json={"filaments": [{"id": 1, "used_g": 20.0}, {"id": 2, "used_g": 20.0}]},
                                             lint_report={"findings": []})
         self.assertIsNone(out["split_color_tip"])
+
+    def test_sparse_filament_ids_map_to_true_palette_slots(self):
+        # 9-slot palette where only slots 1 (Grey) and 7 (Blue) are used — slot 2 is Black and must NOT be picked.
+        palette = ["#BCBCBC", "#000000", "#FF0000", "#A69CA7", "#FFFFFF", "#C6001A", "#4DAFDA", "#00BB31", "#F95D73"]
+        types = ["PLA", "PLA", "PETG", "PETG", "PLA", "PLA", "PLA", "PLA", "PLA"]
+        names = ["Bambu PLA Lite"] * 9
+        layers = {
+            1: {"z": 0.2, "segs": [
+                _make_seg(50, 50, 120, 50, "Outer wall", fil=0, obj="MainCase"),
+                _make_seg(140, 50, 180, 50, "Outer wall", fil=6, obj="BlueRoll"),
+            ]}
+        }
+        parsed_header_only = {
+            "header": {"filament_weights_g": [152.56, 16.83], "filaments_used": [1, 7]},
+            "config": {"filament_colour": palette, "filament_type": types, "filament_settings_id": names},
+            "layer_nums": [1],
+            "layers": layers,
+            "bbox": [50, 50, 180, 60],
+            "model_settings": {},
+        }
+        # 1. Via G-code header `; total filament weight [g]` + `; filament: 1,7` inside a .gcode.3mf
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "sparse.gcode.3mf")
+            with zipfile.ZipFile(p, "w") as z:
+                z.writestr(
+                    "Metadata/plate_1.gcode",
+                    "; total filament weight [g] : 152.56,16.83\n"
+                    "; filament: 1,7\n"
+                    "; change_filament_count = 61\n",
+                )
+            fast = slice_summary.fast_slice_filaments(parsed_header_only, result_json=None, source_path=p, plate_num=1)
+            self.assertEqual([(f["model_idx"], f["extruder"], f["hex"], f["total_g"]) for f in fast], [
+                (0, 1, "#BCBCBC", 152.56),
+                (6, 7, "#4DAFDA", 16.83),
+            ])
+            summ = slice_summary.summarize_slice(parsed_header_only, result_json=None, source_path=p, plate_num=1,
+                                                 lint_report={"findings": []})
+            self.assertEqual([(f["model_idx"], f["extruder"], f["hex"], f["total_g"]) for f in summ["by_filament"]], [
+                (0, 1, "#BCBCBC", 152.56),
+                (6, 7, "#4DAFDA", 16.83),
+            ])
+
+        # 2. Via slice_info.config filaments even without source_path
+        parsed_si = dict(parsed_header_only, header={}, slice_info={
+            "filaments": [{"id": 1, "used_g": 152.56}, {"id": 7, "used_g": 16.83}]
+        })
+        fast_si = slice_summary.fast_slice_filaments(parsed_si, result_json=None)
+        self.assertEqual([(f["model_idx"], f["hex"]) for f in fast_si], [(0, "#BCBCBC"), (6, "#4DAFDA")])
 
 
 if __name__ == "__main__":
