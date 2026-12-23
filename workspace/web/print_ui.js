@@ -1,6 +1,8 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
-import { createProgressBarManager } from '/progress_bar.js';
-import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from '/ui_motion.js';
+import { createProgressBarManager } from './progress_bar.js';
+import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
+import { escHtml as esc, fmtDuration } from './shared/utils.js';
+import { apiGet, apiPost } from './shared/api.js';
 import {
   normalizeVideoMode,
   videoSummaryLabel,
@@ -9,18 +11,13 @@ import {
   renderAutoPowerOptionPanel,
   renderOptionsGridHtml,
   bindOptionsGridEvents,
-} from '/options_grid.js';
+} from './options_grid.js';
 
 const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
 const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
 
 function fmtTime(sec) {
-  if (sec == null || Number.isNaN(Number(sec))) return '—';
-  const s = Math.max(0, Math.round(Number(sec)));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m`;
-  return `${Math.max(1, m)}m`;
+  return fmtDuration(sec, { empty: '—', minMinutes: true });
 }
 
 function fmtFinishClock(remainingMin) {
@@ -31,15 +28,11 @@ function fmtFinishClock(remainingMin) {
   return `Finishes ~${clock} (${fmtTime(mins * 60)} left)`;
 }
 
-function esc(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
 export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    isPlateLoading, onClaimCanvasProgress,
+    isPlateLoading, onClaimCanvasProgress, progMgr: sharedProgMgr,
   } = ctx;
 
   let drawerOpen = false;
@@ -66,7 +59,7 @@ export function createPrintUI(ctx) {
   let livePrinterStatus = null;
   let pollTimer = null;
   let bgStatusTimer = null;
-  const progMgr = createProgressBarManager();
+  const progMgr = sharedProgMgr || createProgressBarManager();
 
   function sliceTimeoutMs(job = null) {
     return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 180) * 1000);
@@ -200,24 +193,6 @@ export function createPrintUI(ctx) {
 
   function autoPowerClosedLabel() {
     return autoPowerSummaryLabel(opts.auto_power);
-  }
-
-  async function apiGet(url) {
-    const r = await fetch(url);
-    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
-    return d;
-  }
-
-  async function apiPost(url, body = {}) {
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
-    return d;
   }
 
   // ==================== CLOSED-FORM OPTION SUMMARIES (AC-8) ====================

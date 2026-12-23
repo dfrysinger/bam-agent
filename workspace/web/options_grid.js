@@ -3,15 +3,7 @@
 // that tile's row, while keeping Video & Auto Power-Off controls 100% unified per printer.
 
 import { chevronHtml, closeAccordion, animateAccordionsIn } from './ui_motion.js';
-
-function esc(s) {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+import { escHtml as esc } from './shared/utils.js';
 
 export function normalizeVideoMode(video) {
   if (!video) return 'off';

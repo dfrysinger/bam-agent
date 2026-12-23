@@ -10,28 +10,23 @@ import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
+import { escHtml, safeCssColor, safeClassToken, showToast as toast } from './shared/utils.js';
+import { apiGet } from './shared/api.js';
+import {
+  CACHE_SCHEMA_VER,
+  blobCache,
+  buildPlateKey,
+  withVersionParam,
+  cachedJson,
+  cachedBuffer,
+  loadCachedThumb,
+  saveCachedThumb,
+} from './blob_cache.js';
+import { isPartPrinted, createFilamentStudio } from './filament_studio.js';
+import { createGcodeInspector } from './gcode_inspector.js';
+import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
 const $ = (id) => document.getElementById(id);
-
-function escHtml(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function safeCssColor(val, fallback = '#888888') {
-  const s = String(val ?? '').trim();
-  if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
-  if (/^linear-gradient\(135deg,\s*#[0-9a-fA-F]{3,8},\s*#[0-9a-fA-F]{3,8}\)$/.test(s)) return s;
-  return fallback;
-}
-
-function safeClassToken(val) {
-  return String(val ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
-}
 
 let state = null;
 let sliceMeta = null;
@@ -45,28 +40,6 @@ let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE 
 let plateSwitchPending = false;
 let pendingSwitchTargetId = null;
 let worldThumbs = { assembly: null, print: null };
-let activeLayerIdx = 0;
-let activeMinLayerIdx = 0;
-let activeLayerSegMax = 0;
-let activeLayerProg = 0;
-let rawLayerCache = new Map(); // `${sliceKey}|${layerNum}` -> ArrayBuffer (LRU capped at 48)
-let rawLayerCacheKey = '';
-let rawLayerFetchTimer = null;
-let rawLayerFetchSeq = 0;
-let regionPatchTimer = null;
-let regionPatchSeq = 0;
-let regionPatchAbort = null;
-let gcodeOpen = false;
-let gcodeMode = 'plain'; // 'plain' (Collapsible English chapters) | 'raw' (exact G-code lines)
-let gcodeMovesOnly = false;
-let gcodeCache = new Map(); // `${plateKey}|${layerNum}` -> payload
-let gcodeCurrentData = null;
-let gcodeChapters = [];
-let gcodeExpandedChapters = new Set();
-let gcodeAutoOpenedChapterId = null;
-let gcodeActiveRowEl = null;
-let activeGcodeLineLn = null;
-let gcodeGlossDismissed = false;
 let loadingProgressTimer = null;
 let loadingHideSeq = 0;
 let restorePollTimer = null;
@@ -78,13 +51,10 @@ const APP_LOAD_STEPS = [
   { id: 'slice', timeoutMs: 18000 },
   { id: 'build', timeoutMs: 8000 },
 ];
-let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
 let pendingPin = null;
 let pinEditTimer = null;
 let pinDirty = false;
 let movingPinReopen = null;
-let partCategory = 'printed'; // 'printed' | 'hardware'
-let expandedFamilies = new Set();
 let undoStack = [];
 let redoStack = [];
 let suppressPushDepth = 0;
@@ -96,255 +66,6 @@ let hudHidden = false;
 let printHiddenParts = new Set();
 let bgWorldPromise = null;
 let bgWorldName = null;
-
-// Persistent IndexedDB binary cache with LRU byte-budget eviction (auto-invalidated by content signature!)
-// Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
-const CACHE_SCHEMA_VER = 'v11';
-const blobCache = (() => {
-  let dbPromise = null;
-  const open = () => {
-    if (dbPromise) return dbPromise;
-    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-    dbPromise = new Promise((resolve) => {
-      try {
-        const req = indexedDB.open('bam_workspace_blobs', 2);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs');
-          if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch (_) {
-        resolve(null);
-      }
-    });
-    return dbPromise;
-  };
-  const byteSizeOf = (val) => {
-    if (!val) return 0;
-    if (typeof val.byteLength === 'number') return val.byteLength;
-    try { return JSON.stringify(val).length * 2; } catch (_) { return 4096; }
-  };
-  const enforceLruBudget = async (db, keepKey) => {
-    const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-    const maxTotalBytes = isMob ? (220 * 1024 * 1024) : (520 * 1024 * 1024);
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(['blobs', 'meta'], 'readwrite');
-        const bStore = tx.objectStore('blobs');
-        const mStore = tx.objectStore('meta');
-        const entries = [];
-        const curReq = mStore.openCursor();
-        curReq.onsuccess = () => {
-          const cur = curReq.result;
-          if (cur) {
-            const v = cur.value || {};
-            entries.push({ key: cur.key, bytes: v.bytes || 0, ts: v.ts || 0 });
-            cur.continue();
-          } else {
-            let total = entries.reduce((acc, e) => acc + e.bytes, 0);
-            if (total > maxTotalBytes) {
-              entries.sort((a, b) => a.ts - b.ts);
-              for (const e of entries) {
-                if (total <= maxTotalBytes) break;
-                if (e.key === keepKey) continue;
-                bStore.delete(e.key);
-                mStore.delete(e.key);
-                total -= e.bytes;
-              }
-            }
-          }
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_) { resolve(); }
-    });
-  };
-  return {
-    async get(key) {
-      if (!key) return null;
-      const db = await open();
-      if (!db) return null;
-      return new Promise((resolve) => {
-        try {
-          const tx = db.transaction('blobs', 'readonly');
-          const req = tx.objectStore('blobs').get(key);
-          req.onsuccess = () => {
-            const val = req.result ?? null;
-            if (val != null) {
-              try {
-                const mtx = db.transaction('meta', 'readwrite');
-                mtx.objectStore('meta').put({ bytes: byteSizeOf(val), ts: Date.now() }, key);
-              } catch (_) {}
-            }
-            resolve(val);
-          };
-          req.onerror = () => resolve(null);
-        } catch (_) { resolve(null); }
-      });
-    },
-    async set(key, val) {
-      if (!key || val == null) return;
-      const db = await open();
-      if (!db) return;
-      const bytes = byteSizeOf(val);
-      await new Promise((resolve) => {
-        try {
-          const tx = db.transaction(['blobs', 'meta'], 'readwrite');
-          tx.objectStore('blobs').put(val, key);
-          tx.objectStore('meta').put({ bytes, ts: Date.now() }, key);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-        } catch (_) { resolve(); }
-      });
-      enforceLruBudget(db, key);
-    },
-    async prune(keepTokens = []) {
-      const db = await open();
-      if (!db) return;
-      const tokens = keepTokens.filter(Boolean);
-      return new Promise((resolve) => {
-        try {
-          const tx = db.transaction(['blobs', 'meta'], 'readwrite');
-          const store = tx.objectStore('blobs');
-          const mStore = tx.objectStore('meta');
-          const req = store.getAllKeys();
-          req.onsuccess = () => {
-            const keys = req.result || [];
-            // Purge old schema versions immediately so upgraded caches don't waste phone storage!
-            for (const k of keys) {
-              const ks = String(k);
-              if (!ks.includes(`:${CACHE_SCHEMA_VER}:`)) {
-                store.delete(k);
-                mStore.delete(k);
-              }
-            }
-            if (keys.length > 220) {
-              for (const k of keys) {
-                const ks = String(k);
-                if (!tokens.some((tok) => ks.includes(tok))) {
-                  store.delete(k);
-                  mStore.delete(k);
-                }
-              }
-            }
-          };
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-        } catch (_) { resolve(); }
-      });
-    },
-  };
-})();
-
-function buildPlateKey(st, forceHasSlice = null) {
-  if (!st?.has_print_world) return null;
-  const hasSlice = forceHasSlice != null ? (forceHasSlice ? 1 : 0) : (st.has_slice ? 1 : 0);
-  return `${st.active_plate_id || ''}|${st.plate || 1}|${st.print_file || ''}|${st.print_sig || ''}|${hasSlice}|${st.slice_cache_key || ''}|${st.slice_version || 0}`;
-}
-
-function withVersionParam(url, ver) {
-  if (!ver) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}v=${encodeURIComponent(`${CACHE_SCHEMA_VER}_${ver}`)}`;
-}
-
-async function cachedJson(cacheKey, url, ver = '', signal = null) {
-  if (cacheKey) {
-    const hit = await blobCache.get(cacheKey);
-    if (hit) return hit;
-  }
-  if (signal?.aborted) return null;
-  try {
-    const r = await fetch(withVersionParam(url, ver), signal ? { signal } : undefined);
-    if (!r.ok) return null;
-    const data = await r.json();
-    if (cacheKey && !signal?.aborted) blobCache.set(cacheKey, data);
-    return data;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function cachedBuffer(cacheKey, url, ver = '', signal = null) {
-  if (cacheKey) {
-    const hit = await blobCache.get(cacheKey);
-    if (hit && hit.byteLength > 0) return hit;
-  }
-  const fetchUrl = withVersionParam(url, ver);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (signal?.aborted) return null;
-    try {
-      const r = await fetch(fetchUrl, signal ? { signal } : undefined);
-      if (r.ok) {
-        const ab = await r.arrayBuffer();
-        const maxCacheBytes = window.innerWidth <= 900 ? (96 * 1024 * 1024) : (192 * 1024 * 1024);
-        if (cacheKey && !signal?.aborted && ab.byteLength > 0 && ab.byteLength <= maxCacheBytes) {
-          blobCache.set(cacheKey, ab);
-        }
-        return ab;
-      }
-    } catch (_) {
-      if (signal?.aborted) return null;
-    }
-    await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
-  }
-  return null;
-}
-
-function loadCachedThumb(kind, sig) {
-  if (!sig) return null;
-  try {
-    const raw = localStorage.getItem(`bam_thumb_${kind}`);
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
-    return (obj && obj.sig === sig && obj.url) ? obj.url : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function saveCachedThumb(kind, sig, url) {
-  if (!sig || !url) return;
-  try {
-    localStorage.setItem(`bam_thumb_${kind}`, JSON.stringify({ sig, url }));
-  } catch (_) {}
-}
-
-// Adaptive precision scrub gears capped by the track's real pixels-per-step ratio!
-// Never creates a gear slower than `finePxPerStep`, and disables zoom gears completely when 1:1 is already fine enough.
-function resolveScrubGear(maxSteps, trackPx, pullPx, { fineLabel = '1-Step', finePxPerStep = 10 } = {}) {
-  const safeTrack = Math.max(1, trackPx);
-  const safeSteps = Math.max(1, maxSteps);
-  const basePxPerStep = safeTrack / safeSteps;
-  const ratio = finePxPerStep / basePxPerStep;
-
-  if (ratio <= 1.35) {
-    return { isFine: false, label: '', stepsPerPx: safeSteps / safeTrack };
-  }
-
-  const gears = [{ label: 'Hi-Speed', pxPerStep: basePxPerStep }];
-  if (ratio <= 3.5) {
-    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
-  } else if (ratio <= 12) {
-    gears.push({ label: 'Half-Speed', pxPerStep: Math.sqrt(basePxPerStep * finePxPerStep) });
-    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
-  } else {
-    gears.push({ label: 'Half-Speed', pxPerStep: basePxPerStep * Math.pow(ratio, 1 / 3) });
-    gears.push({ label: 'Fine Scrubbing', pxPerStep: basePxPerStep * Math.pow(ratio, 2 / 3) });
-    gears.push({ label: fineLabel, pxPerStep: finePxPerStep });
-  }
-
-  if (pullPx < 24) {
-    return { isFine: false, label: gears[0].label, stepsPerPx: 1 / gears[0].pxPerStep };
-  }
-  const extraCount = gears.length - 1;
-  const bandPx = extraCount === 1 ? 0 : (extraCount === 2 ? 56 : 44);
-  const idx = Math.min(gears.length - 1, 1 + (bandPx > 0 ? Math.floor((pullPx - 24) / bandPx) : 0));
-  const g = gears[idx];
-  return { isFine: true, label: g.label, stepsPerPx: 1 / g.pxPerStep };
-}
 
 function isMobileViewport() {
   return window.innerWidth <= 900;
@@ -385,14 +106,6 @@ function setMobDrawer(which) {
     setTimeout(syncViewportHeight, 60);
   }
 }
-
-// Active popover state: { anchorKey: string, targetIds: string[], title: string, excludeKey?: string }
-let activePop = null;
-
-const FINISH_LABELS = {
-  matte: 'Matte', satin: 'PLA', gloss: 'Gloss', silk: 'Silk',
-  metal: 'Metal', sparkle: 'Sparkle', wood: 'Wood', translucent: 'Translucent', tpu: 'TPU',
-};
 
 function loadingStepFromHint(pctOrStage) {
   if (typeof pctOrStage === 'string') return pctOrStage;
@@ -472,14 +185,6 @@ function hideLoading({ immediate = false } = {}) {
   });
 }
 
-function toast(msg, ms = 2400) {
-  const el = $('toast');
-  el.textContent = msg;
-  el.classList.remove('hidden');
-  clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add('hidden'), ms);
-}
-
 let pendingPushPatch = {};
 function cancelPendingPushState() {
   clearTimeout(pushTimer);
@@ -510,109 +215,6 @@ async function pushState(patch) {
       body: JSON.stringify(body),
     });
   } catch (_) {}
-}
-
-function isPartPrinted(p) {
-  return p && p.printed !== false;
-}
-
-function partsInActiveCategory() {
-  return (asmMeta?.parts || []).filter((p) => (partCategory === 'printed' ? isPartPrinted(p) : !isPartPrinted(p)));
-}
-
-function hexToRgb(hx) {
-  const s = String(hx || '#888888').replace('#', '');
-  if (s.length < 6) return [136, 136, 136];
-  return [parseInt(s.slice(0, 2), 16) || 0, parseInt(s.slice(2, 4), 16) || 0, parseInt(s.slice(4, 6), 16) || 0];
-}
-
-// Match a hex color against My Spools and Filament Catalog to get a real human color name
-function resolveColorName(hx, finish = '', material = '') {
-  const up = String(hx || '#888888').toUpperCase();
-  const myExact = (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === up && (!finish || s.finish === finish))
-    || (filData.my_spools || []).find((s) => s.color_hex.toUpperCase() === up);
-  if (myExact) return { color: myExact.color, brand: myExact.brand, filament: myExact.filament };
-
-  const [r0, g0, b0] = hexToRgb(up);
-  let best = null, bestScore = 30;
-  for (const rec of (filData.catalog.records || [])) {
-    const [r1, g1, b1] = hexToRgb(rec.color_hex);
-    const d = Math.hypot(r1 - r0, g1 - g0, b1 - b0);
-    let bonus = 0;
-    if (rec.brand === 'Bambu Lab') bonus -= 4;
-    if (finish && rec.finish === finish) bonus -= 3;
-    if (material && rec.material.toUpperCase() === material.toUpperCase()) bonus -= 2;
-    if (d + bonus < bestScore) { bestScore = d + bonus; best = rec; }
-  }
-  if (best) return { color: best.color, brand: best.brand, filament: best.filament };
-  return { color: up, brand: '', filament: material || (FINISH_LABELS[finish] || 'PLA') };
-}
-
-function enrichAmsSpool(s) {
-  const m = resolveColorName(s.color_hex, s.finish, s.material);
-  const typeLabel = s.filament && s.filament !== s.material ? s.filament : (s.material || m.filament || 'PLA');
-  return {
-    ...s,
-    colorName: m.color,
-    typeLabel,
-  };
-}
-
-function amsBadgeHtml(slot) {
-  return slot ? `<span class="ams-tag">${escHtml(slot)}</span>` : '';
-}
-
-// Unified filament display model for any part: Color name first, Filament type second, optional AMS badge
-function describePartFilament(pid) {
-  const pal = state?.palette?.[pid] || {};
-  const part = (asmMeta?.parts || []).find((p) => p.id === pid);
-  const hx = (pal.hex || part?.color_hex || '#888888').toUpperCase();
-  const fin = pal.finish || part?.finish || 'satin';
-  const finLabel = FINISH_LABELS[fin] || fin;
-
-  // Check if explicit structured color/type was saved when user picked from popover
-  let colorName = (pal.color_name || '').trim();
-  let typeLabel = (pal.type_label || '').trim();
-  let amsSlot = pal.ams_slot || null;
-
-  // Auto-detect matching live AMS slot if not already tagged
-  if (!amsSlot) {
-    const amsHit = (filData.ams || []).find((s) => s.color_hex.toUpperCase() === hx);
-    if (amsHit) amsSlot = amsHit.ams_slot;
-  }
-
-  if (!colorName) {
-    const raw = (pal.filament || part?.filament || '').trim();
-    const isGeneric = !raw || /^A\d+:/i.test(raw) || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(raw)
-      || /^PETG(\s+HF)?$/i.test(raw) || /^TPU/i.test(raw) || raw.includes('@BBL') || raw === 'Custom';
-    if (!isGeneric && raw.includes('—')) {
-      const [left, right] = raw.split('—').map((x) => x.trim());
-      colorName = right || left;
-      typeLabel = typeLabel || left;
-    } else {
-      const m = resolveColorName(hx, fin, '');
-      colorName = m.color;
-      if (!typeLabel) {
-        typeLabel = (raw && !raw.includes('@BBL') && !/^A\d+:/i.test(raw) && raw !== 'Custom')
-          ? raw : (m.filament || finLabel);
-      }
-    }
-  }
-  if (!typeLabel) typeLabel = finLabel;
-
-  const label = `${colorName} (${typeLabel})`;
-  return { hex: hx, finish: fin, finishLabel: finLabel, colorName, typeLabel, ams_slot: amsSlot, label, key: `${hx}|${fin}` };
-}
-
-function activeFilamentGroups() {
-  const parts = partsInActiveCategory();
-  const map = new Map(); // key `${hex}|${finish}` -> { key, hex, finish, finishLabel, label, ams_slot, ids }
-  for (const p of parts) {
-    const info = describePartFilament(p.id);
-    if (!map.has(info.key)) map.set(info.key, { ...info, ids: [] });
-    map.get(info.key).ids.push(p.id);
-  }
-  return [...map.values()].sort((a, b) => b.ids.length - a.ids.length);
 }
 
 let optimisticPlateCanUndo = false;
@@ -673,9 +275,9 @@ function doUndo() {
   const prev = undoStack.pop();
   state.palette = prev;
   asmView.applyPalette(prev);
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
+  filamentStudio.renderColorGroups();
+  filamentStudio.renderPartList();
+  filamentStudio.renderSelectedPartControls();
   updateUndoRedoBtns();
   pushState({ palette: prev });
   toast('Undid color change', 1500);
@@ -687,79 +289,28 @@ function doRedo() {
   const next = redoStack.pop();
   state.palette = next;
   asmView.applyPalette(next);
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
+  filamentStudio.renderColorGroups();
+  filamentStudio.renderPartList();
+  filamentStudio.renderSelectedPartControls();
   updateUndoRedoBtns();
   pushState({ palette: next });
   toast('Redid color change', 1500);
 }
 
-function applyFilamentToIds(ids, spec) {
-  if (!ids || !ids.length) return;
-  pushUndoSnapshot();
-  const hx = (spec.color_hex || spec.hex || '#888888').toUpperCase();
-  const fin = spec.finish || 'satin';
-  const colorName = (spec.colorName || spec.color || resolveColorName(hx, fin, spec.material).color).trim();
-  const typeParts = [];
-  if (spec.typeLabel) typeParts.push(spec.typeLabel);
-  else if (spec.filament) typeParts.push(spec.filament);
-  else if (spec.material) typeParts.push(spec.material);
-  else typeParts.push(FINISH_LABELS[fin] || fin);
-  if (spec.brand && !/^AMS\s/i.test(spec.brand) && spec.brand !== 'Custom') typeParts.push(spec.brand);
-  const typeLabel = typeParts.join(' · ');
-  const filName = `${typeLabel} — ${colorName}`;
-  const patch = {};
-  for (const pid of ids) {
-    const cur = (state.palette && state.palette[pid]) || {};
-    patch[pid] = {
-      ...cur,
-      hex: hx,
-      finish: fin,
-      color_name: colorName,
-      type_label: typeLabel,
-      filament: filName,
-      ams_slot: spec.ams_slot || null,
-    };
-  }
-  state.palette = { ...(state.palette || {}), ...patch };
-  asmView.applyPalette(patch);
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
-  const thumb = asmView.captureThumbDataUrl(true);
-  if (thumb) { worldThumbs.assembly = thumb; updateWorldPip(); }
-  pushState({ palette: patch });
-}
-
-function setPartCategory(cat) {
-  partCategory = cat === 'hardware' ? 'hardware' : 'printed';
-  closePopover();
-  document.querySelectorAll('#part-cat-tabs .seg').forEach((b) => {
-    b.classList.toggle('active', b.dataset.pcat === partCategory);
-  });
-  $('groups-title').textContent = partCategory === 'printed' ? 'Printed Filaments' : 'Hardware Materials';
-  const allowed = new Set(partsInActiveCategory().map((p) => p.id));
-  asmView.selectParts([...asmView.selectedIds].filter((id) => allowed.has(id)));
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
-}
-
 const asmView = new AssemblyView($('assembly-host'), {
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
   onSelectPart: (pid, additive = false) => {
-    closePopover();
+    filamentStudio.closePopover();
     if (!pid) {
       asmView.selectParts([]);
     } else {
       const part = (asmMeta?.parts || []).find((p) => p.id === pid);
-      if (part && partCategory === 'printed' && !isPartPrinted(part)) {
+      if (part && filamentStudio.getPartCategory() === 'printed' && !isPartPrinted(part)) {
         toast(`"${part.name}" is non-printed hardware — switch to the Hardware tab to edit it`, 2600);
         return;
       }
-      if (part && partCategory === 'hardware' && isPartPrinted(part)) {
-        setPartCategory('printed');
+      if (part && filamentStudio.getPartCategory() === 'hardware' && isPartPrinted(part)) {
+        filamentStudio.setPartCategory('printed');
       }
       if (additive) {
         const next = new Set(asmView.selectedIds);
@@ -769,9 +320,7 @@ const asmView = new AssemblyView($('assembly-host'), {
         asmView.selectParts([pid]);
       }
     }
-    renderColorGroups();
-    renderPartList();
-    renderSelectedPartControls();
+    filamentStudio.renderAll();
     pushState({ selection: { part_id: asmView.selectedPartId } });
   },
   onPartsDiscovered: (parts) => {
@@ -781,8 +330,8 @@ const asmView = new AssemblyView($('assembly-host'), {
       if (!pal[p.id]) pal[p.id] = { name: p.name, hex: p.color_hex, finish: p.finish, filament: '', ams_slot: null };
     }
     state.palette = pal;
-    renderColorGroups();
-    renderPartList();
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderPartList();
     pushState({ palette: pal });
   },
   onDropPin: (pin) => dropAndCreatePin(asmView, { ...pin, mode: 'assembly', camera: asmView.getCameraState() }),
@@ -803,7 +352,7 @@ const printView = new AssemblyView($('print-host'), {
   onRender: () => platesUI?.updateZHandlePosition?.(),
   onCameraChange: (cam) => {
     pushStateDebounced({ camera_3d: cam, camera_print: cam }, 200);
-    scheduleRegionPatchFetch();
+    scrubbers.scheduleRegionPatchFetch();
   },
   onSelectPart: (pid, additive = false) => {
     platesUI?.closeContextMenu();
@@ -829,8 +378,8 @@ const printView = new AssemblyView($('print-host'), {
   onPartsDiscovered: () => {},
   onDropPin: (pin) => {
     const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
-    const curLay = pv === '3d_sliced' ? getLayerList()[activeLayerIdx]?.layer ?? null : null;
-    const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+    const curLay = pv === '3d_sliced' ? scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()]?.layer ?? null : null;
+    const curSeg = pv === '3d_sliced' ? (scrubbers.getActiveLayerProg() < scrubbers.getActiveLayerSegMax() ? scrubbers.getActiveLayerProg() : null) : null;
     dropAndCreatePin(printView, {
       ...pin,
       mode: 'print',
@@ -848,54 +397,87 @@ const printView = new AssemblyView($('print-host'), {
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('print'),
-  canTouchJumpSlice: () => !hudHidden && activeLayerSegMax > 0,
+  canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,
   onPickSliceMove: async (mv) => {
-    if (mv.layerIdx !== activeLayerIdx) {
-      await setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
+    if (mv.layerIdx !== scrubbers.getActiveLayerIdx()) {
+      await scrubbers.setActiveLayerIndex(mv.layerIdx, { prog: mv.segInLayer });
     } else {
-      setLayerProgression(mv.segInLayer);
+      scrubbers.setLayerProgression(mv.segInLayer);
     }
-    toast(`L${mv.layer} · move ${mv.segInLayer}/${activeLayerSegMax}`, 1200);
+    toast(`L${mv.layer} · move ${mv.segInLayer}/${scrubbers.getActiveLayerSegMax()}`, 1200);
   },
 }, { meshBaseUrl: '/api/print/mesh', buildPlateMode: true });
 
+const filamentStudio = createFilamentStudio({
+  $,
+  toast,
+  asmView,
+  printView,
+  getState: () => state,
+  getAsmMeta: () => asmMeta,
+  isMobileViewport,
+  setMobDrawer,
+  pushState,
+  pushUndoSnapshot,
+  renderContextChip,
+  onAssemblyThumbUpdated: (thumb) => {
+    worldThumbs.assembly = thumb;
+    updateWorldPip();
+  },
+});
+
+const scrubbers = createScrubbers({
+  $,
+  printView,
+  isMobileViewport,
+  getState: () => state,
+  getSliceMeta: () => sliceMeta,
+  getBelowModeId: () => BELOW_MODES[belowModeIdx]?.id || 'solid',
+  isGcodeOpen: () => gcodeInspector.isOpen(),
+  onLoadGcodeForActiveLayer: () => gcodeInspector.loadForActiveLayer(),
+  onHighlightGcodeForSeg: (segVal, scrollIntoView) => gcodeInspector.highlightForSeg(segVal, scrollIntoView),
+  onClearActiveGcodeLine: () => gcodeInspector.clearActiveLine(),
+  buildTransitionTrailForItem: (item) => gcodeInspector.buildTransitionTrailForItem(item),
+  renderContextChip,
+  pushStateDebounced,
+  onCycleBelowMode: () => {
+    const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
+    setBelowLayerMode(next.id, true, true);
+  },
+});
+
+const gcodeInspector = createGcodeInspector({
+  $,
+  toast,
+  printView,
+  bindHoldRepeat,
+  getState: () => state,
+  getSliceMeta: () => sliceMeta,
+  getLoadedPlateKey: () => loadedPlateKey,
+  getFilData: () => filamentStudio.getFilData(),
+  getLayerList: () => scrubbers.getLayerList(),
+  getActiveLayerIdx: () => scrubbers.getActiveLayerIdx(),
+  getActiveLayerProg: () => scrubbers.getActiveLayerProg(),
+  setLayerProgression: (segVal, opts) => scrubbers.setLayerProgression(segVal, opts),
+  setActiveLayerIndex: (idx, opts) => scrubbers.setActiveLayerIndex(idx, opts),
+  pushState,
+  syncViewportHeight,
+  paintProgMinimap: () => scrubbers.paintProgMinimap(),
+});
+
 function active3DView() {
   return state?.world === 'print' ? printView : asmView;
-}
-
-function formatDuration(sec) {
-  if (!sec || sec <= 0) return '';
-  const mins = Math.round(sec / 60);
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
 let lastHandledLoadedVersion = -1;
 
 function resetPrintPlateContext({ keepViewMode = false } = {}) {
   cancelPendingPushState();
-  clearTimeout(rawLayerFetchTimer);
-  rawLayerFetchTimer = null;
-  rawLayerFetchSeq += 1;
-  clearTimeout(regionPatchTimer);
-  regionPatchTimer = null;
-  regionPatchSeq += 1;
-  if (regionPatchAbort) {
-    try { regionPatchAbort.abort(); } catch (_) {}
-    regionPatchAbort = null;
-  }
+  scrubbers.resetContext();
+  gcodeInspector.resetLayerData();
   printMeta = null;
   sliceMeta = null;
   printHiddenParts.clear();
-  activeLayerIdx = 0;
-  activeMinLayerIdx = 0;
-  activeLayerSegMax = 0;
-  activeLayerProg = 0;
-  gcodeCurrentData = null;
-  gcodeChapters = [];
-  gcodeExpandedChapters.clear();
-  activeGcodeLineLn = null;
   printView.clearSlice3D?.({ keepViewMode });
   printView.clearModel?.();
   printView.setPins([]);
@@ -909,8 +491,8 @@ function enterPrintViewSkeleton(targetPv, { showCard = false, title = '', pct = 
   const nextPv = (targetPv === '3d_model') ? '3d_model' : '3d_sliced';
   closePinPopover();
   closeColorMenu();
-  if (nextPv === '3d_model' && gcodeOpen) {
-    setGcodeOpen(false, false);
+  if (nextPv === '3d_model' && gcodeInspector.isOpen()) {
+    gcodeInspector.setOpen(false, false);
   }
   if (state) {
     if (state.world !== 'print') {
@@ -990,8 +572,7 @@ function trackPlateEdit(editPromise) {
   // dragging or rotating never reveals the old pre-move slice while /api/plates/transform is saving!
   sliceMeta = null;
   loadedSliceCacheKey = null;
-  activeGcodeLineLn = null;
-  gcodeCurrentData = null;
+  gcodeInspector.resetLayerData();
   printView.setNozzlePose?.(null);
   printView.clearSlice3D?.({ keepViewMode: false });
   if (state) {
@@ -1082,10 +663,10 @@ async function zoomIntoPin(pin) {
       printView.zoomToPin(pin, 22, true);
     } else if (printView.slice3d && pin.layer != null) {
       if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
-      const layers = getLayerList();
+      const layers = scrubbers.getLayerList();
       const idx = layers.findIndex((l) => l.layer === pin.layer);
       if (idx >= 0) {
-        await setActiveLayerIndex(idx, {
+        await scrubbers.setActiveLayerIndex(idx, {
           prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
         });
       }
@@ -1174,7 +755,7 @@ function openPinPopover(pin) {
   if (pendingPin && pendingPin.id && pendingPin.id !== pin.id) {
     flushPendingPinEdit();
   }
-  closePopover();
+  filamentStudio.closePopover();
   pinDirty = false;
   pendingPin = pin;
   const isExisting = !!pin.id;
@@ -1265,7 +846,7 @@ async function dropAndCreatePin(view, pinDraft) {
     plate_view: pinPv,
     layer: pinPv === '3d_sliced' ? (pinDraft.layer ?? null) : null,
     seg_in_layer: pinPv === '3d_sliced'
-      ? (pinDraft.seg_in_layer ?? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null))
+      ? (pinDraft.seg_in_layer ?? (scrubbers.getActiveLayerProg() < scrubbers.getActiveLayerSegMax() ? scrubbers.getActiveLayerProg() : null))
       : null,
     x: pinDraft.x,
     y: pinDraft.y,
@@ -1323,8 +904,8 @@ async function commitPinReposition(view, pin, dropInfo, rollbackFn) {
   movingPinReopen = null;
   const isPrint = view === printView;
   const pv = isPrint ? (state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model') : null;
-  const curLay = pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null;
-  const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+  const curLay = pv === '3d_sliced' ? (scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()]?.layer ?? null) : null;
+  const curSeg = pv === '3d_sliced' ? (scrubbers.getActiveLayerProg() < scrubbers.getActiveLayerSegMax() ? scrubbers.getActiveLayerProg() : null) : null;
   const payload = {
     x: dropInfo.x,
     y: dropInfo.y,
@@ -1376,553 +957,6 @@ async function deletePendingPin() {
   closePinPopover({ skipFlush: true });
   const r = await fetch(`/api/pins/${encodeURIComponent(delId)}`, { method: 'DELETE' });
   if (r.ok) toast(`Deleted ${delId}`, 1500);
-}
-
-// --- Universal Filament Picker Popover ---
-
-function openFilamentPopover(anchorOrRect, opts) {
-  // Toggle closed when clicking the same swatch a second time!
-  if (activePop && opts.anchorKey && activePop.anchorKey === opts.anchorKey) {
-    closePopover();
-    return;
-  }
-  activePop = opts; // { anchorKey, targetIds, title, excludeKey }
-  const rect = anchorOrRect.getBoundingClientRect ? anchorOrRect.getBoundingClientRect() : anchorOrRect;
-  const pop = $('fil-popover');
-  $('pop-title').textContent = opts.title || 'Choose Filament';
-  $('pop-search-input').value = '';
-  $('pop-brand').value = '';
-  $('pop-mat').value = '';
-  pop.classList.remove('hidden');
-
-  const popW = 320;
-  const popH = Math.min(500, window.innerHeight - 64);
-  pop.style.maxHeight = `${popH}px`;
-  let left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
-  let top = rect.bottom + 6;
-  if (top + popH > window.innerHeight - 12) {
-    // Flip above or clamp cleanly inside viewport
-    top = Math.max(50, Math.min(window.innerHeight - popH - 12, rect.top - popH - 6));
-  }
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
-
-  renderPopoverBody();
-  setTimeout(() => $('pop-search-input').focus(), 20);
-}
-
-function closePopover() {
-  activePop = null;
-  $('fil-popover').classList.add('hidden');
-}
-
-function renderPopoverBody() {
-  if (!activePop) return;
-  const body = $('pop-body');
-  body.innerHTML = '';
-  const q = ($('pop-search-input').value || '').trim().toLowerCase();
-  const brand = $('pop-brand').value;
-  const mat = $('pop-mat').value;
-  const mineIds = new Set((filData.my_spools || []).map((s) => s.id));
-
-  const addSec = (text) => {
-    const h = document.createElement('div');
-    h.className = 'pop-sec-label';
-    h.textContent = text;
-    body.appendChild(h);
-  };
-
-  const pick = (spec) => {
-    applyFilamentToIds(activePop.targetIds, spec);
-    closePopover();
-  };
-
-  const addRow = ({ hex, title, sub, badge, amsSlot, starRec, onClick }) => {
-    const row = document.createElement('div');
-    row.className = 'pop-item';
-    row.innerHTML = `
-      <span class="swatch-chip" style="background:${safeCssColor(hex)}"></span>
-      <div class="cat-info">
-        <div class="fil-name-row">
-          <span class="cat-title fil-name-text">${escHtml(title)}</span>
-          ${amsBadgeHtml(amsSlot)}
-        </div>
-        ${sub ? `<div class="cat-sub">${escHtml(sub)}</div>` : ''}
-      </div>
-      ${badge ? `<span class="badge">${escHtml(badge)}</span>` : ''}
-      ${starRec ? `<button class="star-btn ${mineIds.has(starRec.id) ? 'starred' : ''}" title="Toggle in My Spools">${mineIds.has(starRec.id) ? '★' : '☆'}</button>` : ''}
-    `;
-    row.onclick = (e) => {
-      if (e.target.closest('.star-btn')) return;
-      onClick();
-    };
-    if (starRec) {
-      row.querySelector('.star-btn').onclick = async () => {
-        await toggleMySpool(starRec);
-        renderPopoverBody();
-      };
-    }
-    body.appendChild(row);
-  };
-
-  // 1. Other filaments already in this assembly (1-click consolidation/merging!)
-  if (!brand && !mat) {
-    const others = activeFilamentGroups().filter((g) => {
-      if (activePop.excludeKey && g.key === activePop.excludeKey) return false;
-      if (q && !`${g.label} ${g.typeLabel} ${g.ams_slot || ''} ${g.hex}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    if (others.length) {
-      addSec('In This Assembly (merge / match)');
-      for (const g of others) {
-        addRow({
-          hex: g.hex,
-          title: g.colorName,
-          amsSlot: g.ams_slot,
-          sub: `${g.typeLabel} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}`,
-          badge: `${g.ids.length}`,
-          onClick: () => pick({ hex: g.hex, finish: g.finish, colorName: g.colorName, typeLabel: g.typeLabel, ams_slot: g.ams_slot }),
-        });
-      }
-    }
-  }
-
-  // 2. Live AMS spools
-  if (!brand && !mat) {
-    const ams = (filData.ams || []).map(enrichAmsSpool).filter((s) =>
-      !q || `${s.ams_slot} ${s.colorName} ${s.typeLabel} ${s.material} ${s.color_hex}`.toLowerCase().includes(q)
-    );
-    if (ams.length) {
-      addSec('Live AMS Spools');
-      for (const s of ams) {
-        addRow({
-          hex: s.color_hex,
-          title: s.colorName,
-          amsSlot: s.ams_slot,
-          sub: `${s.typeLabel}${s.remain_pct != null ? ` · ${s.remain_pct}% left` : ''}`,
-          onClick: () => pick({ hex: s.color_hex, finish: s.finish, colorName: s.colorName, typeLabel: s.typeLabel, ams_slot: s.ams_slot }),
-        });
-      }
-    }
-  }
-
-  // 3. My Spools (user's owned filaments)
-  const mySpools = (filData.my_spools || []).filter((s) => {
-    if (brand && s.brand !== brand) return false;
-    if (mat && s.material !== mat) return false;
-    if (q && !`${s.brand} ${s.material} ${s.filament} ${s.color} ${s.color_hex}`.toLowerCase().includes(q)) return false;
-    return true;
-  });
-  if (mySpools.length) {
-    addSec('My Spools');
-    for (const s of mySpools) {
-      const amsHit = (filData.ams || []).find((a) => a.color_hex.toUpperCase() === s.color_hex.toUpperCase());
-      addRow({
-        hex: s.color_hex,
-        title: `${s.color}`,
-        amsSlot: amsHit?.ams_slot || null,
-        sub: `${s.filament} · ${s.brand}`,
-        starRec: s,
-        onClick: () => pick(s),
-      });
-    }
-  }
-
-  // 4. Shared Filament Catalog (1,300+ filaments)
-  const catRecs = (filData.catalog.records || []).filter((r) => {
-    if (brand && r.brand !== brand) return false;
-    if (mat && r.material !== mat) return false;
-    if (q && !`${r.brand} ${r.material} ${r.filament} ${r.color} ${r.color_hex}`.toLowerCase().includes(q)) return false;
-    return true;
-  });
-  addSec(`Filament Library (${catRecs.length})`);
-  const limit = 80;
-  for (const r of catRecs.slice(0, limit)) {
-    addRow({
-      hex: r.color_hex,
-      title: r.color,
-      sub: `${r.filament} · ${r.brand}`,
-      starRec: r,
-      onClick: () => pick(r),
-    });
-  }
-  if (catRecs.length > limit) {
-    const more = document.createElement('div');
-    more.className = 'muted';
-    more.style.padding = '5px 6px';
-    more.textContent = `Showing ${limit} of ${catRecs.length} — type in search to narrow`;
-    body.appendChild(more);
-  }
-}
-
-// --- Filament Data & Sidebar Renderers ---
-
-async function loadFilaments() {
-  const r = await fetch('/api/filaments');
-  if (!r.ok) return;
-  filData = await r.json();
-  if (filData.catalog?.finish_presets) {
-    asmView.finishPresets = filData.catalog.finish_presets;
-    printView.finishPresets = filData.catalog.finish_presets;
-  }
-  populatePopoverFilters();
-  renderAmsSwatches();
-  renderMySpools();
-  if (asmMeta) {
-    renderColorGroups();
-    renderPartList();
-    renderSelectedPartControls();
-  }
-}
-
-function populatePopoverFilters() {
-  $('pop-brand').innerHTML = '<option value="">All Brands</option>' +
-    (filData.catalog.brands || []).map((b) => `<option value="${escHtml(b)}">${escHtml(b)}</option>`).join('');
-  $('pop-mat').innerHTML = '<option value="">All Materials</option>' +
-    (filData.catalog.materials || []).map((m) => `<option value="${escHtml(m)}">${escHtml(m)}</option>`).join('');
-}
-
-function renderAmsSwatches() {
-  const box = $('ams-swatches');
-  const ams = (filData.ams || []).map(enrichAmsSpool);
-  if (!ams.length) {
-    box.innerHTML = '<span class="muted">Printer offline (no live AMS data)</span>';
-    return;
-  }
-  box.innerHTML = '';
-  for (const s of ams) {
-    const el = document.createElement('button');
-    el.className = 'swatch-pill';
-    el.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
-    el.innerHTML = `<span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span><span class="fil-name-text">${escHtml(s.colorName)}</span><span class="muted">${escHtml(s.typeLabel)}</span>${amsBadgeHtml(s.ams_slot)}`;
-    el.onclick = () => {
-      const ids = [...asmView.selectedIds];
-      if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
-      applyFilamentToIds(ids, { hex: s.color_hex, finish: s.finish, colorName: s.colorName, typeLabel: s.typeLabel, ams_slot: s.ams_slot });
-    };
-    box.appendChild(el);
-  }
-}
-
-function renderMySpools() {
-  const box = $('myspools-swatches');
-  const list = filData.my_spools || [];
-  $('myspools-badge').textContent = String(list.length);
-  if (!list.length) {
-    box.innerHTML = '<span class="muted" style="padding:4px">Click any swatch and star (☆) filaments you own, or click "+ Add Filament"</span>';
-    return;
-  }
-  box.innerHTML = '';
-  for (const s of list) {
-    const amsHit = (filData.ams || []).find((a) => a.color_hex.toUpperCase() === s.color_hex.toUpperCase());
-    const row = document.createElement('div');
-    row.className = 'cat-item';
-    row.innerHTML = `
-      <span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span>
-      <div class="cat-info">
-        <div class="fil-name-row">
-          <span class="cat-title fil-name-text">${escHtml(s.color)}</span>
-          ${amsBadgeHtml(amsHit?.ams_slot)}
-        </div>
-        <div class="cat-sub">${escHtml(s.filament)} · ${escHtml(s.brand)}</div>
-      </div>
-      <button class="star-btn starred" title="Remove from My Spools">★</button>
-    `;
-    row.onclick = (e) => {
-      if (e.target.closest('.star-btn')) return;
-      const ids = [...asmView.selectedIds];
-      if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
-      applyFilamentToIds(ids, s);
-    };
-    row.querySelector('.star-btn').onclick = () => toggleMySpool(s);
-    box.appendChild(row);
-  }
-}
-
-async function toggleMySpool(rec) {
-  const r = await fetch('/api/filaments/spools', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'toggle', spool: rec }),
-  });
-  if (r.ok) {
-    const d = await r.json();
-    filData.my_spools = d.my_spools || [];
-    renderMySpools();
-  }
-}
-
-function renderColorGroups() {
-  const box = $('color-groups');
-  if (!box) return;
-  const groups = activeFilamentGroups();
-  box.innerHTML = '';
-  if (!groups.length) {
-    box.innerHTML = '<span class="muted">No parts in this tab</span>';
-    return;
-  }
-  for (const g of groups) {
-    const row = document.createElement('div');
-    row.className = 'fil-group-row';
-    const allSel = g.ids.length > 0 && g.ids.every((id) => asmView.selectedIds.has(id)) && asmView.selectedIds.size === g.ids.length;
-    if (allSel) row.classList.add('active-group');
-
-    row.innerHTML = `
-      <button class="fil-group-swatch" title="Click to change or merge all ${g.ids.length} parts">
-        <span class="swatch-chip" style="background:${safeCssColor(g.hex)}"></span>
-        <span class="caret">▾</span>
-      </button>
-      <div class="fil-group-info">
-        <div class="fil-name-row">
-          <span class="fil-group-name fil-name-text">${escHtml(g.colorName)}</span>
-          ${amsBadgeHtml(g.ams_slot)}
-        </div>
-        <div class="fil-group-sub">${escHtml(g.typeLabel)} · ${g.ids.length} part${g.ids.length === 1 ? '' : 's'}</div>
-      </div>
-      <span class="badge">${g.ids.length}</span>
-    `;
-    row.querySelector('.fil-group-swatch').onclick = (e) => {
-      e.stopPropagation();
-      const aKey = `group:${g.key}`;
-      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
-      const anchorRect = e.currentTarget.getBoundingClientRect();
-      asmView.selectParts(g.ids);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      openFilamentPopover(anchorRect, {
-        anchorKey: aKey,
-        targetIds: g.ids,
-        title: `Replace ${g.colorName} (${g.ids.length} parts)`,
-        excludeKey: g.key,
-      });
-    };
-    row.onclick = () => {
-      asmView.selectParts(g.ids);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      pushState({ selection: { part_id: g.ids[0] || null } });
-    };
-    box.appendChild(row);
-  }
-}
-
-function familyNameFor(partName) {
-  // Group numbered instances ("arm knobs 1..16", "knuckle 1..4") into one clean family row
-  return String(partName || '').replace(/\s+\d+$/, '').trim() || partName;
-}
-
-function renderPartList() {
-  const list = $('part-list');
-  const allParts = asmMeta?.parts || [];
-  const printedParts = allParts.filter(isPartPrinted);
-  const hwParts = allParts.filter((p) => !isPartPrinted(p));
-  $('printed-count').textContent = String(printedParts.length);
-  $('hardware-count').textContent = String(hwParts.length);
-  const parts = partCategory === 'printed' ? printedParts : hwParts;
-  const hidden = new Set(state?.hidden_parts || []);
-
-  const allPrHidden = printedParts.length > 0 && printedParts.every((p) => hidden.has(p.id));
-  const allHwHidden = hwParts.length > 0 && hwParts.every((p) => hidden.has(p.id));
-  $('btn-vis-printed').textContent = allPrHidden ? '○' : '●';
-  $('btn-vis-printed').classList.toggle('is-hidden', allPrHidden);
-  $('btn-vis-printed').title = allPrHidden ? 'Show all Printed parts' : 'Hide all Printed parts';
-  $('btn-vis-hardware').textContent = allHwHidden ? '○' : '●';
-  $('btn-vis-hardware').classList.toggle('is-hidden', allHwHidden);
-  $('btn-vis-hardware').title = allHwHidden ? 'Show all Hardware parts' : 'Hide all Hardware parts';
-
-  list.innerHTML = '';
-  if (!parts.length) {
-    list.innerHTML = '<div class="muted" style="padding:6px">None in this model</div>';
-    return;
-  }
-
-  const toggleOrSoloIds = (ids, solo) => {
-    const tabIds = parts.map((x) => x.id);
-    if (solo) {
-      const keep = new Set(ids);
-      const others = tabIds.filter((id) => !keep.has(id));
-      const alreadySolo = others.length > 0 && others.every((id) => hidden.has(id)) && ids.every((id) => !hidden.has(id));
-      if (alreadySolo) {
-        for (const id of tabIds) hidden.delete(id);
-      } else {
-        for (const id of tabIds) { if (keep.has(id)) hidden.delete(id); else hidden.add(id); }
-      }
-    } else {
-      const allHid = ids.every((id) => hidden.has(id));
-      for (const id of ids) { if (allHid) hidden.delete(id); else hidden.add(id); }
-    }
-    state.hidden_parts = [...hidden];
-    asmView.setHiddenParts(state.hidden_parts);
-    renderPartList();
-    pushState({ hidden_parts: state.hidden_parts });
-  };
-
-  // Group into families so 61 parts become ~13 scannable rows (base slot borders, knuckles, knobs, etc.)
-  const families = [];
-  const famMap = new Map();
-  for (const p of parts) {
-    const fn = familyNameFor(p.name);
-    if (!famMap.has(fn)) {
-      const f = { name: fn, parts: [] };
-      famMap.set(fn, f);
-      families.push(f);
-    }
-    famMap.get(fn).parts.push(p);
-  }
-
-  const renderSinglePartRow = (p, isSub) => {
-    const info = describePartFilament(p.id);
-    const isSel = asmView.selectedIds.has(p.id);
-    const row = document.createElement('div');
-    row.className = isSub ? 'part-row sub-part' : 'part-row';
-    if (isSel) row.classList.add('selected');
-    if (hidden.has(p.id)) row.classList.add('hidden-part');
-    row.innerHTML = `
-      ${isSub ? '' : '<span class="part-exp"></span>'}
-      <button class="part-swatch-btn" style="background:${safeCssColor(info.hex)}" title="Change filament (${escHtml(info.label)})"></button>
-      <span class="part-name" title="${escHtml(p.name)} — ${escHtml(info.label)} (Cmd-click to multi-select, double-click to frame)">${escHtml(p.name)}</span>
-      <button class="part-eye" title="Click: hide/show · Option-click: solo">${hidden.has(p.id) ? '○' : '●'}</button>
-    `;
-    const toggleId = (id) => {
-      const next = new Set(asmView.selectedIds);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      asmView.selectParts([...next]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      pushState({ selection: { part_id: asmView.selectedPartId } });
-    };
-    row.querySelector('.part-swatch-btn').onclick = (e) => {
-      e.stopPropagation();
-      const aKey = `part:${p.id}`;
-      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
-      const anchorRect = e.currentTarget.getBoundingClientRect();
-      const targets = (asmView.selectedIds.has(p.id) && asmView.selectedIds.size > 1)
-        ? [...asmView.selectedIds] : [p.id];
-      if (!asmView.selectedIds.has(p.id)) {
-        asmView.selectParts([p.id]);
-        renderColorGroups();
-        renderPartList();
-        renderSelectedPartControls();
-      }
-      openFilamentPopover(anchorRect, {
-        anchorKey: aKey,
-        targetIds: targets,
-        title: targets.length > 1 ? `Filament for ${targets.length} selected parts` : `Filament for ${p.name}`,
-      });
-    };
-    row.onclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
-      if (e.metaKey || e.ctrlKey || e.shiftKey) { toggleId(p.id); return; }
-      asmView.selectParts([p.id]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      pushState({ selection: { part_id: asmView.selectedPartId } });
-      if (isMobileViewport()) {
-        setMobDrawer(null);
-        asmView.frameSelection(true);
-      }
-    };
-    row.ondblclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn')) return;
-      asmView.selectParts([p.id]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      asmView.frameSelection(true);
-    };
-    row.querySelector('.part-eye').onclick = (e) => {
-      e.stopPropagation();
-      toggleOrSoloIds([p.id], e.altKey);
-    };
-    list.appendChild(row);
-  };
-
-  for (const fam of families) {
-    if (fam.parts.length === 1) {
-      renderSinglePartRow(fam.parts[0], false);
-      continue;
-    }
-    const ids = fam.parts.map((p) => p.id);
-    const infos = ids.map((id) => describePartFilament(id));
-    const allSame = infos.every((inf) => inf.key === infos[0].key);
-    const selCount = ids.filter((id) => asmView.selectedIds.has(id)).length;
-    const allSel = selCount === ids.length;
-    const allHid = ids.every((id) => hidden.has(id));
-    const isExp = expandedFamilies.has(fam.name);
-
-    const row = document.createElement('div');
-    row.className = 'part-row';
-    if (selCount > 0) row.classList.add('selected');
-    if (allHid) row.classList.add('hidden-part');
-    const bg = allSame ? infos[0].hex : 'linear-gradient(135deg,#888,#3da5ff)';
-    row.innerHTML = `
-      <button class="part-exp" title="Expand individual parts">${isExp ? '▾' : '▸'}</button>
-      <button class="part-swatch-btn" style="background:${safeCssColor(bg)}" title="Change filament for all ${ids.length} ${escHtml(fam.name)}"></button>
-      <span class="part-name" title="${escHtml(fam.name)} (${ids.length} parts) — click to select all, Cmd-click to add">${escHtml(fam.name)}</span>
-      <span class="badge">${ids.length}</span>
-      <button class="part-eye" title="Click: hide/show group · Option-click: solo">${allHid ? '○' : '●'}</button>
-    `;
-
-    row.querySelector('.part-exp').onclick = (e) => {
-      e.stopPropagation();
-      if (isExp) expandedFamilies.delete(fam.name); else expandedFamilies.add(fam.name);
-      renderPartList();
-    };
-    row.querySelector('.part-swatch-btn').onclick = (e) => {
-      e.stopPropagation();
-      const aKey = `fam:${fam.name}`;
-      if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
-      const anchorRect = e.currentTarget.getBoundingClientRect();
-      asmView.selectParts(ids);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      openFilamentPopover(anchorRect, {
-        anchorKey: aKey,
-        targetIds: ids,
-        title: `Filament for all ${ids.length} ${fam.name}`,
-        excludeKey: allSame ? infos[0].key : null,
-      });
-    };
-    row.onclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
-      if (e.metaKey || e.ctrlKey || e.shiftKey) {
-        const next = new Set(asmView.selectedIds);
-        for (const id of ids) { if (allSel) next.delete(id); else next.add(id); }
-        asmView.selectParts([...next]);
-      } else {
-        asmView.selectParts(ids);
-        if (isMobileViewport()) {
-          setMobDrawer(null);
-          asmView.frameSelection(true);
-        }
-      }
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      pushState({ selection: { part_id: asmView.selectedPartId } });
-    };
-    row.ondblclick = (e) => {
-      if (e.target.closest('.part-eye') || e.target.closest('.part-swatch-btn') || e.target.closest('.part-exp')) return;
-      asmView.selectParts(ids);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
-      asmView.frameSelection(true);
-    };
-    row.querySelector('.part-eye').onclick = (e) => {
-      e.stopPropagation();
-      toggleOrSoloIds(ids, e.altKey);
-    };
-    list.appendChild(row);
-    if (isExp) {
-      for (const p of fam.parts) renderSinglePartRow(p, true);
-    }
-  }
 }
 
 function renderContextChip() {
@@ -1993,8 +1027,8 @@ function renderContextChip() {
   if (state.world === 'assembly') {
     const ids = [...asmView.selectedIds];
     if (ids.length > 0) {
-      const first = describePartFilament(ids[0]);
-      const allSame = ids.every((id) => describePartFilament(id).key === first.key);
+      const first = filamentStudio.describePartFilament(ids[0]);
+      const allSame = ids.every((id) => filamentStudio.describePartFilament(id).key === first.key);
       const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
       const hiddenSet = new Set(state.hidden_parts || []);
       const allHidden = ids.every((id) => hiddenSet.has(id));
@@ -2003,7 +1037,7 @@ function renderContextChip() {
       const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
         swatchBtnBg: swatchBg,
-        onSwatch: () => openFilamentPopover(swBtn, {
+        onSwatch: () => filamentStudio.openPopover(swBtn, {
           anchorKey: 'selection',
           targetIds: ids,
           title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
@@ -2024,18 +1058,18 @@ function renderContextChip() {
             }
             state.hidden_parts = [...nextHidden];
             asmView.setHiddenParts(state.hidden_parts);
-            renderColorGroups();
-            renderPartList();
-            renderSelectedPartControls();
+            filamentStudio.renderColorGroups();
+            filamentStudio.renderPartList();
+            filamentStudio.renderSelectedPartControls();
             pushState({ hidden_parts: state.hidden_parts });
           },
         },
         onClear: () => {
-          closePopover();
+          filamentStudio.closePopover();
           asmView.selectParts([]);
-          renderColorGroups();
-          renderPartList();
-          renderSelectedPartControls();
+          filamentStudio.renderColorGroups();
+          filamentStudio.renderPartList();
+          filamentStudio.renderSelectedPartControls();
           pushState({ selection: { part_id: null } });
         },
       });
@@ -2051,8 +1085,8 @@ function renderContextChip() {
           onClick: () => {
             state.hidden_parts = [];
             asmView.setHiddenParts([]);
-            renderPartList();
-            renderSelectedPartControls();
+            filamentStudio.renderPartList();
+            filamentStudio.renderSelectedPartControls();
             pushState({ hidden_parts: [] });
           },
         },
@@ -2111,55 +1145,23 @@ function renderContextChip() {
       });
       return;
     }
-    if (activeLayerSegMax > 0 && activeLayerProg < activeLayerSegMax) {
-      const mv = printView.getSliceMoveInfo(activeLayerIdx, Math.max(1, activeLayerProg));
+    const segMax = scrubbers.getActiveLayerSegMax();
+    const segProg = scrubbers.getActiveLayerProg();
+    const layIdx = scrubbers.getActiveLayerIdx();
+    if (segMax > 0 && segProg < segMax) {
+      const mv = printView.getSliceMoveInfo(layIdx, Math.max(1, segProg));
       showChip({
         dotBg: mv?.hex || '#3da5ff',
-        label: mv ? `${mv.feature} · ${activeLayerProg}/${activeLayerSegMax}` : `Move ${activeLayerProg}/${activeLayerSegMax}`,
-        onFocus: () => printView.focusSliceMove(activeLayerIdx, Math.max(1, activeLayerProg), 14, true),
+        label: mv ? `${mv.feature} · ${segProg}/${segMax}` : `Move ${segProg}/${segMax}`,
+        onFocus: () => printView.focusSliceMove(layIdx, Math.max(1, segProg), 14, true),
         focusTitle: 'Tap to focus on nozzle position',
-        onClear: () => setLayerProgression(activeLayerSegMax),
+        onClear: () => scrubbers.setLayerProgression(segMax),
       });
       return;
     }
   }
 
   chip.classList.add('hidden');
-}
-
-function renderSelectedPartControls() {
-  const ids = [...asmView.selectedIds];
-  const infoEl = $('sel-part-info');
-  const btn = $('btn-sel-filament');
-  if (!ids.length) {
-    infoEl.textContent = 'Click any part in 3D or check parts in the list';
-    btn.classList.add('hidden');
-    renderContextChip();
-    return;
-  }
-  const first = describePartFilament(ids[0]);
-  const allSame = ids.every((id) => describePartFilament(id).key === first.key);
-  const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
-  const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts selected`;
-  const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
-  infoEl.textContent = titleText;
-  btn.classList.remove('hidden');
-  btn.innerHTML = `
-    <span class="swatch-chip" style="background:${safeCssColor(swatchBg)}"></span>
-    <span class="fil-name-row" style="flex:1">
-      <span class="fil-name-text">${allSame ? escHtml(first.colorName) : 'Mixed filaments — pick one'}</span>
-      ${allSame ? `<span class="muted">${escHtml(first.typeLabel)}</span>${amsBadgeHtml(first.ams_slot)}` : ''}
-    </span>
-    <span class="caret">▾</span>
-  `;
-  const openSelPop = (anchor) => openFilamentPopover(anchor, {
-    anchorKey: 'selection',
-    targetIds: ids,
-    title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
-    excludeKey: allSame ? first.key : null,
-  });
-  btn.onclick = () => openSelPop(btn);
-  renderContextChip();
 }
 
 function renderPlateList() {
@@ -2170,59 +1172,13 @@ function renderPlateList() {
     list.innerHTML = '<div class="muted" style="padding:6px">Drop a .gcode.3mf or multi-plate .3mf here to add print plates.</div>';
     return;
   }
-  if (platesUI) {
-    platesUI.renderPlatesDrawer();
-    return;
-  }
-  list.innerHTML = '';
-  for (const pl of plates) {
-    const el = document.createElement('div');
-    el.className = 'plate-card';
-    if (pl.id === state?.active_plate_id) el.classList.add('active');
-    const thumbHtml = pl.has_thumb
-      ? `<img src="/api/plates/${encodeURIComponent(pl.id)}/thumb" alt="" />`
-      : `P${escHtml(pl.plate_num)}`;
-    const metaBits = [];
-    if (pl.has_gcode) {
-      metaBits.push('Sliced');
-      if (pl.prediction_s) metaBits.push(formatDuration(pl.prediction_s));
-      if (pl.weight_g) metaBits.push(`${pl.weight_g}g`);
-    } else {
-      metaBits.push('Model');
-      if (pl.object_count) metaBits.push(`${pl.object_count} parts`);
-    }
-    el.innerHTML = `
-      <div class="plate-thumb">${thumbHtml}</div>
-      <div class="plate-info">
-        <div class="plate-name-row">
-          <span class="plate-num">P${escHtml(pl.plate_num)}</span>
-          <span class="plate-name" title="${escHtml(pl.name)}">${escHtml(pl.name)}</span>
-        </div>
-        <div class="plate-sub">
-          <span class="plate-dot ${pl.has_gcode ? 'sliced' : ''}"></span>
-          <span>${escHtml(metaBits.join(' · '))}</span>
-        </div>
-      </div>
-      <button class="plate-del" title="Remove plate">×</button>
-    `;
-    el.onclick = async (e) => {
-      if (e.target.closest('.plate-del')) return;
-      if (isMobileViewport()) setMobDrawer(null);
-      if (pl.id === state?.active_plate_id && state?.world === 'print') return;
-      await ensurePrintPlateActive(pl.id);
-    };
-    el.querySelector('.plate-del').onclick = (e) => {
-      e.stopPropagation();
-      fetch(`/api/plates/${encodeURIComponent(pl.id)}`, { method: 'DELETE' });
-    };
-    list.appendChild(el);
-  }
+  platesUI?.renderPlatesDrawer();
 }
 
 function clearFindingHighlight(sync = true) {
   if (state?.selection) state.selection.finding_id = null;
   printView.setHighlightedFinding(null);
-  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+  if (state?.world === 'print' && printView.slice3d) scrubbers.paintProgMinimap();
   renderFindingList();
   renderContextChip();
   if (sync) pushState({ selection: { finding_id: null } });
@@ -2248,15 +1204,15 @@ async function focusLintFinding(f, { sync = true } = {}) {
     const layers = sliceMeta?.layers || [];
     const targetLayer = resolved.layer ?? f.layer;
     const idx = targetLayer != null ? layers.indexOf(targetLayer) : -1;
-    if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
+    if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false });
     const cat = resolved.category || f.category || f.kind || '';
     const cm3d = cat === 'SPEED_JUMP' ? 'speed' : (cat === 'SEAM_GAP' ? 'seam' : 'feature');
     setSliceColorMode(cm3d, false);
     printView.setHighlightedFinding(resolved);
-    paintProgMinimap();
+    scrubbers.paintProgMinimap();
     updateSliceLegend();
     const bbox = resolved.bbox || f.bbox;
-    const zVal = resolved.z ?? f.z ?? (printView.slice3d?.hdr?.layers?.[activeLayerIdx]?.z ?? 0);
+    const zVal = resolved.z ?? f.z ?? (printView.slice3d?.hdr?.layers?.[scrubbers.getActiveLayerIdx()]?.z ?? 0);
     if (bbox) printView.focusCadBbox(bbox, zVal, true);
     if (sync && targetLayer != null) {
       pushState({ layer: targetLayer, color_mode: cm3d, selection: { finding_id: findingId } });
@@ -2322,10 +1278,10 @@ async function activatePinFromSidebar(pin) {
     } else {
       if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
       if (printView.slice3d && pin.layer != null) {
-        const layers = getLayerList();
+        const layers = scrubbers.getLayerList();
         const idx = layers.findIndex((l) => l.layer === pin.layer);
         if (idx >= 0) {
-          await setActiveLayerIndex(idx, {
+          await scrubbers.setActiveLayerIndex(idx, {
             prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
           });
         }
@@ -2343,7 +1299,7 @@ async function activatePinFromSidebar(pin) {
     }
   } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
     if (state?.world !== 'assembly') await switchWorld('assembly', true);
-    if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
+    if (pin.part_id) { asmView.selectPart(pin.part_id); filamentStudio.renderColorGroups(); filamentStudio.renderPartList(); filamentStudio.renderSelectedPartControls(); }
     if (pin.camera?.pos && pin.camera?.target) {
       asmView.animateToCameraState(pin.camera, 280, () => {
         const proj = asmView.projectPinToClient(pin);
@@ -2388,7 +1344,7 @@ function renderPins() {
       ? pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id) && pinPlateView(p) === curPv)
       : []
   );
-  renderVLayerPinTicks();
+  scrubbers.renderVLayerPinTicks();
   platesUI?.renderPlatesDrawer();
   list.innerHTML = '';
   const sidebarPins = state?.world === 'assembly' ? asmPins : pins;
@@ -2430,1223 +1386,6 @@ function renderPins() {
   }
 }
 
-function getLayerList() {
-  return printView.slice3d?.hdr?.layers || (sliceMeta?.layers || []).map((ln) => ({
-    layer: ln, z: sliceMeta.layer_z?.[String(ln)] ?? 0, count: 0,
-  }));
-}
-
-function updateLayerReadouts() {
-  const layers = getLayerList();
-  if (!layers.length) return;
-  const topIdx = Math.max(0, Math.min(layers.length - 1, activeLayerIdx));
-  const minIdx = Math.max(0, Math.min(topIdx, activeMinLayerIdx));
-  const lay = layers[topIdx];
-  const minLay = layers[minIdx];
-  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
-  $('v-layer-num').textContent = (!isSingle && minIdx > 0 && minLay)
-    ? `L${minLay.layer}–${lay.layer}`
-    : `L${lay.layer}`;
-  $('v-layer-z').textContent = `${Number(lay.z || 0).toFixed(1)}mm`;
-  $('gcode-layer-badge').textContent = `L${lay.layer}`;
-}
-
-// Apple-style Vertical Drag-Up Gear Scrubbing state (adaptive gears capped by pixels-per-step ratio!)
-const progScrub = {
-  dragging: false,
-  hovering: false,
-  flash: false,
-  flashTimer: null,
-  fineVal: 0,
-  lastX: 0,
-  anchorY: 0,
-  liftPx: 0,
-  isFine: false,
-  gearLabel: '',
-};
-
-function flashProgTooltip(ms = 1300) {
-  progScrub.flash = true;
-  clearTimeout(progScrub.flashTimer);
-  renderProgTrack();
-  progScrub.flashTimer = setTimeout(() => {
-    progScrub.flash = false;
-    renderProgTrack();
-  }, ms);
-}
-
-function paintProgMinimap() {
-  if (printView.slice3d) {
-    printView.paintLayerMinimap($('prog-minimap'), activeLayerIdx);
-  }
-}
-
-function resetProgZoom() {
-  progScrub.liftPx = 0;
-  progScrub.isFine = false;
-  progScrub.gearLabel = '';
-}
-
-function renderProgTrack() {
-  const max = Math.max(0, activeLayerSegMax);
-  const pct = max <= 0 ? 100 : Math.max(0, Math.min(100, (activeLayerProg / max) * 100));
-  $('prog-unplayed').style.width = `${Math.max(0, 100 - pct).toFixed(3)}%`;
-  $('prog-thumb').style.left = `${pct.toFixed(3)}%`;
-  const isFine = progScrub.dragging && progScrub.isFine;
-  $('slice-prog-bar').classList.toggle('is-zoomed', isFine);
-
-  const tether = $('prog-tether');
-  const badge = $('prog-zoom-badge');
-  const isMob = isMobileViewport();
-  const baseBottom = isMob ? 62 : 24;
-  // In 3D Sliced mode < 100%, the contextual toolbar already displays the live feature & move counter —
-  // suppress the redundant flat tooltip so they never collide, while keeping the precision gear tether + pill on top!
-  const toolbarShowsMove = state?.world === 'print' && state?.plate_view !== '3d_model'
-    && !!printView.slice3d && !printView.highlightedFinding
-    && max > 0 && activeLayerProg < max;
-  if (isFine) {
-    const clampedLift = Math.min(180, progScrub.liftPx);
-    tether.style.left = `${pct.toFixed(3)}%`;
-    tether.style.height = `${Math.round(clampedLift)}px`;
-    tether.classList.remove('hidden');
-    badge.textContent = `${progScrub.gearLabel} · ${activeLayerProg} / ${max}`;
-    badge.style.left = `${Math.max(12, Math.min(88, pct)).toFixed(2)}%`;
-    badge.style.bottom = `${Math.round(clampedLift + (isMob ? 50 : 18))}px`;
-    badge.classList.remove('hidden');
-  } else if (!toolbarShowsMove && (progScrub.dragging || progScrub.flash || (!isMob && progScrub.hovering))) {
-    tether.classList.add('hidden');
-    badge.textContent = `${activeLayerProg} / ${max}`;
-    badge.style.left = `${Math.max(10, Math.min(90, pct)).toFixed(2)}%`;
-    badge.style.bottom = `${baseBottom}px`;
-    badge.classList.remove('hidden');
-  } else {
-    tether.classList.add('hidden');
-    badge.classList.add('hidden');
-  }
-}
-
-function updateProgReadout() {
-  renderProgTrack();
-}
-
-function featColorForName(featName) {
-  const hdr = printView.slice3d?.hdr;
-  if (hdr?.feat_names && hdr?.feat_colors) {
-    const idx = hdr.feat_names.indexOf(featName);
-    if (idx >= 0 && hdr.feat_colors[idx]) return hdr.feat_colors[idx];
-  }
-  return '#7b8aa0';
-}
-
-let gcodeSelectedTokEl = null;
-
-function tokenizeGcodeLine(rawText) {
-  const s = String(rawText || '');
-  const semi = s.indexOf(';');
-  const codePart = semi >= 0 ? s.slice(0, semi) : s;
-  const cmtPart = semi >= 0 ? s.slice(semi).trim() : '';
-  const tokens = [];
-  const words = codePart.trim().split(/\s+/).filter(Boolean);
-  let cmd = '';
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    const up = w.toUpperCase();
-    let cls = 'param';
-    if (i === 0 && /^[GMT]\d+/.test(up)) {
-      cmd = up;
-      cls = 'cmd';
-    } else if (/^[XYZIJK]/.test(up)) {
-      cls = 'axis';
-    } else if (/^E/.test(up)) {
-      cls = 'ext';
-    } else if (/^F/.test(up)) {
-      cls = 'spd';
-    }
-    tokens.push({ text: w, cls, cmd });
-  }
-  if (cmtPart) {
-    tokens.push({ text: cmtPart, cls: 'cmt', cmd });
-  }
-  return tokens;
-}
-
-function explainGcodeToken(tok, cmd, item) {
-  const raw = String(tok || '').trim();
-  if (!raw) return null;
-  if (raw.startsWith(';')) {
-    const body = raw.slice(1).trim();
-    const up = body.toUpperCase();
-    if (up.startsWith('TYPE:')) {
-      const f = body.slice(5).trim();
-      return { title: 'Feature Tag', desc: `Marks the upcoming moves as "${f}" (slicer metadata, not executed by motors)` };
-    }
-    if (up.startsWith('WIDTH:')) {
-      return { title: 'Line Width Hint', desc: `Planned bead width is ${body.slice(6).trim()} mm (comment for viewer & flow math)` };
-    }
-    if (up.startsWith('LAYER_HEIGHT:') || up.startsWith('Z_HEIGHT:')) {
-      return { title: 'Layer Metadata', desc: `Records ${body.replace('_', ' ').toLowerCase()} in mm for previewers` };
-    }
-    if (up.includes('WIPE_START')) {
-      return { title: 'Wipe Start', desc: 'Nozzle wipes along already-printed wall while retracting to reduce seam blobs' };
-    }
-    if (up.includes('WIPE_END')) {
-      return { title: 'Wipe End', desc: 'Finishes the seam wipe pass before lifting or traveling away' };
-    }
-    if (up.includes('CHANGE_LAYER')) {
-      return { title: 'Layer Change Marker', desc: 'Marks the start of a new printed layer' };
-    }
-    return { title: 'Comment', desc: 'Ignored by the printer — slicer note for humans and preview tools' };
-  }
-
-  const up = raw.toUpperCase();
-  const cmdUp = String(cmd || '').toUpperCase();
-  const CMD_MAP = {
-    G0:  ['Rapid Travel', 'Move nozzle quickly to a new spot without extruding filament'],
-    G1:  ['Linear Move', 'Move in a straight line — prints plastic when E is present, or travels/retracts'],
-    G2:  ['Clockwise Arc', 'Move along a smooth clockwise circular curve (reduces tiny straight segments)'],
-    G3:  ['Counter-Clockwise Arc', 'Move along a smooth counter-clockwise circular curve'],
-    G4:  ['Dwell (Pause)', 'Hold the nozzle still for a set time before continuing'],
-    G17: ['XY Arc Plane', 'Sets circular arcs (G2/G3) to lie flat in the horizontal X/Y plane'],
-    G28: ['Home Axes', 'Move print head and bed to endstops so the printer knows exact 0,0,0'],
-    G29: ['Auto Bed Level', 'Probe the build plate to compensate for tiny surface tilt/waviness'],
-    G90: ['Absolute Coords', 'X/Y/Z numbers mean exact positions on the bed (e.g. X120 = 120 mm from left)'],
-    G91: ['Relative Coords', 'X/Y/Z numbers mean distance from current position (e.g. Z0.4 = lift 0.4 mm)'],
-    G92: ['Set Position', 'Re-zeroes an axis counter without moving motors (commonly G92 E0 resets extruder)'],
-    M73: ['Print Progress', 'Updates the printer screen with % complete and estimated minutes left'],
-    M82: ['Absolute Extrusion', 'E values are cumulative total filament pushed since last G92 E0'],
-    M83: ['Relative Extrusion', 'Each E value is the exact mm of filament pushed (or retracted) for that single move'],
-    M104: ['Set Nozzle Temp', 'Starts heating/cooling the hotend to S°C without pausing the print'],
-    M106: ['Set Fan Speed', 'Sets cooling fan speed (P = which fan, S = 0–255 power)'],
-    M107: ['Turn Fan Off', 'Stops the part cooling fan (0% power)'],
-    M109: ['Wait for Nozzle Temp', 'Heats hotend to S°C and waits until it stabilizes before printing'],
-    M140: ['Set Bed Temp', 'Sets heated build plate target to S°C without pausing'],
-    M190: ['Wait for Bed Temp', 'Heats build plate to S°C and waits until it reaches temperature'],
-    M204: ['Set Acceleration', 'Sets how aggressively the print head speeds up and brakes into corners (mm/s²)'],
-    M205: ['Cornering / Jerk', 'Limits sudden velocity changes at sharp turns to prevent ringing/ghosting'],
-    M220: ['Speed Override', 'Scales all print speeds by a percentage'],
-    M221: ['Flow Override', 'Scales filament extrusion multiplier by a percentage'],
-    M400: ['Wait for Moves', 'Flushes motion buffer — waits until all queued moves physically finish'],
-    M486: ['Object Tag', 'Identifies which part on the plate is printing (enables Skip Object on failure)'],
-    M620: ['AMS Filament Swap', 'Bambu command coordinating automatic filament unload/load'],
-    M621: ['AMS Swap Complete', 'Finishes Bambu AMS filament changeover'],
-    M622: ['Bambu Conditional', 'Firmware check used in Bambu start/end/AMS macros'],
-    M623: ['End Conditional', 'Closes a Bambu firmware M622 block'],
-    M900: ['Pressure Advance', 'Tunes nozzle pressure compensation (K-factor) for crisp corners and seams'],
-    M1002: ['Bambu Status', 'Bambu printer status / diagnostic hook'],
-  };
-  if (CMD_MAP[up]) {
-    return { title: CMD_MAP[up][0], desc: CMD_MAP[up][1] };
-  }
-  if (/^T\d+$/.test(up)) {
-    const slot = Number(up.slice(1)) + 1;
-    return { title: 'Select Filament', desc: `Switches active tool / filament slot to #${slot} (${up})` };
-  }
-
-  const letter = up[0];
-  const num = Number(up.slice(1));
-  const hasNum = !Number.isNaN(num);
-  const fmt = (v, d = 2) => Number(v).toFixed(d).replace(/\.?0+$/, '');
-
-  if (letter === 'X' && hasNum) {
-    return { title: 'X Position', desc: `Move left/right to ${fmt(num, 3)} mm across the build plate` };
-  }
-  if (letter === 'Y' && hasNum) {
-    return { title: 'Y Position', desc: `Move front/back to ${fmt(num, 3)} mm on the build plate` };
-  }
-  if (letter === 'Z' && hasNum) {
-    const isHop = item?.tag === 'zhop';
-    return {
-      title: isHop ? 'Z-Hop Height' : 'Z Height',
-      desc: isHop
-        ? `Nozzle vertical height ${fmt(num, 3)} mm (lifts clear of print during travel)`
-        : `Vertical nozzle height ${fmt(num, 3)} mm above the build plate`,
-    };
-  }
-  if ((letter === 'I' || letter === 'J') && hasNum) {
-    return { title: `Arc Center ${letter}`, desc: `${letter === 'I' ? 'X' : 'Y'} offset (${fmt(num, 3)} mm) from start point to the arc center` };
-  }
-  if (letter === 'E' && hasNum) {
-    if (cmdUp === 'G92') {
-      return { title: 'Reset Extruder', desc: `Sets extruder position counter to ${fmt(num, 3)} mm (no filament moves)` };
-    }
-    if (num < 0) {
-      return { title: 'Retract Filament', desc: `Pulls back ${fmt(Math.abs(num), 3)} mm of filament to relieve nozzle pressure and stop stringing` };
-    }
-    if (num === 0) {
-      return { title: 'Zero Extrusion', desc: 'No filament pushed during this move' };
-    }
-    const isPrime = item?.tag === 'prime';
-    return {
-      title: isPrime ? 'Prime / Unretract' : 'Extrude Filament',
-      desc: isPrime
-        ? `Pushes ${fmt(num, 3)} mm of filament back into the nozzle to resume printing`
-        : `Pushes ${fmt(num, 4)} mm of 1.75 mm filament through the nozzle along this move`,
-    };
-  }
-  if (letter === 'F' && hasNum) {
-    const mms = num / 60;
-    return { title: 'Feedrate (Speed)', desc: `${Math.round(num)} mm/min = ${mms >= 10 ? Math.round(mms) : fmt(mms, 1)} mm/s (stays active until next F)` };
-  }
-  if (letter === 'S' && hasNum) {
-    if (cmdUp === 'M106') {
-      const pct = Math.round(Math.max(0, Math.min(255, num)) / 255 * 100);
-      return { title: 'Fan Power', desc: `${pct}% speed (${Math.round(num)} out of 255 PWM)` };
-    }
-    if (cmdUp === 'M104' || cmdUp === 'M109') {
-      return { title: 'Nozzle Target Temp', desc: `Target hotend temperature: ${Math.round(num)}°C` };
-    }
-    if (cmdUp === 'M140' || cmdUp === 'M190') {
-      return { title: 'Bed Target Temp', desc: `Target build plate temperature: ${Math.round(num)}°C` };
-    }
-    if (cmdUp === 'M204') {
-      return { title: 'Acceleration', desc: `${Math.round(num).toLocaleString()} mm/s² motion acceleration` };
-    }
-    if (cmdUp === 'M486') {
-      return { title: 'Object Index', desc: num < 0 ? 'End of current object (between parts)' : `Active plate object #${Math.round(num) + 1}` };
-    }
-    if (cmdUp === 'G4') {
-      return { title: 'Pause Seconds', desc: `Hold for ${fmt(num, 2)} seconds` };
-    }
-    return { title: 'Parameter S', desc: `Numeric setting value: ${fmt(num, 3)} for ${cmdUp || 'this command'}` };
-  }
-  if (letter === 'P' && hasNum) {
-    if (cmdUp === 'M106') {
-      const fanName = num === 1 ? 'Part Cooling Fan (on toolhead)' : (num === 2 ? 'Auxiliary Side Fan' : (num === 3 ? 'Chamber Exhaust Fan' : `Fan #${Math.round(num)}`));
-      return { title: 'Fan Channel', desc: `Selects ${fanName}` };
-    }
-    if (cmdUp === 'M73') {
-      return { title: 'Progress %', desc: `Print is ${Math.round(num)}% complete` };
-    }
-    if (cmdUp === 'M204') {
-      return { title: 'Print Acceleration', desc: `Sets extrusion acceleration to ${Math.round(num).toLocaleString()} mm/s²` };
-    }
-    if (cmdUp === 'G4') {
-      return { title: 'Pause Milliseconds', desc: `Hold for ${Math.round(num)} ms` };
-    }
-    return { title: 'Parameter P', desc: `Index/value ${fmt(num, 3)} for ${cmdUp || 'this command'}` };
-  }
-  if (letter === 'R' && hasNum) {
-    if (cmdUp === 'M73') return { title: 'Time Remaining', desc: `Estimated ${Math.round(num)} minutes left in print` };
-    if (cmdUp === 'M204') return { title: 'Retract Accel', desc: `Extruder retract acceleration: ${Math.round(num).toLocaleString()} mm/s²` };
-    if (cmdUp === 'G2' || cmdUp === 'G3') return { title: 'Arc Radius', desc: `Circular arc radius of ${fmt(num, 3)} mm` };
-  }
-  if (letter === 'T' && hasNum && cmdUp === 'M204') {
-    return { title: 'Travel Accel', desc: `Non-printing travel acceleration: ${Math.round(num).toLocaleString()} mm/s²` };
-  }
-  if (letter === 'K' && hasNum && cmdUp === 'M900') {
-    return { title: 'K-Factor', desc: `Pressure Advance K = ${fmt(num, 4)} (pre-compensates nozzle ooze at speed changes)` };
-  }
-  if (letter === 'L' && hasNum && cmdUp === 'M900') {
-    return { title: 'PA Smoothing', desc: `Pressure Advance smoothing window = ${fmt(num, 3)}` };
-  }
-  return { title: `Token ${raw}`, desc: `Parameter for ${cmdUp || 'G-code command'}` };
-}
-
-function renderGcodeRawGloss(item, tokInfo = null) {
-  const gloss = $('gcode-raw-gloss');
-  if (!gloss) return;
-  if (gcodeMode !== 'raw' || (!item?.plain && !tokInfo)) {
-    gloss.classList.add('hidden');
-    return;
-  }
-  const lineSummary = item?.plain ? (item.sub ? `${item.plain} · ${item.sub}` : item.plain) : '';
-  if (tokInfo) {
-    gloss.classList.remove('line-only');
-    gloss.innerHTML = `
-      <button type="button" class="gc-gloss-close" title="Close token details" aria-label="Close">×</button>
-      <div class="gc-gloss-top">
-        <span class="gc-gloss-tok">${escHtml(tokInfo.tok)}</span>
-        <span class="gc-gloss-title">${escHtml(tokInfo.title)}</span>
-      </div>
-      <div class="gc-gloss-desc">${escHtml(tokInfo.desc)}</div>
-    `;
-    const btn = gloss.querySelector('.gc-gloss-close');
-    if (btn) {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        rawVirt.selectedTokIdx = -1;
-        if (gcodeSelectedTokEl) {
-          gcodeSelectedTokEl.classList.remove('selected');
-          gcodeSelectedTokEl = null;
-        }
-        renderGcodeRawGloss(item, null);
-      };
-    }
-  } else {
-    gloss.classList.add('line-only');
-    gloss.innerHTML = `<div class="gc-gloss-desc">${escHtml(lineSummary)}</div>`;
-  }
-  gloss.classList.remove('hidden');
-}
-
-function scrollListChildIntoView(container, child) {
-  if (!container || !child) return;
-  const cRect = container.getBoundingClientRect();
-  const elRect = child.getBoundingClientRect();
-  const pad = 8;
-  if (elRect.top < cRect.top + pad) {
-    container.scrollTop += (elRect.top - cRect.top - pad);
-  } else if (elRect.bottom > cRect.bottom - pad) {
-    container.scrollTop += (elRect.bottom - cRect.bottom + pad);
-  }
-}
-
-const filInfoCache = new Map();
-let filInfoCacheKey = '';
-
-function resolveSliceFilamentInfo(filIdx) {
-  const hdr = printView.slice3d?.hdr;
-  const cols = hdr?.filament_colours || sliceMeta?.filament_colours || [];
-  const types = hdr?.filament_types || sliceMeta?.filament_types || [];
-  const idx = Math.max(0, Number.isFinite(filIdx) ? filIdx : 0);
-  const ck = `${loadedPlateKey}|${cols.length}|${filData?.ams?.length || 0}|${filData?.catalog?.records?.length || 0}`;
-  if (ck !== filInfoCacheKey) {
-    filInfoCache.clear();
-    filInfoCacheKey = ck;
-  }
-  if (filInfoCache.has(idx)) return filInfoCache.get(idx);
-  const rawHex = cols[idx] || cols[0] || '';
-  if (!rawHex && !types[idx]) {
-    filInfoCache.set(idx, null);
-    return null;
-  }
-  const hex = rawHex || '#9aa8bd';
-  const matType = types[idx] || types[0] || 'PLA';
-  const norm = hex.toUpperCase();
-  const amsHit = (filData?.ams || []).find((s) => (s.hex || '').toUpperCase() === norm);
-  const catHit = !amsHit && (filData?.catalog?.records || []).find((r) => (r.hex || '').toUpperCase() === norm);
-  const colName = amsHit?.name || catHit?.name || '';
-  const shortName = colName ? colName.replace(/\s*\(.*?\)\s*/g, '').trim() : '';
-  const slotTag = cols.length > 1 ? `#${idx + 1} ` : '';
-  const label = shortName ? `${shortName} · ${matType}` : `${slotTag}${matType}`;
-  const res = { hex, label, title: `${shortName || `Filament #${idx + 1}`} (${matType}) · ${hex}` };
-  filInfoCache.set(idx, res);
-  return res;
-}
-
-function updateGcodeDashboard(item, tokInfo = null) {
-  const st = item?.st;
-  const chSet = new Set(item?.changed || []);
-  const setPill = (metric, id, text) => {
-    const valEl = $(id);
-    if (valEl) valEl.textContent = text;
-    const pill = document.querySelector(`#gcode-dash .gc-pill[data-metric="${metric}"]`);
-    if (pill) pill.classList.toggle('changed', chSet.has(metric));
-  };
-  const filPill = $('gd-fil-pill');
-  if (filPill) {
-    const fInfo = item ? resolveSliceFilamentInfo(item.fil ?? 0) : null;
-    if (fInfo) {
-      $('gd-fil-dot').style.background = fInfo.hex;
-      $('gd-fil-txt').textContent = fInfo.label;
-      filPill.title = fInfo.title;
-      filPill.classList.toggle('changed', chSet.has('fil'));
-      filPill.classList.remove('hidden');
-    } else {
-      filPill.classList.add('hidden');
-    }
-  }
-  if (!st) {
-    setPill('speed', 'gd-speed', '--');
-    setPill('flow', 'gd-flow', '--');
-    setPill('width', 'gd-width', '--');
-    setPill('temp', 'gd-temp', '--');
-    setPill('fan', 'gd-fan', '--');
-    setPill('accel', 'gd-accel', '--');
-    renderGcodeRawGloss(null, null);
-    return;
-  }
-  const [sp, fl, lw, tmp, fan, acc] = st;
-  setPill('speed', 'gd-speed', sp > 0 ? `${Math.round(sp)} mm/s` : '--');
-  setPill('flow', 'gd-flow', fl > 0 ? `${fl.toFixed(1)} mm³/s` : '--');
-  setPill('width', 'gd-width', lw > 0 ? `${lw.toFixed(2)} mm` : '--');
-  setPill('temp', 'gd-temp', tmp > 0 ? `${Math.round(tmp)}°C` : '--');
-  setPill('fan', 'gd-fan', `${Math.round(fan)}%`);
-  setPill('accel', 'gd-accel', acc > 0 ? (acc >= 1000 ? `${(acc / 1000).toFixed(acc % 1000 === 0 ? 0 : 1)}k` : `${Math.round(acc)}`) : '--');
-  renderGcodeRawGloss(item, tokInfo);
-}
-
-function buildGcodeChapters(lines) {
-  const chapters = [];
-  let cur = null;
-  const flush = () => {
-    if (!cur || !cur.items.length) { cur = null; return; }
-    chapters.push(cur);
-    cur = null;
-  };
-  const isTransitionTag = (t) => t === 'wipe' || t === 'retract' || t === 'prime' || t === 'zhop' || t === 'travel';
-  const isStrokeTag = (t) => t === 'extrude' || t === 'scarf';
-
-  for (const item of lines || []) {
-    const tag = item.tag || item.kind;
-    if (tag === 'meta' && !item.plain) continue;
-
-    if (isStrokeTag(tag)) {
-      const feat = item.feat || 'Extrusion';
-      if (cur && cur.type === 'stroke' && cur.feat === feat) {
-        cur.items.push(item);
-        cur.moveCount += 1;
-        cur.totalLen += item.len || 0;
-        if (tag === 'scarf') cur.hasScarf = true;
-        if (item.seg > cur.segEnd) cur.segEnd = item.seg;
-        if (item.st?.[0] > 0) {
-          cur.minSpeed = Math.min(cur.minSpeed, item.st[0]);
-          cur.maxSpeed = Math.max(cur.maxSpeed, item.st[0]);
-        }
-      } else {
-        flush();
-        const sp = item.st?.[0] || 0;
-        cur = {
-          id: `ch_${chapters.length}`,
-          type: 'stroke',
-          feat,
-          segStart: item.seg,
-          segEnd: item.seg,
-          moveCount: 1,
-          totalLen: item.len || 0,
-          hasScarf: tag === 'scarf',
-          minSpeed: sp > 0 ? sp : Infinity,
-          maxSpeed: sp > 0 ? sp : 0,
-          items: [item],
-        };
-      }
-      continue;
-    }
-
-    // Keep tiny monotonic step-overs (<1.2mm) & mid-stroke speed/width/accel adjustments grouped inside the current stroke
-    if (cur && cur.type === 'stroke' && (tag === 'step' || tag === 'speed' || tag === 'width' || tag === 'accel' || tag === 'feature')) {
-      if (tag === 'feature' && item.feat && item.feat !== cur.feat) {
-        flush();
-      } else {
-        cur.items.push(item);
-        continue;
-      }
-    }
-
-    if (tag === 'ams') {
-      if (cur && cur.type === 'ams') {
-        cur.items.push(item);
-        if (item.seg > cur.segEnd) cur.segEnd = item.seg;
-        cur.toFil = item.fil ?? cur.toFil;
-      } else {
-        flush();
-        cur = {
-          id: `ch_${chapters.length}`,
-          type: 'ams',
-          fromFil: item.fil ?? 0,
-          toFil: item.fil ?? 0,
-          segStart: item.seg,
-          segEnd: item.seg,
-          items: [item],
-        };
-      }
-      continue;
-    }
-
-    if (isTransitionTag(tag)) {
-      if (cur && cur.type === 'move') {
-        cur.items.push(item);
-        cur.totalLen += item.len || 0;
-        cur.tags.add(tag);
-        if (item.seg > cur.segEnd) cur.segEnd = item.seg;
-      } else {
-        flush();
-        cur = {
-          id: `ch_${chapters.length}`,
-          type: 'move',
-          segStart: item.seg,
-          segEnd: item.seg,
-          totalLen: item.len || 0,
-          tags: new Set([tag]),
-          items: [item],
-        };
-      }
-      continue;
-    }
-
-    if (tag === 'fan' || tag === 'temp') {
-      flush();
-      chapters.push({
-        id: `ch_${chapters.length}`,
-        type: 'setting',
-        tag,
-        title: item.plain,
-        sub: item.sub || '',
-        segStart: item.seg,
-        segEnd: item.seg,
-        items: [item],
-      });
-    }
-  }
-  flush();
-  return chapters;
-}
-
-function summarizeMoveChapter(ch) {
-  const t = ch.tags;
-  const bits = [];
-  if (t.has('wipe')) bits.push('Wipe');
-  if (t.has('retract')) bits.push('retract');
-  if (t.has('zhop')) bits.push('Z-hop');
-  if (t.has('travel')) bits.push('travel');
-  if (t.has('prime') && bits.length < 3) bits.push('prime');
-  let label = bits.length ? bits.join(', ') : 'Travel';
-  label = label.charAt(0).toUpperCase() + label.slice(1);
-  if (ch.totalLen >= 0.5) label += ` · ${ch.totalLen.toFixed(1)} mm`;
-  return label;
-}
-
-function findLineForSeg(segVal) {
-  const lines = gcodeCurrentData?.lines;
-  if (!lines || !lines.length) return null;
-  // O(log N) binary search for the last line with item.seg <= segVal (preferring extrude match!)
-  let lo = 0, hi = lines.length - 1, ans = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lines[mid].seg <= segVal) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  // Walk back a few lines at equal segVal to prefer the actual 'extrude' move over trailing comments/wipes
-  for (let k = ans; k >= 0 && lines[k].seg === segVal; k--) {
-    if (lines[k].kind === 'extrude') return lines[k];
-  }
-  return lines[ans] || lines[0];
-}
-
-function findLineByLn(lnVal) {
-  const lines = gcodeCurrentData?.lines;
-  if (!lines || !lines.length || lnVal == null) return null;
-  let lo = 0, hi = lines.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const v = lines[mid].ln;
-    if (v === lnVal) return lines[mid];
-    if (v < lnVal) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  return null;
-}
-
-// Virtualized viewport state for Raw G-code (renders only ~40 visible DOM rows even on 20,000+ line layers!)
-const rawVirt = {
-  items: [],
-  rowH: 22,
-  start: -1,
-  end: -1,
-  inner: null,
-  activeLn: null,
-  selectedTokIdx: -1,
-};
-
-function findRawVirtIdx(segVal, lnWanted) {
-  const items = rawVirt.items;
-  if (!items.length) return -1;
-  if (lnWanted != null) {
-    let lo = 0, hi = items.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const v = items[mid].ln;
-      if (v === lnWanted) return mid;
-      if (v < lnWanted) lo = mid + 1;
-      else hi = mid - 1;
-    }
-  }
-  let lo = 0, hi = items.length - 1, ans = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (items[mid].seg <= segVal) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  for (let k = ans; k >= 0 && items[k].seg === segVal; k--) {
-    if (items[k].kind === 'extrude') return k;
-  }
-  return ans;
-}
-
-function renderRawViewport(force = false) {
-  if (gcodeMode !== 'raw' || !rawVirt.inner) return;
-  const list = $('gcode-list');
-  const items = rawVirt.items;
-  const rowH = rawVirt.rowH;
-  const viewH = list.clientHeight || 260;
-  const sTop = list.scrollTop;
-  const first = Math.max(0, Math.floor(sTop / rowH) - 10);
-  const last = Math.min(items.length, Math.ceil((sTop + viewH) / rowH) + 12);
-  if (!force && first === rawVirt.start && last === rawVirt.end) return;
-  rawVirt.start = first;
-  rawVirt.end = last;
-
-  const inner = rawVirt.inner;
-  inner.style.transform = `translateY(${first * rowH}px)`;
-  inner.innerHTML = '';
-  gcodeActiveRowEl = null;
-  gcodeSelectedTokEl = null;
-
-  const frag = document.createDocumentFragment();
-  for (let i = first; i < last; i++) {
-    const item = items[i];
-    const row = document.createElement('div');
-    const isRowActive = rawVirt.activeLn === item.ln;
-    row.className = `gc-line kind-${item.kind}${isRowActive ? ' active' : ''}`;
-    row.dataset.ln = String(item.ln);
-    row.dataset.seg = String(item.seg);
-    row.dataset.kind = item.kind;
-    if (isRowActive) gcodeActiveRowEl = row;
-
-    const lnSpan = document.createElement('span');
-    lnSpan.className = 'gc-ln';
-    lnSpan.textContent = String(item.ln);
-    const txtSpan = document.createElement('span');
-    txtSpan.className = 'gc-txt';
-
-    const tokens = tokenizeGcodeLine(item.text);
-    for (let ti = 0; ti < tokens.length; ti++) {
-      const t = tokens[ti];
-      const tokEl = document.createElement('span');
-      const isTokSel = isRowActive && rawVirt.selectedTokIdx === ti;
-      tokEl.className = `gc-tok gc-tok-${t.cls}${isTokSel ? ' selected' : ''}`;
-      tokEl.textContent = t.text;
-      if (isTokSel) gcodeSelectedTokEl = tokEl;
-      tokEl.onclick = (e) => {
-        e.stopPropagation();
-        if (rawVirt.activeLn !== item.ln) {
-          activeGcodeLineLn = item.ln;
-          rawVirt.activeLn = item.ln;
-          rawVirt.selectedTokIdx = -1;
-          updateGcodeDashboard(item, null);
-          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
-          renderRawViewport(true);
-          return;
-        }
-        if (rawVirt.selectedTokIdx === ti) {
-          rawVirt.selectedTokIdx = -1;
-          renderGcodeRawGloss(item, null);
-          renderRawViewport(true);
-          return;
-        }
-        rawVirt.selectedTokIdx = ti;
-        const info = explainGcodeToken(t.text, t.cmd, item);
-        updateGcodeDashboard(item, info ? { tok: t.text, ...info } : null);
-        renderRawViewport(true);
-      };
-      txtSpan.appendChild(tokEl);
-    }
-
-    row.appendChild(lnSpan);
-    row.appendChild(txtSpan);
-    row.onclick = () => {
-      activeGcodeLineLn = item.ln;
-      rawVirt.activeLn = item.ln;
-      rawVirt.selectedTokIdx = -1;
-      updateGcodeDashboard(item, null);
-      setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
-      renderRawViewport(true);
-    };
-    frag.appendChild(row);
-  }
-  inner.appendChild(frag);
-}
-
-function highlightGcodeForSeg(segVal, scrollIntoView = true, targetLn = null) {
-  if (!gcodeOpen || !gcodeCurrentData) return;
-  const lnWanted = targetLn != null ? targetLn : activeGcodeLineLn;
-  const activeItem = (lnWanted != null ? findLineByLn(lnWanted) : null) || findLineForSeg(segVal);
-  if (targetLn == null) {
-    rawVirt.selectedTokIdx = -1;
-    updateGcodeDashboard(activeItem);
-  }
-
-  const list = $('gcode-list');
-  if (gcodeMode === 'raw') {
-    const idx = findRawVirtIdx(segVal, lnWanted);
-    if (idx < 0) return;
-    const item = rawVirt.items[idx];
-    rawVirt.activeLn = item.ln;
-    if (scrollIntoView) {
-      const rowH = rawVirt.rowH;
-      const topY = idx * rowH;
-      const viewH = list.clientHeight || 260;
-      const pad = rowH * 2;
-      if (topY < list.scrollTop + pad) {
-        list.scrollTop = Math.max(0, topY - pad);
-      } else if (topY + rowH > list.scrollTop + viewH - pad) {
-        list.scrollTop = Math.max(0, topY - viewH + pad + rowH);
-      }
-    }
-    renderRawViewport(true);
-    return;
-  }
-
-  // Plain English mode: match exact line number first (so wipe/retract/Z-hop/travel highlight cleanly!), then segVal
-  const chEls = list.querySelectorAll('.gc-chapter');
-  let activeChEl = null;
-  let exactStepEl = null;
-  if (lnWanted != null) {
-    exactStepEl = list.querySelector(`.gc-step[data-ln="${lnWanted}"]`);
-    if (exactStepEl) {
-      activeChEl = exactStepEl.closest('.gc-chapter');
-    } else {
-      const chMatch = gcodeChapters.find((c) => c.items.some((it) => it.ln === lnWanted));
-      if (chMatch) activeChEl = list.querySelector(`.gc-chapter[data-cid="${chMatch.id}"]`);
-    }
-  }
-  if (!activeChEl) {
-    for (const el of chEls) {
-      const s0 = +el.dataset.segStart;
-      const s1 = +el.dataset.segEnd;
-      if (segVal >= s0 && segVal <= s1) {
-        activeChEl = el;
-        if (el.dataset.type === 'stroke') break;
-      } else if (s0 <= segVal) {
-        activeChEl = el;
-      }
-    }
-  }
-  if (!activeChEl && chEls.length) activeChEl = chEls[0];
-  list.querySelectorAll('.gc-chapter.active').forEach((x) => { if (x !== activeChEl) x.classList.remove('active'); });
-  list.querySelectorAll('.gc-step.active').forEach((x) => x.classList.remove('active'));
-  let scrollTarget = activeChEl;
-  if (activeChEl) {
-    activeChEl.classList.add('active');
-    if (exactStepEl) {
-      exactStepEl.classList.add('active');
-      scrollTarget = exactStepEl;
-    } else {
-      const steps = activeChEl.querySelectorAll('.gc-step');
-      if (steps.length) {
-        let bestStep = null;
-        for (const stEl of steps) {
-          const s = +stEl.dataset.seg;
-          if (s === segVal && stEl.dataset.kind === 'extrude') { bestStep = stEl; break; }
-          if (s <= segVal) bestStep = stEl;
-        }
-        if (bestStep) {
-          bestStep.classList.add('active');
-          scrollTarget = bestStep;
-        }
-      }
-    }
-  }
-  if (scrollIntoView && scrollTarget) scrollListChildIntoView(list, scrollTarget);
-}
-
-function updateGcodeModeUi() {
-  document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.gcmode === gcodeMode);
-  });
-  $('btn-gcode-expand-all')?.classList.toggle('hidden', gcodeMode !== 'plain');
-  $('lbl-gcode-moves')?.classList.toggle('hidden', gcodeMode !== 'raw');
-  $('gcode-list')?.classList.toggle('raw-mode', gcodeMode === 'raw');
-  const expBtn = $('btn-gcode-expand-all');
-  if (expBtn && gcodeMode === 'plain') {
-    const expandable = gcodeChapters.filter((c) => c.type !== 'setting').length;
-    const allOpen = expandable > 0 && gcodeExpandedChapters.size >= expandable;
-    expBtn.textContent = allOpen ? 'Collapse' : 'Expand all';
-  }
-}
-
-const GC_CHEV_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
-
-function renderGcodeLines(opts = {}) {
-  const list = $('gcode-list');
-  const preserveScroll = !!opts.preserveScroll;
-  const anchorId = opts.anchorChapterId || null;
-  const prevScrollTop = list.scrollTop;
-  let anchorOffset = null;
-  if (preserveScroll && anchorId) {
-    const prevAnchor = list.querySelector(`.gc-chapter[data-cid="${anchorId}"]`);
-    if (prevAnchor) {
-      anchorOffset = prevAnchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
-    }
-  }
-
-  list.innerHTML = '';
-  gcodeActiveRowEl = null;
-  gcodeSelectedTokEl = null;
-  if (!gcodeCurrentData || !gcodeCurrentData.lines?.length) {
-    gcodeChapters = [];
-    updateGcodeDashboard(null);
-    updateGcodeModeUi();
-    list.innerHTML = '<div class="muted" style="padding:10px">No G-code lines for this layer.</div>';
-    return;
-  }
-
-  if (gcodeMode === 'raw') {
-    updateGcodeModeUi();
-    rawVirt.items = gcodeMovesOnly
-      ? gcodeCurrentData.lines.filter((it) => it.kind === 'extrude' || it.kind === 'feature')
-      : gcodeCurrentData.lines;
-    rawVirt.rowH = window.innerWidth <= 900 ? 28 : 22;
-    rawVirt.start = -1;
-    rawVirt.end = -1;
-    const spacer = document.createElement('div');
-    spacer.className = 'gc-raw-spacer';
-    spacer.style.height = `${rawVirt.items.length * rawVirt.rowH}px`;
-    const inner = document.createElement('div');
-    inner.className = 'gc-raw-inner';
-    spacer.appendChild(inner);
-    rawVirt.inner = inner;
-    list.appendChild(spacer);
-    list.onscroll = () => { if (gcodeMode === 'raw') renderRawViewport(false); };
-    if (preserveScroll) {
-      list.scrollTop = prevScrollTop;
-      highlightGcodeForSeg(activeLayerProg, false);
-    } else {
-      highlightGcodeForSeg(activeLayerProg, true);
-    }
-    return;
-  }
-  rawVirt.inner = null;
-  list.onscroll = null;
-
-  // Plain-English Collapsible Chapters Mode
-  gcodeChapters = buildGcodeChapters(gcodeCurrentData.lines);
-  updateGcodeModeUi();
-  const frag = document.createDocumentFragment();
-
-  for (const ch of gcodeChapters) {
-    const chEl = document.createElement('div');
-    chEl.className = `gc-chapter type-${ch.type}`;
-    chEl.dataset.cid = ch.id;
-    chEl.dataset.segStart = String(ch.segStart);
-    chEl.dataset.segEnd = String(ch.segEnd);
-    chEl.dataset.type = ch.type;
-
-    const isOpen = gcodeExpandedChapters.has(ch.id);
-    const head = document.createElement('div');
-    head.className = 'gc-ch-head';
-
-    if (ch.type === 'stroke') {
-      const spTxt = ch.maxSpeed > 0
-        ? (Math.abs(ch.maxSpeed - ch.minSpeed) >= 12
-          ? `${Math.round(ch.minSpeed)}–${Math.round(ch.maxSpeed)} mm/s`
-          : `${Math.round(ch.maxSpeed)} mm/s`)
-        : '';
-      const subBits = [`${ch.moveCount} ${ch.moveCount === 1 ? 'move' : 'moves'}`];
-      if (ch.totalLen >= 0.1) subBits.push(`${ch.totalLen.toFixed(1)} mm`);
-      if (spTxt) subBits.push(spTxt);
-      head.innerHTML = `
-        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
-        <span class="gc-ch-dot" style="background:${featColorForName(ch.feat)}"></span>
-        <div class="gc-ch-main">
-          <div class="gc-ch-title-row">
-            <span class="gc-ch-title">${escHtml(ch.feat)}</span>
-            ${ch.hasScarf ? '<span class="gc-scarf-tag">Scarf</span>' : ''}
-          </div>
-          <div class="gc-ch-sub">${escHtml(subBits.join(' · '))}</div>
-        </div>
-      `;
-    } else if (ch.type === 'move') {
-      const icon = ch.tags.has('wipe') || ch.tags.has('retract') ? '↩' : (ch.tags.has('zhop') ? '⤴' : '↗');
-      head.innerHTML = `
-        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
-        <span class="gc-ch-icon">${icon}</span>
-        <div class="gc-ch-main">
-          <div class="gc-ch-title-row"><span class="gc-ch-title">${escHtml(summarizeMoveChapter(ch))}</span></div>
-          <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · no extrusion</div>
-        </div>
-      `;
-    } else if (ch.type === 'ams') {
-      const fInfo = resolveSliceFilamentInfo(ch.toFil);
-      head.innerHTML = `
-        <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
-        <span class="gc-ch-dot" style="background:${fInfo?.hex || '#c586ff'}"></span>
-        <div class="gc-ch-main">
-          <div class="gc-ch-title-row"><span class="gc-ch-title">AMS Swap → ${escHtml(fInfo?.label || `Filament #${(ch.toFil ?? 0) + 1}`)}</span></div>
-          <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · cut, flush &amp; wipe</div>
-        </div>
-      `;
-    } else {
-      const icon = ch.tag === 'fan' ? '🌀' : '🌡';
-      head.innerHTML = `
-        <span class="gc-ch-chev empty"></span>
-        <span class="gc-ch-icon">${icon}</span>
-        <div class="gc-ch-main">
-          <div class="gc-ch-title-row"><span class="gc-ch-title">${escHtml(ch.title)}</span></div>
-          ${ch.sub ? `<div class="gc-ch-sub">${escHtml(ch.sub)}</div>` : ''}
-        </div>
-      `;
-    }
-
-    head.onclick = (e) => {
-      // Clicking the disclosure chevron directly toggles the drawer in-place without jumping scroll
-      if (ch.type !== 'setting' && e.target.closest('.gc-ch-chev')) {
-        if (gcodeExpandedChapters.has(ch.id)) {
-          gcodeExpandedChapters.delete(ch.id);
-          if (gcodeAutoOpenedChapterId === ch.id) gcodeAutoOpenedChapterId = null;
-        } else {
-          gcodeExpandedChapters.add(ch.id);
-        }
-        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
-        return;
-      }
-      // Clicking the chapter body ALWAYS moves the nozzle & timeline to the start of this chapter!
-      const firstItem = ch.items.find((it) => it.plain) || ch.items[0];
-      if (!firstItem) return;
-      const alreadyOnThisCh = activeGcodeLineLn != null && ch.items.some((it) => it.ln === activeGcodeLineLn);
-      if (ch.type !== 'setting' && alreadyOnThisCh && gcodeExpandedChapters.has(ch.id)) {
-        gcodeExpandedChapters.delete(ch.id);
-        if (gcodeAutoOpenedChapterId === ch.id) gcodeAutoOpenedChapterId = null;
-        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
-        return;
-      }
-      activeGcodeLineLn = firstItem.ln;
-      updateGcodeDashboard(firstItem);
-      setLayerProgression(firstItem.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: firstItem });
-      if (ch.type !== 'setting' && !gcodeExpandedChapters.has(ch.id)) {
-        if (gcodeAutoOpenedChapterId && gcodeAutoOpenedChapterId !== ch.id) {
-          gcodeExpandedChapters.delete(gcodeAutoOpenedChapterId);
-        }
-        gcodeExpandedChapters.add(ch.id);
-        gcodeAutoOpenedChapterId = ch.id;
-        renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
-      } else {
-        highlightGcodeForSeg(firstItem.seg, false, firstItem.ln);
-      }
-    };
-    chEl.appendChild(head);
-
-    if (isOpen && ch.type !== 'setting') {
-      const body = document.createElement('div');
-      body.className = 'gc-ch-body';
-      // Window giant chapters (>180 steps, e.g. dense 5,000-move infill!) around the active step so DOM stays ultra-fast!
-      const validItems = ch.items.filter((it) => it.plain);
-      const MAX_WIN = 180;
-      let winStart = 0;
-      let winEnd = validItems.length;
-      if (validItems.length > MAX_WIN && !ch._showAllSteps) {
-        let centerIdx = 0;
-        if (activeGcodeLineLn != null) {
-          const found = validItems.findIndex((it) => it.ln === activeGcodeLineLn);
-          if (found >= 0) centerIdx = found;
-        } else if (activeLayerProg >= ch.segStart && activeLayerProg <= ch.segEnd) {
-          const found = validItems.findIndex((it) => it.seg >= activeLayerProg);
-          if (found >= 0) centerIdx = found;
-        }
-        winStart = Math.max(0, centerIdx - Math.floor(MAX_WIN * 0.4));
-        winEnd = Math.min(validItems.length, winStart + MAX_WIN);
-        winStart = Math.max(0, winEnd - MAX_WIN);
-      }
-      if (winStart > 0) {
-        const btnPrev = document.createElement('button');
-        btnPrev.type = 'button';
-        btnPrev.className = 'gc-more-btn';
-        btnPrev.textContent = `Show all ${validItems.length.toLocaleString()} steps (${winStart} earlier hidden)`;
-        btnPrev.onclick = (e) => {
-          e.stopPropagation();
-          ch._showAllSteps = true;
-          renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
-        };
-        body.appendChild(btnPrev);
-      }
-      for (let wi = winStart; wi < winEnd; wi++) {
-        const item = validItems[wi];
-        const stEl = document.createElement('div');
-        stEl.className = `gc-step tag-${item.tag || item.kind}`;
-        stEl.dataset.ln = String(item.ln);
-        stEl.dataset.seg = String(item.seg);
-        stEl.dataset.kind = item.kind;
-        stEl.innerHTML = `
-          <div class="gc-step-top">
-            <span class="gc-step-title">${escHtml(item.plain)}</span>
-            <span class="gc-step-ln">#${item.ln}</span>
-          </div>
-          ${item.sub ? `<div class="gc-step-sub">${escHtml(item.sub)}</div>` : ''}
-          <div class="gc-step-raw hidden">${escHtml(item.text)}</div>
-        `;
-        stEl.onclick = (e) => {
-          e.stopPropagation();
-          const rawEl = stEl.querySelector('.gc-step-raw');
-          if (rawEl) rawEl.classList.toggle('hidden');
-          activeGcodeLineLn = item.ln;
-          updateGcodeDashboard(item);
-          setLayerProgression(item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: item });
-          highlightGcodeForSeg(item.seg, false, item.ln);
-        };
-        body.appendChild(stEl);
-      }
-      if (winEnd < validItems.length) {
-        const btnMore = document.createElement('button');
-        btnMore.type = 'button';
-        btnMore.className = 'gc-more-btn';
-        btnMore.textContent = `Show remaining ${(validItems.length - winEnd).toLocaleString()} steps`;
-        btnMore.onclick = (e) => {
-          e.stopPropagation();
-          ch._showAllSteps = true;
-          renderGcodeLines({ preserveScroll: true, anchorChapterId: ch.id });
-        };
-        body.appendChild(btnMore);
-      }
-      chEl.appendChild(body);
-    }
-
-    frag.appendChild(chEl);
-  }
-
-  list.appendChild(frag);
-  if (preserveScroll) {
-    list.scrollTop = prevScrollTop;
-    if (anchorId && anchorOffset !== null) {
-      const newAnchor = list.querySelector(`.gc-chapter[data-cid="${anchorId}"]`);
-      if (newAnchor) {
-        const curOffset = newAnchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
-        list.scrollTop += (curOffset - anchorOffset);
-      }
-    }
-    highlightGcodeForSeg(activeLayerProg, false);
-  } else {
-    highlightGcodeForSeg(activeLayerProg, true);
-  }
-}
-
-async function loadGcodeForActiveLayer() {
-  if (!gcodeOpen || !sliceMeta) return;
-  const layers = getLayerList();
-  const lay = layers[activeLayerIdx];
-  if (!lay) return;
-  const startPlateKey = loadedPlateKey;
-  const ck = `${startPlateKey}|${lay.layer}`;
-  gcodeExpandedChapters.clear();
-  gcodeAutoOpenedChapterId = null;
-  activeGcodeLineLn = null;
-  if (gcodeCache.has(ck)) {
-    gcodeCurrentData = gcodeCache.get(ck);
-    renderGcodeLines();
-    return;
-  }
-  $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">Loading G-code...</div>';
-  const r = await fetch(`/api/slice/layer/${lay.layer}/gcode`);
-  if (!r.ok || loadedPlateKey !== startPlateKey) {
-    if (loadedPlateKey === startPlateKey) $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">G-code unavailable for this layer.</div>';
-    return;
-  }
-  const data = await r.json();
-  if (loadedPlateKey !== startPlateKey) return;
-  if (Array.isArray(data?.lines)) {
-    for (let i = 0; i < data.lines.length; i++) data.lines[i]._idx = i;
-  }
-  gcodeCache.set(ck, data);
-  // Guard in case user scrubbed to another layer while fetching
-  if (getLayerList()[activeLayerIdx]?.layer !== lay.layer) return;
-  gcodeCurrentData = data;
-  renderGcodeLines();
-}
-
-function getSteppableGcodeItems() {
-  if (!gcodeCurrentData?.lines?.length) return [];
-  if (gcodeMode === 'raw') {
-    return gcodeCurrentData.lines
-      .filter((it) => !gcodeMovesOnly || it.kind === 'extrude' || it.kind === 'feature')
-      .map((item) => ({ item, ch: null }));
-  }
-  if (!gcodeChapters.length) gcodeChapters = buildGcodeChapters(gcodeCurrentData.lines);
-  const out = [];
-  for (const ch of gcodeChapters) {
-    for (const item of ch.items) {
-      if (item.plain) out.push({ item, ch });
-    }
-  }
-  return out;
-}
-
-async function stepGcode(delta) {
-  if (!gcodeOpen) {
-    setLayerProgression(activeLayerProg + delta, { trackNozzle: true });
-    return;
-  }
-  if (!gcodeCurrentData) await loadGcodeForActiveLayer();
-  const steps = getSteppableGcodeItems();
-  const layers = getLayerList();
-  if (!steps.length) return;
-
-  let curIdx = -1;
-  if (activeGcodeLineLn != null) {
-    curIdx = steps.findIndex((s) => s.item.ln === activeGcodeLineLn);
-  }
-  if (curIdx < 0) {
-    const matched = findLineForSeg(activeLayerProg);
-    if (matched) curIdx = steps.findIndex((s) => s.item.ln === matched.ln);
-    if (curIdx < 0) {
-      curIdx = steps.findIndex((s) => s.item.seg >= activeLayerProg);
-      if (curIdx < 0) curIdx = steps.length - 1;
-    }
-  }
-
-  const nextIdx = curIdx + (delta >= 0 ? 1 : -1);
-  // Seamless cross-layer stepping when stepping past the end or before the start of a layer!
-  if (nextIdx >= steps.length) {
-    if (activeLayerIdx + 1 < layers.length) {
-      await setActiveLayerIndex(activeLayerIdx + 1, { prog: 0 });
-      await loadGcodeForActiveLayer();
-      const nextSteps = getSteppableGcodeItems();
-      if (nextSteps.length) {
-        const first = nextSteps[0];
-        activeGcodeLineLn = first.item.ln;
-        if (gcodeMode === 'plain' && first.ch && first.ch.type !== 'setting') {
-          gcodeExpandedChapters.add(first.ch.id);
-          gcodeAutoOpenedChapterId = first.ch.id;
-          renderGcodeLines();
-        }
-        updateGcodeDashboard(first.item);
-        setLayerProgression(first.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: first.item });
-        highlightGcodeForSeg(first.item.seg, true, first.item.ln);
-      }
-      toast(`Layer ${layers[activeLayerIdx].layer}`, 1100);
-    } else {
-      toast('End of print', 1100);
-    }
-    return;
-  }
-  if (nextIdx < 0) {
-    if (activeLayerIdx > 0) {
-      await setActiveLayerIndex(activeLayerIdx - 1);
-      await loadGcodeForActiveLayer();
-      const prevSteps = getSteppableGcodeItems();
-      if (prevSteps.length) {
-        const last = prevSteps[prevSteps.length - 1];
-        activeGcodeLineLn = last.item.ln;
-        if (gcodeMode === 'plain' && last.ch && last.ch.type !== 'setting') {
-          gcodeExpandedChapters.add(last.ch.id);
-          gcodeAutoOpenedChapterId = last.ch.id;
-          renderGcodeLines();
-        }
-        updateGcodeDashboard(last.item);
-        setLayerProgression(last.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: last.item });
-        highlightGcodeForSeg(last.item.seg, true, last.item.ln);
-      }
-      toast(`Layer ${layers[activeLayerIdx].layer}`, 1100);
-    } else {
-      toast('Start of print', 1100);
-    }
-    return;
-  }
-
-  const target = steps[nextIdx];
-  activeGcodeLineLn = target.item.ln;
-  gcodeGlossDismissed = false;
-  if (gcodeMode === 'plain' && target.ch && target.ch.type !== 'setting') {
-    if (!gcodeExpandedChapters.has(target.ch.id)) {
-      if (gcodeAutoOpenedChapterId && gcodeAutoOpenedChapterId !== target.ch.id) {
-        gcodeExpandedChapters.delete(gcodeAutoOpenedChapterId);
-      }
-      gcodeExpandedChapters.add(target.ch.id);
-      gcodeAutoOpenedChapterId = target.ch.id;
-      renderGcodeLines({ preserveScroll: true });
-    }
-  }
-  updateGcodeDashboard(target.item);
-  setLayerProgression(target.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: target.item });
-  highlightGcodeForSeg(target.item.seg, true, target.item.ln);
-}
-
 function visibleCanvasInsets(worldKind = 'print') {
   const isMob = window.innerWidth <= 900 || (window.matchMedia('(pointer: coarse)').matches && window.innerHeight <= 520);
   const isMobLandscape = isMob && window.innerWidth > window.innerHeight && window.innerHeight <= 520;
@@ -3671,7 +1410,7 @@ function visibleCanvasInsets(worldKind = 'print') {
   let right = hasRails ? 48 : 16;
   let bottom = (hasRails ? (isMob ? 74 : 56) : (hudHidden ? 16 : (isMob ? 52 : 24))) + barBottomPad + extraBottom;
   const left = 14;
-  if (gcodeOpen && !$('gcode-panel')?.classList.contains('hidden')) {
+  if (gcodeInspector.isOpen() && !$('gcode-panel')?.classList.contains('hidden')) {
     const gp = $('gcode-panel');
     if (isMob && !isMobLandscape) {
       const gh = gp ? gp.getBoundingClientRect().height : layoutH * 0.40;
@@ -3682,351 +1421,6 @@ function visibleCanvasInsets(worldKind = 'print') {
     }
   }
   return { left, right, top, bottom };
-}
-
-function buildTransitionTrailForItem(item) {
-  if (!item || !Array.isArray(item.pos) || !gcodeCurrentData?.lines?.length) return null;
-  const tag = item.tag || item.kind;
-  if (tag !== 'wipe' && tag !== 'zhop' && tag !== 'travel' && tag !== 'ams') return null;
-  const lines = gcodeCurrentData.lines;
-  const idx = typeof item._idx === 'number' ? item._idx : lines.findIndex((l) => l.ln === item.ln);
-  if (idx <= 0) return null;
-  for (let k = idx - 1; k >= 0; k--) {
-    const prev = lines[k];
-    if (Array.isArray(prev.pos) && prev.pos.length >= 3) {
-      const d = Math.hypot(item.pos[0] - prev.pos[0], item.pos[1] - prev.pos[1], item.pos[2] - prev.pos[2]);
-      if (d > 0.05) return [prev.pos, item.pos];
-      return null;
-    }
-  }
-  return null;
-}
-
-function setLayerProgression(segVal, opts = {}) {
-  const prevProg = activeLayerProg;
-  activeLayerProg = Math.max(0, Math.min(activeLayerSegMax, Math.round(segVal)));
-  if (!opts.fromGcodeClick) activeGcodeLineLn = null;
-  renderProgTrack();
-  if (printView.slice3d) {
-    const ni = opts.nozzleItem || null;
-    if (ni) {
-      printView._nozzlePoseOverride = {
-        pos: ni.pos || null,
-        retracted: !!ni.ret,
-        forceVisible: true,
-        tag: ni.tag || ni.kind || '',
-        trail: buildTransitionTrailForItem(ni),
-      };
-    } else {
-      printView._nozzlePoseOverride = null;
-    }
-    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-    if (opts.trackNozzle) {
-      const dirSign = activeLayerProg < prevProg ? -1 : 1;
-      printView.panToNozzle(activeLayerIdx, activeLayerProg, {
-        dirSign,
-        overridePosMm: ni?.pos || null,
-      });
-    }
-  }
-  if (!opts.fromGcodeClick) highlightGcodeForSeg(activeLayerProg, true);
-  renderContextChip();
-  if (opts.sync !== false) {
-    pushStateDebounced({ seg_in_layer: activeLayerProg < activeLayerSegMax ? activeLayerProg : null }, 250);
-  }
-}
-
-// Precision Vertical Layer Scrubber (dual-handle min/max range + adaptive gears!)
-const vLayerScrub = {
-  dragging: false,
-  which: 'top', // 'top' (active layer) | 'min' (bottom cut)
-  hovering: false,
-  flash: false,
-  flashTimer: null,
-  fineVal: 0,
-  lastY: 0,
-  anchorX: 0,
-  pullPx: 0,
-  isFine: false,
-  gearLabel: '',
-};
-
-function flashVLayerTooltip(ms = 1300) {
-  vLayerScrub.flash = true;
-  clearTimeout(vLayerScrub.flashTimer);
-  renderVLayerTrack();
-  vLayerScrub.flashTimer = setTimeout(() => {
-    vLayerScrub.flash = false;
-    renderVLayerTrack();
-  }, ms);
-}
-
-function resetVLayerZoom() {
-  vLayerScrub.pullPx = 0;
-  vLayerScrub.isFine = false;
-  vLayerScrub.gearLabel = '';
-}
-
-function renderVLayerPinTicks() {
-  const host = $('v-layer-pin-ticks');
-  if (!host) return;
-  host.innerHTML = '';
-  const layers = getLayerList();
-  const maxIdx = layers.length - 1;
-  if (maxIdx <= 0) return;
-  const activePl = state?.active_plate_id;
-  const layerMap = new Map(); // layerNum -> 'human' | 'agent'
-  for (const pin of state?.pins || []) {
-    if (pin.mode !== 'print' && pin.mode !== 'slice') continue;
-    if (pin.plate_id && activePl && pin.plate_id !== activePl) continue;
-    if (pin.layer == null) continue;
-    if (!layerMap.has(pin.layer) || pin.author === 'human') {
-      layerMap.set(pin.layer, pin.author === 'agent' ? 'agent' : 'human');
-    }
-  }
-  for (const [ln, author] of layerMap.entries()) {
-    const idx = layers.findIndex((l) => l.layer === ln);
-    if (idx < 0) continue;
-    const pct = Math.max(0, Math.min(100, (idx / maxIdx) * 100));
-    const tick = document.createElement('div');
-    tick.className = `v-layer-pin-tick${author === 'agent' ? ' agent' : ''}`;
-    tick.style.bottom = `${pct.toFixed(3)}%`;
-    host.appendChild(tick);
-  }
-}
-
-function renderVLayerTrack() {
-  const layers = getLayerList();
-  const maxIdx = Math.max(0, layers.length - 1);
-  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
-  const clampedTop = Math.max(0, Math.min(maxIdx, activeLayerIdx));
-  const clampedMin = isSingle ? 0 : Math.max(0, Math.min(clampedTop, activeMinLayerIdx));
-  const topPct = maxIdx <= 0 ? 100 : (clampedTop / maxIdx) * 100;
-  const minPct = maxIdx <= 0 ? 0 : (clampedMin / maxIdx) * 100;
-  const fill = $('v-layer-fill');
-  const thumb = $('v-layer-thumb');
-  const thumbMin = $('v-layer-thumb-min');
-  if (fill) {
-    fill.style.bottom = `${minPct.toFixed(3)}%`;
-    fill.style.height = `${Math.max(0, topPct - minPct).toFixed(3)}%`;
-  }
-  if (thumb) {
-    thumb.style.bottom = `${topPct.toFixed(3)}%`;
-    thumb.classList.toggle('is-active-handle', vLayerScrub.which !== 'min');
-  }
-  if (thumbMin) {
-    thumbMin.style.bottom = `${minPct.toFixed(3)}%`;
-    thumbMin.classList.toggle('hidden', isSingle || maxIdx <= 0);
-    thumbMin.classList.toggle('is-active-handle', vLayerScrub.which === 'min');
-  }
-
-  const isFine = vLayerScrub.dragging && vLayerScrub.isFine;
-  const railEl = $('slice-v-rail');
-  railEl?.classList.toggle('is-zoomed', isFine);
-  railEl?.classList.toggle('single-layer', isSingle);
-
-  const tether = $('v-layer-tether');
-  const badge = $('v-layer-badge');
-  if (!tether || !badge) return;
-  const lay = layers[clampedTop];
-  const minLay = layers[clampedMin];
-  const last = layers[maxIdx];
-  const editingMin = vLayerScrub.dragging && vLayerScrub.which === 'min' && !isSingle;
-  const focusPct = editingMin ? minPct : topPct;
-  const lbl = editingMin
-    ? `Cut L${minLay?.layer ?? 1}–${lay?.layer ?? 1}`
-    : ((!isSingle && clampedMin > 0 && minLay && lay)
-      ? `L${minLay.layer}–${lay.layer} / ${last?.layer ?? layers.length}`
-      : (lay ? `L${lay.layer} / ${last?.layer ?? layers.length}` : 'L1'));
-
-  const isMob = isMobileViewport();
-  if (isFine) {
-    const clampedPull = Math.min(170, vLayerScrub.pullPx);
-    tether.style.bottom = `${focusPct.toFixed(3)}%`;
-    tether.style.width = `${Math.round(clampedPull)}px`;
-    tether.classList.remove('hidden');
-    badge.textContent = `${vLayerScrub.gearLabel} · ${lbl}`;
-    badge.style.bottom = `${Math.max(8, Math.min(92, focusPct)).toFixed(2)}%`;
-    badge.style.right = `${Math.round(clampedPull + (isMob ? 58 : 24))}px`;
-    badge.classList.remove('hidden');
-  } else if (vLayerScrub.dragging || vLayerScrub.flash || (!isMob && vLayerScrub.hovering)) {
-    tether.classList.add('hidden');
-    badge.textContent = lbl;
-    badge.style.bottom = `${Math.max(6, Math.min(94, focusPct)).toFixed(2)}%`;
-    badge.style.right = isMob ? '66px' : '';
-    badge.classList.remove('hidden');
-  } else {
-    tether.classList.add('hidden');
-    badge.classList.add('hidden');
-  }
-}
-
-function setMinLayerIndex(minIdx) {
-  const layers = getLayerList();
-  if (!layers.length) return;
-  const clamped = Math.max(0, Math.min(activeLayerIdx, Math.round(minIdx || 0)));
-  activeMinLayerIdx = clamped;
-  if (printView.slice3d) {
-    printView.setSlice3DMinLayerIndex(clamped);
-    scheduleRegionPatchFetch(200);
-  }
-  updateLayerReadouts();
-  renderVLayerTrack();
-}
-
-function scheduleRegionPatchFetch(delayMs = 180) {
-  clearTimeout(regionPatchTimer);
-  if (regionPatchAbort) {
-    try { regionPatchAbort.abort(); } catch (_) {}
-    regionPatchAbort = null;
-  }
-  if (!printView.slice3d?.hdr?.simplified || state?.world !== 'print' || state?.plate_view === '3d_model') {
-    printView.clearRegionPatch?.();
-    return;
-  }
-  const mySeq = ++regionPatchSeq;
-  regionPatchTimer = setTimeout(async () => {
-    if (mySeq !== regionPatchSeq || !printView.slice3d?.hdr?.simplified) return;
-    const q = printView.getVisibleSliceRegionQuery?.();
-    if (!q) {
-      printView.clearRegionPatch?.();
-      return;
-    }
-    if (printView.isRegionPatchCovering?.(q)) return;
-    const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-    const maxSegs = isMob ? 150000 : 320000;
-    const camQs = (q.camPos && q.camDir)
-      ? `&cx=${q.camPos[0]}&cy=${q.camPos[1]}&cz=${q.camPos[2]}&dx=${q.camDir[0]}&dy=${q.camDir[1]}&dz=${q.camDir[2]}`
-        + ((q.camRight && q.camUp) ? `&rx=${q.camRight[0]}&ry=${q.camRight[1]}&rz=${q.camRight[2]}&ux=${q.camUp[0]}&uy=${q.camUp[1]}&uz=${q.camUp[2]}&fov=${q.fov}&asp=${q.aspect}` : '')
-        + (q.near > 0 ? `&near=${q.near}` : '')
-      : '';
-    const url = `/api/slice/region?x0=${q.x0}&y0=${q.y0}&x1=${q.x1}&y1=${q.y1}&lmin=${q.lmin}&lmax=${q.lmax}&interior=${q.includeInterior ? 1 : 0}&max_segs=${maxSegs}${camQs}`;
-    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    regionPatchAbort = ac;
-    try {
-      const r = await fetch(url, ac ? { signal: ac.signal } : undefined);
-      if (!r.ok || mySeq !== regionPatchSeq) return;
-      const ab = await r.arrayBuffer();
-      if (mySeq !== regionPatchSeq || !printView.slice3d) return;
-      printView.applyRegionPatch3D(ab, { camPos: q.camPos || null, camDir: q.camDir || null, visSpan: q.visSpan || null, near: q.near ?? null });
-    } catch (_) {
-      // Ignore abort / transient errors
-    } finally {
-      if (regionPatchAbort === ac) regionPatchAbort = null;
-    }
-  }, delayMs);
-}
-
-function scheduleRawActiveLayerFetch(lay, immediate = false) {
-  clearTimeout(rawLayerFetchTimer);
-  if (!lay || !printView.slice3d?.hdr?.simplified) return;
-  const cacheKey = `${rawLayerCacheKey}|${lay.layer}`;
-  const applyBuf = (ab) => {
-    const curLay = getLayerList()[activeLayerIdx];
-    if (!curLay || curLay.layer !== lay.layer || !printView.slice3d) return;
-    const res = printView.applyRawActiveLayer3D(lay.layer, ab);
-    if (res) {
-      activeLayerSegMax = res.count;
-      activeLayerProg = res.segInLayer;
-      paintProgMinimap();
-      renderProgTrack();
-      renderContextChip();
-    }
-  };
-  const prefetchNeighbors = (centerIdx) => {
-    const list = getLayerList();
-    const myKey = rawLayerCacheKey;
-    for (const delta of [-1, -2, 1]) {
-      const ni = centerIdx + delta;
-      if (ni < 0 || ni >= list.length) continue;
-      const nlay = list[ni];
-      const nck = `${myKey}|${nlay.layer}`;
-      if (rawLayerCache.has(nck)) continue;
-      fetch(`/api/slice/layer/${encodeURIComponent(nlay.layer)}/3d`)
-        .then((r) => (r.ok ? r.arrayBuffer() : null))
-        .then((ab) => {
-          if (!ab || myKey !== rawLayerCacheKey) return;
-          if (rawLayerCache.size >= 48) {
-            const oldest = rawLayerCache.keys().next().value;
-            if (oldest != null) rawLayerCache.delete(oldest);
-          }
-          rawLayerCache.set(nck, ab);
-        })
-        .catch((err) => { console.warn('loadPrintWorld failed:', err); });
-    }
-  };
-  if (rawLayerCache.has(cacheKey)) {
-    applyBuf(rawLayerCache.get(cacheKey));
-    prefetchNeighbors(activeLayerIdx);
-    return;
-  }
-  const mySeq = ++rawLayerFetchSeq;
-  const myKey = rawLayerCacheKey;
-  const run = async () => {
-    try {
-      const r = await fetch(`/api/slice/layer/${encodeURIComponent(lay.layer)}/3d`);
-      if (!r.ok || mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
-      const ab = await r.arrayBuffer();
-      if (mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
-      if (rawLayerCache.size >= 48) {
-        const oldest = rawLayerCache.keys().next().value;
-        if (oldest != null) rawLayerCache.delete(oldest);
-      }
-      rawLayerCache.set(cacheKey, ab);
-      applyBuf(ab);
-      prefetchNeighbors(activeLayerIdx);
-    } catch (_) {}
-  };
-  if (immediate) run();
-  else rawLayerFetchTimer = setTimeout(run, 90);
-}
-
-async function setActiveLayerIndex(idx, opts = {}) {
-  const layers = getLayerList();
-  if (!layers.length) return;
-  activeLayerIdx = Math.max(0, Math.min(layers.length - 1, idx));
-  if (activeMinLayerIdx > activeLayerIdx) {
-    activeMinLayerIdx = activeLayerIdx;
-  }
-  const lay = layers[activeLayerIdx];
-  updateLayerReadouts();
-  renderVLayerTrack();
-
-  activeLayerSegMax = lay.count || 0;
-  activeLayerProg = opts.prog != null ? Math.max(0, Math.min(activeLayerSegMax, opts.prog)) : activeLayerSegMax;
-  resetProgZoom();
-  paintProgMinimap();
-  renderProgTrack();
-
-  if (printView.slice3d) {
-    printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg, { avoidClipping: opts.avoidClipping !== false });
-    if (printView.slice3d.hdr?.simplified) {
-      scheduleRawActiveLayerFetch(lay, Boolean(opts.immediateRaw || gcodeOpen));
-      scheduleRegionPatchFetch(220);
-    }
-  }
-  if (gcodeOpen) loadGcodeForActiveLayer();
-  renderContextChip();
-  if (opts.sync !== false) {
-    pushStateDebounced({ layer: lay.layer, seg_in_layer: activeLayerProg < activeLayerSegMax ? activeLayerProg : null });
-  }
-}
-
-function setGcodeOpen(open, sync = true) {
-  const canOpen = !!(state?.world === 'print' && sliceMeta);
-  gcodeOpen = !!open && canOpen;
-  $('gcode-panel').classList.toggle('hidden', !gcodeOpen);
-  $('stage').classList.toggle('gcode-open', gcodeOpen);
-  $('btn-gcode-toggle').classList.toggle('active', gcodeOpen);
-  printView.setNozzleKeepVisibleAtEnd(gcodeOpen);
-  if (!gcodeOpen) printView.setNozzlePose(null);
-  if (gcodeOpen) loadGcodeForActiveLayer();
-  if (sync) pushState({ gcode_open: gcodeOpen });
-  // Floating overlay never resizes WebGL canvas — repaint timeline minimap & keep Safari full-bleed intact
-  setTimeout(() => {
-    syncViewportHeight();
-    if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
-  }, 180);
 }
 
 function updateWorldPip() {
@@ -4089,7 +1483,7 @@ function setSeamsVisible(show, sync = false) {
   $('seam-active-dot')?.classList.toggle('hidden', !on);
   printView.setShowSeams3D(on);
   if (printView.slice3d) {
-    paintProgMinimap();
+    scrubbers.paintProgMinimap();
     renderContextChip();
   }
   if (sync) pushState({ show_seams: on });
@@ -4105,7 +1499,7 @@ function setSliceColorMode(cm, sync = true) {
   });
   if (printView.slice3d) {
     printView.setSlice3DColorMode(next);
-    paintProgMinimap();
+    scrubbers.paintProgMinimap();
     if (next === 'seam') setSeamsVisible(true, false);
     updateSliceLegend();
   }
@@ -4164,9 +1558,9 @@ function setBelowLayerMode(modeId, announce = false, sync = false) {
     btn.title = `Layer view: ${m.label} (click or press L to toggle)`;
     btn.classList.toggle('active', m.id === 'single');
   }
-  updateLayerReadouts();
-  renderVLayerTrack();
-  scheduleRegionPatchFetch(140);
+  scrubbers.updateLayerReadouts();
+  scrubbers.renderVLayerTrack();
+  scrubbers.scheduleRegionPatchFetch(140);
   if (sync) pushState({ below_mode: m.id });
   if (announce) toast(`Layer view: ${m.label}`, 1300);
 }
@@ -4213,7 +1607,7 @@ function updatePlateViewControls() {
   if (railsPending) resetSlicerRailDisplay();
   else updateSliceLegend();
   // Show G-code drawer only in sliced views (close cleanly when switching to Model view or while loading!)
-  const showGcode = showSlicerRails && !railsPending && gcodeOpen;
+  const showGcode = showSlicerRails && !railsPending && gcodeInspector.isOpen();
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
@@ -4262,9 +1656,9 @@ async function setPlateView(pv, sync = true) {
 
     if (!needWork) {
       if (printView.slice3d) {
-        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-        updateLayerReadouts();
-        updateProgReadout();
+        printView.setSlice3DLayerIndex(scrubbers.getActiveLayerIdx(), scrubbers.getActiveLayerProg());
+        scrubbers.updateLayerReadouts();
+        scrubbers.updateProgReadout();
       }
       hideLoading({ immediate: true });
       if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
@@ -4282,9 +1676,9 @@ async function setPlateView(pv, sync = true) {
       if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
       hideLoading();
       if (printView.slice3d) {
-        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
-        updateLayerReadouts();
-        updateProgReadout();
+        printView.setSlice3DLayerIndex(scrubbers.getActiveLayerIdx(), scrubbers.getActiveLayerProg());
+        scrubbers.updateLayerReadouts();
+        scrubbers.updateProgReadout();
       }
       updatePlateViewControls();
       renderPins();
@@ -4386,7 +1780,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     }
   }
 
-  closePopover();
+  filamentStudio.closePopover();
   closePinPopover();
   closeColorMenu();
   const worldChanged = state.world !== world;
@@ -4436,7 +1830,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
       await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
     }
   }
-  renderSelectedPartControls();
+  filamentStudio.renderSelectedPartControls();
   updateWorldPip();
   if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
   printUI?.updateTopbarPrintBtn();
@@ -4475,9 +1869,9 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
     worldThumbs.assembly = preThumb;
     saveCachedThumb('assembly', sig, preThumb);
   }
-  renderColorGroups();
-  renderPartList();
-  renderSelectedPartControls();
+  filamentStudio.renderColorGroups();
+  filamentStudio.renderPartList();
+  filamentStudio.renderSelectedPartControls();
 }
 
 let printLoadSeq = 0;
@@ -4516,9 +1910,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     if (!reuseSlice) {
       sliceMeta = null;
       loadedSliceCacheKey = null;
-      activeGcodeLineLn = null;
-      gcodeCurrentData = null;
-      if (!samePlateReload) gcodeCache.clear();
+      gcodeInspector.resetLayerData();
+      if (!samePlateReload) gcodeInspector.clearCache();
       printView.setNozzlePose(null);
       // Keep current view3dMode ('sliced' stays empty plate, zero Model pop-in!) when reloading a slice on the same plate!
       printView.clearSlice3D({ keepViewMode: Boolean(samePlateReload && printView.view3dMode === 'sliced') });
@@ -4618,7 +2011,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     }
 
     if (wantSliceNow && !reuseSlice) {
-      gcodeCurrentData = null;
+      gcodeInspector.resetLayerData();
       if (showUi) showLoading('Loading Sliced Toolpaths…', wantMeshNow ? 56 : 24, 'Reading 3D layers');
       const smKey = sliceSig ? `slice_meta:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
       const s3Key = sliceSig ? `slice_3d_v5:${CACHE_SCHEMA_VER}:${sliceSig}` : '';
@@ -4643,34 +2036,32 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       if (ab) {
         if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
         setTelemetryBreadcrumb({ plate_id: st.active_plate_id || '', phase: 'building_slice_3d' });
-        rawLayerCache.clear();
-        rawLayerCacheKey = sliceSig || plateKey || '';
-        clearTimeout(rawLayerFetchTimer);
+        scrubbers.resetRawCache(sliceSig || plateKey || '');
         const hdr = printView.loadSlice3D(ab, { skipFit: Boolean(targetSavedCam) });
         loadedSliceCacheKey = sliceSig || null;
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
         const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
-        activeLayerIdx = savedIdx >= 0 ? savedIdx : maxIdx;
-        activeMinLayerIdx = 0;
-        const curLay = hdr.layers?.[activeLayerIdx];
-        activeLayerSegMax = curLay?.count || 0;
-        activeLayerProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= activeLayerSegMax)
-          ? st.seg_in_layer : activeLayerSegMax;
+        const nextLayIdx = savedIdx >= 0 ? savedIdx : maxIdx;
+        const curLay = hdr.layers?.[nextLayIdx];
+        const nextSegMax = curLay?.count || 0;
+        const nextSegProg = (st.seg_in_layer != null && st.seg_in_layer >= 0 && st.seg_in_layer <= nextSegMax)
+          ? st.seg_in_layer : nextSegMax;
+        scrubbers.initForSlice({ layerIdx: nextLayIdx, minLayerIdx: 0, segMax: nextSegMax, segProg: nextSegProg });
         setSeamsVisible(typeof st.show_seams === 'boolean' ? st.show_seams : true, false);
         setSliceColorMode(st.color_mode || 'feature', false);
         setBelowLayerMode(st.below_mode === 'single' ? 'single' : 'solid', false, false);
         printView.setSlice3DMinLayerIndex(0, { avoidClipping: false });
-        printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg, { avoidClipping: false });
+        printView.setSlice3DLayerIndex(nextLayIdx, nextSegProg, { avoidClipping: false });
         if (hdr.simplified && curLay) {
-          scheduleRawActiveLayerFetch(curLay, true);
+          scrubbers.scheduleRawActiveLayerFetch(curLay, true);
         }
-        resetProgZoom();
-        resetVLayerZoom();
-        updateLayerReadouts();
-        renderVLayerTrack();
-        requestAnimationFrame(() => { paintProgMinimap(); renderProgTrack(); });
-        if (typeof st.gcode_open === 'boolean') setGcodeOpen(st.gcode_open, false);
-        else if (gcodeOpen) loadGcodeForActiveLayer();
+        scrubbers.resetProgZoom();
+        scrubbers.resetVLayerZoom();
+        scrubbers.updateLayerReadouts();
+        scrubbers.renderVLayerTrack();
+        requestAnimationFrame(() => { scrubbers.paintProgMinimap(); scrubbers.renderProgTrack(); });
+        if (typeof st.gcode_open === 'boolean') gcodeInspector.setOpen(st.gcode_open, false);
+        else if (gcodeInspector.isOpen()) gcodeInspector.loadForActiveLayer();
       }
     }
     if (mySeq !== printLoadSeq) return false;
@@ -4776,7 +2167,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     }
   };
   try {
-    closePopover();
+    filamentStudio.closePopover();
     closeColorMenu();
     state = st;
     optimisticPlateCanUndo = false;
@@ -4922,11 +2313,11 @@ async function applyRemoteFocus(focus, st) {
       if (state?.selection) state.selection.finding_id = f.id;
       const idx = sliceMeta.layers.indexOf(f.layer);
       if (state.plate_view === '3d_model') await setPlateView('3d_sliced', false);
-      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false });
+      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false });
       const cm3d = st?.color_mode || (f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature'));
       setSliceColorMode(cm3d, false);
       printView.setHighlightedFinding(f);
-      paintProgMinimap();
+      scrubbers.paintProgMinimap();
       updateSliceLegend();
       if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
       renderFindingList();
@@ -4940,11 +2331,11 @@ async function applyRemoteFocus(focus, st) {
       : (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase() === targetName)
         || (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase().includes(targetName));
     if (part) {
-      setPartCategory(isPartPrinted(part) ? 'printed' : 'hardware');
+      filamentStudio.setPartCategory(isPartPrinted(part) ? 'printed' : 'hardware');
       asmView.selectParts([part.id]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
+      filamentStudio.renderColorGroups();
+      filamentStudio.renderPartList();
+      filamentStudio.renderSelectedPartControls();
       asmView.frameSelection(true);
       return;
     }
@@ -4952,26 +2343,26 @@ async function applyRemoteFocus(focus, st) {
   if (state?.world === 'print' && printView.slice3d) {
     if (focus.layer != null && sliceMeta) {
       const idx = sliceMeta.layers.indexOf(focus.layer);
-      if (idx >= 0) await setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined, avoidClipping: false });
+      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined, avoidClipping: false });
     }
     if (focus.seg != null) {
-      setLayerProgression(focus.seg);
-      printView.focusSliceMove(activeLayerIdx, focus.seg, focus.radius || 14, true);
+      scrubbers.setLayerProgression(focus.seg);
+      printView.focusSliceMove(scrubbers.getActiveLayerIdx(), focus.seg, focus.radius || 14, true);
       return;
     }
     if (focus.seam) {
       setSeamsVisible(true);
-      printView.focusSliceSeam(activeLayerIdx, focus.seam_index || 0, focus.radius || 12, true);
+      printView.focusSliceSeam(scrubbers.getActiveLayerIdx(), focus.seam_index || 0, focus.radius || 12, true);
       return;
     }
     if (Array.isArray(focus.bbox) && focus.bbox.length === 4) {
-      const lay = getLayerList()[activeLayerIdx];
+      const lay = scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()];
       printView.focusCadBbox(focus.bbox, focus.z ?? lay?.z ?? 0, true);
       return;
     }
   }
   if (Array.isArray(focus.point) && focus.point.length >= 2) {
-    const lay = getLayerList()[activeLayerIdx];
+    const lay = scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()];
     const zVal = focus.point[2] ?? focus.z ?? lay?.z ?? 0;
     active3DView().focusCadPoint(focus.point[0], focus.point[1], zVal, focus.radius || 14, focus.view_dir || null, true);
   }
@@ -4999,11 +2390,11 @@ async function applyRemoteState(st) {
     if (state.world === 'print' && printView.slice3d) {
       if (st.layer != null && sliceMeta) {
         const idx = sliceMeta.layers.indexOf(st.layer);
-        if (idx >= 0 && (idx !== activeLayerIdx || (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg))) {
-          await setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined, avoidClipping: false });
+        if (idx >= 0 && (idx !== scrubbers.getActiveLayerIdx() || (st.seg_in_layer != null && st.seg_in_layer !== scrubbers.getActiveLayerProg()))) {
+          await scrubbers.setActiveLayerIndex(idx, { sync: false, prog: st.seg_in_layer ?? undefined, avoidClipping: false });
         }
-      } else if (st.seg_in_layer != null && st.seg_in_layer !== activeLayerProg) {
-        setLayerProgression(st.seg_in_layer);
+      } else if (st.seg_in_layer != null && st.seg_in_layer !== scrubbers.getActiveLayerProg()) {
+        scrubbers.setLayerProgression(st.seg_in_layer);
       }
       if (st.color_mode && activeColorMode !== st.color_mode) {
         setSliceColorMode(st.color_mode, false);
@@ -5017,8 +2408,8 @@ async function applyRemoteState(st) {
           setBelowLayerMode(normBelow, false);
         }
       }
-      if (typeof st.gcode_open === 'boolean' && gcodeOpen !== st.gcode_open) {
-        setGcodeOpen(st.gcode_open);
+      if (typeof st.gcode_open === 'boolean' && gcodeInspector.isOpen() !== st.gcode_open) {
+        gcodeInspector.setOpen(st.gcode_open);
       }
       if (st.camera_3d?.pos && !st.focus?.seq) {
         printView.setCameraState(st.camera_3d);
@@ -5027,11 +2418,11 @@ async function applyRemoteState(st) {
         const f = sliceMeta.lint.findings.find((x) => x.id === st.selection.finding_id);
         if (f && printView.highlightedFinding?.id !== f.id) {
           printView.setHighlightedFinding(f);
-          paintProgMinimap();
+          scrubbers.paintProgMinimap();
         }
       } else if (!st.selection?.finding_id && printView.highlightedFinding) {
         printView.setHighlightedFinding(null);
-        paintProgMinimap();
+        scrubbers.paintProgMinimap();
       }
       renderFindingList();
     }
@@ -5045,9 +2436,9 @@ async function applyRemoteState(st) {
       }
       if (st.camera_3d?.pos && !st.focus?.seq) asmView.setCameraState(st.camera_3d);
       if (st.selection?.part_id !== undefined) asmView.selectPart(st.selection.part_id);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
+      filamentStudio.renderColorGroups();
+      filamentStudio.renderPartList();
+      filamentStudio.renderSelectedPartControls();
     }
     if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
       await applyRemoteFocus(st.focus, st);
@@ -5316,311 +2707,8 @@ document.querySelectorAll('#color-menu-pop .cmenu-opt').forEach((btn) => {
   };
 });
 
-// Vertical Layer Precision Gear Scrubbing (drag UP/DOWN = full speed; drag LEFT while holding = Fine / 1-Layer gear!)
-const vLayerTrackEl = $('v-layer-track');
-vLayerTrackEl.addEventListener('pointerenter', () => { vLayerScrub.hovering = true; renderVLayerTrack(); });
-vLayerTrackEl.addEventListener('pointerleave', () => { vLayerScrub.hovering = false; renderVLayerTrack(); });
-
-vLayerTrackEl.addEventListener('pointerdown', (e) => {
-  const maxIdx = Math.max(0, getLayerList().length - 1);
-  if (e.button !== 0 || maxIdx <= 0) return;
-  e.preventDefault();
-  vLayerTrackEl.setPointerCapture(e.pointerId);
-  const rect = ($('v-layer-inner') || vLayerTrackEl).getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / Math.max(1, rect.height)));
-  const clickIdx = frac * maxIdx;
-  const isSingle = BELOW_MODES[belowModeIdx]?.id === 'single';
-  const topY = rect.bottom - (activeLayerIdx / maxIdx) * rect.height;
-  const minY = rect.bottom - (activeMinLayerIdx / maxIdx) * rect.height;
-  const grabTol = e.pointerType === 'touch' ? 28 : 16;
-
-  // Choose top vs bottom handle cleanly (in single-layer mode always drag top)
-  let which = 'top';
-  if (!isSingle) {
-    const dTop = Math.abs(e.clientY - topY);
-    const dMin = Math.abs(e.clientY - minY);
-    if (dMin < dTop || (Math.abs(dMin - dTop) < 1 && e.clientY > topY)) {
-      which = 'min';
-    }
-  }
-
-  vLayerScrub.dragging = true;
-  vLayerScrub.which = which;
-  if (which === 'min') {
-    vLayerScrub.fineVal = Math.abs(e.clientY - minY) <= grabTol ? activeMinLayerIdx : Math.min(activeLayerIdx, clickIdx);
-  } else {
-    vLayerScrub.fineVal = Math.abs(e.clientY - topY) <= grabTol ? activeLayerIdx : clickIdx;
-  }
-  vLayerScrub.lastY = e.clientY;
-  vLayerScrub.anchorX = rect.left + rect.width * 0.5;
-  vLayerScrub.pullPx = 0;
-  vLayerScrub.gearLabel = 'Hi-Speed';
-  if (which === 'min') setMinLayerIndex(Math.round(vLayerScrub.fineVal));
-  else setActiveLayerIndex(Math.round(vLayerScrub.fineVal));
-});
-
-vLayerTrackEl.addEventListener('pointermove', (e) => {
-  const maxIdx = Math.max(0, getLayerList().length - 1);
-  if (!vLayerScrub.dragging || maxIdx <= 0) return;
-  const rect = ($('v-layer-inner') || vLayerTrackEl).getBoundingClientRect();
-  const dy = vLayerScrub.lastY - e.clientY; // positive when dragging UP (higher layer)
-  vLayerScrub.lastY = e.clientY;
-
-  // Adaptive horizontal pull gears capped by real px/layer ratio (no pointless slow gears on short prints!)
-  const pull = Math.max(0, vLayerScrub.anchorX - e.clientX);
-  vLayerScrub.pullPx = pull;
-  const gear = resolveScrubGear(maxIdx, rect.height, pull, { fineLabel: '1-Layer Scrubbing', finePxPerStep: 12 });
-  vLayerScrub.isFine = gear.isFine;
-  vLayerScrub.gearLabel = gear.label;
-  const dLay = dy * gear.stepsPerPx;
-  if (vLayerScrub.which === 'min') {
-    vLayerScrub.fineVal = Math.max(0, Math.min(activeLayerIdx, vLayerScrub.fineVal + dLay));
-    const rounded = Math.round(vLayerScrub.fineVal);
-    if (rounded !== activeMinLayerIdx) setMinLayerIndex(rounded);
-    else renderVLayerTrack();
-  } else {
-    vLayerScrub.fineVal = Math.max(0, Math.min(maxIdx, vLayerScrub.fineVal + dLay));
-    const rounded = Math.round(vLayerScrub.fineVal);
-    if (rounded !== activeLayerIdx) setActiveLayerIndex(rounded);
-    else renderVLayerTrack();
-  }
-});
-
-const endVLayerDrag = (e) => {
-  if (!vLayerScrub.dragging) return;
-  vLayerScrub.dragging = false;
-  try { vLayerTrackEl.releasePointerCapture(e.pointerId); } catch (_) {}
-  resetVLayerZoom();
-  renderVLayerTrack();
-};
-vLayerTrackEl.addEventListener('pointerup', endVLayerDrag);
-vLayerTrackEl.addEventListener('pointercancel', endVLayerDrag);
-
-$('slice-v-rail').addEventListener('wheel', (e) => {
-  if (!getLayerList().length) return;
-  e.preventDefault();
-  const step = e.shiftKey ? 5 : 1;
-  const dir = e.deltaY > 0 ? -1 : 1;
-  setActiveLayerIndex(activeLayerIdx + dir * step);
-}, { passive: false });
-
-// Press-and-hold auto-repeat playback for slider & G-code stepper arrows (async-safe, zero overlap, iOS-clean!)
-function bindHoldRepeat(el, stepFn, opts = {}) {
-  if (!el) return;
-  const initialDelay = opts.initialDelay ?? 300;
-  const getInterval = typeof opts.interval === 'function' ? opts.interval : () => (opts.interval ?? 110);
-  let active = false;
-  let pointerId = null;
-  let timer = null;
-  let holdStart = 0;
-  let tickCount = 0;
-  let suppressClickUntil = 0;
-
-  const stop = () => {
-    if (!active) return;
-    active = false;
-    clearTimeout(timer);
-    timer = null;
-    el.classList.remove('holding');
-    if (pointerId != null) {
-      try { el.releasePointerCapture(pointerId); } catch (_) {}
-      pointerId = null;
-    }
-  };
-
-  const runTick = async () => {
-    if (!active) return;
-    tickCount += 1;
-    const elapsedMs = performance.now() - holdStart;
-    let cont = true;
-    try {
-      const res = await stepFn({ tick: tickCount, elapsedMs });
-      if (res === false) cont = false;
-    } catch (_) {
-      cont = false;
-    }
-    if (!active || !cont) {
-      stop();
-      return;
-    }
-    const waitMs = Math.max(32, getInterval(elapsedMs, tickCount));
-    timer = setTimeout(runTick, waitMs);
-  };
-
-  el.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || el.disabled) return;
-    e.preventDefault();
-    stop();
-    active = true;
-    pointerId = e.pointerId;
-    holdStart = performance.now();
-    tickCount = 0;
-    suppressClickUntil = holdStart + 800;
-    el.classList.add('holding');
-    try { el.setPointerCapture(e.pointerId); } catch (_) {}
-    Promise.resolve(stepFn({ tick: 0, elapsedMs: 0 })).then((res) => {
-      if (!active || res === false) { stop(); return; }
-      timer = setTimeout(runTick, initialDelay);
-    }).catch(() => stop());
-  });
-
-  el.addEventListener('pointermove', (e) => {
-    if (!active || e.pointerId !== pointerId) return;
-    const r = el.getBoundingClientRect();
-    const pad = 56;
-    if (e.clientX < r.left - pad || e.clientX > r.right + pad || e.clientY < r.top - pad || e.clientY > r.bottom + pad) {
-      stop();
-    }
-  });
-
-  el.addEventListener('pointerup', (e) => {
-    if (e.pointerId === pointerId) {
-      suppressClickUntil = performance.now() + 450;
-      stop();
-    }
-  });
-  el.addEventListener('pointercancel', (e) => { if (e.pointerId === pointerId) stop(); });
-  el.addEventListener('lostpointercapture', (e) => { if (e.pointerId === pointerId) stop(); });
-  window.addEventListener('blur', stop);
-
-  // Preserve keyboard Enter/Space accessibility while suppressing duplicate pointer clicks
-  el.addEventListener('click', (e) => {
-    if (performance.now() < suppressClickUntil) {
-      e.preventDefault();
-      return;
-    }
-    stepFn({ tick: 0, elapsedMs: 0 });
-  });
-}
-
-bindHoldRepeat($('btn-layer-up'), () => {
-  const maxIdx = Math.max(0, getLayerList().length - 1);
-  if (activeLayerIdx >= maxIdx) { flashVLayerTooltip(); return false; }
-  setActiveLayerIndex(activeLayerIdx + 1);
-  flashVLayerTooltip();
-  return activeLayerIdx < maxIdx;
-}, { initialDelay: 300, interval: (ms) => (ms > 1500 ? 75 : 120) });
-
-bindHoldRepeat($('btn-layer-down'), () => {
-  if (activeLayerIdx <= 0) { flashVLayerTooltip(); return false; }
-  setActiveLayerIndex(activeLayerIdx - 1);
-  flashVLayerTooltip();
-  return activeLayerIdx > 0;
-}, { initialDelay: 300, interval: (ms) => (ms > 1500 ? 75 : 120) });
-$('btn-below-mode').onclick = () => {
-  const next = BELOW_MODES[(belowModeIdx + 1) % BELOW_MODES.length];
-  setBelowLayerMode(next.id, true, true);
-};
-
-// Apple iOS / QuickTime Vertical Drag-Up Gear Scrubbing (always full-range end-to-end, never boxes you in!)
-const progTrackEl = $('prog-track');
-progTrackEl.addEventListener('pointerenter', () => { progScrub.hovering = true; renderProgTrack(); });
-progTrackEl.addEventListener('pointerleave', () => { progScrub.hovering = false; renderProgTrack(); });
-
-progTrackEl.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || activeLayerSegMax <= 0) return;
-  e.preventDefault();
-  progTrackEl.setPointerCapture(e.pointerId);
-  const rect = ($('prog-inner') || progTrackEl).getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  const clickSeg = frac * activeLayerSegMax;
-  // Clicking/touching near the thumb grabs without jumping; elsewhere jumps immediately to that feature spot
-  const thumbX = rect.left + (activeLayerProg / Math.max(1, activeLayerSegMax)) * rect.width;
-  const grabSlop = e.pointerType === 'touch' ? 32 : 14;
-  progScrub.dragging = true;
-  progScrub.fineVal = Math.abs(e.clientX - thumbX) <= grabSlop ? activeLayerProg : clickSeg;
-  progScrub.lastX = e.clientX;
-  progScrub.anchorY = rect.top + rect.height * 0.5;
-  progScrub.liftPx = 0;
-  progScrub.gearLabel = 'Hi-Speed';
-  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: true });
-});
-
-progTrackEl.addEventListener('pointermove', (e) => {
-  if (!progScrub.dragging || activeLayerSegMax <= 0) return;
-  const rect = ($('prog-inner') || progTrackEl).getBoundingClientRect();
-  const dx = e.clientX - progScrub.lastX;
-  progScrub.lastX = e.clientX;
-
-  // Adaptive vertical lift gears capped by real px/move ratio (only offers fine gears when the layer actually needs them!)
-  const lift = Math.max(0, progScrub.anchorY - e.clientY);
-  progScrub.liftPx = lift;
-  const gear = resolveScrubGear(activeLayerSegMax, rect.width, lift, { fineLabel: '1-Move Scrubbing', finePxPerStep: 6 });
-  progScrub.isFine = gear.isFine;
-  progScrub.gearLabel = gear.label;
-  const dSeg = dx * gear.stepsPerPx;
-  progScrub.fineVal = Math.max(0, Math.min(activeLayerSegMax, progScrub.fineVal + dSeg));
-  setLayerProgression(Math.round(progScrub.fineVal), { trackNozzle: true });
-});
-
-const endProgDrag = (e) => {
-  if (!progScrub.dragging) return;
-  progScrub.dragging = false;
-  try { progTrackEl.releasePointerCapture(e.pointerId); } catch (_) {}
-  resetProgZoom();
-  renderProgTrack();
-};
-progTrackEl.addEventListener('pointerup', endProgDrag);
-progTrackEl.addEventListener('pointercancel', endProgDrag);
-
-// Scroll wheel over bottom progression bar steps 1 move at a time (Shift = 10 moves)
-$('slice-prog-bar').addEventListener('wheel', (e) => {
-  if (activeLayerSegMax <= 0) return;
-  e.preventDefault();
-  const step = e.shiftKey ? 10 : 1;
-  const dir = (e.deltaY > 0 || e.deltaX > 0) ? -1 : 1;
-  setLayerProgression(activeLayerProg + dir * step, { trackNozzle: 'soft' });
-}, { passive: false });
-
-const stepTimelineByHold = (dir, { tick, elapsedMs }) => {
-  if (activeLayerSegMax <= 0) return false;
-  if (dir < 0 && activeLayerProg <= 0) { flashProgTooltip(); return false; }
-  if (dir > 0 && activeLayerProg >= activeLayerSegMax) { flashProgTooltip(); return false; }
-  let stride = 1;
-  if (tick > 0 && elapsedMs > 1100) {
-    const maxCruise = Math.max(4, Math.min(24, Math.round(activeLayerSegMax / 380)));
-    if (elapsedMs > 2800) stride = maxCruise;
-    else if (elapsedMs > 1900) stride = Math.min(maxCruise, 4);
-    else stride = 2;
-  }
-  const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir * stride));
-  setLayerProgression(next, { trackNozzle: 'soft' });
-  flashProgTooltip();
-  return dir < 0 ? next > 0 : next < activeLayerSegMax;
-};
-bindHoldRepeat($('btn-prog-prev'), (ctx) => stepTimelineByHold(-1, ctx), { initialDelay: 280, interval: 62 });
-bindHoldRepeat($('btn-prog-next'), (ctx) => stepTimelineByHold(+1, ctx), { initialDelay: 280, interval: 62 });
-
-$('btn-gcode-toggle').onclick = () => setGcodeOpen(!gcodeOpen);
-const gcodeHoldOpts = {
-  initialDelay: 300,
-  interval: (ms) => (gcodeMode === 'raw' ? (ms > 1400 ? 55 : 90) : (ms > 1500 ? 90 : 145)),
-};
-bindHoldRepeat($('btn-gcode-prev'), () => stepGcode(-1), gcodeHoldOpts);
-bindHoldRepeat($('btn-gcode-next'), () => stepGcode(+1), gcodeHoldOpts);
-bindHoldRepeat($('btn-gcode-mob-prev'), () => stepGcode(-1), gcodeHoldOpts);
-bindHoldRepeat($('btn-gcode-mob-next'), () => stepGcode(+1), gcodeHoldOpts);
-document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
-  btn.onclick = () => {
-    const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';
-    if (next === gcodeMode) return;
-    gcodeMode = next;
-    renderGcodeLines();
-  };
-});
-$('btn-gcode-expand-all').onclick = () => {
-  const expandable = gcodeChapters.filter((c) => c.type !== 'setting');
-  const allOpen = expandable.length > 0 && gcodeExpandedChapters.size >= expandable.length;
-  gcodeExpandedChapters.clear();
-  if (!allOpen) {
-    for (const c of expandable) gcodeExpandedChapters.add(c.id);
-  }
-  renderGcodeLines({ preserveScroll: true });
-};
-$('chk-gcode-moves').onchange = () => {
-  gcodeMovesOnly = $('chk-gcode-moves').checked;
-  renderGcodeLines({ preserveScroll: true });
-};
+scrubbers.bindEvents();
+gcodeInspector.bindEvents();
 
 $('chk-3d-seams').onchange = () => {
   setSeamsVisible($('chk-3d-seams').checked, true);
@@ -5661,7 +2749,7 @@ function hidePinDragVisuals() {
 hudPinBtn.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || !state?.file) return;
   e.preventDefault();
-  closePopover();
+  filamentStudio.closePopover();
   closePinPopover();
   const isTouch = e.pointerType === 'touch';
   pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, lastHeadY: null, active: false };
@@ -5718,8 +2806,8 @@ hudPinBtn.addEventListener('pointerup', (e) => {
   const hit = view.pickPinAtClient(tx, ty, { animateDrop: true });
   if (hit) {
     const pv = state?.world === 'print' ? (state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model') : null;
-    const curLay = pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null;
-    const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+    const curLay = pv === '3d_sliced' ? (scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()]?.layer ?? null) : null;
+    const curSeg = pv === '3d_sliced' ? (scrubbers.getActiveLayerProg() < scrubbers.getActiveLayerSegMax() ? scrubbers.getActiveLayerProg() : null) : null;
     dropAndCreatePin(view, {
       ...hit,
       mode: state?.world === 'print' ? 'print' : 'assembly',
@@ -5888,45 +2976,13 @@ $('btn-hud-backdrop').onclick = () => {
   toast(`Backdrop: ${b.label}`, 1200);
 };
 
-document.querySelectorAll('#part-cat-tabs .seg').forEach((tab) => {
-  tab.onclick = (e) => {
-    if (e.target.closest('.tab-eye')) return;
-    setPartCategory(tab.dataset.pcat);
-  };
-});
+filamentStudio.bindEvents();
 
-function toggleCategoryVisibility(wantPrinted) {
-  if (!state || !asmMeta?.parts) return;
-  const ids = asmMeta.parts.filter((p) => isPartPrinted(p) === wantPrinted).map((p) => p.id);
-  if (!ids.length) return;
-  const hidden = new Set(state.hidden_parts || []);
-  const allHidden = ids.every((id) => hidden.has(id));
-  for (const id of ids) { if (allHidden) hidden.delete(id); else hidden.add(id); }
-  state.hidden_parts = [...hidden];
-  asmView.setHiddenParts(state.hidden_parts);
-  renderPartList();
-  pushState({ hidden_parts: state.hidden_parts });
-}
-$('btn-vis-printed').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(true); };
-$('btn-vis-hardware').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(false); };
-
-// Popover bindings
-$('pop-close').onclick = closePopover;
-$('pop-search-input').oninput = renderPopoverBody;
-$('pop-brand').onchange = renderPopoverBody;
-$('pop-mat').onchange = renderPopoverBody;
-$('pop-add-custom').onclick = () => {
-  const pendingTargets = activePop?.targetIds ? [...activePop.targetIds] : null;
-  closePopover();
-  $('add-fil-form').classList.remove('hidden');
-  $('add-fil-form').dataset.applyTargets = pendingTargets ? JSON.stringify(pendingTargets) : '';
-  $('new-fil-name').focus();
-};
 document.addEventListener('mousedown', (e) => {
   const pop = $('fil-popover');
   if (!pop.classList.contains('hidden')) {
     if (!pop.contains(e.target) && !e.target.closest('.fil-group-swatch') && !e.target.closest('.part-swatch-btn') && !e.target.closest('#btn-sel-filament') && !e.target.closest('#btn-chip-swatch') && !e.target.closest('#btn-chip-filament')) {
-      closePopover();
+      filamentStudio.closePopover();
     }
   }
   const cmPop = $('color-menu-pop');
@@ -5948,72 +3004,6 @@ document.addEventListener('pointerdown', (e) => {
   }
 });
 
-// Add Custom Filament form inside My Spools
-$('btn-add-filament').onclick = () => {
-  $('add-fil-form').dataset.applyTargets = '';
-  $('add-fil-form').classList.toggle('hidden');
-};
-$('btn-cancel-new-fil').onclick = () => $('add-fil-form').classList.add('hidden');
-$('new-fil-hex').oninput = () => { $('new-fil-hex-text').value = $('new-fil-hex').value.toUpperCase(); };
-$('new-fil-hex-text').onchange = () => {
-  let hx = $('new-fil-hex-text').value.trim();
-  if (!hx.startsWith('#')) hx = '#' + hx;
-  if (/^#[0-9A-Fa-f]{6}$/.test(hx)) $('new-fil-hex').value = hx;
-};
-$('btn-save-new-fil').onclick = async () => {
-  const hx = $('new-fil-hex').value.toUpperCase();
-  const fin = $('new-fil-finish').value;
-  const brand = ($('new-fil-brand').value || 'Custom').trim();
-  const color = ($('new-fil-name').value || `Custom ${hx}`).trim();
-  const rec = {
-    id: `custom-${brand.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${color.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${hx.slice(1).toLowerCase()}`,
-    brand, material: fin === 'tpu' ? 'TPU' : (fin === 'gloss' ? 'PETG' : 'PLA'),
-    filament: FINISH_LABELS[fin] || fin, color, color_hex: hx, finish: fin,
-  };
-  await fetch('/api/filaments/spools', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'add', spool: rec }),
-  }).then(async (r) => {
-    if (r.ok) {
-      const d = await r.json();
-      filData.my_spools = d.my_spools || [];
-      renderMySpools();
-    }
-  });
-  const rawTargets = $('add-fil-form').dataset.applyTargets;
-  if (rawTargets) {
-    try { applyFilamentToIds(JSON.parse(rawTargets), rec); } catch (_) {}
-  }
-  $('add-fil-form').classList.add('hidden');
-  $('new-fil-name').value = '';
-  toast(`Saved "${brand} ${color}" to My Spools`);
-};
-
-$('btn-export-json').onclick = () => {
-  if (!state) return;
-  const blob = new Blob([JSON.stringify({ file: state.file, palette: state.palette }, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'palette.json';
-  a.click();
-};
-
-$('btn-export-3mf').onclick = async () => {
-  if (!state?.file || !state.file.toLowerCase().endsWith('.3mf')) {
-    toast('Recolored .3mf export requires a .3mf source file');
-    return;
-  }
-  const defOut = state.file.replace(/\.3mf$/i, '.recolored.3mf');
-  const outPath = window.prompt('Save recolored .3mf to path:', defOut);
-  if (!outPath) return;
-  const r = await fetch('/api/export/palette', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ out_3mf: outPath }),
-  });
-  const d = await r.json();
-  toast(r.ok ? `Saved recolored 3MF (${d.export_3mf.filament_colours.length} colors)` : `Export error: ${d.error}`, 3500);
-};
-
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
@@ -6022,7 +3012,7 @@ window.addEventListener('keydown', async (e) => {
     if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
     platesUI?.closeContextMenu();
     if (pendingPin) { closePinPopover(); return; }
-    if (activePop) { closePopover(); return; }
+    if (filamentStudio.isPopoverOpen()) { filamentStudio.closePopover(); return; }
     if (state?.world === 'print' && printView.highlightedFinding) {
       clearFindingHighlight(true);
       return;
@@ -6034,9 +3024,9 @@ window.addEventListener('keydown', async (e) => {
     }
     if (state?.world === 'assembly' && asmView.selectedIds.size > 0) {
       asmView.selectParts([]);
-      renderColorGroups();
-      renderPartList();
-      renderSelectedPartControls();
+      filamentStudio.renderColorGroups();
+      filamentStudio.renderPartList();
+      filamentStudio.renderSelectedPartControls();
       pushState({ selection: { part_id: null } });
     }
     return;
@@ -6059,10 +3049,10 @@ window.addEventListener('keydown', async (e) => {
   }
   if (state?.mode === 'assembly' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
     e.preventDefault();
-    asmView.selectParts(partsInActiveCategory().map((p) => p.id));
-    renderColorGroups();
-    renderPartList();
-    renderSelectedPartControls();
+    asmView.selectParts(filamentStudio.partsInActiveCategory().map((p) => p.id));
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderPartList();
+    filamentStudio.renderSelectedPartControls();
     pushState({ selection: { part_id: asmView.selectedPartId } });
     return;
   }
@@ -6072,8 +3062,8 @@ window.addEventListener('keydown', async (e) => {
       // Shift+H / Option+H: unhide all parts
       state.hidden_parts = [];
       asmView.setHiddenParts([]);
-      renderPartList();
-      renderSelectedPartControls();
+      filamentStudio.renderPartList();
+      filamentStudio.renderSelectedPartControls();
       pushState({ hidden_parts: [] });
       toast('All parts visible', 1200);
     } else if (asmView.selectedIds.size > 0) {
@@ -6086,8 +3076,8 @@ window.addEventListener('keydown', async (e) => {
       }
       state.hidden_parts = [...hidden];
       asmView.setHiddenParts(state.hidden_parts);
-      renderPartList();
-      renderSelectedPartControls();
+      filamentStudio.renderPartList();
+      filamentStudio.renderSelectedPartControls();
       pushState({ hidden_parts: state.hidden_parts });
     }
     return;
@@ -6104,7 +3094,7 @@ window.addEventListener('keydown', async (e) => {
   }
   if (state?.world === 'print' && sliceMeta && (e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
-    setGcodeOpen(!gcodeOpen);
+    gcodeInspector.setOpen(!gcodeInspector.isOpen());
     return;
   }
   if (state?.world === 'print' && printView.slice3d && state.plate_view !== '3d_model'
@@ -6118,13 +3108,13 @@ window.addEventListener('keydown', async (e) => {
     if (e.key === '[' || e.key === ']' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
       const delta = (e.key === ']' || e.key === 'ArrowUp') ? 1 : -1;
-      await setActiveLayerIndex(activeLayerIdx + delta);
+      await scrubbers.setActiveLayerIndex(scrubbers.getActiveLayerIdx() + delta);
       return;
     }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
-      setLayerProgression(activeLayerProg + (e.key === 'ArrowRight' ? step : -step), { trackNozzle: 'soft' });
+      scrubbers.setLayerProgression(scrubbers.getActiveLayerProg() + (e.key === 'ArrowRight' ? step : -step), { trackNozzle: 'soft' });
       return;
     }
   }
@@ -6178,7 +3168,7 @@ function syncViewportHeight() {
   }
   asmView.resize();
   printView.resize();
-  if (state?.world === 'print' && printView.slice3d) paintProgMinimap();
+  if (state?.world === 'print' && printView.slice3d) scrubbers.paintProgMinimap();
 }
 
 window.addEventListener('scroll', () => {
@@ -6196,7 +3186,7 @@ window.addEventListener('scroll', () => {
 }, { passive: true });
 
 window.addEventListener('resize', () => {
-  closePopover();
+  filamentStudio.closePopover();
   closePinPopover();
   syncViewportHeight();
 });
@@ -6255,8 +3245,8 @@ platesUI = createPlatesUI({
   onUpdateUndoRedoBtns: () => updateUndoRedoBtns(),
   onDropPinFromMenu: (pid, menuX, menuY) => {
     const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
-    const curLay = pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null;
-    const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+    const curLay = pv === '3d_sliced' ? (scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()]?.layer ?? null) : null;
+    const curSeg = pv === '3d_sliced' ? (scrubbers.getActiveLayerProg() < scrubbers.getActiveLayerSegMax() ? scrubbers.getActiveLayerProg() : null) : null;
     let picked = (menuX > 0 && menuY > 0) ? printView.pickPinAtClient(menuX, menuY, { animateDrop: true }) : null;
     if (!picked) {
       picked = printView.pickPinOnPart(pid, { animateDrop: true });
@@ -6338,9 +3328,7 @@ function sidebarPrinterStatusMeta(p) {
 
 async function refreshSidebarPrinters() {
   try {
-    const r = await fetch('/api/printers/overview', { cache: 'no-store' });
-    if (!r.ok) return;
-    const data = await r.json();
+    const data = await apiGet('/api/printers/overview');
     const listEl = $('sb-printers-list');
     if (listEl) {
       const prs = data.printers || [];
@@ -6380,6 +3368,7 @@ setInterval(() => {
 
 printUI = createPrintUI({
   $,
+  progMgr: loadProgMgr,
   getState: () => state,
   isPlateLoading: () => Boolean(plateSwitchPending || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
   onClaimCanvasProgress: () => {
@@ -6441,5 +3430,5 @@ initTelemetry();
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
-loadFilaments();
+filamentStudio.loadFilaments();
 connectSSE();

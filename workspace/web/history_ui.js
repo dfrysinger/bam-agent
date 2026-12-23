@@ -2,45 +2,10 @@
 // and bidirectional video-synced telemetry graph (temperatures, fans, AMS, layer progress).
 
 import { openSheet, closeSheet } from './ui_motion.js';
+import { escHtml as esc, fmtDuration, fmtBytes as _fmtBytes, fmtDateTime as fmtDate } from './shared/utils.js';
+import { apiGet } from './shared/api.js';
 
-function esc(s) {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function fmtDuration(sec) {
-  const s = Math.max(0, Math.round(Number(sec) || 0));
-  if (s < 60) return `${s}s`;
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
-  return r > 0 && m < 10 ? `${m}m ${r}s` : `${m}m`;
-}
-
-function fmtBytes(b) {
-  const n = Number(b) || 0;
-  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
-  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
-  return n > 0 ? `${n} B` : '';
-}
-
-function fmtDate(ts) {
-  if (!ts) return '';
-  const d = new Date(Number(ts) * 1000);
-  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-}
-
-async function apiGet(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-  return data;
-}
+const fmtBytes = (b) => _fmtBytes(b, { emptyZero: true });
 
 const CHART_GROUPS = {
   temps: {

@@ -4,6 +4,8 @@
 
 import { AssemblyView } from './assembly_view.js';
 import { openSheet, closeSheet } from './ui_motion.js';
+import { escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime } from './shared/utils.js';
+import { apiGet, apiPost } from './shared/api.js';
 import {
   videoSummaryLabel,
   autoPowerSummaryLabel,
@@ -12,15 +14,6 @@ import {
   renderOptionsGridHtml,
   bindOptionsGridEvents,
 } from './options_grid.js';
-
-function esc(s) {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function fmtMinutes(mins) {
   const m = Math.max(0, Math.round(Number(mins) || 0));
@@ -40,37 +33,6 @@ function fmtEtaClock(remMin) {
   if (!Number.isFinite(Number(remMin)) || Number(remMin) <= 0) return '—';
   const eta = new Date(Date.now() + Number(remMin) * 60000);
   return eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-}
-
-function fmtBytes(b) {
-  const n = Number(b) || 0;
-  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
-  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
-  return `${n} B`;
-}
-
-function fmtRelTime(ts) {
-  if (!ts) return '';
-  const d = new Date(Number(ts) * 1000);
-  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-}
-
-async function apiGet(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-  return data;
-}
-
-async function apiPost(url, body) {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-  return data;
 }
 
 export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, onStatusChange, onClose }) {

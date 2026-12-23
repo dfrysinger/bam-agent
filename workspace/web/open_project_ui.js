@@ -1,29 +1,8 @@
 // BamStudio Open Project Modal — Recent, Host Computer (with up to 10 Favorite Folders), & This Device
+import { escHtml as escapeHtml, fmtBytes, fmtRelTime } from './shared/utils.js';
+import { apiJson } from './shared/api.js';
 
-function escapeHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-function fmtSize(bytes) {
-  const b = Number(bytes || 0);
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fmtRelTime(sec) {
-  if (!sec) return '';
-  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(sec));
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}d ago`;
-  try {
-    return new Date(Number(sec) * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch (_) {
-    return '';
-  }
-}
+const fmtSize = (bytes) => fmtBytes(bytes, { decimalKb: true });
 
 function shortenHome(p, home) {
   if (!p) return '';
@@ -52,13 +31,6 @@ export function createOpenProjectUI(ctx) {
 
   function modalEl() { return $('open-project-modal'); }
   function scrimEl() { return $('open-project-scrim'); }
-
-  async function apiJson(url, opts = {}) {
-    const r = await fetch(url, opts);
-    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-    if (!r.ok || d.ok === false) throw new Error(d.error || `Request failed (${r.status})`);
-    return d;
-  }
 
   async function loadRecent() {
     try {

@@ -1,5 +1,7 @@
 // BamStudio Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
-import { openAccordion, closeAccordion, cancelPendingClose } from '/ui_motion.js';
+import { openAccordion, closeAccordion, cancelPendingClose } from './ui_motion.js';
+import { escHtml as escapeHtml, showToast } from './shared/utils.js';
+import { apiPost, apiDelete } from './shared/api.js';
 
 export function createPlatesUI(ctx) {
   const {
@@ -55,24 +57,6 @@ export function createPlatesUI(ctx) {
   let plateOpBusy = false;
   let busyPlateId = null;
   let undoRedoBusy = false;
-
-  async function apiPost(url, body = {}) {
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-    if (!r.ok || d.ok === false) throw new Error(d.error || `Request failed (${r.status})`);
-    return d;
-  }
-
-  async function apiDelete(url) {
-    const r = await fetch(url, { method: 'DELETE' });
-    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-    if (!r.ok || d.ok === false) throw new Error(d.error || `Delete failed (${r.status})`);
-    return d;
-  }
 
   async function runUndoRedo(kind, { plateId = null, waitBefore = null } = {}) {
     if (undoRedoBusy) return;
@@ -177,24 +161,12 @@ export function createPlatesUI(ctx) {
   }
 
   function showUndoToast(msg, targetPlateId = null) {
-    const t = $('toast');
-    if (!t) return;
     const pinnedPlateId = targetPlateId || activePlateId();
-    t.innerHTML = '';
-    const sp = document.createElement('span');
-    sp.textContent = msg;
-    const btn = document.createElement('button');
-    btn.className = 'toast-undo-btn';
-    btn.textContent = 'Undo';
-    btn.onclick = () => {
-      t.classList.add('hidden');
-      runUndoRedo('undo', { plateId: pinnedPlateId });
-    };
-    t.appendChild(sp);
-    t.appendChild(btn);
-    t.classList.remove('hidden');
-    clearTimeout(t._timer);
-    t._timer = setTimeout(() => t.classList.add('hidden'), 5200);
+    showToast(msg, {
+      ms: 5200,
+      undoLabel: 'Undo',
+      onUndo: () => runUndoRedo('undo', { plateId: pinnedPlateId }),
+    });
   }
 
   const SVG_EYE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>`;
@@ -2460,8 +2432,4 @@ export function createPlatesUI(ctx) {
     },
     updateZHandlePosition,
   };
-}
-
-function escapeHtml(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
