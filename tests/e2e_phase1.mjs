@@ -163,7 +163,7 @@ try {
 
   // Create a new empty plate, then test Plate Select mode mutual exclusivity & multi-plate Delete!
   const plateCountBeforeNew = await page.locator('.pl-card').count();
-  await page.click('#btn-new-plate');
+  await page.locator('.pl-new-card').first().click();
   await page.waitForTimeout(450);
   const plateCountAfterNew = await page.locator('.pl-card').count();
   assert(plateCountAfterNew === plateCountBeforeNew + 1, `Expected ${plateCountBeforeNew + 1} plates after + Plate, got ${plateCountAfterNew}`);
@@ -232,13 +232,19 @@ try {
   await page.screenshot({ path: path.join(SHOT_DIR, '02_mobile_plates_drawer.png') });
   await page.click('#pg-close');
 
-  // Verify single-tap toggle in browse mode (tap once selects, tap again deselects, tap third selects for canvas checks)
+  // Verify single-tap toggle in browse mode (tap selects & closes mobile drawer like a picker; re-open & tap again deselects; third tap selects for canvas checks)
   await page.locator('.pl-part-nm').first().click();
+  await page.waitForFunction(() => !document.getElementById('left-panel').classList.contains('mob-open'), { timeout: 3000 });
+  await page.click('#btn-mob-left');
+  await page.waitForSelector('#left-panel.mob-open', { timeout: 3000 });
   assert((await page.locator('.pl-part-row.checked').count()) === 1, 'Expected 1 selected row after tap');
   await page.locator('.pl-part-nm').first().click();
+  await page.waitForFunction(() => !document.getElementById('left-panel').classList.contains('mob-open'), { timeout: 3000 });
+  await page.click('#btn-mob-left');
+  await page.waitForSelector('#left-panel.mob-open', { timeout: 3000 });
   assert((await page.locator('.pl-part-row.checked').count()) === 0, 'Expected 0 selected rows after second tap deselect');
   await page.locator('.pl-part-nm').first().click();
-  await page.click('#btn-mob-left');
+  await page.waitForFunction(() => !document.getElementById('left-panel').classList.contains('mob-open'), { timeout: 3000 });
   await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 4000 });
   await page.waitForSelector('#z-rot-handle:not(.hidden)', { timeout: 4000 });
   // Verify #topbar sits at the very bottom on mobile, below selection chip & ViewCube!
@@ -312,11 +318,13 @@ try {
   await page.click('#pd-summary-card');
   await page.waitForTimeout(150);
 
-  // Verify 3-up Options Strip closed summaries (Video | Calib | Preheat)
-  const optTexts = await page.locator('.pd-opt3-btn > span').allTextContents();
-  assert(optTexts[0] === 'Hi-FPS · Fail', `Unexpected Video closed summary: ${optTexts[0]}`);
-  assert(optTexts[1] === 'Bed Level', `Unexpected Calib closed summary: ${optTexts[1]}`);
-  assert(optTexts[2] === 'Off', `Unexpected Preheat closed summary: ${optTexts[2]}`);
+  // Verify 2x2 Options Grid closed summaries (Video | Auto Off | Calib | Preheat)
+  const videoSummary = await page.locator('#pd-opt-video > span').textContent();
+  const calibSummary = await page.locator('#pd-opt-calib > span').textContent();
+  const preheatClosed = await page.locator('#pd-opt-preheat > span').textContent();
+  assert(videoSummary === 'Off', `Unexpected Video closed summary: ${videoSummary}`);
+  assert(calibSummary === 'Bed Level', `Unexpected Calib closed summary: ${calibSummary}`);
+  assert(preheatClosed === 'Off', `Unexpected Preheat closed summary: ${preheatClosed}`);
 
   // Toggle Preheat ON and check updated summary
   await page.click('#pd-opt-preheat');

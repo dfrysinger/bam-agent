@@ -2342,7 +2342,7 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
-  highlightViolation(partId, clipBbox, kind = 'out_of_bounds') {
+  highlightViolation(partId, clipBbox, kind = 'out_of_bounds', { focus = true } = {}) {
     this.clearViolationHighlight();
     if (!this.violationGroup || !clipBbox || clipBbox.length < 6) return;
     if (kind === 'cutter_zone') this.setCutterZoneAlert(true);
@@ -2371,7 +2371,7 @@ export class AssemblyView {
     edge.renderOrder = 951;
     this.violationGroup.add(fill, edge);
 
-    if (partId && this.partMeshes.has(partId)) {
+    if (focus && partId && this.partMeshes.has(partId)) {
       this.selectParts([partId]);
       this.frameSelection(true);
     }

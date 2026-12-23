@@ -503,18 +503,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/printers/") and p.endswith("/status"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/status")])
-            pr = hub.printer_mgr.get(pr_id)
+            try:
+                pr = hub.printer_mgr.get(pr_id)
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             st = hub.printer_mgr.get_status(pr, include_plug=True)
             job = hub.orchestrator.reconcile_job_with_status(pr["id"], st)
             self._send_json(200, {"ok": True, "status": st, "job": job})
             return
         if p.startswith("/api/printers/") and p.endswith("/dashboard"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/dashboard")])
-            self._send_json(200, hub.get_printer_dashboard(pr_id))
+            try:
+                self._send_json(200, hub.get_printer_dashboard(pr_id))
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
             return
         if p.startswith("/api/printers/") and p.endswith("/camera/snapshot"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/snapshot")])
-            pr = hub.printer_mgr.get(pr_id)
+            try:
+                pr = hub.printer_mgr.get(pr_id)
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             jpg, stamp = hub.printer_mgr.fetch_camera_snapshot(pr)
             if not jpg:
                 self._send_json(404, {"ok": False, "error": "no camera frame"})
@@ -530,7 +541,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/printers/") and p.endswith("/camera/stream"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/stream")])
-            pr = hub.printer_mgr.get(pr_id)
+            try:
+                pr = hub.printer_mgr.get(pr_id)
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             self._proxy_camera_stream(pr)
             return
         if p.startswith("/api/printers/") and p.endswith("/active-slice3d"):
@@ -649,7 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/print/context":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
-            self._send_json(200, hub.get_print_context(plate_id=pl_id, printer_id=pr_id))
+            fresh = (qs.get("fresh", ["0"])[0] == "1")
+            self._send_json(200, hub.get_print_context(plate_id=pl_id, printer_id=pr_id, fresh=fresh))
             return
         if p == "/api/print/job":
             pr_id = (qs.get("printer_id", [""])[0] or None)

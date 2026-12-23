@@ -868,13 +868,13 @@ export function createPlateCanvasTools(opts) {
     });
   }
 
-  function showViolationOn3D(viol) {
+  function showViolationOn3D(viol, { focus = true } = {}) {
     activeViolation = viol;
     if (viol && viol.clip_bbox) {
-      printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind);
+      printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind, { focus });
     } else if (viol && viol.kind === 'prime_tower_collision') {
       printView.setPrimeTowerAlert?.(true);
-      if (viol.part_id) printView.selectParts([viol.part_id]);
+      if (focus && viol.part_id) printView.selectParts([viol.part_id]);
     }
     renderSelectionUI();
     renderContextChip?.();
@@ -887,10 +887,10 @@ export function createPlateCanvasTools(opts) {
     renderContextChip?.();
   }
 
-  function syncViolations(violations) {
+  function syncViolations(violations, { focus = false } = {}) {
     const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
     if (blocking.length > 0) {
-      showViolationOn3D(blocking[0]);
+      showViolationOn3D(blocking[0], { focus });
     } else if (activeViolation) {
       clearViolation();
     }

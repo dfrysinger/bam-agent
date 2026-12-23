@@ -532,6 +532,7 @@ class WorkspaceHub:
             else:
                 st["save_status"] = {"state": "saved", "error": None, "dirty": False, "retry_count": 0}
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
+        st["selected_printer_id"] = self.orchestrator.selected_printer_id
         return st
 
     def get_pre_gzip(self, buf):
@@ -3692,10 +3693,10 @@ class WorkspaceHub:
                     self.broadcast("loaded", self.snapshot_state())
         return res
 
-    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None):
-        """Return complete bootstrap payload for the Unified Print Drawer (always non-blocking)."""
+    def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None, fresh=False):
+        """Return complete bootstrap payload for the Unified Print Drawer (non-blocking unless fresh=True)."""
         pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
-        status = self.printer_mgr.get_status_cached(pr)
+        status = self.printer_mgr.get_status(pr, include_plug=True) if fresh else self.printer_mgr.get_status_cached(pr)
         with self.lock:
             pl = self._active_plate_record_locked(plate_id)
             f = pl["file"] if pl else None

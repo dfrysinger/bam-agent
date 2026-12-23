@@ -233,10 +233,15 @@ export function createPrintUI(ctx) {
     return Boolean(activeJob && activeJob.state === 'printing');
   }
 
+  function resolvePrinterId() {
+    return printCtx?.printer?.id || getState()?.selected_printer_id || null;
+  }
+
   async function pollBackgroundPrinterStatus() {
     if (drawerOpen || document.hidden) return;
     try {
-      const prId = printCtx?.printer?.id || 'p1s-default';
+      const prId = resolvePrinterId();
+      if (!prId) return;
       const data = await apiGet(`/api/printers/${encodeURIComponent(prId)}/status`);
       if (data.status) livePrinterStatus = data.status;
       if (data.job !== undefined) activeJob = data.job;
@@ -519,12 +524,13 @@ export function createPrintUI(ctx) {
     if (drawerOpen) renderDrawer();
   }
 
-  async function refreshContext(printerId = null) {
+  async function refreshContext(printerId = null, { fresh = false } = {}) {
     const mySeq = ++ctxReqSeq;
     const st = getState();
     const qs = new URLSearchParams();
     if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
     if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
+    if (fresh) qs.set('fresh', '1');
     const data = await apiGet(`/api/print/context?${qs.toString()}`);
     if (mySeq !== ctxReqSeq) return data;
     applyPrintContext(data, printerId);
@@ -1405,7 +1411,7 @@ export function createPrintUI(ctx) {
         subView = 'printers';
         renderDrawer();
       } else {
-        const pid = printCtx?.printer?.id || 'p1s-default';
+        const pid = resolvePrinterId() || 'p1s-default';
         onOpenDashboard?.(pid);
       }
     };
@@ -1446,12 +1452,12 @@ export function createPrintUI(ctx) {
         if ((res.violations || []).length === 0) triggerSpeculativeSlice({ force: true });
       } catch (e) { toast(`Prime tower toggle failed: ${e.message}`, 2800); }
     });
-    el.querySelector('#pd-retry-hw')?.addEventListener('click', () => refreshContext().catch((e) => toast(e.message, 2600)));
+    el.querySelector('#pd-retry-hw')?.addEventListener('click', () => refreshContext(null, { fresh: true }).catch((e) => toast(e.message, 2600)));
     el.querySelector('#pd-cycle-plug')?.addEventListener('click', async () => {
       try {
         toast('Cycling smart plug…', 2500);
         await apiPost(`/api/printers/${encodeURIComponent(printCtx.printer.id)}/cycle-plug`, {});
-        await refreshContext();
+        await refreshContext(null, { fresh: true });
       } catch (e) { toast(e.message, 2800); }
     });
 
@@ -1604,7 +1610,7 @@ export function createPrintUI(ctx) {
       </div>
     `;
     el.querySelector('#ams-back').onclick = () => { subView = 'main'; renderDrawer(); };
-    el.querySelector('#ams-sync').onclick = () => refreshContext();
+    el.querySelector('#ams-sync').onclick = () => refreshContext(null, { fresh: true });
     el.querySelectorAll('[data-edit-slot]').forEach((b) => {
       b.onclick = async () => {
         const slot = b.dataset.editSlot;
@@ -1858,7 +1864,7 @@ export function createPrintUI(ctx) {
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     if (isPrinterActivelyPrinting() && onOpenDashboard) {
       if (drawerOpen) closeDrawer();
-      onOpenDashboard(printCtx?.printer?.id || 'p1s-default');
+      onOpenDashboard(resolvePrinterId() || 'p1s-default');
       return;
     }
     if (!isPipelineActive && isPlateLoading?.()) return;
@@ -1998,7 +2004,7 @@ export function createPrintUI(ctx) {
         progMgr.complete(pKey, () => {
           progMgr.clear(pKey);
           if (drawerOpen) {
-            const targetPrId = job.printer_id || printCtx?.printer?.id || 'p1s-default';
+            const targetPrId = job.printer_id || resolvePrinterId() || 'p1s-default';
             closeDrawer();
             onOpenDashboard?.(targetPrId);
           }
