@@ -1326,7 +1326,7 @@ export function createPlatesUI(ctx) {
           printView.commitLivePartRotation();
           if (res.state) await onStateUpdated(res.state);
           syncViolations(res.violations);
-          showUndoToast(`Rotated ${st.deg}°`);
+          if (inPrintModelView()) showUndoToast(`Rotated ${st.deg}°`);
         };
         try {
           const p = runRot();
@@ -1411,7 +1411,7 @@ export function createPlatesUI(ctx) {
               printView.commitLivePartRotation();
               if (res.state) await onStateUpdated(res.state);
               syncViolations(res.violations);
-              showUndoToast('Rotated +90°');
+              if (inPrintModelView()) showUndoToast('Rotated +90°');
             };
             try {
               const p = runRot90();
@@ -1741,7 +1741,7 @@ export function createPlatesUI(ctx) {
           }
         }
         syncViolations(res.violations);
-        showUndoToast('Moved part', pid);
+        if (inPrintModelView()) showUndoToast('Moved part', pid);
       };
       const p = runTransform();
       if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });

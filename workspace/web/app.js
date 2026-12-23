@@ -4230,7 +4230,9 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     const fname = state.print_file ? state.print_file.split('/').pop() : '';
     $('file-label').textContent = activePl ? `P${activePl.plate_num}: ${activePl.name} · ${fname}` : (fname || 'No print plates loaded');
     $('file-label').title = state.print_file || '';
-    await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
+    if (!(pendingPlateEditPromise && state.plate_view === '3d_sliced')) {
+      await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
+    }
   }
   renderSelectedPartControls();
   updateWorldPip();
@@ -4548,8 +4550,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
   const wasWaitingSliced = Boolean(samePlate && state?.plate_view === '3d_sliced' && !printView.slice3d);
-  if (wasWaitingSliced && st?.has_slice) {
-    // Preserve Sliced tab (never let server's stale plate_view='3d_model' flash Model view!)
+  if (wasWaitingSliced && (st?.has_slice || pendingPlateEditPromise)) {
+    // Preserve Sliced tab (never let server's stale plate_view='3d_model' bump back out of Sliced!)
     st = { ...st, plate_view: '3d_sliced' };
   }
   const drawerOpen = Boolean(printUI?.isDrawerOpen() || mobDrawer === 'left' || mobDrawer === 'right');
