@@ -358,6 +358,23 @@ def test_confirm_sent_checks_cloud():
         printjob.sliced_layers = old_sl
 
 
+def test_ellipsized_plate_title_matching():
+    # Real truncated title from Bambu Studio Send dialog on long filename + plate name
+    title = "p3c_replacement_plate.gcode_P3C Replaceme..."
+    want = "P3C Replacement (Grey + Blue)"
+    assert printjob._send_dialog_matches_plate(title, want, all_names={1: want}) is True
+    assert printjob._send_dialog_matches_plate(title + " /", want, all_names={1: want}) is True
+    assert printjob._send_dialog_matches_plate(title, "Other Plate", all_names={1: want, 2: "Other Plate"}) is False
+    # Ambiguous truncation across two similarly named plates must fail closed
+    assert printjob._send_dialog_matches_plate(
+        "long_name_P3C Replaceme...",
+        "P3C Replacement A",
+        all_names={1: "P3C Replacement A", 2: "P3C Replacement B"},
+    ) is False
+    assert printjob._job_matches(title, "p3c_replacement_plate.gcode", want) is True
+    assert printjob._job_matches(title, "p3c_replacement_plate.gcode", "Other Plate") is False
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

@@ -145,12 +145,52 @@ def sliced_layers(path, plate=None):
     return next(iter(sp.values())) if len(sp) == 1 else None
 
 
+def _strip_ellipsis(text):
+    """If `text` is UI-ellipsized (e.g. 'foo_P3C Replaceme...'), return the text before the ellipsis; else None."""
+    m = re.search(r"(.+?)(?:\.{2,}|…)\s*[^\w]*$", (text or "").strip())
+    return m.group(1) if m else None
+
+
+def _send_dialog_matches_plate(job_text, want_name, all_names=None):
+    """True when Send dialog's job title names `want_name`, allowing Bambu Studio's '...' truncation on long titles."""
+    job = (job_text or "").strip()
+    if not want_name:
+        return True
+    if want_name in job:
+        return True
+    prefix = _strip_ellipsis(job)
+    if not prefix:
+        return False
+    min_match = min(len(want_name), 6)
+    others = [v for v in (all_names or {}).values() if v and v != want_name]
+    for k in range(min(len(want_name), len(prefix)), min_match - 1, -1):
+        cand = want_name[:k]
+        if prefix.endswith(cand):
+            # Fail closed if another plate in the same multi-plate file shares this truncated prefix
+            if any(o.startswith(cand) for o in others):
+                return False
+            return True
+    return False
+
+
 def _job_matches(job, stem, plate_name):
     """The app names a job "<file stem>_<plate name>" (e.g. "bam_test.gcode_Head and lids"); OCR may mangle
-    punctuation, so compare letters and digits only."""
+    punctuation or Bambu Studio may ellipsize long titles, so compare letters and digits only."""
     norm = lambda t: re.sub(r"[^a-z0-9]", "", (t or "").lower())
     j = norm(job)
-    return bool(j) and norm(stem) in j and (not plate_name or norm(plate_name) in j)
+    ns = norm(stem)
+    np_ = norm(plate_name)
+    if not j or not ns:
+        return False
+    if ns in j and (not np_ or np_ in j):
+        return True
+    pre = _strip_ellipsis(job)
+    if pre:
+        jp = norm(pre)
+        full = ns + np_
+        if jp.startswith(ns) and full.startswith(jp):
+            return (not np_) or (len(jp) - len(ns) >= min(len(np_), 6))
+    return False
 
 
 def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
@@ -357,7 +397,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             want_name = names.get(eff_plate or 1) if names else None
             if plate is not None and want_name:
                 dlg_im = bsapp.capture(w["id"])
-                if not evidence.expect(want_name in (state["job"] or ""),
+                if not evidence.expect(_send_dialog_matches_plate(state["job"], want_name, all_names=names),
                                        "send dialog title names plate %d (OCR may append the pencil icon as junk)" % plate,
                                        expected=want_name, observed=state["job"], im=dlg_im, box=(200, 95, 520, 125),
                                        soft=True):
