@@ -4810,6 +4810,7 @@ async function applyRemoteState(st) {
   const prevWorld = state.world;
   const prevPv = state.plate_view;
   state = st;
+  updateUndoRedoBtns();
   renderSaveStatusBar();
   renderPlateList();
   if (st.world !== prevWorld) {

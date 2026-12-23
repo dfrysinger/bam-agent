@@ -8,6 +8,7 @@ undo/redo snapshot history.
 import atexit
 import base64
 import copy
+import gzip
 import hashlib
 import json
 import math
@@ -829,6 +830,17 @@ def _read_3mf_parts_for_layout(path, plate_num):
 
 
 JOURNAL_FILENAME = "pending_journal.json"
+HISTORY_FILENAME = "undo_history.json.gz"
+
+
+def has_persisted_undo_history(working_path):
+    """Return True when `working_path` is a working.3mf with persisted undo/redo history alongside it."""
+    if not working_path:
+        return False
+    ap = os.path.abspath(os.path.expanduser(working_path))
+    if os.path.basename(ap) != "working.3mf" or not os.path.isfile(ap):
+        return False
+    return os.path.isfile(os.path.join(os.path.dirname(ap), HISTORY_FILENAME))
 
 
 def recover_pending_journal(working_path):
@@ -888,19 +900,31 @@ class PlateWorkingSession:
         self.source_path = os.path.abspath(os.path.expanduser(source_path))
         recover_pending_journal(self.source_path)
         validate_3mf_zip(self.source_path)
-        root = os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work")
-        key = hashlib.sha256(self.source_path.encode("utf-8")).hexdigest()[:12]
-        self.work_dir = os.path.join(root, key)
-        os.makedirs(self.work_dir, exist_ok=True)
-        self.working_path = os.path.join(self.work_dir, "working.3mf")
+        root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work"))
+        # Reuse existing working directory in-place when reopening a persisted working.3mf after restart
+        # so undo_history.json.gz and snap_NNNN.3mf files survive server restarts (without touching original source, I1).
+        reopen_existing = (
+            os.path.basename(self.source_path) == "working.3mf"
+            and os.path.dirname(self.source_path).startswith(root + os.sep)
+        )
+        if reopen_existing:
+            self.work_dir = os.path.dirname(self.source_path)
+            self.working_path = self.source_path
+        else:
+            key = hashlib.sha256(self.source_path.encode("utf-8")).hexdigest()[:12]
+            self.work_dir = os.path.join(root, key)
+            os.makedirs(self.work_dir, exist_ok=True)
+            self.working_path = os.path.join(self.work_dir, "working.3mf")
         self.journal_path = os.path.join(self.work_dir, JOURNAL_FILENAME)
+        self.history_path = os.path.join(self.work_dir, HISTORY_FILENAME)
         if self.source_path != self.working_path:
             shutil.copy2(self.source_path, self.working_path)
-            if os.path.isfile(self.journal_path):
-                try:
-                    os.remove(self.journal_path)
-                except OSError:
-                    pass
+            for stale_p in (self.journal_path, self.history_path):
+                if os.path.isfile(stale_p):
+                    try:
+                        os.remove(stale_p)
+                    except OSError:
+                        pass
         else:
             recover_pending_journal(self.working_path)
         self._io_lock = threading.RLock()
@@ -918,6 +942,8 @@ class PlateWorkingSession:
         self.revision = 1
         self.geometry_rev = 1       # increments ONLY on structural mesh/object/plate changes
         self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
+        if reopen_existing:
+            self._load_history_locked()
         self_ref = weakref.ref(self)
         atexit.register(PlateWorkingSession._atexit_flush_ref, self_ref)
 
@@ -980,6 +1006,124 @@ class PlateWorkingSession:
                 os.remove(self.journal_path)
             except OSError:
                 pass
+
+    @staticmethod
+    def _serialize_history_entry(entry):
+        if not isinstance(entry, dict):
+            return None
+        kind = entry.get("kind", "file")
+        if kind == "xml":
+            mb = entry.get("model_bytes") or b""
+            msb = entry.get("ms_bytes") or b""
+            cfgb = entry.get("cfg_bytes") or b""
+            # Guard against unusually huge inline-mesh 3dmodel.model files (>4 MB)
+            if len(mb) + len(msb) + len(cfgb) > 4 * 1024 * 1024:
+                return None
+            return {
+                "kind": "xml",
+                "label": entry.get("label", ""),
+                "model_b64": base64.b64encode(mb).decode("ascii"),
+                "ms_b64": base64.b64encode(msb).decode("ascii"),
+                "cfg_b64": base64.b64encode(cfgb).decode("ascii"),
+                "drops": sorted(str(d) for d in (entry.get("drops") or ())),
+                "geometry_rev": int(entry.get("geometry_rev") or 1),
+                "meta": entry.get("meta"),
+            }
+        snap = entry.get("snap")
+        if snap and os.path.isfile(snap):
+            return {
+                "kind": "file",
+                "label": entry.get("label", ""),
+                "snap": snap,
+                "geometry_rev": int(entry.get("geometry_rev") or 1),
+                "meta": entry.get("meta"),
+            }
+        return None
+
+    @staticmethod
+    def _deserialize_history_entry(raw):
+        if not isinstance(raw, dict):
+            return None
+        kind = raw.get("kind")
+        if kind == "xml":
+            try:
+                return {
+                    "kind": "xml",
+                    "label": str(raw.get("label") or ""),
+                    "model_bytes": base64.b64decode(str(raw.get("model_b64") or "").encode("ascii")),
+                    "ms_bytes": base64.b64decode(str(raw.get("ms_b64") or "").encode("ascii")),
+                    "cfg_bytes": base64.b64decode(str(raw.get("cfg_b64") or "").encode("ascii")),
+                    "drops": set(raw.get("drops") or ()),
+                    "geometry_rev": int(raw.get("geometry_rev") or 1),
+                    "meta": raw.get("meta"),
+                }
+            except Exception:
+                return None
+        if kind == "file":
+            snap = raw.get("snap")
+            if isinstance(snap, str) and os.path.isfile(snap):
+                return {
+                    "kind": "file",
+                    "label": str(raw.get("label") or ""),
+                    "snap": snap,
+                    "geometry_rev": int(raw.get("geometry_rev") or 1),
+                    "meta": raw.get("meta"),
+                }
+        return None
+
+    def _save_history_locked(self):
+        """Persist bounded undo/redo history atomically alongside working.3mf (best-effort, ~10-30 KB gzipped)."""
+        try:
+            u_out = [x for x in (self._serialize_history_entry(e) for e in self.undo_stack[-MAX_UNDO_DEPTH:]) if x]
+            r_out = [x for x in (self._serialize_history_entry(e) for e in self.redo_stack[-MAX_UNDO_DEPTH:]) if x]
+            if not u_out and not r_out:
+                if os.path.isfile(self.history_path):
+                    try:
+                        os.remove(self.history_path)
+                    except OSError:
+                        pass
+                return
+            payload = {
+                "v": 1,
+                "revision": int(self.revision),
+                "geometry_rev": int(self.geometry_rev),
+                "layout_rev": int(self.layout_rev),
+                "snap_seq": int(self._snap_seq),
+                "undo": u_out,
+                "redo": r_out,
+            }
+            tmp = "%s.%d.%s.tmp" % (self.history_path, os.getpid(), uuid.uuid4().hex[:6])
+            try:
+                raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                with open(tmp, "wb") as f:
+                    f.write(gzip.compress(raw_bytes, compresslevel=1))
+                os.replace(tmp, self.history_path)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+        except Exception as exc:
+            sys.stderr.write("[plate_ops] failed to persist undo history for %s: %s\n" % (self.working_path, exc))
+
+    def _load_history_locked(self):
+        if not os.path.isfile(self.history_path):
+            return
+        try:
+            with open(self.history_path, "rb") as f:
+                raw = gzip.decompress(f.read())
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                return
+            self.undo_stack = [x for x in (self._deserialize_history_entry(e) for e in (data.get("undo") or ())) if x][-MAX_UNDO_DEPTH:]
+            self.redo_stack = [x for x in (self._deserialize_history_entry(e) for e in (data.get("redo") or ())) if x][-MAX_UNDO_DEPTH:]
+            self._snap_seq = max(self._snap_seq, int(data.get("snap_seq") or 0))
+            self.revision = max(self.revision, int(data.get("revision") or 1))
+            self.geometry_rev = max(self.geometry_rev, int(data.get("geometry_rev") or 1))
+            self.layout_rev = max(self.layout_rev, int(data.get("layout_rev") or 1))
+        except Exception as exc:
+            sys.stderr.write("[plate_ops] ignoring unreadable undo history %s: %s\n" % (self.history_path, exc))
 
     @staticmethod
     def _cleanup_entry(entry):
@@ -1115,6 +1259,7 @@ class PlateWorkingSession:
                     self._dirty_overrides.clear()
                     self._dirty_drops.clear()
                     self._remove_journal_locked()
+                    self._save_history_locked()
                     was_not_saved = (self.save_state != "saved" or self.save_error is not None)
                     self.save_state = "saved"
                     self.save_error = None
@@ -1258,6 +1403,7 @@ class PlateWorkingSession:
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
             self._remove_journal_locked()
+            self._save_history_locked()
             self.save_state = "saved"
             self.save_error = None
             self._flush_retry_count = 0
@@ -1349,6 +1495,7 @@ class PlateWorkingSession:
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
             self._remove_journal_locked()
+            self._save_history_locked()
             self.save_state = "saved"
             self.save_error = None
             self._flush_retry_count = 0
@@ -1458,6 +1605,7 @@ class PlateWorkingSession:
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
             self._remove_journal_locked()
+            self._save_history_locked()
             self.save_state = "saved"
             self.save_error = None
             self._flush_retry_count = 0
@@ -2263,11 +2411,7 @@ class PlateWorkingSession:
             )
             if push_undo and len(self.undo_stack) >= 2:
                 # Drop the intermediate pre-pack snapshot while keeping the pre-import snapshot!
-                inter_snap, _ = self.undo_stack.pop()
-                try:
-                    os.remove(inter_snap)
-                except OSError:
-                    pass
+                self._cleanup_entry(self.undo_stack.pop())
             pack_res["imported"] = imported_count
             pack_res["plates_before"] = 2
             return pack_res

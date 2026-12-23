@@ -653,6 +653,69 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work_dir
 
+    def test_undo_redo_persists_across_flush_plate_switch_and_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            src_a = os.path.join(td, "file_a.3mf")
+            src_b = os.path.join(td, "file_b.3mf")
+            _make_multi_subpart_3mf(src_a, plate1_xy=(128.0, 128.0))
+            _make_multi_subpart_3mf(src_b, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub1 = server.WorkspaceHub()
+                hub1._schedule_save_session = lambda immediate=False: None
+                hub1.broadcast = lambda *a, **kw: None
+                hub1.orchestrator.cancel_slice = lambda **kw: None
+                hub1.open_file(src_a, world="print")
+                hub1.open_file(src_b, world="print", append_plate=True)
+                pid_a, pid_b = hub1.plates[0]["id"], hub1.plates[1]["id"]
+                hub1.select_plate(pid_a)
+                part_id = hub1.print_meta(pid_a)["parts"][0]["id"]
+
+                # Make 2 moves, undo 1 -> undo_stack=1, redo_stack=1
+                hub1.plate_edit("transform", {"plate_id": pid_a, "transforms": [{"part_id": part_id, "dx_mm": 20.0}]})
+                hub1.plate_edit("transform", {"plate_id": pid_a, "transforms": [{"part_id": part_id, "dx_mm": 15.0}]})
+                hub1.plate_edit("undo", {"plate_id": pid_a})
+                sess1 = hub1.plate_sessions[src_a]
+                wp = sess1.working_path
+
+                # Flush to disk -> undo/redo history stays intact and persists to undo_history.json.gz
+                sess1.flush_to_disk(wait=True)
+                self.assertTrue(os.path.isfile(sess1.history_path))
+                self.assertTrue(hub1.snapshot_state()["can_undo"])
+                self.assertTrue(hub1.snapshot_state()["can_redo"])
+
+                # Switch to another .3mf plate and back -> undo/redo history stays intact
+                hub1.select_plate(pid_b)
+                self.assertFalse(hub1.snapshot_state()["can_undo"])
+                hub1.select_plate(pid_a)
+                self.assertTrue(hub1.snapshot_state()["can_undo"])
+                self.assertTrue(hub1.snapshot_state()["can_redo"])
+
+                # Simulated server restart opening persisted working.3mf -> auto-rehydrates undo & redo stacks!
+                hub2 = server.WorkspaceHub()
+                hub2._schedule_save_session = lambda immediate=False: None
+                hub2.broadcast = lambda *a, **kw: None
+                hub2.orchestrator.cancel_slice = lambda **kw: None
+                hub2.open_file(wp, world="print")
+                pid2 = hub2.plates[0]["id"]
+                st_boot = hub2.snapshot_state()
+                self.assertTrue(st_boot["can_undo"])
+                self.assertTrue(st_boot["can_redo"])
+                # Current pose is +20mm (x=148); Undo restores x=128; Redo restores x=148; Redo again restores x=163!
+                self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 148.0, places=2)
+                hub2.plate_edit("undo", {"plate_id": pid2})
+                self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 128.0, places=2)
+                hub2.plate_edit("redo", {"plate_id": pid2})
+                self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 148.0, places=2)
+                hub2.plate_edit("redo", {"plate_id": pid2})
+                self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 163.0, places=2)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
 
 if __name__ == "__main__":
     unittest.main()

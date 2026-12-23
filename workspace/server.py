@@ -1268,6 +1268,16 @@ class WorkspaceHub:
             except Exception as exc:
                 sys.stderr.write("[server] journal recovery warning for %s: %s\n" % (ap, exc))
             plate_ops.validate_3mf_zip(ap)
+            if plate_ops.has_persisted_undo_history(ap):
+                with self.lock:
+                    src_k = self.plate_source_map.get(ap, ap)
+                    if src_k not in self.plate_sessions:
+                        try:
+                            sess = plate_ops.PlateWorkingSession(ap, on_save_state_change=self._on_plate_save_state_change)
+                            self.plate_sessions[src_k] = sess
+                            self.plate_source_map[sess.working_path] = src_k
+                        except Exception as exc:
+                            sys.stderr.write("[server] undo history restore warning for %s: %s\n" % (ap, exc))
         has_slice, has_asm = _detect_capabilities(ap)
         if not has_slice and not has_asm:
             raise ValueError("unsupported file or empty 3MF: %s" % ap)
@@ -3070,6 +3080,8 @@ class WorkspaceHub:
         for s in sessions:
             try:
                 s.flush_to_disk(wait=True)
+                with s._io_lock:
+                    s._save_history_locked()
             except Exception as exc:
                 sys.stderr.write("[server] shutdown flush failed for %s: %s\n" % (s.working_path, exc))
         try:

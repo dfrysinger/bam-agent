@@ -1517,20 +1517,20 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     width: 36px; height: 36px; border-radius: 9px; font-size: 18px;
   }
 
-  /* Floating contextual selection / action pill tucked cleanly above bare bottom timeline */
+  /* Floating contextual selection / action pill centered cleanly above bottom bar */
   .sel-float-chip {
     bottom: calc(var(--mob-edge-b) + 4px);
-    left: auto; right: calc(10px + var(--safe-r)); transform: none;
-    max-width: calc(100vw - 102px - var(--safe-l) - var(--safe-r));
+    left: 50%; right: auto; transform: translateX(-50%);
+    max-width: calc(100vw - 24px - var(--safe-l) - var(--safe-r));
     min-height: 42px; padding: 2px 5px; border-radius: 12px;
   }
   #stage.slicer-rails-active .sel-float-chip {
     bottom: calc(var(--mob-edge-b) + 46px);
-    right: calc(48px + var(--safe-r));
-    max-width: calc(100vw - 142px - var(--safe-l) - var(--safe-r));
+    left: 50%; right: auto; transform: translateX(-50%);
+    max-width: calc(100vw - 108px - var(--safe-l) - var(--safe-r));
   }
   #stage.gcode-open .sel-float-chip {
-    left: auto;
+    left: 50%; right: auto; transform: translateX(-50%);
     bottom: calc(var(--mob-gc-h) + var(--mob-edge-b) + 56px);
   }
   .chip-swatch-btn { min-width: 36px; min-height: 38px; padding: 0 5px; }
@@ -1730,7 +1730,8 @@ html.pwa-standalone body {
   #stage.gcode-open .canvas-hud { bottom: calc(var(--mob-edge-b) + 48px); }
   #stage.gcode-open .sel-float-chip {
     bottom: calc(var(--mob-edge-b) + 46px);
-    right: calc(min(44vw, 320px) + 52px);
+    left: calc((100% - min(44vw, 320px)) * 0.5);
+    right: auto; transform: translateX(-50%);
   }
   #stage.gcode-open .slice-legend {
     left: calc((100% - min(44vw, 320px)) * 0.5);
