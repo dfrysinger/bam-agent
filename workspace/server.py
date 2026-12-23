@@ -2256,6 +2256,25 @@ class WorkspaceHub:
                 return None
             return a["buffers"].get(part_id)
 
+    def _prime_tower_for_plate_locked(self, pl, mesh=None, bed_mm=None):
+        if not pl and not mesh:
+            return None
+        m = mesh or (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
+        parts = (m or {}).get("parts") or []
+        pn = int((pl or {}).get("plate_num") or 1)
+        f = (pl or {}).get("file") or (m or {}).get("file")
+        sess = self._session_for_file_locked(f) if f else None
+        pt_cfg = dict((m or {}).get("prime_tower_cfg") or {})
+        if sess is not None:
+            scfg = sess.get_prime_tower_cfg()
+            for k, v in scfg.items():
+                if v is not None:
+                    pt_cfg[k] = v
+        if bed_mm is None:
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+        return layout.compute_prime_tower(parts, cfg=pt_cfg, plate_num=pn, bed_mm=bed_mm)
+
     def print_meta(self, plate_id=None):
         with self.lock:
             if plate_id:
@@ -2268,8 +2287,11 @@ class WorkspaceHub:
             else:
                 a = self.print_loaded_mesh
                 pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
-            extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else None
-            return self._format_mesh_meta(a, extra=extra)
+            extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else {}
+            pt_info = self._prime_tower_for_plate_locked(pl, a)
+            if pt_info is not None:
+                extra["prime_tower"] = pt_info
+            return self._format_mesh_meta(a, extra=extra or None)
 
     def print_buffer(self, part_id, plate_id=None):
         reload_info = None
@@ -2545,6 +2567,16 @@ class WorkspaceHub:
             return None
         out = cls._clone_mesh_meta_snapshot(mesh)
         out["bed_type"] = bed_type
+        return out
+
+    @classmethod
+    def _apply_prime_tower_in_memory(cls, mesh, enabled):
+        if not mesh:
+            return None
+        out = cls._clone_mesh_meta_snapshot(mesh)
+        pt_cfg = dict(out.get("prime_tower_cfg") or {})
+        pt_cfg["enable_prime_tower"] = "1" if bool(enabled) else "0"
+        out["prime_tower_cfg"] = pt_cfg
         return out
 
     @classmethod
@@ -3203,6 +3235,18 @@ class WorkspaceHub:
                     fast_xml_mode = True
                     fast_xml_all_plates = True
                 pref_pn = pn
+            elif op == "prime_tower":
+                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                rev_before = sess.revision
+                enabled = bool(body.get("enabled", True))
+                res = sess.set_prime_tower(enabled, defer_disk=True)
+                if prev_snap is not None and sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
+                if prev_mesh is not None:
+                    fast_xml_mesh = self._apply_prime_tower_in_memory(prev_mesh, enabled)
+                    fast_xml_mode = True
+                    fast_xml_all_plates = True
+                pref_pn = pn
             elif op == "undo":
                 xf = None
                 if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
@@ -3293,10 +3337,14 @@ class WorkspaceHub:
             mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             return layout.detect_plate_violations(
                 parts,
-                bed_mm=tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM),
-                exclude_mm=tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM),
+                bed_mm=bed_mm,
+                exclude_mm=excl_mm,
+                prime_tower=pt_info,
             )
 
     def _resolve_profile_paths_for_mapping(self, mapping, printer_id):
@@ -3370,17 +3418,64 @@ class WorkspaceHub:
             out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
             want_bed = slice_req.get("bed_type") or "Textured PEI Plate"
 
-            cli_res = gui_slicer.slice_file(
-                src,
-                plate=plate_num,
-                out_path=out_path,
-                timelapse=bool(slice_req.get("timelapse", False)),
-                min_save=True,
-                skip_objects=slice_req.get("skip_objects") or None,
-                load_filaments=slice_req.get("resolved_filament_profiles") or None,
-                progress_cb=progress_cb,
-                cancel_event=slice_req.get("cancel_event"),
-            )
+            try:
+                cli_res = gui_slicer.slice_file(
+                    src,
+                    plate=plate_num,
+                    out_path=out_path,
+                    timelapse=bool(slice_req.get("timelapse", False)),
+                    min_save=True,
+                    skip_objects=slice_req.get("skip_objects") or None,
+                    load_filaments=slice_req.get("resolved_filament_profiles") or None,
+                    progress_cb=progress_cb,
+                    cancel_event=slice_req.get("cancel_event"),
+                )
+            except gui_slicer.SlicerError as exc:
+                conflict = getattr(exc, "conflict", None)
+                if isinstance(conflict, dict):
+                    with self.lock:
+                        pl_c = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+                        mesh_c = pl_c.get("_loaded_mesh") if pl_c else None
+                        pr_c = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+                        bed_c = tuple(pr_c.get("bed_mm") or layout.DEFAULT_BED_MM)
+                        pt_c = self._prime_tower_for_plate_locked(pl_c, mesh_c, bed_mm=bed_c) if pl_c else None
+                    c_parts = (mesh_c or {}).get("parts") or []
+                    pname = str(conflict.get("part_name") or "").strip()
+                    hit = next(
+                        (p for p in c_parts if str(p.get("name") or "").strip().lower() == pname.lower()),
+                        None,
+                    ) or next(
+                        (p for p in c_parts if pname and pname.lower() in str(p.get("name") or "").lower()),
+                        None,
+                    )
+                    pbb = hit.get("bbox") if hit else None
+                    clip_bb = pbb
+                    if conflict.get("kind") == "prime_tower_collision" and isinstance(pt_c, dict) and pt_c.get("brim_rect_mm"):
+                        r = pt_c["brim_rect_mm"]
+                        ph = float(pt_c.get("height_mm") or 10.0)
+                        if pbb and len(pbb) >= 6:
+                            ix0, iy0 = max(pbb[0], r[0]), max(pbb[1], r[1])
+                            ix1, iy1 = min(pbb[3], r[2]), min(pbb[4], r[3])
+                            if ix1 > ix0 + 0.1 and iy1 > iy0 + 0.1:
+                                clip_bb = [round(ix0, 2), round(iy0, 2), round(pbb[2], 2),
+                                           round(ix1, 2), round(iy1, 2), round(max(pbb[2] + 2.0, min(pbb[5], ph)), 2)]
+                        else:
+                            clip_bb = [r[0], r[1], 0.0, r[2], r[3], ph]
+                    exc.violation = {
+                        "id": "viol_cli_%s_%s" % (conflict.get("kind") or "conflict", (hit or {}).get("id") or pname or "part"),
+                        "severity": "error",
+                        "blocking": True,
+                        "kind": conflict.get("kind") or "part_collision",
+                        "autofix_kind": "move_inside",
+                        "part_id": (hit or {}).get("id"),
+                        "object_id": (hit or {}).get("object_id"),
+                        "part_name": (hit or {}).get("name") or pname or "Part",
+                        "title": conflict.get("title") or ("%s · Slicer conflict" % (pname or "Part")),
+                        "detail": conflict.get("detail") or "G-code path conflict",
+                        "clip_bbox": clip_bb,
+                        "part_bbox": pbb,
+                    }
+                raise
             actual_bed, actual_temp = _read_gcode_bed_type(out_path, plate_num)
             if actual_bed and actual_bed != want_bed:
                 raise ValueError(
@@ -3621,7 +3716,9 @@ class WorkspaceHub:
 
         bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
         excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
-        viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm)
+        with self.lock:
+            pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
+        viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm, prime_tower=pt_info)
 
         if cached_sum is None and parsed is not None:
             # Compute small slice summaries inline; run giant (>250k seg) summaries asynchronously so the drawer stays instant.
@@ -3719,6 +3816,7 @@ class WorkspaceHub:
             },
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
+            "prime_tower": pt_info,
             "video": self.video_mgr.get_status(pr["id"]),
             "auto_power": self.auto_power.get_state(pr["id"]),
             "slice_summary": cached_sum,

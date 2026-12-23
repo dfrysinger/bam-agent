@@ -1154,14 +1154,93 @@ class PlateTransformAndPinTests(unittest.TestCase):
                     self.assertEqual(p_cfg.get("curr_bed_type"), "Textured PEI Plate")
                     self.assertEqual(p_cfg.get("filament_colour"), ["#3B82F6", "#F97316"])
                     self.assertIn("256x256", p_cfg.get("printable_area") or [])
-                    self.assertEqual(p_cfg.get("enable_prime_tower"), "0")
+                    self.assertEqual(p_cfg.get("enable_prime_tower"), "1")
                     self.assertTrue(p_cfg.get("printer_settings_id"))
                     self.assertTrue(p_cfg.get("nozzle_diameter"))
+                # Distinct per-slot filament JSONs keep colors separate so CLI does not collapse them
+                with open(eff_filaments[0], "r", encoding="utf-8") as fh0:
+                    f0 = json.load(fh0)
+                with open(eff_filaments[1], "r", encoding="utf-8") as fh1:
+                    f1 = json.load(fh1)
+                self.assertEqual(f0.get("filament_colour"), ["#3B82F6"])
+                self.assertEqual(f1.get("filament_colour"), ["#F97316"])
+                self.assertNotEqual(f0.get("name"), f1.get("name"))
                 p2, s2, f2, c2 = slicer._default_cli_presets_for_unconfigured_3mf(promo_path, out_dir)
                 self.assertEqual(p2, promo_path)
                 self.assertIsNone(s2)
                 self.assertIsNone(f2)
                 self.assertEqual(c2, [])
+
+    def test_prime_tower_compute_collision_autofix_and_xml_toggle(self):
+        # Single-color plate: enabled by default, but not needed/active
+        one_color = [{"id": "p1", "object_id": "1", "name": "Part A", "extruder": 1, "bbox": [20, 220, 0, 44, 240, 12]}]
+        pt1 = layout.compute_prime_tower(one_color, cfg={}, plate_num=1)
+        self.assertTrue(pt1["enabled"])
+        self.assertFalse(pt1["needed"])
+        self.assertFalse(pt1["active"])
+        self.assertEqual(layout.detect_plate_violations(one_color, prime_tower=pt1), [])
+
+        # Multi-color plate: active, height = 2nd-tallest extruder Z, detects collision at default (15, 220)
+        two_color = [
+            {"id": "p1", "object_id": "1", "name": "Hex Nut #31", "extruder": 1, "bbox": [20, 212, 0, 44, 232, 9]},
+            {"id": "p2", "object_id": "2", "name": "Gear Hub #02", "extruder": 2, "bbox": [110, 110, 0, 140, 140, 24]},
+        ]
+        pt2 = layout.compute_prime_tower(two_color, cfg={}, plate_num=1)
+        self.assertTrue(pt2["active"])
+        self.assertAlmostEqual(pt2["height_mm"], 9.0, places=2)
+        viols = layout.detect_plate_violations(two_color, prime_tower=pt2)
+        self.assertEqual(len(viols), 1)
+        self.assertEqual(viols[0]["kind"], "prime_tower_collision")
+        self.assertEqual(viols[0]["part_name"], "Hex Nut #31")
+
+        # Autofix moves colliding part cleanly out of the prime tower footprint
+        fixes = layout.compute_autofix_transforms(two_color, prime_tower=pt2)
+        self.assertEqual(len(fixes), 1)
+        moved_p1 = dict(two_color[0])
+        dx = fixes[0]["dx_mm"]
+        dy = fixes[0]["dy_mm"]
+        moved_p1["bbox"] = [20 + dx, 212 + dy, 0, 44 + dx, 232 + dy, 9]
+        self.assertEqual(layout.detect_plate_violations([moved_p1, two_color[1]], prime_tower=pt2), [])
+
+        # Instant XML toggle + Undo/Redo on WorkspaceHub preserves geometry_sig
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "pt_toggle.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(32.0, 222.0))
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            hub.open_file(src, world="print")
+            pid = hub.plates[0]["id"]
+            geo0 = hub.snapshot_state()["geometry_sig"]
+            pm0 = hub.print_meta(pid)
+            self.assertTrue(pm0["prime_tower"]["enabled"])
+
+            r_off = hub.plate_edit("prime_tower", {"plate_id": pid, "enabled": False})
+            self.assertTrue(r_off["ok"])
+            self.assertEqual(r_off["state"]["geometry_sig"], geo0)
+            self.assertFalse(hub.print_meta(pid)["prime_tower"]["enabled"])
+
+            r_undo = hub.plate_edit("undo", {"plate_id": pid})
+            self.assertEqual(r_undo["state"]["geometry_sig"], geo0)
+            self.assertTrue(hub.print_meta(pid)["prime_tower"]["enabled"])
+
+            r_redo = hub.plate_edit("redo", {"plate_id": pid})
+            self.assertEqual(r_redo["state"]["geometry_sig"], geo0)
+            self.assertFalse(hub.print_meta(pid)["prime_tower"]["enabled"])
+
+    def test_parse_cli_wipe_tower_conflict(self):
+        stderr = (
+            "[2026-12-23 14:08:59.632] [error] [Print.cpp:2820 process] "
+            "gcode path conflicts found between WipeTower and Hex Nut #31\n"
+            "[2026-12-23 14:08:59.632] [error] [BambuStudio.cpp:8161 run] plate 1: found slicing result conflict!\n"
+        )
+        c = slicer._parse_cli_conflict("", stderr)
+        self.assertIsNotNone(c)
+        self.assertEqual(c["kind"], "prime_tower_collision")
+        self.assertEqual(c["part_name"], "Hex Nut #31")
+        msg = slicer._format_cli_failure({}, "", stderr, None, 155)
+        self.assertEqual(msg, "Prime tower collides with Hex Nut #31")
 
 
 if __name__ == "__main__":

@@ -3229,12 +3229,14 @@ platesUI = createPlatesUI({
   },
   onClickLintFinding: (f) => activateLintFindingFromSidebar(f),
   getActivePinId: () => pendingPin?.id || null,
-  onStateUpdated: (st, opts) => {
+  onStateUpdated: async (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    if (Array.isArray(opts?.violations)) platesUI?.syncViolations?.(opts.violations);
+    return out;
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
   onSwitchToSlicedAfterFix: () => setPlateView('3d_sliced', true),
@@ -3377,12 +3379,14 @@ printUI = createPrintUI({
   },
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
-  onStateUpdated: (st, opts) => {
+  onStateUpdated: async (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;
       lastHandledLoadedVersion = -1;
     }
-    return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    if (Array.isArray(opts?.violations)) platesUI?.syncViolations?.(opts.violations);
+    return out;
   },
   onShowViolation3D: async (err) => {
     if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);

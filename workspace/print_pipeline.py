@@ -608,10 +608,15 @@ class PrintOrchestrator:
                         job["error"] = str(e)
                     is_current = (not is_cancel) and (self._active_slice_keys.get(scope_key) == key)
                 if is_current:
-                    self.emit_cb("slice_progress", {
+                    err_ev = {
                         "plate_id": plate_id, "plate_num": plate_num,
                         "state": "error", "error": str(e),
-                    })
+                    }
+                    if getattr(e, "conflict", None):
+                        err_ev["conflict"] = e.conflict
+                    if getattr(e, "violation", None):
+                        err_ev["violation"] = e.violation
+                    self.emit_cb("slice_progress", err_ev)
             finally:
                 with self.lock:
                     if self._slice_running is job:

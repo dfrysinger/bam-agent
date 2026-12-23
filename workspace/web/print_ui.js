@@ -829,7 +829,10 @@ export function createPrintUI(ctx) {
         <div class="pd-issue-group err">
           <div class="pd-issue-head">
             <span>⛔ ${blockingErrors.length} Blocking Slice Error${blockingErrors.length === 1 ? '' : 's'}</span>
-            ${blockingErrors.some((e) => e.autofix_kind === 'move_inside') ? `<button class="pd-strip-btn" id="pd-fix-all">Fix all</button>` : ''}
+            <div class="pd-issue-acts">
+              ${blockingErrors.some((e) => e.kind === 'prime_tower_collision') ? `<button class="pd-strip-btn" id="pd-disable-tower">Disable Tower</button>` : ''}
+              ${blockingErrors.some((e) => e.autofix_kind === 'move_inside') ? `<button class="pd-strip-btn" id="pd-fix-all">Fix all</button>` : ''}
+            </div>
           </div>
           <div class="pd-issue-body">
             ${renderGroupedIssuesHtml(blockingErrors, 'err')}
@@ -916,6 +919,17 @@ export function createPrintUI(ctx) {
       <div class="pd-map-list">
         ${(printCtx.mappings || []).map((m) => renderAmsMappingCardHtml(m, amsOffline)).join('')}
       </div>
+      ${printCtx.prime_tower?.needed ? `
+        <div class="pd-pt-strip">
+          <div class="pd-pt-copy">
+            <strong>Prime Tower</strong>
+            <small>${printCtx.prime_tower.enabled
+              ? `On · ${Math.round(printCtx.prime_tower.width_mm)}×${Math.round(printCtx.prime_tower.depth_mm)}×${Math.round(printCtx.prime_tower.height_mm)}mm`
+              : 'Off · multi-color transitions without tower'}</small>
+          </div>
+          <button class="pg-tog ${printCtx.prime_tower.enabled ? 'on' : ''}" id="pd-pt-tog" type="button" aria-label="Toggle prime tower" aria-pressed="${printCtx.prime_tower.enabled ? 'true' : 'false'}"></button>
+        </div>
+      ` : ''}
 
       <!-- Shared Animated 2x2 Options Grid (each tile expands directly beneath its own row) -->
       ${renderOptionsGridHtml({
@@ -1406,6 +1420,31 @@ export function createPrintUI(ctx) {
           triggerSpeculativeSlice({ force: true });
         } catch (e) { toast(`Bed type change failed: ${e.message}`, 3000); }
       };
+    });
+    el.querySelector('#pd-disable-tower')?.addEventListener('click', async () => {
+      try {
+        const res = await apiPost('/api/plates/prime-tower', {
+          plate_id: printCtx?.plate?.id || getState()?.active_plate_id,
+          enabled: false,
+        });
+        if (res.state) await onStateUpdated(res.state, { silent: true, violations: res.violations });
+        await refreshContext();
+        toast('Prime tower disabled', 2000);
+        if ((res.violations || []).length === 0) triggerSpeculativeSlice({ force: true });
+      } catch (e) { toast(`Disable tower failed: ${e.message}`, 2800); }
+    });
+    el.querySelector('#pd-pt-tog')?.addEventListener('click', async () => {
+      const nextOn = !Boolean(printCtx?.prime_tower?.enabled);
+      try {
+        const res = await apiPost('/api/plates/prime-tower', {
+          plate_id: printCtx?.plate?.id || getState()?.active_plate_id,
+          enabled: nextOn,
+        });
+        if (res.state) await onStateUpdated(res.state, { silent: true, violations: res.violations });
+        await refreshContext();
+        toast(nextOn ? 'Prime tower enabled' : 'Prime tower disabled', 1800);
+        if ((res.violations || []).length === 0) triggerSpeculativeSlice({ force: true });
+      } catch (e) { toast(`Prime tower toggle failed: ${e.message}`, 2800); }
     });
     el.querySelector('#pd-retry-hw')?.addEventListener('click', () => refreshContext().catch((e) => toast(e.message, 2600)));
     el.querySelector('#pd-cycle-plug')?.addEventListener('click', async () => {
@@ -1943,7 +1982,9 @@ export function createPrintUI(ctx) {
         if (isActivePlate) {
           toast(`Slice error: ${ev.error || 'failed'}`, 3500);
           if (drawerOpen) renderDrawer();
-          if (getState()?.plate_view === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
+          if (ev.violation && onShowViolation3D) {
+            onShowViolation3D(ev.violation);
+          } else if (getState()?.plate_view === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
             onSwitchToModel();
           }
         }

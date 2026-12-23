@@ -740,6 +740,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/plates/bed-type":
                 self._send_json(200, hub.plate_edit("bed_type", self._read_json()))
                 return
+            if p == "/api/plates/prime-tower":
+                self._send_json(200, hub.plate_edit("prime_tower", self._read_json()))
+                return
             if p == "/api/plates/undo":
                 self._send_json(200, hub.plate_edit("undo", self._read_json()))
                 return

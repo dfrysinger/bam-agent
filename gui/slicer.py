@@ -25,9 +25,10 @@ BINARY = os.environ.get("BSGUI_CLI") or os.path.join(APP_PATH, "Contents/MacOS/B
 
 
 class SlicerError(Exception):
-    def __init__(self, msg, exit_code=6):
+    def __init__(self, msg, exit_code=6, conflict=None):
         super().__init__(msg)
         self.exit_code = exit_code
+        self.conflict = conflict
 
 
 class SliceCancelledError(SlicerError):
@@ -312,7 +313,11 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
         cfg["filament_colour"] = list(raw_cols)
     if raw_types:
         cfg["filament_type"] = list(raw_types)
-    cfg["enable_prime_tower"] = str(orig_cfg.get("enable_prime_tower", "0"))
+    pt_val = orig_cfg.get("enable_prime_tower")
+    cfg["enable_prime_tower"] = str(pt_val) if pt_val is not None else "1"
+    for pt_k in ("wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width"):
+        if orig_cfg.get(pt_k) is not None:
+            cfg[pt_k] = orig_cfg[pt_k]
     if orig_cfg.get("curr_bed_type"):
         cfg["curr_bed_type"] = orig_cfg["curr_bed_type"]
     return cfg, n_slots
@@ -409,7 +414,8 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
                 pdata = json.load(f)
             if cfg.get("curr_bed_type"):
                 pdata["curr_bed_type"] = cfg["curr_bed_type"]
-            pdata["enable_prime_tower"] = str(cfg.get("enable_prime_tower", "0"))
+            pt_val = cfg.get("enable_prime_tower")
+            pdata["enable_prime_tower"] = str(pt_val) if pt_val is not None else "1"
             patched_proc = os.path.join(out_dir, "_default_process.json")
             with open(patched_proc, "w", encoding="utf-8") as f:
                 json.dump(pdata, f)
@@ -423,15 +429,79 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
         raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
         raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
         n_slots = max(1, len(raw_cols), len(raw_types))
-        filaments_out = [fil_p] * n_slots
         if raw_cols:
             orig_colors = list(raw_cols)
+        if n_slots > 1:
+            try:
+                with open(fil_p, "r", encoding="utf-8") as f:
+                    fbase = json.load(f)
+                base_name = str(fbase.get("name") or fil_pair[0] or "Bambu PLA Basic @BBL X1C")
+                base_fid = str(fbase.get("filament_id") or "GFA00")
+                slot_paths = []
+                for idx in range(n_slots):
+                    fd = dict(fbase)
+                    col = raw_cols[idx] if idx < len(raw_cols) and raw_cols[idx] else "#808080"
+                    fd["name"] = "%s #%d" % (base_name, idx + 1)
+                    fd["filament_id"] = "%s_%d" % (base_fid, idx + 1)
+                    fd["default_filament_colour"] = [col]
+                    fd["filament_colour"] = [col]
+                    sp = os.path.join(out_dir, "_default_fil_%d.json" % idx)
+                    with open(sp, "w", encoding="utf-8") as outf:
+                        json.dump(fd, outf)
+                    slot_paths.append(sp)
+                filaments_out = slot_paths
+            except Exception:
+                filaments_out = [fil_p] * n_slots
+        else:
+            filaments_out = [fil_p]
 
     return promoted_path, (settings_out or None), (filaments_out or None), orig_colors
 
 
+def _parse_cli_conflict(p_stdout, p_stderr, res=None):
+    """Parse structured BambuStudio CLI gcode path conflict diagnostics (e.g. WipeTower collisions)."""
+    blobs = [p_stderr or "", p_stdout or ""]
+    if isinstance(res, dict) and res.get("error_string"):
+        blobs.append(str(res["error_string"]))
+    combined = "\n".join(blobs)
+    m_wt = re.search(r"gcode path conflicts found between WipeTower and ([^\r\n]+)", combined, re.I)
+    if m_wt:
+        pname = m_wt.group(1).strip()
+        return {
+            "kind": "prime_tower_collision",
+            "part_name": pname,
+            "title": "%s · Collides with prime tower" % pname,
+            "detail": "Collides with prime tower",
+        }
+    m_wt2 = re.search(r"gcode path conflicts found between ([^\r\n]+?) and WipeTower\b", combined, re.I)
+    if m_wt2:
+        pname = m_wt2.group(1).strip()
+        return {
+            "kind": "prime_tower_collision",
+            "part_name": pname,
+            "title": "%s · Collides with prime tower" % pname,
+            "detail": "Collides with prime tower",
+        }
+    m_pair = re.search(r"gcode path conflicts found between ([^\r\n]+?) and ([^\r\n]+)", combined, re.I)
+    if m_pair:
+        pa, pb = m_pair.group(1).strip(), m_pair.group(2).strip()
+        return {
+            "kind": "part_collision",
+            "part_name": pa,
+            "other_name": pb,
+            "title": "%s · Collides with %s" % (pa, pb),
+            "detail": "G-code path conflicts with %s" % pb,
+        }
+    return None
+
+
 def _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc):
     """Extract a concise, human-readable BambuStudio CLI failure reason (filtering macOS AppKit noise)."""
+    conflict = _parse_cli_conflict(p_stdout, p_stderr, res=res)
+    if conflict:
+        if conflict["kind"] == "prime_tower_collision":
+            return "Prime tower collides with %s" % conflict["part_name"]
+        return conflict["title"]
     if res and res.get("error_string"):
         return str(res["error_string"]).strip()[:260]
     noise_tokens = (
@@ -644,8 +714,9 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
 
             work_out = os.path.join(work_dir, out_name)
             if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(work_out):
+                conflict = _parse_cli_conflict(p_stdout, p_stderr, res=res)
                 err = _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc)
-                raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
+                raise SlicerError("CLI slice failed: %s" % err, exit_code=6, conflict=conflict)
 
             if orig_colors:
                 _restore_exported_filament_colours(work_out, orig_colors)

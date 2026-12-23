@@ -1240,6 +1240,32 @@ class PlateWorkingSession:
         )
         return {"ok": True, "bed_type": bed_type, "revision": rev}
 
+    def get_prime_tower_cfg(self):
+        try:
+            _, _, _, _, cfg = self._read_xml_state()
+            return {
+                "enable_prime_tower": cfg.get("enable_prime_tower"),
+                "wipe_tower_x": cfg.get("wipe_tower_x"),
+                "wipe_tower_y": cfg.get("wipe_tower_y"),
+                "prime_tower_width": cfg.get("prime_tower_width"),
+                "prime_tower_brim_width": cfg.get("prime_tower_brim_width"),
+                "prime_volume": cfg.get("prime_volume"),
+            }
+        except (OSError, zipfile.BadZipFile, ValueError, KeyError, ET.ParseError):
+            return {}
+
+    def set_prime_tower(self, enabled, defer_disk=False):
+        on = bool(enabled)
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg["enable_prime_tower"] = "1" if on else "0"
+        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        rev = self._commit_xml(
+            "Enable prime tower" if on else "Disable prime tower",
+            cfg=cfg, invalidate_plates=plate_nums,
+            refresh_thumbs=() if defer_disk else None, defer_disk=defer_disk, structural=False,
+        )
+        return {"ok": True, "enabled": on, "revision": rev}
+
     def transform_parts(self, plate_num, transforms, bed_mm=layout.DEFAULT_BED_MM,
                         known_parts=None, refresh_thumbs=None, defer_disk=False):
         """Apply XY/Z translations, Z rotation, and optional scale to parts on `plate_num`.
@@ -2056,10 +2082,16 @@ class PlateWorkingSession:
             return {"ok": True, "plates_before": len(target_pnums), "plates_after": len(target_pnums),
                     "plate_nums": [target_pnums[0]], "utilization_pct": 0, "revision": self.revision}
 
+        pt_info = layout.compute_prime_tower(
+            all_parts, cfg=self.get_prime_tower_cfg(),
+            plate_num=target_pnums[0], bed_mm=bed_mm,
+        )
+        extra_excl = [pt_info["brim_rect_mm"]] if (pt_info.get("active") and not split_by_color) else None
         packed = layout.pack_parts(
             all_parts, bed_mm=bed_mm, exclude_mm=exclude_mm,
             spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
             split_by_material=split_by_material, split_by_color=split_by_color,
+            extra_excludes=extra_excl,
         )
 
         model_root, _, build_el, ms_root, _ = self._read_xml_state()
@@ -2177,9 +2209,38 @@ class PlateWorkingSession:
                       exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
                       defer_disk=False):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
+        pt_info = layout.compute_prime_tower(
+            parts, cfg=self.get_prime_tower_cfg(), plate_num=plate_num, bed_mm=bed_mm,
+        )
         fixes = layout.compute_autofix_transforms(
             parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
+            prime_tower=pt_info,
         )
+        if not fixes and pt_info.get("active"):
+            # Crowded plate fallback: try repacking all visible parts on this single plate around the prime tower
+            repacked = layout.pack_parts(
+                parts, bed_mm=bed_mm, exclude_mm=exclude_mm,
+                spacing_mm=2.5, auto_rotate=True,
+                split_by_material=False, split_by_color=False,
+                extra_excludes=[pt_info["brim_rect_mm"]],
+            )
+            if len(repacked) == 1 and repacked[0].get("items"):
+                fixes = [
+                    {
+                        "part_id": it["part_id"],
+                        "x_mm": it["x_mm"],
+                        "y_mm": it["y_mm"],
+                        "rot_z_deg": it["rot_z_deg"],
+                    }
+                    for it in repacked[0]["items"]
+                ]
+            else:
+                return {
+                    "ok": False,
+                    "fixed": 0,
+                    "error": "Plate is too full to fit around the prime tower — use Disable Tower or Auto-Arrange across plates",
+                    "revision": self.revision,
+                }
         if not fixes:
             return {"ok": True, "fixed": 0, "revision": self.revision}
         res = self.transform_parts(

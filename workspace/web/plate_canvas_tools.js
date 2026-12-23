@@ -47,6 +47,9 @@ export function createPlateCanvasTools(opts) {
         violBar.classList.remove('hidden');
         $('viol-bar-title').textContent = activeViolation.part_name || 'Part';
         $('viol-bar-sub').textContent = activeViolation.detail || 'Outside build plate';
+        const isTowerCol = activeViolation.kind === 'prime_tower_collision';
+        const busy = !$('viol-bar-status')?.classList.contains('hidden');
+        $('btn-viol-disable-tower')?.classList.toggle('hidden', !isTowerCol || busy);
       }
     } else if (violBar) {
       violBar.classList.add('hidden');
@@ -784,6 +787,8 @@ export function createPlateCanvasTools(opts) {
 
     let autofixAbort = null;
     const setAutofixBusy = (busy) => {
+      const isTowerCol = activeViolation?.kind === 'prime_tower_collision';
+      $('btn-viol-disable-tower')?.classList.toggle('hidden', busy || !isTowerCol);
       $('btn-viol-autofix')?.classList.toggle('hidden', busy);
       $('btn-viol-fixslice')?.classList.toggle('hidden', busy);
       $('viol-bar-status')?.classList.toggle('hidden', !busy);
@@ -832,6 +837,25 @@ export function createPlateCanvasTools(opts) {
         setAutofixBusy(false);
       }
     };
+    $('btn-viol-disable-tower')?.addEventListener('click', async () => {
+      if (autofixAbort) return;
+      const pid = activePlateId();
+      try {
+        const work = async () => {
+          const res = await apiPost('/api/plates/prime-tower', { plate_id: pid, enabled: false });
+          clearViolation();
+          if (res.state) await onStateUpdated(res.state);
+          syncViolations(res.violations);
+          toast('Prime tower disabled', 2000);
+          return res;
+        };
+        const p = work();
+        if (onBeforePlateEdit) onBeforePlateEdit(p);
+        await p;
+      } catch (err) {
+        toast(`Disable tower failed: ${err.message}`, 2800);
+      }
+    });
     $('btn-viol-autofix')?.addEventListener('click', () => runAutofix({ thenSlice: false }));
     $('btn-viol-fixslice')?.addEventListener('click', () => runAutofix({ thenSlice: true }));
     $('btn-viol-close')?.addEventListener('click', () => {
@@ -848,6 +872,9 @@ export function createPlateCanvasTools(opts) {
     activeViolation = viol;
     if (viol && viol.clip_bbox) {
       printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind);
+    } else if (viol && viol.kind === 'prime_tower_collision') {
+      printView.setPrimeTowerAlert?.(true);
+      if (viol.part_id) printView.selectParts([viol.part_id]);
     }
     renderSelectionUI();
     renderContextChip?.();

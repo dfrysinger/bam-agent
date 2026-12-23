@@ -10,9 +10,133 @@ from PIL import Image, ImageDraw, ImageFilter
 
 DEFAULT_BED_MM = (256.0, 256.0)
 DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
+DEFAULT_PRIME_TOWER_XY = (15.0, 220.0)       # BambuStudio CLI default P1S/X1C wipe_tower_x/y when unset
+DEFAULT_PRIME_TOWER_WIDTH_MM = 35.0
+DEFAULT_PRIME_TOWER_DEPTH_MM = 26.0
+DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM = 20.0
+DEFAULT_PRIME_TOWER_BRIM_MM = 3.0
 GRID_RES_MM = 0.5
 DEFAULT_MARGIN_MM = 2.0
 BRIM_EXTRA_MM = 5.0
+
+
+def _parse_bool_cfg(val, default=True):
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    return bool(default)
+
+
+def _pick_plate_float(val, plate_num, default=None):
+    if val is None:
+        return default
+    raw = val
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return default
+        idx = max(0, int(plate_num or 1) - 1)
+        raw = val[idx] if idx < len(val) else val[0]
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
+    """Compute physical Prime Tower state, exact XY footprint, brim rect, and height for a plate.
+
+    Matches BambuStudio's prime tower behavior:
+    - Enabled by default unless `cfg["enable_prime_tower"]` is explicitly false/"0".
+    - Needed (and physically generated) only when 2+ distinct extruders/colors exist on
+      visible, non-parked parts.
+    - Height equals the highest Z where 2+ colors still coexist (2nd-tallest color's max Z).
+    - Position honors per-plate `wipe_tower_x` / `wipe_tower_y` when present in the .3mf,
+      falling back to BambuStudio CLI's default `(15.0, 220.0)` back-left coordinates.
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    bw, bh = float(bed_mm[0]), float(bed_mm[1])
+    enabled = _parse_bool_cfg(cfg.get("enable_prime_tower"), default=True)
+
+    ext_max_z = {}
+    for p in (parts or ()):
+        if p.get("hidden") or p.get("parked"):
+            continue
+        bb = p.get("bbox")
+        max_z = float(bb[5]) if (bb and len(bb) >= 6) else 10.0
+        max_z = max(0.4, max_z)
+        paint_cols = p.get("paint_colors") or p.get("colors")
+        if isinstance(paint_cols, (list, tuple)) and len(paint_cols) >= 2:
+            for ci, col in enumerate(paint_cols):
+                k = "paint_%s_%d" % (str(col).upper(), ci) if not p.get("extruder") else "col_%s" % str(col).upper()
+                if max_z > ext_max_z.get(k, 0.0):
+                    ext_max_z[k] = max_z
+        else:
+            ext = p.get("extruder")
+            k = "ext_%s" % str(ext if ext is not None else 1)
+            if max_z > ext_max_z.get(k, 0.0):
+                ext_max_z[k] = max_z
+
+    color_count = len(ext_max_z)
+    needed = color_count >= 2
+    active = bool(enabled and needed)
+
+    if color_count >= 2:
+        top_zs = sorted(ext_max_z.values(), reverse=True)
+        height_mm = max(2.0, float(top_zs[1]))
+    elif color_count == 1:
+        height_mm = max(2.0, float(next(iter(ext_max_z.values()))))
+    else:
+        height_mm = 10.0
+
+    width = _pick_plate_float(cfg.get("prime_tower_width"), plate_num, DEFAULT_PRIME_TOWER_WIDTH_MM)
+    width = max(12.0, min(bw * 0.4, float(width or DEFAULT_PRIME_TOWER_WIDTH_MM)))
+    brim = _pick_plate_float(cfg.get("prime_tower_brim_width"), plate_num, DEFAULT_PRIME_TOWER_BRIM_MM)
+    brim = max(0.0, min(15.0, float(brim if brim is not None else DEFAULT_PRIME_TOWER_BRIM_MM)))
+
+    raw_wx = _pick_plate_float(cfg.get("wipe_tower_x"), plate_num, None)
+    raw_wy = _pick_plate_float(cfg.get("wipe_tower_y"), plate_num, None)
+    explicit_pos = (raw_wx is not None and raw_wy is not None)
+    if explicit_pos:
+        wx, wy = float(raw_wx), float(raw_wy)
+        depth = DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM
+    else:
+        wx, wy = DEFAULT_PRIME_TOWER_XY
+        depth = DEFAULT_PRIME_TOWER_DEPTH_MM
+
+    # Keep body + brim cleanly within bed bounds
+    max_depth = max(14.0, (bh - brim) - wy)
+    depth = min(depth, max_depth)
+    wx = max(brim, min(bw - width - brim, wx))
+    wy = max(brim, min(bh - depth - brim, wy))
+
+    rect_mm = [round(wx, 2), round(wy, 2), round(wx + width, 2), round(wy + depth, 2)]
+    brim_rect_mm = [
+        round(max(0.0, wx - brim), 2),
+        round(max(0.0, wy - brim), 2),
+        round(min(bw, wx + width + brim), 2),
+        round(min(bh, wy + depth + brim), 2),
+    ]
+    return {
+        "enabled": enabled,
+        "needed": needed,
+        "active": active,
+        "rect_mm": rect_mm,
+        "brim_rect_mm": brim_rect_mm,
+        "height_mm": round(height_mm, 2),
+        "width_mm": round(width, 2),
+        "depth_mm": round(depth, 2),
+        "brim_mm": round(brim, 2),
+        "explicit_pos": explicit_pos,
+        "color_count": color_count,
+    }
 
 HOT_MATERIALS = frozenset({"ASA", "ABS", "PC", "PA", "PA-CF", "PAHT-CF", "PET-CF"})
 COOL_MATERIALS = frozenset({"PLA", "PETG", "TPU", "PVA", "SUPPORT"})
@@ -180,7 +304,7 @@ def rasterize_part(part, angle_deg=0.0, pad_mm=2.0, res_mm=GRID_RES_MM):
 
 
 def _build_blocked_grid(bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM, margin_mm=DEFAULT_MARGIN_MM,
-                        window_mm=None, res_mm=GRID_RES_MM):
+                        window_mm=None, res_mm=GRID_RES_MM, extra_excludes=None):
     gw = int(round(bed_mm[0] / res_mm))
     gh = int(round(bed_mm[1] / res_mm))
     full_row = (1 << gw) - 1
@@ -203,11 +327,20 @@ def _build_blocked_grid(bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM, ma
     right_mask = (((1 << (gw - x_hi)) - 1) << x_hi) if x_hi < gw else 0
     side_mask = left_mask | right_mask
 
-    ex0 = max(0, int(math.floor(exclude_mm[0] / res_mm)))
-    ey0 = max(0, int(math.floor(exclude_mm[1] / res_mm)))
-    ex1 = min(gw, int(math.ceil(exclude_mm[2] / res_mm)))
-    ey1 = min(gh, int(math.ceil(exclude_mm[3] / res_mm)))
-    excl_mask = (((1 << max(0, ex1 - ex0)) - 1) << ex0) if ex1 > ex0 else 0
+    excl_boxes = []
+    if exclude_mm and len(exclude_mm) >= 4:
+        excl_boxes.append(exclude_mm)
+    for eb in (extra_excludes or ()):
+        if eb and len(eb) >= 4:
+            excl_boxes.append(eb)
+    compiled_excl = []
+    for eb in excl_boxes:
+        ex0 = max(0, int(math.floor(float(eb[0]) / res_mm)))
+        ey0 = max(0, int(math.floor(float(eb[1]) / res_mm)))
+        ex1 = min(gw, int(math.ceil(float(eb[2]) / res_mm)))
+        ey1 = min(gh, int(math.ceil(float(eb[3]) / res_mm)))
+        if ex1 > ex0 and ey1 > ey0:
+            compiled_excl.append((ey0, ey1, ((1 << (ex1 - ex0)) - 1) << ex0))
 
     occ = [0] * gh
     for y in range(gh):
@@ -215,8 +348,9 @@ def _build_blocked_grid(bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM, ma
             occ[y] = full_row
         else:
             row = side_mask
-            if ey0 <= y < ey1:
-                row |= excl_mask
+            for ey0, ey1, emask in compiled_excl:
+                if ey0 <= y < ey1:
+                    row |= emask
             occ[y] = row
     return occ, gw, gh, (x_lo, y_lo, x_hi, y_hi)
 
@@ -334,7 +468,7 @@ def _stamp(occ, rows, x, y):
 
 def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                 spacing_mm=4.0, add_brim=False, auto_rotate=True,
-                margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+                margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM, extra_excludes=None):
     """Pack one compatible group of parts onto fewest plates, centering tightly if 1 plate."""
     if not parts:
         return []
@@ -405,7 +539,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
             if placed is None:
                 occ, gw, gh, bnds = _build_blocked_grid(
                     bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm,
-                    window_mm=window_mm, res_mm=res_mm,
+                    window_mm=window_mm, res_mm=res_mm, extra_excludes=extra_excludes,
                 )
                 dil = _dilate_occ_1(occ, gw)
                 best_new = None
@@ -481,7 +615,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
     # Center each plate's placed group cleanly within legal bounds (avoiding cutter zone)
     final_plates = []
     for pl in best_plates:
-        _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm)
+        _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm, extra_excludes=extra_excludes)
         util = _plate_utilization_pct(pl, bed_mm, res_mm)
         final_plates.append({
             "items": [
@@ -498,7 +632,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
     return final_plates
 
 
-def _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm):
+def _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm, extra_excludes=None):
     if not pl:
         return
     minx = min(it["cell_x"] * res_mm for it in pl)
@@ -510,12 +644,15 @@ def _center_plate_items(pl, bed_mm, exclude_mm, margin_mm, res_mm):
     # Clamp shift so every item stays inside bed margins
     dx = max(margin_mm - minx, min((bed_mm[0] - margin_mm) - maxx, dx))
     dy = max(margin_mm - miny, min((bed_mm[1] - margin_mm) - maxy, dy))
-    # Verify shift does not move any item into exclude_mm
+    # Verify shift does not move any item into exclude_mm or extra_excludes
     dcx = int(round(dx / res_mm))
     dcy = int(round(dy / res_mm))
     if dcx == 0 and dcy == 0:
         return
-    occ_blk, gw, gh, _ = _build_blocked_grid(bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm)
+    occ_blk, gw, gh, _ = _build_blocked_grid(
+        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm,
+        res_mm=res_mm, extra_excludes=extra_excludes,
+    )
     for it in pl:
         nx = it["cell_x"] + dcx
         ny = it["cell_y"] + dcy
@@ -539,7 +676,7 @@ def _plate_utilization_pct(pl, bed_mm, res_mm):
 def pack_parts(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                spacing_mm=4.0, add_brim=False, auto_rotate=True,
                split_by_material=True, split_by_color=False,
-               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM, extra_excludes=None):
     """Pack parts into minimum plates honoring split_by_material and split_by_color."""
     printable = [p for p in parts if not p.get("hidden") and not p.get("parked")]
     if not printable:
@@ -567,7 +704,7 @@ def pack_parts(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
         packed = _pack_group(
             buckets[key], bed_mm=bed_mm, exclude_mm=exclude_mm,
             spacing_mm=spacing_mm, add_brim=add_brim, auto_rotate=auto_rotate,
-            margin_mm=margin_mm, res_mm=res_mm,
+            margin_mm=margin_mm, res_mm=res_mm, extra_excludes=extra_excludes,
         )
         for pl in packed:
             pl["material_group"] = mat_key
@@ -750,18 +887,25 @@ def _poly_area(poly):
 
 
 def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
-                            margin_mm=0.0):
-    """Detect blocking out-of-bounds and filament-cutter exclusion zone violations.
+                            margin_mm=0.0, prime_tower=None):
+    """Detect blocking out-of-bounds, filament-cutter exclusion zone, and prime tower collisions.
 
     Uses exact 2D convex-hull polygon clipping (`part["hull_2d"]` when available, falling back
-    to `bbox` corners) so round/diagonal parts whose empty bounding-box corners reach the
-    front-left cutter zone never trigger false positives.
+    to `bbox` corners) so round/diagonal parts whose empty bounding-box corners reach an
+    exclusion zone never trigger false positives.
     Skips hidden and explicitly overflow-parked (`parked: True`) parts so parked
     copies never block printing the legal parts on the plate (I5).
     Returns list of structured blocking error dicts with exact 3D clip_bbox.
     """
     bw, bh = float(bed_mm[0]), float(bed_mm[1])
     ex0, ey0, ex1, ey1 = [float(v) for v in exclude_mm]
+    pt_rect = None
+    pt_h = 0.0
+    if isinstance(prime_tower, dict) and prime_tower.get("active"):
+        r = prime_tower.get("brim_rect_mm") or prime_tower.get("rect_mm")
+        if r and len(r) >= 4:
+            pt_rect = [float(v) for v in r[:4]]
+            pt_h = float(prime_tower.get("height_mm") or 10.0)
     violations = []
 
     for p in parts:
@@ -859,6 +1003,37 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
                 "part_bbox": [round(v, 2) for v in bb[:6]],
             })
 
+        # 3. Check prime tower collision (when multi-color plate has prime tower enabled)
+        if pt_rect is not None:
+            px0, py0, px1, py1 = pt_rect
+            ix0, iy0 = max(x0, px0), max(y0, py0)
+            ix1, iy1 = min(x1, px1), min(y1, py1)
+            if ix1 > ix0 + 0.05 and iy1 > iy0 + 0.05:
+                clipped = _clip_poly_to_rect(poly, px0, py0, px1, py1)
+                if clipped and _poly_area(clipped) > 0.05:
+                    cx0 = min(pt[0] for pt in clipped)
+                    cy0 = min(pt[1] for pt in clipped)
+                    cx1 = max(pt[0] for pt in clipped)
+                    cy1 = max(pt[1] for pt in clipped)
+                    if cx1 > cx0 + 0.05 and cy1 > cy0 + 0.05:
+                        overlap = round(min(cx1 - cx0, cy1 - cy0), 2)
+                        violations.append({
+                            "id": "viol_prime_tower_%s" % pid,
+                            "severity": "error",
+                            "blocking": True,
+                            "kind": "prime_tower_collision",
+                            "autofix_kind": "move_inside",
+                            "part_id": pid,
+                            "object_id": p.get("object_id"),
+                            "part_name": name,
+                            "overlap_mm": overlap,
+                            "title": "%s · Collides with prime tower" % name,
+                            "detail": "%.1fmm overlap with prime tower" % overlap,
+                            "clip_bbox": [round(cx0, 2), round(cy0, 2), round(z0, 2),
+                                          round(cx1, 2), round(cy1, 2), round(max(z0 + 2.0, min(z1, pt_h)), 2)],
+                            "part_bbox": [round(v, 2) for v in bb[:6]],
+                        })
+
     # Deduplicate violations belonging to sub-parts of the same rigid object_id
     deduped = []
     by_obj_kind = {}
@@ -888,9 +1063,12 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
 
 def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM,
                                exclude_mm=DEFAULT_EXCLUDE_MM, spacing_mm=4.0,
-                               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM):
+                               margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM,
+                               prime_tower=None):
     """Compute minimal legal XY shifts/rotations to bring offending parts inside legal bounds."""
-    violations = detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=exclude_mm)
+    violations = detect_plate_violations(
+        parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=prime_tower,
+    )
     target_ids = set(issue_part_ids) if issue_part_ids else {v["part_id"] for v in violations}
     if not target_ids:
         return []
@@ -903,8 +1081,15 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
                 return True
         return False
 
+    extra_excl = []
+    if isinstance(prime_tower, dict) and prime_tower.get("active"):
+        r = prime_tower.get("brim_rect_mm") or prime_tower.get("rect_mm")
+        if r and len(r) >= 4:
+            extra_excl.append(tuple(float(v) for v in r[:4]))
+
     occ, gw, gh, bnds = _build_blocked_grid(
-        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm,
+        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm,
+        res_mm=res_mm, extra_excludes=extra_excl,
     )
     pad_mm = spacing_mm * 0.5
     stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and not _matches_target(p)]

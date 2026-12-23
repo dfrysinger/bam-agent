@@ -239,6 +239,17 @@ export class AssemblyView {
       this.cutterZoneGroup.add(czFill, czEdge);
       this.scene.add(this.cutterZoneGroup);
 
+      // 3D Prime Tower preview group (shown in Model view on multi-color plates when enabled)
+      this.primeTowerGroup = new THREE.Group();
+      this.primeTowerGroup.visible = false;
+      this._primeTowerData = null;
+      this._primeTowerAlert = false;
+      this._ptFillMat = null;
+      this._ptEdgeMat = null;
+      this._ptBrimFillMat = null;
+      this._ptBrimEdgeMat = null;
+      this.scene.add(this.primeTowerGroup);
+
       // 3D red violation highlight group & compact duplicate ghost preview group
       this.violationGroup = new THREE.Group();
       this.ghostGroup = new THREE.Group();
@@ -1433,6 +1444,8 @@ export class AssemblyView {
     this.selectionHelpers.clear();
     this.selectedPartId = null;
     this.selectedIds.clear();
+    this._primeTowerData = null;
+    if (this.primeTowerGroup) this.primeTowerGroup.visible = false;
     this._syncGroundShadowVisibility();
     this.markDirty(2);
   }
@@ -1600,6 +1613,7 @@ export class AssemblyView {
     if (myGen !== this._loadGen) return;
     this._updateModelBounds();
     this._syncGroundShadowVisibility();
+    if (this.buildPlateMode) this.setPrimeTower(meta?.prime_tower || null);
     if (!skipFit) this.fitCamera('iso');
   }
 
@@ -1706,6 +1720,7 @@ export class AssemblyView {
     this.modelRoot.visible = (next === 'model' || next === 'overlay');
     this.selectionHelpers.visible = (next === 'model');
     this.slice3dGroup.visible = (next === 'sliced' || next === 'overlay') && !!this.slice3d;
+    this._syncPrimeTowerVisibility();
     // Hide ground shadow catcher & skip 2048x2048 shadow-map pass in Sliced/Overlay/empty-plate states
     // so frozen shadowMap textures from a previous plate can never bleed onto the build plate!
     this._syncGroundShadowVisibility();
@@ -2162,6 +2177,159 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  _syncPrimeTowerVisibility() {
+    if (!this.primeTowerGroup) return;
+    const active = Boolean(this._primeTowerData && this._primeTowerData.active);
+    this.primeTowerGroup.visible = Boolean(this.buildPlateMode && this.view3dMode === 'model' && active && this.partMeshes.size > 0);
+  }
+
+  _applyPrimeTowerStyle() {
+    const alert = Boolean(this._primeTowerAlert);
+    const fillCol = alert ? 0xff4444 : 0x6ea8f0;
+    const edgeCol = alert ? 0xffb8b8 : 0xa9ceff;
+    if (this._ptFillMat) {
+      this._ptFillMat.color.setHex(fillCol);
+      this._ptFillMat.opacity = alert ? 0.34 : 0.22;
+    }
+    if (this._ptEdgeMat) {
+      this._ptEdgeMat.color.setHex(edgeCol);
+      this._ptEdgeMat.opacity = alert ? 0.96 : 0.84;
+    }
+    if (this._ptBrimFillMat) {
+      this._ptBrimFillMat.color.setHex(fillCol);
+      this._ptBrimFillMat.opacity = alert ? 0.26 : 0.11;
+    }
+    if (this._ptBrimEdgeMat) {
+      this._ptBrimEdgeMat.color.setHex(edgeCol);
+      this._ptBrimEdgeMat.opacity = alert ? 0.92 : 0.56;
+    }
+  }
+
+  setPrimeTowerAlert(alert) {
+    const next = Boolean(alert);
+    if (this._primeTowerAlert === next) return;
+    this._primeTowerAlert = next;
+    this._applyPrimeTowerStyle();
+    this.markDirty(2);
+  }
+
+  setPrimeTower(ptInfo) {
+    if (!this.primeTowerGroup) return;
+    while (this.primeTowerGroup.children.length) {
+      const ch = this.primeTowerGroup.children.pop();
+      this._disposeObject3D(ch, { disposeGeos: true });
+    }
+    this._ptFillMat = null;
+    this._ptEdgeMat = null;
+    this._ptBrimFillMat = null;
+    this._ptBrimEdgeMat = null;
+    this._primeTowerData = ptInfo || null;
+    if (!ptInfo || !ptInfo.active || !Array.isArray(ptInfo.rect_mm) || ptInfo.rect_mm.length < 4) {
+      this.primeTowerGroup.visible = false;
+      this.markDirty(2);
+      return;
+    }
+
+    const { cx, cy } = this.originOffset;
+    const [x0, y0, x1, y1] = ptInfo.rect_mm.map(Number);
+    const w = Math.max(4.0, x1 - x0);
+    const d = Math.max(4.0, y1 - y0);
+    const h = Math.max(2.0, Number(ptInfo.height_mm || 10.0));
+    const tx = (x0 + x1) * 0.5 - cx;
+    const tz = -((y0 + y1) * 0.5 - cy);
+
+    // Translucent 3D prime tower prism + crisp wireframe edges
+    const bodyGeo = new THREE.BoxGeometry(w, h, d);
+    const fillMat = new THREE.MeshStandardMaterial({
+      color: 0x6ea8f0,
+      transparent: true,
+      opacity: 0.22,
+      roughness: 0.5,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const bodyMesh = new THREE.Mesh(bodyGeo, fillMat);
+    bodyMesh.position.set(tx, h * 0.5 + 0.02, tz);
+    bodyMesh.renderOrder = 220;
+
+    const edgeMat = new THREE.LineBasicMaterial({
+      color: 0xa9ceff,
+      transparent: true,
+      opacity: 0.84,
+    });
+    const bodyEdges = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), edgeMat);
+    bodyEdges.position.copy(bodyMesh.position);
+    bodyEdges.renderOrder = 221;
+    this.primeTowerGroup.add(bodyMesh, bodyEdges);
+
+    // Subtle horizontal layer-band rings along the prism so it reads instantly as a prime tower
+    const bandCount = Math.min(8, Math.max(1, Math.floor(h / 4.0)));
+    if (bandCount >= 1) {
+      const bandVerts = [];
+      const hw = w * 0.5;
+      const hd = d * 0.5;
+      for (let bi = 1; bi <= bandCount; bi++) {
+        const y = (h * bi) / (bandCount + 1) + 0.02;
+        const bx0 = tx - hw, bx1 = tx + hw, bz0 = tz - hd, bz1 = tz + hd;
+        bandVerts.push(
+          bx0, y, bz0,  bx1, y, bz0,
+          bx1, y, bz0,  bx1, y, bz1,
+          bx1, y, bz1,  bx0, y, bz1,
+          bx0, y, bz1,  bx0, y, bz0,
+        );
+      }
+      const bGeo = new THREE.BufferGeometry();
+      bGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bandVerts), 3));
+      const bLines = new THREE.LineSegments(bGeo, new THREE.LineBasicMaterial({
+        color: 0xa9ceff, transparent: true, opacity: 0.34,
+      }));
+      bLines.renderOrder = 221;
+      this.primeTowerGroup.add(bLines);
+    }
+
+    // Brim footprint pad & perimeter on the build plate
+    const br = Array.isArray(ptInfo.brim_rect_mm) && ptInfo.brim_rect_mm.length >= 4
+      ? ptInfo.brim_rect_mm.map(Number)
+      : [x0, y0, x1, y1];
+    const bw = Math.max(w, br[2] - br[0]);
+    const bd = Math.max(d, br[3] - br[1]);
+    const btx = (br[0] + br[2]) * 0.5 - cx;
+    const btz = -((br[1] + br[3]) * 0.5 - cy);
+    const brimFillMat = new THREE.MeshBasicMaterial({
+      color: 0x6ea8f0, transparent: true, opacity: 0.11, side: THREE.DoubleSide, depthWrite: false,
+    });
+    const brimFill = new THREE.Mesh(new THREE.PlaneGeometry(bw, bd), brimFillMat);
+    brimFill.rotation.x = -Math.PI / 2;
+    brimFill.position.set(btx, -0.01, btz);
+    brimFill.renderOrder = 210;
+
+    const bhW = bw * 0.5;
+    const bhD = bd * 0.5;
+    const brVerts = new Float32Array([
+      btx - bhW, 0.03, btz - bhD,  btx + bhW, 0.03, btz - bhD,
+      btx + bhW, 0.03, btz - bhD,  btx + bhW, 0.03, btz + bhD,
+      btx + bhW, 0.03, btz + bhD,  btx - bhW, 0.03, btz + bhD,
+      btx - bhW, 0.03, btz + bhD,  btx - bhW, 0.03, btz - bhD,
+    ]);
+    const brGeo = new THREE.BufferGeometry();
+    brGeo.setAttribute('position', new THREE.BufferAttribute(brVerts, 3));
+    const brimEdgeMat = new THREE.LineBasicMaterial({
+      color: 0xa9ceff, transparent: true, opacity: 0.56,
+    });
+    const brimEdge = new THREE.LineSegments(brGeo, brimEdgeMat);
+    brimEdge.renderOrder = 211;
+    this.primeTowerGroup.add(brimFill, brimEdge);
+
+    this._ptFillMat = fillMat;
+    this._ptEdgeMat = edgeMat;
+    this._ptBrimFillMat = brimFillMat;
+    this._ptBrimEdgeMat = brimEdgeMat;
+    this._applyPrimeTowerStyle();
+    this._syncPrimeTowerVisibility();
+    this.markDirty(2);
+  }
+
   clearViolationHighlight() {
     if (!this.violationGroup) return;
     while (this.violationGroup.children.length) {
@@ -2170,6 +2338,7 @@ export class AssemblyView {
       if (ch.material) ch.material.dispose();
     }
     this.setCutterZoneAlert(false);
+    this.setPrimeTowerAlert(false);
     this.markDirty(2);
   }
 
@@ -2177,6 +2346,7 @@ export class AssemblyView {
     this.clearViolationHighlight();
     if (!this.violationGroup || !clipBbox || clipBbox.length < 6) return;
     if (kind === 'cutter_zone') this.setCutterZoneAlert(true);
+    if (kind === 'prime_tower_collision') this.setPrimeTowerAlert(true);
     const [x0, y0, z0, x1, y1, z1] = clipBbox.map(Number);
     const { cx, cy, cz } = this.originOffset;
     const w = Math.max(2.0, x1 - x0);
@@ -2385,6 +2555,9 @@ export class AssemblyView {
     this._liveRotOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
+    if (this.buildPlateMode && meta.prime_tower !== undefined) {
+      this.setPrimeTower(meta.prime_tower);
+    }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2459,6 +2632,9 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
+    if (this.buildPlateMode && meta.prime_tower !== undefined) {
+      this.setPrimeTower(meta.prime_tower);
+    }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2543,6 +2719,9 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
+    if (this.buildPlateMode && meta.prime_tower !== undefined) {
+      this.setPrimeTower(meta.prime_tower);
+    }
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2626,6 +2805,7 @@ export class AssemblyView {
         this._amsStations,
         this.selectionHelpers,
         this.cutterZoneGroup,
+        this.primeTowerGroup,
       ]) {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }
