@@ -1194,10 +1194,12 @@ function openPinPopover(pin) {
 
   const anchorNow = (finalX, finalY) => {
     pop.classList.remove('hidden');
+    const vw = Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth);
+    const actualW = Math.min(pop.offsetWidth || popW, vw - 24);
     const actualH = pop.offsetHeight || popH;
-    let left = finalX - popW * 0.5;
-    left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
-    const tailX = Math.max(20, Math.min(popW - 20, finalX - left));
+    let left = finalX - actualW * 0.5;
+    left = Math.max(12, Math.min(vw - actualW - 12, left));
+    const tailX = Math.max(20, Math.min(actualW - 20, finalX - left));
     const top = Math.max(topSafe, finalY - actualH - 14);
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
@@ -1324,6 +1326,7 @@ async function commitPinReposition(view, pin, dropInfo, rollbackFn) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
     if (d.state) state = d.state;
+    view.clearMovingPin();
     view.clearPinPreview();
     renderPins();
     toast(`Moved ${pin.id}`, 1500);

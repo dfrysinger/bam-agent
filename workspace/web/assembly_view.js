@@ -688,6 +688,7 @@ export class AssemblyView {
     });
     this._activePinId = null;
     this._hoverPinId = null;
+    this._movingPinId = null;
     this._raycaster = new THREE.Raycaster();
     this._touches = new Map();
     this._nav = null;                // single active gesture state: { mode: 'orbit'|'pan'|'pinch'|'taphold', ... }
@@ -1878,11 +1879,9 @@ export class AssemblyView {
 
     const resetNav = () => {
       clearLongPress();
-      if (this._nav?.mode === 'pin_drag' && this._nav.pinMesh) {
-        this._nav.pinMesh.userData._moving = false;
-        this._nav.pinMesh.visible = true;
+      if (this._nav?.mode === 'pin_drag' || this._movingPinId) {
+        this.clearMovingPin();
         this.clearPinPreview();
-        this._updatePinScales();
       }
       this._touches.clear();
       this._nav = null;
@@ -1896,9 +1895,12 @@ export class AssemblyView {
     const startPinDrag = (pinHit, pointerId, isTouch, sx, sy) => {
       if (!pinHit?.mesh || !pinHit?.pin) return;
       if (isTouch && navigator.vibrate) navigator.vibrate(15);
-      if (this.cb.onStartMovePin) this.cb.onStartMovePin(pinHit.pin);
-      pinHit.mesh.userData._moving = true;
+      // Set _movingPinId BEFORE onStartMovePin so even if closing the popover calls setPins(),
+      // the original pin stays hidden throughout the entire drag!
+      this._movingPinId = pinHit.pin.id || null;
       pinHit.mesh.visible = false;
+      if (this.cb.onStartMovePin) this.cb.onStartMovePin(pinHit.pin);
+      this._updatePinScales();
       this._hidePivotDot();
       this._nav = {
         mode: 'pin_drag',
@@ -2390,13 +2392,8 @@ export class AssemblyView {
 
       if (nav.mode === 'pin_drag') {
         const restoreOrigPin = () => {
-          if (nav.pinMesh) {
-            nav.pinMesh.userData._moving = false;
-            nav.pinMesh.visible = true;
-          }
+          this.clearMovingPin();
           this.clearPinPreview();
-          this._updatePinScales();
-          this.markDirty(2);
         };
         if (cancelled) {
           restoreOrigPin();
@@ -5898,11 +5895,11 @@ export class AssemblyView {
 
     for (const m of this.pinGroup.children) {
       const ud = m.userData;
-      if (ud?._moving) {
+      const pin = ud?.pin;
+      if (this._movingPinId && pin?.id === this._movingPinId) {
         m.visible = false;
         continue;
       }
-      const pin = ud?.pin;
       if (inSliced && activeLay != null && pin?.layer != null) {
         if (pin.layer > activeLay || (minLay != null && pin.layer < minLay) || (activeOnly && pin.layer !== activeLay)) {
           m.visible = false;
@@ -5968,6 +5965,13 @@ export class AssemblyView {
 
   setActivePin(pinId) {
     this._activePinId = pinId || null;
+    this.markDirty(2);
+  }
+
+  clearMovingPin() {
+    if (!this._movingPinId) return;
+    this._movingPinId = null;
+    this._updatePinScales();
     this.markDirty(2);
   }
 
@@ -6346,9 +6350,9 @@ export class AssemblyView {
     }
     const out = [];
     for (const m of this.pinGroup.children) {
-      if (!m.visible || m.userData?._moving) continue;
+      if (!m.visible) continue;
       const pin = m.userData?.pin;
-      if (!pin) continue;
+      if (!pin || (this._movingPinId && pin.id === this._movingPinId)) continue;
       let matchedOid = null;
       if (pin.part_id && idSet.has(pin.part_id)) {
         matchedOid = pidToOid.get(pin.part_id) || null;
