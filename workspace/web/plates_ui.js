@@ -1604,31 +1604,29 @@ export function createPlatesUI(ctx) {
       if (ctx.renderContextChip) ctx.renderContextChip();
     });
 
+    let autofixAbort = null;
+    const setAutofixBusy = (busy) => {
+      $('btn-viol-autofix')?.classList.toggle('hidden', busy);
+      $('btn-viol-fixslice')?.classList.toggle('hidden', busy);
+      $('viol-bar-status')?.classList.toggle('hidden', !busy);
+    };
     const runAutofix = async ({ thenSlice = false } = {}) => {
-      if (!activeViolation) return;
+      if (!activeViolation || autofixAbort) return;
       const pid = activePlateId();
       const targetPartIds = activeViolation.part_id ? [activeViolation.part_id] : undefined;
-      const btnFix = $('btn-viol-autofix');
-      const btnFixSlice = $('btn-viol-fixslice');
-      const btnClose = $('btn-viol-close');
-      const origFixHtml = btnFix?.innerHTML || 'Auto-Fix';
-      const origSliceHtml = btnFixSlice?.innerHTML || 'Fix &amp; Slice';
-      if (btnFix) {
-        btnFix.disabled = true;
-        if (thenSlice) btnFix.classList.add('hidden');
-        else btnFix.innerHTML = '<span class="pd-mini-spin"></span> Fixing…';
-      }
-      if (btnFixSlice) {
-        btnFixSlice.disabled = true;
-        if (!thenSlice) btnFixSlice.classList.add('hidden');
-        else btnFixSlice.innerHTML = '<span class="pd-mini-spin"></span> Fixing…';
-      }
-      if (btnClose) btnClose.classList.add('hidden');
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      autofixAbort = ac;
+      setAutofixBusy(true);
       const work = async () => {
-        const res = await apiPost('/api/plates/autofix', {
-          plate_id: pid,
-          part_ids: targetPartIds,
+        const r = await fetch('/api/plates/autofix', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plate_id: pid, part_ids: targetPartIds }),
+          signal: ac?.signal,
         });
+        const res = await r.json().catch(() => ({}));
+        if (!r.ok || res.ok === false) throw new Error(res.error || `HTTP ${r.status}`);
+        if (ac?.signal?.aborted) return null;
         if (res.moved_objects?.length) {
           printView.applyServerMovedObjects(res.moved_objects);
         }
@@ -1641,6 +1639,7 @@ export function createPlatesUI(ctx) {
         const p = work();
         if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
         const res = await p;
+        if (!res || ac?.signal?.aborted) return;
         if (thenSlice) {
           if (onSwitchToSlicedAfterFix) onSwitchToSlicedAfterFix();
           else if (onRequestSlice) onRequestSlice();
@@ -1648,16 +1647,23 @@ export function createPlatesUI(ctx) {
           showUndoToast(`Auto-fixed ${res.fixed || 1} part`, pid);
         }
       } catch (err) {
+        if (err?.name === 'AbortError' || ac?.signal?.aborted) return;
         toast(`${thenSlice ? 'Fix & Slice' : 'Auto-Fix'} failed: ${err.message}`, 3000);
       } finally {
-        if (btnFix) { btnFix.disabled = false; btnFix.classList.remove('hidden'); btnFix.innerHTML = origFixHtml; }
-        if (btnFixSlice) { btnFixSlice.disabled = false; btnFixSlice.classList.remove('hidden'); btnFixSlice.innerHTML = origSliceHtml; }
-        if (btnClose) btnClose.classList.remove('hidden');
+        if (autofixAbort === ac) autofixAbort = null;
+        setAutofixBusy(false);
       }
     };
     $('btn-viol-autofix')?.addEventListener('click', () => runAutofix({ thenSlice: false }));
     $('btn-viol-fixslice')?.addEventListener('click', () => runAutofix({ thenSlice: true }));
-    $('btn-viol-close')?.addEventListener('click', () => clearViolation());
+    $('btn-viol-close')?.addEventListener('click', () => {
+      if (autofixAbort) {
+        try { autofixAbort.abort(); } catch (_) {}
+        autofixAbort = null;
+        setAutofixBusy(false);
+      }
+      clearViolation();
+    });
   }
 
   function showViolationOn3D(viol) {
