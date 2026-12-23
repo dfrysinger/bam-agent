@@ -221,6 +221,58 @@ class TestPrintDrawerContext(unittest.TestCase):
         self.assertFalse(r4_off["online"])
         self.assertEqual(r4_off["state"], "OFFLINE")
 
+    def test_get_status_include_plug_false_preserves_plug_on_since_on_stale_pre_wake_mqtt(self):
+        import json as _json
+        import tempfile as _tempfile
+        import time as _time
+
+        class _FakeHttp:
+            def __init__(self):
+                self.status_payload = {"connected": True, "state": "IDLE", "status_age_s": 180.0}
+
+            def request_json(self, method, url, body=None, timeout=15.0):
+                return 200, dict(self.status_payload)
+
+        with _tempfile.TemporaryDirectory(prefix="bam_prewake_") as td:
+            cfg_path = os.path.join(td, "printers.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                _json.dump({
+                    "printers": [{
+                        "id": "p1s-wake",
+                        "name": "P1S",
+                        "model": "P1S",
+                        "printer_num": 1,
+                        "gateway_url": "http://127.0.0.1:9999",
+                        "smart_plug_id": 1,
+                    }]
+                }, fh)
+            fake_http = _FakeHttp()
+            pm = printers.PrinterManager(
+                config_path=cfg_path,
+                ams_cache_path=os.path.join(td, "ams_cache.json"),
+                http_client=fake_http,
+            )
+            pr = pm.get("p1s-wake")
+            wake_ts = _time.time() - 5.0
+            pm._plug_on_since[pr["id"]] = wake_ts
+
+            # Cloud-only poll (include_plug=False, e.g. camera polling) must enforce pre-wake guard
+            # and MUST NOT pop _plug_on_since on stale pre-wake MQTT.
+            st_stale = pm.get_status(pr, include_plug=False)
+            self.assertFalse(st_stale["connected"])
+            self.assertTrue(st_stale["stale_pre_wake"])
+            self.assertEqual(st_stale["state"], "OFFLINE")
+            self.assertIn(pr["id"], pm._plug_on_since)
+            self.assertEqual(pm._plug_on_since[pr["id"]], wake_ts)
+
+            # Once a fresh post-wake status arrives (status_age_s=0.5), _plug_on_since clears cleanly.
+            fake_http.status_payload = {"connected": True, "state": "IDLE", "status_age_s": 0.5}
+            st_fresh = pm.get_status(pr, include_plug=False)
+            self.assertTrue(st_fresh["connected"])
+            self.assertFalse(st_fresh["stale_pre_wake"])
+            self.assertEqual(st_fresh["state"], "IDLE")
+            self.assertNotIn(pr["id"], pm._plug_on_since)
+
     def test_print_drawer_stable_filament_keys_resolved_profiles_and_automation_ssot(self):
         import json as _json
         import tempfile as _tempfile

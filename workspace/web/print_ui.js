@@ -1,7 +1,7 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from './progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
-import { acceptRevision, escHtml as esc, fmtDuration } from './shared/utils.js';
+import { acceptRevision, escHtml as esc, fmtDuration, safeCssColor } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 import {
   normalizeVideoMode,
@@ -1142,16 +1142,17 @@ export function createPrintUI(ctx) {
             const tot = Math.max(0.01, bf.total_g);
             const mPct = Math.round((bf.model_g / tot) * 100);
             const fPct = Math.max(0, 100 - mPct);
+            const bfHex = safeCssColor(bf.hex, '#5a6578');
             return `
               <div class="pd-spool-bd">
                 <div class="pd-spool-bd-top">
-                  <span class="pd-sw-sm" style="background:${bf.hex}"></span>
+                  <span class="pd-sw-sm" style="background:${bfHex}"></span>
                   <span class="pd-spool-bd-nm">${esc(bf.name)} <span class="pd-mat-tag">${esc(bf.material)}</span></span>
                   <strong class="pd-mono-val">${bf.total_g}g</strong>
                 </div>
                 <div class="pd-spool-bar">
-                  <div style="width:${mPct}%;background:${bf.hex}"></div>
-                  <div class="pd-hatch" style="width:${fPct}%;--hatch-col:${bf.hex}"></div>
+                  <div style="width:${mPct}%;background:${bfHex}"></div>
+                  <div class="pd-hatch" style="width:${fPct}%;--hatch-col:${bfHex}"></div>
                 </div>
               </div>
             `;
@@ -1168,10 +1169,11 @@ export function createPrintUI(ctx) {
           ${feats.slice(0, 5).map((f) => {
             const pct = featureMode === 'time' ? f.time_pct : f.weight_pct;
             const val = featureMode === 'time' ? `${fmtTime(f.time_s)} · ${pct}%` : `${f.weight_g}g · ${pct}%`;
+            const fHex = safeCssColor(f.color_hex, '#5a6578');
             return `
               <div class="pd-ft-row">
-                <div class="pd-ft-top"><span><i class="pd-b-dot" style="background:${f.color_hex}"></i>${esc(f.name)}</span><strong>${val}</strong></div>
-                <div class="pd-ft-track"><div class="pd-ft-fill" style="width:${Math.round((pct / maxF) * 100)}%;background:${f.color_hex}"></div></div>
+                <div class="pd-ft-top"><span><i class="pd-b-dot" style="background:${fHex}"></i>${esc(f.name)}</span><strong>${val}</strong></div>
+                <div class="pd-ft-track"><div class="pd-ft-fill" style="width:${Math.round((pct / maxF) * 100)}%;background:${fHex}"></div></div>
               </div>
             `;
           }).join('')}
@@ -1199,7 +1201,7 @@ export function createPrintUI(ctx) {
       <div class="pd-ams-card ${isOpen ? 'open' : ''}">
         <div class="pd-ams-row" data-ams-toggle="${esc(skey)}">
           <span class="pd-slot-tag ${slot === 'EXT' ? 'ext' : ''}">${esc(slot)}</span>
-          <span class="pd-sw" style="background:${tray.color_hex || '#5a6578'}"></span>
+          <span class="pd-sw" style="background:${safeCssColor(tray.color_hex, '#5a6578')}"></span>
           <span class="pd-name-mat">
             <span class="pd-spool-nm" title="${esc(trayLabel)}">${esc(trayLabel)}</span>
             <span class="pd-mat-tag ${m.material_match ? 'match' : 'mismatch'}">${esc(tray.material || m.model_material)}</span>
@@ -1212,7 +1214,7 @@ export function createPrintUI(ctx) {
             <span class="pd-arrow-sub">↳</span>
             ${m.color_mismatch_warn ? `<span class="pd-warn-sm" title="Auto-matched color differs">!</span>` : ''}
           </span>
-          <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${m.model_hex}"></span></span>
+          <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${safeCssColor(m.model_hex, '#5a6578')}"></span></span>
           <span class="pd-name-mat"><span>${esc(m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
           <span class="pd-grams-col">${m.needed_g > 0 ? `${m.needed_g}g` : ''}</span>
           <span class="ui-chev-spacer"></span>
@@ -1243,7 +1245,7 @@ export function createPrintUI(ctx) {
       <button class="pd-dd-item ${isSel ? 'sel' : ''} ${dimmed ? 'dimmed' : ''}" data-pick-slot-key="${esc(skey)}" data-pick-fid="${fid}" data-pick-midx="${esc(String(m.model_idx ?? 0))}" data-pick-slot="${esc(o.slot)}">
         <span class="pd-sel-chk">${isSel ? '✓' : ''}</span>
         <span class="pd-slot-tag ${o.slot === 'EXT' ? 'ext' : ''}">${esc(o.slot)}</span>
-        <span class="pd-sw-sm" style="background:${o.color_hex || '#5a6578'}"></span>
+        <span class="pd-sw-sm" style="background:${safeCssColor(o.color_hex, '#5a6578')}"></span>
         <span class="pd-name-mat"><span class="pd-spool-nm" title="${esc(optLabel)}">${esc(optLabel)}</span><span class="pd-mat-tag ${o.compatible ? 'match' : ''}">${esc(o.material)}</span></span>
         <span class="pd-grams-col">${esc(remTxt)}</span>
       </button>
@@ -1630,7 +1632,7 @@ export function createPrintUI(ctx) {
         ${trays.map((t) => `
           <div class="pd-tray-card">
             <span class="pd-slot-tag ${t.slot === 'EXT' ? 'ext' : ''}">${esc(t.slot)}</span>
-            <span class="pd-sw" style="background:${t.color_hex || '#2a3140'}"></span>
+            <span class="pd-sw" style="background:${safeCssColor(t.color_hex, '#2a3140')}"></span>
             <div class="pd-tray-info">
               <div class="pd-tray-top"><span class="pd-spool-nm">${esc(amsSpoolLabel(t, t.slot))}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
               <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>

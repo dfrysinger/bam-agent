@@ -313,6 +313,7 @@ def _fallback_validate_3mf_zip(path):
         infos = z.infolist()
         if len(infos) > 2000:
             raise SlicerError("archive exceeds max entry count", exit_code=64)
+        total_bytes = 0
         for info in infos:
             fn = info.filename
             norm = os.path.normpath(fn).replace("\\", "/")
@@ -320,6 +321,13 @@ def _fallback_validate_3mf_zip(path):
                 raise SlicerError("unsafe archive path traversal: %s" % fn, exit_code=64)
             if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 raise SlicerError("symlinks forbidden in archive: %s" % fn, exit_code=64)
+            total_bytes += info.file_size
+            if total_bytes > 1024 * 1024 * 1024:
+                raise SlicerError("archive exceeds max uncompressed size (1 GB)", exit_code=64)
+            if info.file_size >= 1024 * 1024:
+                comp = max(1, int(info.compress_size or 0))
+                if (info.file_size / comp) > 100.0:
+                    raise SlicerError("suspicious zip compression ratio in entry: %s" % fn, exit_code=64)
         if "3D/3dmodel.model" not in set(z.namelist()):
             raise SlicerError("invalid .3mf archive: missing 3D/3dmodel.model", exit_code=64)
 
@@ -619,8 +627,22 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
     }
 
 
+def _validate_3mf_input(path):
+    """Fail-closed .3mf ZIP safety check before reading any archive entries."""
+    if not str(path).lower().endswith(".3mf"):
+        return
+    threemf, _ = _import_workspace_modules()
+    if threemf is not None:
+        try:
+            threemf.validate_3mf_zip(path)
+        except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+            raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
+    else:
+        _fallback_validate_3mf_zip(path)
+
+
 def verify_sliced_bed_type(gcode_3mf_path, expected_bed_type, plate_num=1):
-    """Fail closed (`exit_code=6`) if sliced G-code emitted a different bed type than requested."""
+    """Fail closed (`exit_code=6`) if sliced G-code emitted a missing or different bed type than requested."""
     if not expected_bed_type:
         return None, None
     threemf, _ = _import_workspace_modules()
@@ -628,7 +650,12 @@ def verify_sliced_bed_type(gcode_3mf_path, expected_bed_type, plate_num=1):
         actual_bed, actual_temp = threemf.read_gcode_bed_type(gcode_3mf_path, plate_num=plate_num)
     else:
         actual_bed, actual_temp = None, None
-    if actual_bed and actual_bed != expected_bed_type:
+    if not actual_bed:
+        raise SlicerError(
+            "Slicer output missing curr_bed_type metadata (requested %s)" % expected_bed_type,
+            exit_code=6,
+        )
+    if actual_bed != expected_bed_type:
         temp_str = ("%dC" % actual_temp) if actual_temp is not None else "?C"
         raise SlicerError(
             "Slicer emitted %s (%s) instead of requested %s" % (actual_bed, temp_str, expected_bed_type),
@@ -728,6 +755,7 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             if not p or not os.path.isfile(p):
                 raise SlicerError("filament file not found: %r" % (p,), exit_code=64)
 
+    _validate_3mf_input(path)
     names = plate_names(path)
     if len(names) > 1:
         if plate is None:

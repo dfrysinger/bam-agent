@@ -373,6 +373,36 @@ class TestPlateOps(unittest.TestCase):
         self.assertEqual(sorted(dres["deleted_plates"]), sorted([p2, p5]))
         self.assertEqual([p["plate_num"] for p in assembly.inspect_3mf_plates(sess.working_path)], [1])
 
+    def test_validate_3mf_zip_allow_gcode_only_min_save(self):
+        from workspace import threemf
+
+        # 1. --min-save .gcode.3mf omits 3D/3dmodel.model and only contains Metadata/plate_1.gcode
+        min_save_path = os.path.join(self.td.name, "min_save.gcode.3mf")
+        with zipfile.ZipFile(min_save_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("Metadata/plate_1.gcode", "; total layer number: 10\nG28\n")
+
+        with self.assertRaises(threemf.Unsafe3MFError):
+            threemf.validate_3mf_zip(min_save_path, allow_gcode_only=False)
+        self.assertTrue(threemf.validate_3mf_zip(min_save_path, allow_gcode_only=True))
+
+        # 2. Path traversal must still be rejected even with allow_gcode_only=True
+        trav_path = os.path.join(self.td.name, "traversal.gcode.3mf")
+        with zipfile.ZipFile(trav_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("Metadata/plate_1.gcode", "G28\n")
+            z.writestr("../escape.txt", "boom")
+        with self.assertRaises(threemf.Unsafe3MFError):
+            threemf.validate_3mf_zip(trav_path, allow_gcode_only=True)
+
+        # 3. Symlinks must still be rejected even with allow_gcode_only=True
+        sym_path = os.path.join(self.td.name, "symlink.gcode.3mf")
+        with zipfile.ZipFile(sym_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("Metadata/plate_1.gcode", "G28\n")
+            zi = zipfile.ZipInfo("Metadata/link")
+            zi.external_attr = (0o120777 << 16)
+            z.writestr(zi, "/etc/passwd")
+        with self.assertRaises(threemf.Unsafe3MFError):
+            threemf.validate_3mf_zip(sym_path, allow_gcode_only=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

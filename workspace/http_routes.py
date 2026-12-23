@@ -153,6 +153,7 @@ class Handler(BaseHTTPRequestHandler):
                     start, end = size, size - 1
                 if start >= size or start < 0 or end < start:
                     self.send_response(416)
+                    self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Range", f"bytes */{size}")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -555,7 +556,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/printers/") and p.endswith("/active-slice3d"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-slice3d")])
-            blob = hub.get_active_print_3d(pr_id, kind="slice3d")
+            try:
+                blob = hub.get_active_print_3d(pr_id, kind="slice3d")
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             if blob is None:
                 self._send_json(404, {"ok": False, "error": "no active print slice3d"})
                 return
@@ -563,7 +568,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/printers/") and p.endswith("/active-mesh"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-mesh")])
-            meta = hub.get_active_print_3d(pr_id, kind="mesh_meta")
+            try:
+                meta = hub.get_active_print_3d(pr_id, kind="mesh_meta")
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             if meta is None:
                 self._send_json(404, {"ok": False, "error": "no active print mesh"})
                 return
@@ -573,7 +582,11 @@ class Handler(BaseHTTPRequestHandler):
             head, pid_enc = p.split("/active-mesh-part/", 1)
             pr_id = urllib.parse.unquote(head[len("/api/printers/"):])
             part_id = urllib.parse.unquote(pid_enc)
-            buf = hub.get_active_print_3d(pr_id, kind="mesh_part", part_id=part_id)
+            try:
+                buf = hub.get_active_print_3d(pr_id, kind="mesh_part", part_id=part_id)
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             if buf is None:
                 self._send_json(404, {"ok": False, "error": "no active print mesh part"})
                 return
@@ -670,7 +683,10 @@ class Handler(BaseHTTPRequestHandler):
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
             fresh = (qs.get("fresh", ["0"])[0] == "1")
-            self._send_json(200, hub.get_print_context(plate_id=pl_id, printer_id=pr_id, fresh=fresh))
+            try:
+                self._send_json(200, hub.get_print_context(plate_id=pl_id, printer_id=pr_id, fresh=fresh))
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
             return
         if p == "/api/print/job":
             pr_id = (qs.get("printer_id", [""])[0] or None)
@@ -805,6 +821,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/print/manual-pick":
                 body = self._read_json()
+                if (
+                    body.get("model_idx") is None
+                    and not body.get("slot_key")
+                    and body.get("filament_id") is None
+                ):
+                    self._send_json(400, {"ok": False, "error": "model_idx, slot_key, or filament_id is required"})
+                    return
                 ctx = hub.set_manual_ams_pick(
                     plate_id=body.get("plate_id"),
                     model_idx=body.get("model_idx"),

@@ -559,11 +559,17 @@ class PrinterManager:
             self._last_plug_state[pid] = "ON"
 
         plug_on_ts = self._plug_on_since.get(pid)
+        effective_plug_state = "ON" if (not include_plug and plug_on_ts is not None) else plug_state
         reconciled = reconcile_power_and_cloud_status(
-            live, plug_state, plug_on_since=plug_on_ts, now=now_ts
+            live, effective_plug_state, plug_on_since=plug_on_ts, now=now_ts
         )
         connected = reconciled["connected"]
-        if connected and plug_on_ts is not None and (live or {}).get("status_age_s") is not None:
+        if (
+            connected
+            and not reconciled["stale_pre_wake"]
+            and plug_on_ts is not None
+            and (live or {}).get("status_age_s") is not None
+        ):
             self._plug_on_since.pop(pid, None)
         state = reconciled["state"]
         temps = (live or {}).get("temperatures") or {}

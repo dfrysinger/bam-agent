@@ -1,7 +1,7 @@
 // BamStudio — Direct Canvas Part Manipulation Tools
 // Owns Z-rotate floating handle, part context menu, Duplicate ×N dock, Scale dock,
 // multi-part bulk chip actions, and bed violation bar + 3D violation highlights.
-import { escHtml as escapeHtml } from './shared/utils.js';
+import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 
 export function createPlateCanvasTools(opts) {
@@ -383,7 +383,7 @@ export function createPlateCanvasTools(opts) {
     dock.innerHTML = `
       <div class="dup-head">
         <button class="dup-ico-btn" id="dup-back" title="Back to selection" aria-label="Back">‹</button>
-        <span class="pl-sw" style="background:${p0?.color_hex || '#3da5ff'}"></span>
+        <span class="pl-sw" style="background:${safeCssColor(p0?.color_hex, '#3da5ff')}"></span>
         <strong>${escapeHtml(title)}</strong>
         <button class="dup-ico-btn" id="dup-close" title="Close" aria-label="Close">×</button>
       </div>
@@ -616,7 +616,7 @@ export function createPlateCanvasTools(opts) {
     dock.innerHTML = `
       <div class="dup-head">
         <button class="dup-ico-btn" id="scale-back" title="Back to selection" aria-label="Back">‹</button>
-        <span class="pl-sw" style="background:${p0?.color_hex || '#3da5ff'}"></span>
+        <span class="pl-sw" style="background:${safeCssColor(p0?.color_hex, '#3da5ff')}"></span>
         <strong>${escapeHtml(title)}</strong>
         <button class="dup-ico-btn" id="scale-close" title="Close" aria-label="Close">×</button>
       </div>

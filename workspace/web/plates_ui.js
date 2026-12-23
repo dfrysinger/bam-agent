@@ -1,6 +1,6 @@
 // BamStudio Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
 import { openAccordion, closeAccordion, cancelPendingClose } from './ui_motion.js';
-import { escHtml as escapeHtml, expandRigidObjectIds, showToast } from './shared/utils.js';
+import { escHtml as escapeHtml, expandRigidObjectIds, safeCssColor, showToast } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
@@ -236,8 +236,10 @@ export function createPlatesUI(ctx) {
   }
 
   function swatchStyleForColors(colors) {
-    if (!colors || colors.length <= 1) return `background:${(colors && colors[0]) || '#60708a'}`;
-    const cols = colors.slice(0, 4);
+    if (!colors || colors.length <= 1) {
+      return `background:${safeCssColor(colors && colors[0], '#60708a')}`;
+    }
+    const cols = colors.slice(0, 4).map((c) => safeCssColor(c, '#60708a'));
     const step = 100 / cols.length;
     const stops = cols.map((c, i) => `${c} ${Math.round(i * step)}% ${Math.round((i + 1) * step)}%`).join(', ');
     return `background:linear-gradient(135deg, ${stops})`;

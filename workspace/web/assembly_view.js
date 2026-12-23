@@ -44,6 +44,7 @@ export class AssemblyView {
     this._camCutting = false;        // true when camera inspection cutaway intersects uncut model bbox
     this._lastRenderTs = 0;
     this._disposed = false;
+    this._groundShadowOn = false;
     this._rafId = null;
     this._onWindowBlur = null;
     this.partMeshes = new Map();     // part_id -> { mesh, basePos, dir, meta, edgesGeo? }
@@ -292,7 +293,8 @@ export class AssemblyView {
     addSoftbox(0xd8eeff, [-14, 6,  6], 10, 16); // cool left specular strip
     addSoftbox(0xffffff, [ 3,  8, -14], 16,  7); // bright rim reflection
     addSoftbox(0x788496, [-4, -10,  6], 16, 16); // soft floor bounce
-    this._pinEnvMap = pmrem.fromScene(envScene, 0.035).texture;
+    this._pinEnvRT = pmrem.fromScene(envScene, 0.035);
+    this._pinEnvMap = this._pinEnvRT.texture;
     pmrem.dispose();
 
     // Shared geometries for sleek glossy round-ball map pins (gleaming chrome needle + glossy sphere head + surface crosshair!)
@@ -1005,8 +1007,8 @@ export class AssemblyView {
     this._lastRenderTs = rafNow;
     const _t0 = performance.now();
     this.renderer.render(this.scene, this.camera);
-    this.cb?.onRender?.();
     const renderMs = performance.now() - _t0;
+    this.cb?.onRender?.();
     recordRenderFrame(renderMs, frameDtMs, {
       view_mode: this.view3dMode,
       cur_dpr: Math.round(this.renderer.getPixelRatio() * 100) / 100,
@@ -1049,7 +1051,7 @@ export class AssemblyView {
         if (this._cutterEdgeMat) this._cutterEdgeMat.opacity = 0.72 * czScale;
       }
     } else {
-      if (this.ground) this.ground.visible = this.camera.position.y > -0.5;
+      if (this.ground) this.ground.visible = Boolean(this._groundShadowOn) && this.camera.position.y > -0.5;
       if (this.grid) {
         const gOp = THREE.MathUtils.lerp(1.0, 0.24, belowT);
         if (Array.isArray(this.grid.material)) {
@@ -1453,6 +1455,7 @@ export class AssemblyView {
   }
 
   clearShadowMap() {
+    this._groundShadowOn = false;
     if (this.ground) this.ground.visible = false;
     if (this.bambuPlate) this.bambuPlate.topMesh.receiveShadow = false;
     if (this.keyLight?.shadow?.map) {
@@ -1473,10 +1476,12 @@ export class AssemblyView {
       return;
     }
     if (this.bambuPlate) {
+      this._groundShadowOn = false;
       if (this.ground) this.ground.visible = false;
       this.bambuPlate.topMesh.receiveShadow = true;
-    } else if (this.ground) {
-      this.ground.visible = true;
+    } else {
+      this._groundShadowOn = true;
+      if (this.ground) this.ground.visible = this.camera.position.y > -0.5;
     }
     if (this.renderer?.shadowMap) {
       this.renderer.shadowMap.enabled = true;
@@ -1539,7 +1544,7 @@ export class AssemblyView {
     this.meta = meta;
     if (meta.format === 'gltf') {
       await this._loadGltf(palette);
-      if (myGen !== this._loadGen) return;
+      if (this._disposed || myGen !== this._loadGen) return;
       if (onProgress) onProgress(1, 1);
       return;
     }
@@ -1571,7 +1576,7 @@ export class AssemblyView {
           await new Promise((res) => setTimeout(res, 120 * (attempt + 1)));
         }
       }
-      if (myGen !== this._loadGen) return;
+      if (this._disposed || myGen !== this._loadGen) return;
       doneParts += 1;
       if (onProgress) onProgress(doneParts, totalParts);
       if (!ab || ab.byteLength < 8) return;
@@ -1670,7 +1675,7 @@ export class AssemblyView {
     });
 
     await Promise.all(workers);
-    if (myGen !== this._loadGen) return;
+    if (this._disposed || myGen !== this._loadGen) return;
     this._updateModelBounds();
     this._syncGroundShadowVisibility();
     if (this.buildPlateMode) {
@@ -1681,8 +1686,10 @@ export class AssemblyView {
   }
 
   async _loadGltf(palette) {
+    const myGen = this._loadGen;
     const loader = new GLTFLoader();
     const gltf = await loader.loadAsync('/api/assembly/gltf');
+    if (this._disposed || myGen !== this._loadGen) return;
     const root = gltf.scene;
     const box = new THREE.Box3().setFromObject(root);
     const center = new THREE.Vector3();
@@ -2809,6 +2816,7 @@ export class AssemblyView {
 
   dispose() {
     this._disposed = true;
+    this._loadGen = (this._loadGen || 0) + 1;
     this._anim = null;
     this._dirtyFrames = 0;
     this._rafScheduled = false;
@@ -2863,6 +2871,8 @@ export class AssemblyView {
       this.bambuPlate?.dispose?.();
       this.bambuPlate = null;
       this._pinGeos = null;
+      this._pinEnvRT?.dispose?.();
+      this._pinEnvRT = null;
       this._pinEnvMap?.dispose?.();
       this._pinEnvMap = null;
       this._selRimMat?.dispose?.();

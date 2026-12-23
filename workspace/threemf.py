@@ -24,7 +24,7 @@ class Unsafe3MFError(ValueError):
     """Raised when an untrusted .3mf fails zip-slip, symlink, or size bounds."""
 
 
-def validate_3mf_zip(path):
+def validate_3mf_zip(path, allow_gcode_only=False):
     """Validate an untrusted .3mf ZIP archive before reading or copying (fail-closed)."""
     ap = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(ap):
@@ -52,8 +52,13 @@ def validate_3mf_zip(path):
                 comp = max(1, int(info.compress_size or 0))
                 if (info.file_size / comp) > MAX_ZIP_ENTRY_RATIO:
                     raise Unsafe3MFError("suspicious zip compression ratio in entry: %s" % fn)
-        if "3D/3dmodel.model" not in set(z.namelist()):
-            raise Unsafe3MFError("missing 3D/3dmodel.model")
+        names = set(z.namelist())
+        if "3D/3dmodel.model" not in names:
+            has_plate_gcode = allow_gcode_only and any(
+                re.fullmatch(r"Metadata/plate_\d+\.gcode", n) for n in names
+            )
+            if not has_plate_gcode:
+                raise Unsafe3MFError("missing 3D/3dmodel.model")
     return True
 
 

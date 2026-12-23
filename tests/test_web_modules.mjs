@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   acceptRevision,
   escHtml,
@@ -104,16 +107,29 @@ import {
   // Server restart (different bootId) resets tracker cleanly even if rev starts back at 0
   assert.equal(acceptRevision(tracker, 'boot-b', 0), true);
   assert.deepEqual(tracker, { bootId: 'boot-b', rev: 0 });
+  assert.equal(tracker.retiredBoots instanceof Set, true);
+  assert.equal(tracker.retiredBoots.has('boot-a'), true);
   assert.equal(acceptRevision(tracker, 'boot-b', 2), true);
   assert.equal(acceptRevision(tracker, 'boot-b', 1), false);
   assert.deepEqual(tracker, { bootId: 'boot-b', rev: 2 });
 
-  // Backwards-safe when nextRev is missing or non-finite
-  assert.equal(acceptRevision(tracker, 'boot-b', undefined), true);
-  assert.equal(acceptRevision(tracker, 'boot-b', null), true);
-  assert.equal(acceptRevision(tracker, 'boot-b', Number.NaN), true);
-  assert.equal(acceptRevision(tracker, 'boot-b', '1'), true);
+  // Late HTTP response from retired boot-a MUST be rejected even with a higher rev
+  assert.equal(acceptRevision(tracker, 'boot-a', 99), false);
+  assert.equal(acceptRevision(tracker, 'boot-a', 0), false);
   assert.deepEqual(tracker, { bootId: 'boot-b', rev: 2 });
+
+  // Second restart to boot-c retires boot-b too; both boot-a and boot-b stay rejected
+  assert.equal(acceptRevision(tracker, 'boot-c', 0), true);
+  assert.equal(acceptRevision(tracker, 'boot-a', 100), false);
+  assert.equal(acceptRevision(tracker, 'boot-b', 100), false);
+  assert.deepEqual(tracker, { bootId: 'boot-c', rev: 0 });
+
+  // Backwards-safe when nextRev is missing or non-finite
+  assert.equal(acceptRevision(tracker, 'boot-c', undefined), true);
+  assert.equal(acceptRevision(tracker, 'boot-c', null), true);
+  assert.equal(acceptRevision(tracker, 'boot-c', Number.NaN), true);
+  assert.equal(acceptRevision(tracker, 'boot-c', '1'), true);
+  assert.deepEqual(tracker, { bootId: 'boot-c', rev: 0 });
 }
 
 // 2c. shared/utils.js — expandRigidObjectIds SSOT rigid object_id expansion
@@ -328,6 +344,42 @@ import {
   assert.equal(chapters[1].totalLen, 21.0);
   assert.equal(chapters[2].type, 'move');
   assert.equal(summarizeMoveChapter(chapters[2]), 'Retract, travel · 14.2 mm');
+}
+
+// 5. Dual-review R1 frontend regression guards (Findings 3, 4, 5, 13)
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+
+  // Finding 3 & 13: assembly_view.js gates ground visibility on _groundShadowOn, disposes _pinEnvRT,
+  // measures renderMs before onRender, and guards async loads on _disposed / _loadGen.
+  const avSrc = fs.readFileSync(path.join(webDir, 'assembly_view.js'), 'utf8');
+  assert.match(avSrc, /this\._groundShadowOn\s*=\s*false;/);
+  assert.match(avSrc, /this\.ground\.visible\s*=\s*Boolean\(this\._groundShadowOn\)\s*&&\s*this\.camera\.position\.y\s*>\s*-0\.5;/);
+  assert.match(avSrc, /this\._pinEnvRT\s*=\s*pmrem\.fromScene\(/);
+  assert.match(avSrc, /this\._pinEnvRT\?\.dispose\?\.\(\);/);
+  assert.match(avSrc, /const renderMs = performance\.now\(\) - _t0;\s*\n\s*this\.cb\?\.onRender\?\.\(\);/);
+  assert.match(avSrc, /if\s*\(this\._disposed\s*\|\|\s*myGen\s*!==\s*this\._loadGen\)\s*return;/);
+
+  // Finding 4: filament / swatch colors interpolated into innerHTML go through safeCssColor
+  for (const fn of ['gcode_inspector.js', 'plate_canvas_tools.js', 'plates_ui.js', 'print_ui.js']) {
+    const src = fs.readFileSync(path.join(webDir, fn), 'utf8');
+    assert.match(src, /\bsafeCssColor\b/, `${fn} must use safeCssColor`);
+    assert.doesNotMatch(
+      src,
+      /style="background:\$\{(?!safeCssColor\()(?:fInfo\?\.hex|p0\?\.color_hex|tray\.color_hex|o\.color_hex|t\.color_hex|m\.model_hex|bf\.hex|f\.color_hex)/,
+      `${fn} must not interpolate raw color hex into style="background:..."`,
+    );
+  }
+
+  // Finding 5: partial HTTP responses in app.js use advanceContiguousStateRev instead of direct acceptRevision
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  const directCalls = [...appSrc.matchAll(/acceptRevision\(\s*stateRevTracker\b/g)];
+  assert.equal(
+    directCalls.length,
+    3,
+    `Expected exactly 3 acceptRevision(stateRevTracker, ...) sites (advanceContiguousStateRev, applyRemoteState, handleLoaded), got ${directCalls.length}`,
+  );
+  assert.match(appSrc, /function advanceContiguousStateRev\(st\)/);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

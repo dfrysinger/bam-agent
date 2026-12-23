@@ -224,6 +224,44 @@ def test_verify_sliced_bed_type_catches_mismatch_and_passes_match(tmp_path, monk
     assert prep["cli_plate"] == 1
 
 
+def test_verify_sliced_bed_type_fails_closed_when_missing(tmp_path):
+    """Missing/unreadable `; curr_bed_type =` comment must fail closed with exit_code=6."""
+    no_bed_gcode = tmp_path / "missing_bed.gcode.3mf"
+    with zipfile.ZipFile(no_bed_gcode, "w") as z:
+        z.writestr("Metadata/plate_1.gcode", "; total layer number: 5\nM140 S65\nG28\n")
+    try:
+        slicer.verify_sliced_bed_type(str(no_bed_gcode), "High Temp Plate", plate_num=1)
+        raise AssertionError("expected SlicerError when curr_bed_type comment is missing")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 6
+
+
+def test_slice_file_validates_3mf_zip_before_plate_names(tmp_path, monkeypatch):
+    """slice_file() must reject unsafe .3mf ZIPs BEFORE reading plate_names()."""
+    fake_bin = tmp_path / "BambuStudio"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(slicer, "BINARY", str(fake_bin))
+
+    evil = tmp_path / "evil_slice.3mf"
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("3D/3dmodel.model", "<model/>")
+        z.writestr("../escape.txt", "boom")
+
+    called = {"plate_names": False}
+
+    def _boom_plate_names(path):
+        called["plate_names"] = True
+        return {1: "Plate 1"}
+
+    monkeypatch.setattr(slicer, "plate_names", _boom_plate_names)
+    try:
+        slicer.slice_file(str(evil), plate=1, out_path=str(tmp_path / "out.gcode.3mf"))
+        raise AssertionError("expected SlicerError on unsafe .3mf archive")
+    except slicer.SlicerError as e:
+        assert e.exit_code == 64
+    assert not called["plate_names"], "plate_names() must not run before ZIP safety validation"
+
+
 def test_bsapp_filter_gui_pids_excludes_cli_slicer_invocations():
     import bsapp
 

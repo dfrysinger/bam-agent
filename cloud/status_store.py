@@ -17,7 +17,7 @@ DEFAULT_FRESH_S = 400
 def status_file():
     """Return the active cloud-status.json path, honoring BAMBU_CLOUD_STATUS."""
     env = os.environ.get("BAMBU_CLOUD_STATUS")
-    return os.path.expanduser(env) if env else DEFAULT_STATUS_FILE
+    return os.path.abspath(os.path.expanduser(env)) if env else DEFAULT_STATUS_FILE
 
 
 def pushall_trigger_file(status_path=None):
@@ -28,7 +28,7 @@ def pushall_trigger_file(status_path=None):
 def token_file():
     """Return the active cloud-token.json path, honoring BAMBU_CLOUD_TOKEN."""
     env = os.environ.get("BAMBU_CLOUD_TOKEN")
-    return os.path.expanduser(env) if env else DEFAULT_TOKEN_FILE
+    return os.path.abspath(os.path.expanduser(env)) if env else DEFAULT_TOKEN_FILE
 
 
 # Import-time path snapshots for backwards-compatible module attributes

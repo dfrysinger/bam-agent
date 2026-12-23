@@ -1,7 +1,7 @@
 // Self-contained G-code Inspector — pure tokenizer, plain-English token/line explainer,
 // chapter builder, raw-mode virtual scroller, live printer telemetry HUD, and step-play controller.
 
-import { escHtml } from './shared/utils.js';
+import { escHtml, safeCssColor } from './shared/utils.js';
 
 export function featColorForName(featName, sliceHdr = null) {
   if (sliceHdr?.feat_names && sliceHdr?.feat_colors) {
@@ -832,7 +832,7 @@ export function createGcodeInspector(ctx) {
         if (spTxt) subBits.push(spTxt);
         head.innerHTML = `
           <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
-          <span class="gc-ch-dot" style="background:${featColorForName(ch.feat, sliceHdr)}"></span>
+          <span class="gc-ch-dot" style="background:${safeCssColor(featColorForName(ch.feat, sliceHdr), '#7b8aa0')}"></span>
           <div class="gc-ch-main">
             <div class="gc-ch-title-row">
               <span class="gc-ch-title">${escHtml(ch.feat)}</span>
@@ -855,7 +855,7 @@ export function createGcodeInspector(ctx) {
         const fInfo = resolveSliceFilamentInfo(ch.toFil);
         head.innerHTML = `
           <span class="gc-ch-chev${isOpen ? ' open' : ''}">${GC_CHEV_SVG}</span>
-          <span class="gc-ch-dot" style="background:${fInfo?.hex || '#c586ff'}"></span>
+          <span class="gc-ch-dot" style="background:${safeCssColor(fInfo?.hex, '#c586ff')}"></span>
           <div class="gc-ch-main">
             <div class="gc-ch-title-row"><span class="gc-ch-title">AMS Swap → ${escHtml(fInfo?.label || `Filament #${(ch.toFil ?? 0) + 1}`)}</span></div>
             <div class="gc-ch-sub">${ch.items.length} ${ch.items.length === 1 ? 'step' : 'steps'} · cut, flush &amp; wipe</div>

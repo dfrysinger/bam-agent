@@ -73,7 +73,19 @@ export function fmtDateTime(ts) {
 export function acceptRevision(tracker, nextBootId, nextRev) {
   if (!tracker || typeof nextRev !== 'number' || !Number.isFinite(nextRev)) return true;
   const bootId = nextBootId ? String(nextBootId) : '';
+  if (bootId && tracker.retiredBoots?.has(bootId)) {
+    return false;
+  }
   if (bootId && tracker.bootId && bootId !== tracker.bootId) {
+    if (!(tracker.retiredBoots instanceof Set)) {
+      Object.defineProperty(tracker, 'retiredBoots', {
+        value: new Set(),
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
+    tracker.retiredBoots.add(tracker.bootId);
     tracker.bootId = bootId;
     tracker.rev = nextRev;
     return true;

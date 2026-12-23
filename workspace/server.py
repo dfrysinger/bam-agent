@@ -2940,6 +2940,10 @@ class WorkspaceHub:
         # Validate & commit under self.lock
         try:
             with self.lock:
+                sess_active = any(v is sess for v in self.plate_sessions.values())
+                has_live_plate = any(x.get("file") == sess.working_path for x in self.plates)
+                if not sess_active or not has_live_plate:
+                    raise RuntimeError("project was closed while arrange was running; please retry")
                 if sess.revision != rev_before:
                     raise RuntimeError("plate was modified while arrange was running; please retry")
                 sess.replace_working_file(out_tmp, label="Bambu CLI Arrange")
@@ -3574,52 +3578,53 @@ class WorkspaceHub:
         if not parsed or not summary:
             return False
         with self.lock:
-            cur_sig = self._slice_source_sig_locked(live_src)
-            pl = (
-                next((x for x in self.plates if x["id"] == plate_id), None)
-                if plate_id else None
-            ) or next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
-            scope_key = (pl["id"] if pl is not None else plate_id) or plate_num
-            still_current = (
-                (not req_sig or cur_sig == req_sig)
-                and self.orchestrator.is_active_slice_key(scope_key, req_key, fallback_scope=plate_num)
-            )
-            if not still_current:
-                return False
-            self.slice_summaries[(live_src, plate_num)] = summary
-            if pl is not None:
-                was_unsliced = not bool(pl.get("has_gcode"))
-                pl["_parsed_slice"] = parsed
-                pl["_lint_report"] = lint_rep
-                pl["_cached_gcode_path"] = result_pkg.get("file") or pl.get("_cached_gcode_path")
-                pl["_cached_cli_res"] = result_pkg.get("cli") or pl.get("_cached_cli_res")
-                pl["_layer_cache"] = {}
-                pl["_slice_3d_cache"] = None
-                pl["has_gcode"] = True
-                pl["slice_version"] = int(pl.get("slice_version") or 0) + 1
-                pl["prediction_s"] = summary["time_s"]
-                pl["weight_g"] = summary["total_g"]
-                lnums = (parsed.get("layer_nums") or []) if isinstance(parsed, dict) else []
-                top_layer = lnums[-1] if lnums else 1
-                if isinstance(pl.get("view_state"), dict):
-                    if was_unsliced or pl["view_state"].get("layer") not in lnums:
-                        pl["view_state"]["layer"] = top_layer
-                        pl["view_state"]["seg_in_layer"] = None
-                self.state["plates"] = self._public_plates()
-                self._bump_state_rev_locked()
-                if self.state.get("active_plate_id") == pl["id"]:
-                    self.parsed_slice = parsed
-                    self.lint_report = lint_rep
-                    self.layer_cache = {}
-                    self._slice_3d_cache = None
-                    self.state["has_slice"] = True
-                    self.state["slice_version"] = pl["slice_version"]
-                    if was_unsliced or self.state.get("layer") not in lnums:
-                        self.state["layer"] = top_layer
-                        self.state["seg_in_layer"] = None
-                    if isinstance(parsed, dict) and parsed.get("bbox"):
-                        self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in parsed["bbox"]]}
-                    self._capture_active_plate_view_locked()
+            with self.orchestrator.lock:
+                cur_sig = self._slice_source_sig_locked(live_src)
+                pl = (
+                    next((x for x in self.plates if x["id"] == plate_id), None)
+                    if plate_id else None
+                ) or next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+                scope_key = (pl["id"] if pl is not None else plate_id) or plate_num
+                still_current = (
+                    (not req_sig or cur_sig == req_sig)
+                    and self.orchestrator.is_active_slice_key(scope_key, req_key, fallback_scope=plate_num)
+                )
+                if not still_current:
+                    return False
+                self.slice_summaries[(live_src, plate_num)] = summary
+                if pl is not None:
+                    was_unsliced = not bool(pl.get("has_gcode"))
+                    pl["_parsed_slice"] = parsed
+                    pl["_lint_report"] = lint_rep
+                    pl["_cached_gcode_path"] = result_pkg.get("file") or pl.get("_cached_gcode_path")
+                    pl["_cached_cli_res"] = result_pkg.get("cli") or pl.get("_cached_cli_res")
+                    pl["_layer_cache"] = {}
+                    pl["_slice_3d_cache"] = None
+                    pl["has_gcode"] = True
+                    pl["slice_version"] = int(pl.get("slice_version") or 0) + 1
+                    pl["prediction_s"] = summary["time_s"]
+                    pl["weight_g"] = summary["total_g"]
+                    lnums = (parsed.get("layer_nums") or []) if isinstance(parsed, dict) else []
+                    top_layer = lnums[-1] if lnums else 1
+                    if isinstance(pl.get("view_state"), dict):
+                        if was_unsliced or pl["view_state"].get("layer") not in lnums:
+                            pl["view_state"]["layer"] = top_layer
+                            pl["view_state"]["seg_in_layer"] = None
+                    self.state["plates"] = self._public_plates()
+                    self._bump_state_rev_locked()
+                    if self.state.get("active_plate_id") == pl["id"]:
+                        self.parsed_slice = parsed
+                        self.lint_report = lint_rep
+                        self.layer_cache = {}
+                        self._slice_3d_cache = None
+                        self.state["has_slice"] = True
+                        self.state["slice_version"] = pl["slice_version"]
+                        if was_unsliced or self.state.get("layer") not in lnums:
+                            self.state["layer"] = top_layer
+                            self.state["seg_in_layer"] = None
+                        if isinstance(parsed, dict) and parsed.get("bbox"):
+                            self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in parsed["bbox"]]}
+                        self._capture_active_plate_view_locked()
             return True
 
     def _derive_canonical_mapping(self, pl, parts, printer_id, status=None):
@@ -3932,7 +3937,7 @@ class WorkspaceHub:
             arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
             if arch_path and os.path.isfile(arch_path):
                 try:
-                    threemf.validate_3mf_zip(arch_path)
+                    threemf.validate_3mf_zip(arch_path, allow_gcode_only=True)
                 except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
                     sys.stderr.write("[server] rejected unsafe archive %r: %s\n" % (aid, exc))
                     try:
@@ -3942,10 +3947,18 @@ class WorkspaceHub:
                     arch_path = None
             if arch_path and os.path.isfile(arch_path):
                 hg, hm = _detect_capabilities(arch_path)
+                arch_plate_num = 1
+                if hg:
+                    try:
+                        sp_map = gui_slicer.sliced_plates(arch_path)
+                        if sp_map and 1 not in sp_map:
+                            arch_plate_num = sorted(sp_map)[0]
+                    except Exception:
+                        pass
                 return {
                     "gcode_path": arch_path if hg else None,
                     "mesh_path": arch_path if hm else None,
-                    "plate_num": 1,
+                    "plate_num": arch_plate_num,
                     "name": subtask or ("Archive %s" % aid),
                     "source": "archive",
                     "plate_id": None,

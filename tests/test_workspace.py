@@ -916,11 +916,12 @@ def test_webkit_video_head_range_and_cache_headers(tmp_path):
             assert "no-store" not in (r_part.getheader("Cache-Control") or "").lower()
             assert len(part_body) == 1024 and part_body == payload[:1024]
 
-            # 3. Unsatisfiable Range bytes=999999-: 416 with Content-Range: bytes */<total>
+            # 3. Unsatisfiable Range bytes=999999-: 416 with Accept-Ranges: bytes & Content-Range: bytes */<total>
             conn.request("GET", url_path, headers={"Range": "bytes=999999-"})
             r_oos = conn.getresponse()
             r_oos.read()
             assert r_oos.status == 416, f"Out-of-range GET expected 416, got {r_oos.status}"
+            assert (r_oos.getheader("Accept-Ranges") or "").lower() == "bytes"
             assert r_oos.getheader("Content-Range") == f"bytes */{len(payload)}"
         finally:
             conn.close()
@@ -969,6 +970,111 @@ def test_s3d_schema_version_and_interior_features_ssot(tmp_path):
     assert hdr_3d.get("interior_features") == expected_interior
 
 
+def test_bambu_cli_arrange_rejects_closed_project_and_route_guards(tmp_path):
+    """Dual-review R1: bambu_cli arrange rejects closed project; 404 on unknown printer; 400 on empty manual-pick; status_store abs path."""
+    import http.client
+    import shutil
+    from cloud import status_store
+
+    # 1. bambu_cli arrange must fail cleanly if the project was closed while arrange_file was running
+    f3mf = _make_cube_3mf(tmp_path / "arrange_close.3mf")
+    hub = ws_server.WorkspaceHub()
+    st_open = hub.open_file(f3mf, world="print")
+    pl_id = st_open["active_plate_id"]
+    proj_id = st_open["plates"][0]["project_id"]
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_arrange = ws_server.gui_slicer.arrange_file
+
+    def _fake_arrange(src, dst, timeout=180):
+        entered.set()
+        release.wait(timeout=5.0)
+        shutil.copy2(src, dst)
+        return dst
+
+    ws_server.gui_slicer.arrange_file = _fake_arrange
+    edit_err = []
+
+    def _run():
+        try:
+            hub.plate_edit("consolidate", {"plate_id": pl_id, "engine": "bambu_cli"})
+        except Exception as exc:
+            edit_err.append(exc)
+
+    t = threading.Thread(target=_run, daemon=True)
+    try:
+        t.start()
+        assert entered.wait(timeout=5.0), "arrange_file did not start"
+        hub.close_project(proj_id)
+        release.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert edit_err and isinstance(edit_err[0], RuntimeError)
+        assert "closed" in str(edit_err[0]).lower()
+        assert hub.plates == []
+    finally:
+        release.set()
+        ws_server.gui_slicer.arrange_file = orig_arrange
+
+    # 2. HTTP route guards: unknown printer -> 404 JSON; empty manual-pick -> 400 JSON
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            for path in (
+                "/api/print/context?printer_id=no-such-printer",
+                "/api/printers/no-such-printer/active-mesh",
+                "/api/printers/no-such-printer/active-slice3d",
+                "/api/printers/no-such-printer/active-mesh-part/p1",
+            ):
+                conn.request("GET", path)
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                assert resp.status == 404, f"{path}: expected 404, got {resp.status}"
+                assert body.get("ok") is False
+
+            conn.request(
+                "POST",
+                "/api/print/manual-pick",
+                body=json.dumps({"slot": "A1"}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp_mp = conn.getresponse()
+            body_mp = json.loads(resp_mp.read().decode("utf-8"))
+            assert resp_mp.status == 400, f"manual-pick empty target expected 400, got {resp_mp.status}"
+            assert body_mp.get("ok") is False
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. status_store.status_file() / token_file() resolve filename-only env vars to absolute paths
+    old_st = os.environ.get("BAMBU_CLOUD_STATUS")
+    old_tk = os.environ.get("BAMBU_CLOUD_TOKEN")
+    try:
+        os.environ["BAMBU_CLOUD_STATUS"] = "cloud-status.json"
+        os.environ["BAMBU_CLOUD_TOKEN"] = "cloud-token.json"
+        sf = status_store.status_file()
+        tf = status_store.token_file()
+        assert os.path.isabs(sf) and os.path.dirname(sf)
+        assert os.path.isabs(tf) and os.path.dirname(tf)
+    finally:
+        if old_st is None:
+            os.environ.pop("BAMBU_CLOUD_STATUS", None)
+        else:
+            os.environ["BAMBU_CLOUD_STATUS"] = old_st
+        if old_tk is None:
+            os.environ.pop("BAMBU_CLOUD_TOKEN", None)
+        else:
+            os.environ["BAMBU_CLOUD_TOKEN"] = old_tk
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -984,6 +1090,7 @@ if __name__ == "__main__":
         test_state_rev_monotonic_and_plate_view_keys_reset,
         test_webkit_video_head_range_and_cache_headers,
         test_s3d_schema_version_and_interior_features_ssot,
+        test_bambu_cli_arrange_rejects_closed_project_and_route_guards,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

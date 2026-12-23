@@ -257,6 +257,27 @@ function pushStateDebounced(patch, delay = 140) {
   }, delay);
 }
 
+function isFreshPartialState(st) {
+  if (!st || typeof st !== 'object') return false;
+  if (st.server_boot_id && stateRevTracker.retiredBoots?.has(st.server_boot_id)) return false;
+  if (st.server_boot_id && stateRevTracker.bootId && st.server_boot_id !== stateRevTracker.bootId) return false;
+  if (typeof st.state_rev === 'number' && st.state_rev < stateRevTracker.rev) return false;
+  return true;
+}
+
+function advanceContiguousStateRev(st) {
+  // Only advance stateRevTracker on a contiguous rev + 1 for the same bootId so partial HTTP
+  // responses never jump across a revision gap and discard queued SSE events.
+  if (
+    st
+    && typeof st.state_rev === 'number'
+    && (!stateRevTracker.bootId || st.server_boot_id === stateRevTracker.bootId)
+    && st.state_rev === stateRevTracker.rev + 1
+  ) {
+    acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev);
+  }
+}
+
 async function pushState(patch) {
   if (isPushSuppressed() || plateSwitchPending) return;
   try {
@@ -271,17 +292,7 @@ async function pushState(patch) {
     });
     if (r.ok) {
       const d = await r.json().catch(() => null);
-      // Only advance stateRevTracker if our browser push was the exact next rev with no intervening
-      // server mutation (source="browser" suppresses SSE broadcast, so advancing across a gap would
-      // cause an in-flight SSE event from an intervening server mutation to be silently dropped).
-      if (
-        d?.state
-        && typeof d.state.state_rev === 'number'
-        && (!stateRevTracker.bootId || d.state.server_boot_id === stateRevTracker.bootId)
-        && d.state.state_rev === stateRevTracker.rev + 1
-      ) {
-        acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev);
-      }
+      advanceContiguousStateRev(d?.state);
     }
   } catch (_) {}
 }
@@ -970,8 +981,11 @@ async function dropAndCreatePin(view, pinDraft) {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
-    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
-      state = d.state;
+    if (isFreshPartialState(d.state)) {
+      if (Array.isArray(d.state.pins)) {
+        state = { ...(state || {}), pins: d.state.pins };
+      }
+      advanceContiguousStateRev(d.state);
     }
     const savedPin = d.pin;
     // Let the drop animation settle briefly before swapping preview -> real pin + popover
@@ -1033,8 +1047,11 @@ async function commitPinReposition(view, pin, dropInfo, rollbackFn) {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
-    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
-      state = d.state;
+    if (isFreshPartialState(d.state)) {
+      if (Array.isArray(d.state.pins)) {
+        state = { ...(state || {}), pins: d.state.pins };
+      }
+      advanceContiguousStateRev(d.state);
     }
     view.clearMovingPin();
     view.clearPinPreview();
@@ -2787,8 +2804,11 @@ $('btn-save-retry')?.addEventListener('click', async () => {
       body: JSON.stringify({ plate_id: state?.save_status?.plate_id || state?.active_plate_id || null }),
     });
     const d = await r.json().catch(() => ({}));
-    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
-      state = d.state;
+    if (isFreshPartialState(d.state)) {
+      if ('save_status' in d.state) {
+        state = { ...(state || {}), save_status: d.state.save_status };
+      }
+      advanceContiguousStateRev(d.state);
     }
     if (!r.ok || d.ok === false) {
       toast(`Save still failing: ${d.error || `HTTP ${r.status}`}`, 3200);
