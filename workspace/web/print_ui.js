@@ -483,6 +483,7 @@ export function createPrintUI(ctx) {
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
     const needsQuickRetry = Boolean(
       data?.status?.status_pending || data?.status?.status_refreshing || data?.summary_pending
+      || data?.lint_status === 'processing' || data?.slice_summary?.lint_status === 'processing'
     );
     if (drawerOpen && needsQuickRetry) {
       const delayMs = data?.status?.status_pending ? 350 : 900;

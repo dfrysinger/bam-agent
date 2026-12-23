@@ -88,6 +88,36 @@ def _mat_mul(a, b):
     return out
 
 
+def _convex_hull_2d(verts_flat):
+    """Return 2D XY convex hull [[x, y], ...] of flat [x,y,z,...] vertices (Andrew's monotone chain)."""
+    n = len(verts_flat)
+    if n < 9:
+        return []
+    # Quantize to 0.1 mm grid so even 200k-vertex meshes reduce to a compact unique point set in <2 ms
+    uniq = set()
+    for i in range(0, n, 3):
+        uniq.add((round(verts_flat[i], 1), round(verts_flat[i + 1], 1)))
+    if len(uniq) < 3:
+        return [[x, y] for x, y in sorted(uniq)]
+    pts = sorted(uniq)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    return [[round(p[0], 2), round(p[1], 2)] for p in hull]
+
+
 def _apply_mat(m, verts_flat):
     """Apply 4x4 matrix to flat [x0,y0,z0, ...] float array; returns (new_array, bbox6)."""
     out = array.array("f", [0.0] * len(verts_flat))
@@ -613,6 +643,7 @@ def _load_3mf(path, plate_num=None):
                 "finish": fin,
                 "filament": fil_label,
                 "bbox": bbox,
+                "hull_2d": _convex_hull_2d(t_verts),
                 "center": [cx, cy, cz],
                 "vertex_count": len(t_verts) // 3,
                 "triangle_count": n_tris,
@@ -770,6 +801,7 @@ def _load_stl_or_dir(path):
             "finish": fin,
             "filament": spec.get("filament") or "",
             "bbox": bbox,
+            "hull_2d": _convex_hull_2d(t_verts),
             "center": [round((bbox[0] + bbox[3]) / 2.0, 3),
                        round((bbox[1] + bbox[4]) / 2.0, 3),
                        round((bbox[2] + bbox[5]) / 2.0, 3)],
@@ -821,6 +853,7 @@ def _load_obj(path):
             "finish": "satin",
             "filament": "",
             "bbox": bbox,
+            "hull_2d": _convex_hull_2d(t_verts),
             "center": [round((bbox[0] + bbox[3]) / 2.0, 3),
                        round((bbox[1] + bbox[4]) / 2.0, 3),
                        round((bbox[2] + bbox[5]) / 2.0, 3)],

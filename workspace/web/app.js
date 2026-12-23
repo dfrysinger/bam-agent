@@ -818,6 +818,7 @@ function resetPrintPlateContext({ keepViewMode = false } = {}) {
   printView.setPins([]);
   printView.setNozzlePose?.(null);
   printView.setHighlightedFinding?.(null);
+  printView.clearViolationHighlight?.();
   printView.selectParts?.([]);
 }
 

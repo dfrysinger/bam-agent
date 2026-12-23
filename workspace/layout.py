@@ -684,10 +684,68 @@ def place_duplicates(existing_parts, source_parts, count, auto_pack=True,
     return {"plates": [], "new_placements": new_placements, "parked_count": parked_count}
 
 
+def _clip_poly_halfplane(poly, inside_fn, intersect_fn):
+    if not poly:
+        return []
+    out = []
+    prev = poly[-1]
+    prev_in = inside_fn(prev)
+    for cur in poly:
+        cur_in = inside_fn(cur)
+        if cur_in:
+            if not prev_in:
+                out.append(intersect_fn(prev, cur))
+            out.append(cur)
+        elif prev_in:
+            out.append(intersect_fn(prev, cur))
+        prev, prev_in = cur, cur_in
+    return out
+
+
+def _clip_poly_to_rect(poly, rx0, ry0, rx1, ry1):
+    """Sutherland-Hodgman clip of 2D polygon [(x, y), ...] against [rx0, rx1] x [ry0, ry1]."""
+    p = list(poly)
+    p = _clip_poly_halfplane(
+        p,
+        lambda pt: pt[0] >= rx0,
+        lambda a, b: (rx0, a[1] + (b[1] - a[1]) * ((rx0 - a[0]) / (b[0] - a[0]))) if abs(b[0] - a[0]) > 1e-9 else (rx0, a[1]),
+    )
+    p = _clip_poly_halfplane(
+        p,
+        lambda pt: pt[0] <= rx1,
+        lambda a, b: (rx1, a[1] + (b[1] - a[1]) * ((rx1 - a[0]) / (b[0] - a[0]))) if abs(b[0] - a[0]) > 1e-9 else (rx1, a[1]),
+    )
+    p = _clip_poly_halfplane(
+        p,
+        lambda pt: pt[1] >= ry0,
+        lambda a, b: (a[0] + (b[0] - a[0]) * ((ry0 - a[1]) / (b[1] - a[1])), ry0) if abs(b[1] - a[1]) > 1e-9 else (a[0], ry0),
+    )
+    p = _clip_poly_halfplane(
+        p,
+        lambda pt: pt[1] <= ry1,
+        lambda a, b: (a[0] + (b[0] - a[0]) * ((ry1 - a[1]) / (b[1] - a[1])), ry1) if abs(b[1] - a[1]) > 1e-9 else (a[0], ry1),
+    )
+    return p
+
+
+def _poly_area(poly):
+    if len(poly) < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(len(poly)):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % len(poly)]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
 def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                             margin_mm=0.0):
     """Detect blocking out-of-bounds and filament-cutter exclusion zone violations.
 
+    Uses exact 2D convex-hull polygon clipping (`part["hull_2d"]` when available, falling back
+    to `bbox` corners) so round/diagonal parts whose empty bounding-box corners reach the
+    front-left cutter zone never trigger false positives.
     Skips hidden and explicitly overflow-parked (`parked: True`) parts so parked
     copies never block printing the legal parts on the plate (I5).
     Returns list of structured blocking error dicts with exact 3D clip_bbox.
@@ -705,28 +763,40 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
         x0, y0, z0, x1, y1, z1 = [float(v) for v in bb[:6]]
         pid = p["id"]
         name = p.get("name") or pid
+        raw_hull = p.get("hull_2d")
+        if raw_hull and len(raw_hull) >= 3:
+            poly = [(float(pt[0]), float(pt[1])) for pt in raw_hull]
+        else:
+            poly = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
 
-        # 1. Check filament-cutter exclusion zone overlap
+        # 1. Check filament-cutter exclusion zone overlap using true 2D footprint
         ix0, iy0 = max(x0, ex0), max(y0, ey0)
         ix1, iy1 = min(x1, ex1), min(y1, ey1)
         if ix1 > ix0 + 0.05 and iy1 > iy0 + 0.05:
-            overlap = round(min(ix1 - ix0, iy1 - iy0), 2)
-            violations.append({
-                "id": "viol_cutter_%s" % pid,
-                "severity": "error",
-                "blocking": True,
-                "kind": "cutter_zone",
-                "autofix_kind": "move_inside",
-                "part_id": pid,
-                "object_id": p.get("object_id"),
-                "part_name": name,
-                "overlap_mm": overlap,
-                "title": "%s · In cutter zone" % name,
-                "detail": "%.1fmm inside front-left cutter zone" % overlap,
-                "clip_bbox": [round(ix0, 2), round(iy0, 2), round(z0, 2),
-                              round(ix1, 2), round(iy1, 2), round(z1, 2)],
-                "part_bbox": [round(v, 2) for v in bb[:6]],
-            })
+            clipped = _clip_poly_to_rect(poly, ex0, ey0, ex1, ey1)
+            if clipped and _poly_area(clipped) > 0.05:
+                cx0 = min(pt[0] for pt in clipped)
+                cy0 = min(pt[1] for pt in clipped)
+                cx1 = max(pt[0] for pt in clipped)
+                cy1 = max(pt[1] for pt in clipped)
+                if cx1 > cx0 + 0.05 and cy1 > cy0 + 0.05:
+                    overlap = round(min(cx1 - cx0, cy1 - cy0), 2)
+                    violations.append({
+                        "id": "viol_cutter_%s" % pid,
+                        "severity": "error",
+                        "blocking": True,
+                        "kind": "cutter_zone",
+                        "autofix_kind": "move_inside",
+                        "part_id": pid,
+                        "object_id": p.get("object_id"),
+                        "part_name": name,
+                        "overlap_mm": overlap,
+                        "title": "%s · In cutter zone" % name,
+                        "detail": "%.1fmm inside front-left cutter zone" % overlap,
+                        "clip_bbox": [round(cx0, 2), round(cy0, 2), round(z0, 2),
+                                      round(cx1, 2), round(cy1, 2), round(z1, 2)],
+                        "part_bbox": [round(v, 2) for v in bb[:6]],
+                    })
 
         # 2. Check bed boundary clipping
         over_left = max(0.0, margin_mm - x0)
@@ -735,19 +805,34 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
         over_back = max(0.0, y1 - (bh - margin_mm))
         max_over = max(over_left, over_right, over_front, over_back)
         if max_over > 0.05:
-            # Compute clipped off-bed region bbox
+            # Compute exact clipped off-bed region bbox from 2D footprint
             if over_left >= max_over - 1e-4:
-                cb = [x0, y0, z0, min(x1, margin_mm), y1, z1]
+                off_poly = _clip_poly_to_rect(poly, x0 - 1.0, y0 - 1.0, margin_mm, y1 + 1.0)
                 edge = "left edge"
+                fb = [x0, y0, z0, min(x1, margin_mm), y1, z1]
             elif over_right >= max_over - 1e-4:
-                cb = [max(x0, bw - margin_mm), y0, z0, x1, y1, z1]
+                off_poly = _clip_poly_to_rect(poly, bw - margin_mm, y0 - 1.0, x1 + 1.0, y1 + 1.0)
                 edge = "right edge"
+                fb = [max(x0, bw - margin_mm), y0, z0, x1, y1, z1]
             elif over_front >= max_over - 1e-4:
-                cb = [x0, y0, z0, x1, min(y1, margin_mm), z1]
+                off_poly = _clip_poly_to_rect(poly, x0 - 1.0, y0 - 1.0, x1 + 1.0, margin_mm)
                 edge = "front edge"
+                fb = [x0, y0, z0, x1, min(y1, margin_mm), z1]
             else:
-                cb = [x0, max(y0, bh - margin_mm), z0, x1, y1, z1]
+                off_poly = _clip_poly_to_rect(poly, x0 - 1.0, bh - margin_mm, x1 + 1.0, y1 + 1.0)
                 edge = "back edge"
+                fb = [x0, max(y0, bh - margin_mm), z0, x1, y1, z1]
+            if off_poly:
+                cb = [
+                    min(pt[0] for pt in off_poly),
+                    min(pt[1] for pt in off_poly),
+                    z0,
+                    max(pt[0] for pt in off_poly),
+                    max(pt[1] for pt in off_poly),
+                    z1,
+                ]
+            else:
+                cb = fb
             violations.append({
                 "id": "viol_bounds_%s" % pid,
                 "severity": "error",

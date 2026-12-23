@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic checks for workspace/layout.py (CHK-03 / I5 / AC-4)."""
+import math
 import os
 import sys
 import time
@@ -104,6 +105,51 @@ class TestLayoutPacker(unittest.TestCase):
         # Auto-fix repositions offending parts inside legal bounds
         fixes = layout.compute_autofix_transforms(parts)
         self.assertEqual({f["part_id"] for f in fixes}, {"bad_cutter", "bad_edge"})
+
+    def test_circular_and_diagonal_footprints_do_not_false_trigger_cutter_zone(self):
+        # 227.5mm circular base centered at (128, 128) -> square bbox hits (14.23, 14.23),
+        # but the actual circular edge is 34.9mm away from the (18, 28) cutter zone!
+        r = 113.77
+        cx, cy = 128.0, 128.0
+        circle_hull = [
+            [round(cx + r * math.cos(2 * math.pi * k / 48), 2), round(cy + r * math.sin(2 * math.pi * k / 48), 2)]
+            for k in range(48)
+        ]
+        safe_disc = {
+            "id": "round_base",
+            "name": "base",
+            "bbox": [cx - r, cy - r, 0.0, cx + r, cy + r, 7.0],
+            "hull_2d": circle_hull,
+        }
+        self.assertEqual(layout.detect_plate_violations([safe_disc]), [])
+
+        # Same circular disc shifted toward front-left so plastic actually enters (0..18, 0..28)
+        sx, sy = 40.0, 40.0
+        sr = 30.0
+        bad_disc = {
+            "id": "shifted_disc",
+            "name": "shifted",
+            "bbox": [sx - sr, sy - sr, 0.0, sx + sr, sy + sr, 7.0],
+            "hull_2d": [
+                [round(sx + sr * math.cos(2 * math.pi * k / 48), 2), round(sy + sr * math.sin(2 * math.pi * k / 48), 2)]
+                for k in range(48)
+            ],
+        }
+        viols = layout.detect_plate_violations([bad_disc])
+        self.assertEqual(len(viols), 1)
+        self.assertEqual(viols[0]["kind"], "cutter_zone")
+        self.assertGreater(viols[0]["overlap_mm"], 1.0)
+        self.assertLessEqual(viols[0]["clip_bbox"][3], 18.0)
+        self.assertLessEqual(viols[0]["clip_bbox"][4], 28.0)
+
+        # Diamond rotated 45 deg whose bbox hits cutter zone, but actual edges stay clear
+        diamond = {
+            "id": "diamond",
+            "name": "diamond",
+            "bbox": [10.0, 10.0, 0.0, 90.0, 90.0, 10.0],
+            "hull_2d": [[50.0, 10.0], [90.0, 50.0], [50.0, 90.0], [10.0, 50.0]],
+        }
+        self.assertEqual(layout.detect_plate_violations([diamond]), [])
 
     def test_15_part_consolidation_benchmark_under_2_5s(self):
         parts = [_l_shape_part("P%d" % i, w=44.0 - (i % 4) * 3, h=38.0 - (i % 3) * 3, leg=14.0) for i in range(15)]
