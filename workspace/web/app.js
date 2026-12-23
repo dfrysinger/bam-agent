@@ -4114,7 +4114,10 @@ async function setPlateView(pv, sync = true) {
       if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
     }
 
-    // Layout is valid — hand #canvas-progress cleanly to foreground slicing!
+    // Layout is valid — release loadProgMgr and hand #canvas-progress cleanly to foreground slicing!
+    loadProgMgr.clear(APP_LOAD_KEY);
+    const cpEl = $('canvas-progress');
+    if (cpEl && cpEl.dataset.owner === 'load') delete cpEl.dataset.owner;
     printUI?.autoSliceForSlicedTab();
     if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
     return;
@@ -5963,6 +5966,10 @@ printUI = createPrintUI({
   $,
   getState: () => state,
   isPlateLoading: () => Boolean(plateSwitchPending || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
+  onClaimCanvasProgress: () => {
+    loadProgMgr.clear(APP_LOAD_KEY);
+    loadingHideSeq += 1;
+  },
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onStateUpdated: (st, opts) => {

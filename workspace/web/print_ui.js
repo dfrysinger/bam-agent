@@ -39,7 +39,7 @@ export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    isPlateLoading,
+    isPlateLoading, onClaimCanvasProgress,
   } = ctx;
 
   let drawerOpen = false;
@@ -343,6 +343,7 @@ export function createPrintUI(ctx) {
     const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
     if (cp) {
       if (showCenterCard) {
+        if (cp.dataset.owner !== 'slice') onClaimCanvasProgress?.();
         cp.dataset.owner = 'slice';
         cp.classList.remove('hidden');
         const titleEl = $('cp-title');
