@@ -633,10 +633,13 @@ class WorkspaceHub:
             f_cur = (act_pl.get("file") if act_pl else None) or st.get("print_file")
             src_key = self.plate_source_map.get(f_cur, f_cur) if f_cur else None
             sess = self.plate_sessions.get(src_key) if src_key else None
-            # Anchor geometry_sig on the immutable source file (Invariant I1) + sess.geometry_rev so
-            # pose/visibility/bed-type edits, background write-behind flushes, and XML undo/redo keep
+            # Anchor geometry_sig on a frozen base file signature (captured at open time, never re-statted
+            # after working.3mf write-behind flushes!) + sess.geometry_rev so pose/visibility/bed-type
+            # edits, background flushes on reopened working.3mf files, and XML undo/redo keep
             # geometry_sig identical (zero 38 MB mesh re-downloads!) while layout_rev updates print_sig.
-            base_sig = self._file_sig(src_key) or self._file_sig(f_cur)
+            if act_pl is not None and not act_pl.get("_base_file_sig"):
+                act_pl["_base_file_sig"] = self._file_sig(src_key) or self._file_sig(f_cur)
+            base_sig = (act_pl.get("_base_file_sig") if act_pl else None) or self._file_sig(src_key) or self._file_sig(f_cur)
             geo_rev = int(sess.geometry_rev) if sess else 1
             layout_rev = int(sess.layout_rev) if sess else 0
             if base_sig:
@@ -1363,6 +1366,7 @@ class WorkspaceHub:
                     "prediction_s": ps.get("prediction_s"),
                     "weight_g": ps.get("weight_g"),
                     "object_count": ps.get("object_count"),
+                    "_base_file_sig": self._file_sig(ap),
                     "_loaded_mesh": None,
                     "_parsed_slice": None,
                     "_lint_report": None,
@@ -3358,6 +3362,7 @@ class WorkspaceHub:
                 "prediction_s": ps.get("prediction_s"),
                 "weight_g": ps.get("weight_g"),
                 "object_count": ps.get("object_count"),
+                "_base_file_sig": (prev.get("_base_file_sig") if prev else None) or self._file_sig(self.plate_source_map.get(wp, wp)) or self._file_sig(wp),
                 "_loaded_mesh": pre_map.get(pn),
                 "_parsed_slice": None,
                 "_lint_report": None,

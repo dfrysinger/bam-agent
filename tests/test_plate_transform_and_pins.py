@@ -710,6 +710,16 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 148.0, places=2)
                 hub2.plate_edit("redo", {"plate_id": pid2})
                 self.assertAlmostEqual(hub2.print_meta(pid2)["parts"][0]["center"][0], 163.0, places=2)
+
+                # Regression: background flush on a REOPENED working.3mf must NEVER mutate geometry_sig!
+                geo_reopened = hub2.snapshot_state()["geometry_sig"]
+                sess2 = hub2.plate_sessions[wp]
+                sess2.flush_to_disk(wait=True)
+                self.assertEqual(hub2.snapshot_state()["geometry_sig"], geo_reopened)
+                hub2.plate_edit("undo", {"plate_id": pid2})
+                self.assertEqual(hub2.snapshot_state()["geometry_sig"], geo_reopened)
+                sess2.flush_to_disk(wait=True)
+                self.assertEqual(hub2.snapshot_state()["geometry_sig"], geo_reopened)
             finally:
                 if orig_work_dir is None:
                     os.environ.pop("BAM_WORK_DIR", None)
