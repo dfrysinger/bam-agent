@@ -857,6 +857,22 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     ];
     const multiPrinter = (dash?.printers || []).length > 1;
 
+    const renderWifiMeterHtml = (wifiSignal) => {
+      if (!wifiSignal) return '';
+      const m = String(wifiSignal).match(/-?\d+/);
+      const dbm = m ? parseInt(m[0], 10) : null;
+      const level = dbm == null ? 2 : (dbm >= -60 ? 3 : (dbm >= -75 ? 2 : 1));
+      const cls = level === 1 ? 'db-wifi weak' : 'db-wifi';
+      const qual = level === 3 ? 'Strong' : (level === 2 ? 'Fair' : 'Weak');
+      const tip = `Wi-Fi: ${String(wifiSignal).trim()} (${qual})`;
+      return `<span class="${cls}" title="${esc(tip)}" aria-label="${esc(tip)}">` +
+        `<svg width="13" height="11" viewBox="0 0 16 14" aria-hidden="true">` +
+        `<path d="M2.6 6.1a7.6 7.6 0 0 1 10.8 0" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" opacity="${level >= 3 ? '1' : '0.26'}"/>` +
+        `<path d="M5.0 8.5a4.2 4.2 0 0 1 6.0 0" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" opacity="${level >= 2 ? '1' : '0.26'}"/>` +
+        `<circle cx="8" cy="11.5" r="1.4" fill="currentColor" opacity="${level >= 1 ? '1' : '0.26'}"/>` +
+        `</svg></span>`;
+    };
+
     el.innerHTML = `
       <div class="db-shell">
         <header class="db-header">
@@ -864,7 +880,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             <span class="db-status-dot ${sm.cls}"></span>
             <div class="db-head-titles">
               <div class="db-head-name">${esc(pr.name)}${multiPrinter ? ' ▾' : ''}</div>
-              <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${esc(st.wifi_signal)}` : ''}</div>
+              <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
             </div>
           </div>
           <div class="db-head-right">

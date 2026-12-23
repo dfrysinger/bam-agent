@@ -2780,6 +2780,8 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .db-head-titles { min-width: 0; }
 .db-head-name { font-size: 15px; font-weight: 700; color: #f1f5f9; line-height: 1.15; }
 .db-head-sub { font-size: 12px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.db-wifi { display: inline-flex; align-items: center; vertical-align: -1px; color: #94a3b8; }
+.db-wifi.weak { color: #f59e0b; }
 .db-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .db-head-btn {
   padding: 6px 11px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
