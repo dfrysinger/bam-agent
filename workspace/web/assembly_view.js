@@ -2400,6 +2400,7 @@ export class AssemblyView {
         };
         if (cancelled) {
           restoreOrigPin();
+          if (this.cb.onCancelMovePin) this.cb.onCancelMovePin(nav.pin);
           return;
         }
         const dropInfo = this.pickPinAtClient(nav.x, nav.y, { animateDrop: true });
@@ -2407,6 +2408,7 @@ export class AssemblyView {
           this.cb.onMovePin(nav.pin, dropInfo, restoreOrigPin);
         } else {
           restoreOrigPin();
+          if (this.cb.onCancelMovePin) this.cb.onCancelMovePin(nav.pin);
         }
         return;
       }

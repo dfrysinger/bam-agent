@@ -1267,7 +1267,8 @@ export function createPlatesUI(ctx) {
   function updateZHandlePosition() {
     const zHandle = $('z-rot-handle');
     if (!zHandle) return;
-    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || printView.selectedIds.size === 0 || zRotState) {
+    const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
+    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || printView.selectedIds.size === 0 || zRotState) {
       zHandle.classList.add('hidden');
       return;
     }
