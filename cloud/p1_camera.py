@@ -13,7 +13,6 @@ rename) for the gateway's /camera/stream, /camera/snapshot and latest-frame (no 
     p1_camera.py probe            # connect, read frames for 5 s, print count + size
     p1_camera.py snap OUT.jpg     # save one frame
     p1_camera.py watch            # the on-demand service (launchd: com.bambu-printer.p1-camera)
-    p1_camera.py --rtsps CMD      # UNTESTED DRAFT: RTSPS on port 322 (P3C / X1 / H2 / P2S), see frames_rtsps
 """
 import argparse, json, os, socket, ssl, struct, sys, time
 
@@ -102,44 +101,6 @@ def frames(timeout=15, refresh_code=False):
             yield jpg
 
 
-def frames_rtsps(timeout=15, refresh_code=False):
-    """UNTESTED DRAFT (2026-12-17, for a P3C / X1 / H2 / P2S): those printers serve live view as RTSPS
-    on port 322 instead of the port-6000 JPEG socket. ffmpeg pulls it and re-encodes ~2 JPEGs/s to
-    stdout; we split the stream on JPEG markers. Same frame contract as frames().
-
-    Known gaps, to settle on the real printer:
-    - the access code travels in ffmpeg's argv (the URL), so it is visible to `ps` on this Mac;
-    - whether the stream wants -rtsp_transport tcp, and how it reports a wrong code (we treat an
-      ffmpeg exit before the first frame as AuthDropped, which may also be "printer off").
-    """
-    import subprocess
-    ip = printer_ip()
-    socket.create_connection((ip, 322), timeout=timeout).close()     # unreachable printer: no API call
-    url = "rtsps://bblp:%s@%s:322/streaming/live/1" % (access_code(refresh_code), ip)
-    p = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-                          "-tls_verify", "0", "-i", url, "-vf", "fps=2", "-q:v", "4",
-                          "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    buf, got = b"", 0
-    try:
-        while True:
-            chunk = p.stdout.read(65536)
-            if not chunk:
-                raise (AuthDropped if not got else ConnectionError)("ffmpeg ended (exit %s)" % p.poll())
-            buf += chunk
-            while True:
-                a = buf.find(b"\xff\xd8")
-                b = buf.find(b"\xff\xd9", a + 2) if a >= 0 else -1
-                if a < 0 or b < 0:
-                    break
-                got += 1
-                yield buf[a:b + 2]
-                buf = buf[b + 2:]
-    finally:
-        p.kill()
-        p.wait()
-
-
 def _demand():
     try:
         return time.time() - os.path.getmtime(os.path.join(CAMERA_DIR, "want-direct")) < LINGER_S
@@ -199,13 +160,11 @@ def main():
     sub.add_parser("probe")
     sp = sub.add_parser("snap"); sp.add_argument("out")
     sub.add_parser("watch")
-    ap.add_argument("--rtsps", action="store_true", help="UNTESTED: RTSPS on port 322 (P3C/X1/H2/P2S)")
     a = ap.parse_args()
-    source = frames_rtsps if a.rtsps else frames
     if a.cmd == "watch":
-        return watch(source)
+        return watch()
     t0, n, first = time.time(), 0, None
-    for j in source():
+    for j in frames():
         n += 1
         first = first or j
         if a.cmd == "snap":

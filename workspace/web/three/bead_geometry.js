@@ -94,106 +94,6 @@ export function makeBeadGeometry(THREE) {
   return geo;
 }
 
-// Indexed compact closed capsule-ended bead for close-up patches & smaller prints:
-// - Straight shaft (10 tris: top crown, dark inter-bead side walls, solid flat underside)
-// - Width-invariant rounded semicircular caps at both ends (scaled by segW/segLen in GPU vertex shader!)
-// -> 46 indexed verts vs 90 unindexed verts (~2x fewer vertex invocations), zero corner notches, solid from underneath!
-export function makeFastBeadGeometry(THREE) {
-  const pos = [];
-  const norm = [];
-  const col = [];
-  const capX = [];
-  const idx = [];
-  const addVert = (p, n, ao, cx) => {
-    const id = pos.length / 3;
-    pos.push(p[0], p[1], p[2]);
-    norm.push(n[0], n[1], n[2]);
-    col.push(ao, ao, ao);
-    capX.push(cx);
-    return id;
-  };
-  const pushStrip = (strip) => {
-    const k = strip.length;
-    const base = pos.length / 3;
-    for (let i = 0; i < k; i++) {
-      const p = strip[i];
-      addVert([-0.5, p[0], p[1]], [0, p[2], p[3]], p[4], 0);
-    }
-    for (let i = 0; i < k; i++) {
-      const p = strip[i];
-      addVert([0.5, p[0], p[1]], [0, p[2], p[3]], p[4], 0);
-    }
-    for (let i = 0; i < k - 1; i++) {
-      const a = base + i, b = base + i + 1, c = base + k + i + 1, d = base + k + i;
-      idx.push(a, b, c, a, c, d);
-    }
-  };
-  // Straight shaft: top + side walls (3 quads = 6 tris, 8 verts)
-  pushStrip([
-    [-0.50, -0.46,  0.00, -1.00, 0.24],
-    [ 0.48, -0.38,  0.88, -0.47, 0.92],
-    [ 0.48,  0.38,  0.88,  0.47, 0.92],
-    [-0.50,  0.46,  0.00,  1.00, 0.24],
-  ]);
-  // Solid flat underside with crisp inter-bead groove AO (2 quads = 4 tris, 6 verts, outward normal = -Y)
-  pushStrip([
-    [-0.50,  0.46, -1.00,  0.00, 0.26],
-    [-0.50,  0.00, -1.00,  0.00, 0.90],
-    [-0.50, -0.46, -1.00,  0.00, 0.26],
-  ]);
-
-  // Width-invariant 4-segment exact-inscribed semicircular end caps at x = +0.5 and x = -0.5:
-  // Every arc vertex satisfies cx^2 + z^2 == R^2 (R_top = 0.38, R_bot = 0.46) so caps NEVER bulge
-  // outside the shaft on concave curves while seamlessly closing outer-bend cracks between short G-code steps!
-  const addEndCap = (sign) => {
-    const xBase = sign * 0.5;
-    const yT = 0.476;
-    const yB = -0.496;
-    const s = sign;
-    const c45 = 0.70710678;
-    const rT = 0.38, rB = 0.46;
-    // Angles from -90 deg (z=-R) -> -45 -> 0 (apex +R) -> +45 -> +90 (z=+R)
-    const topPts = [
-      { cx: 0.0001 * s,     z: -rT * s,       n: [0.00,       0.88, -0.47 * s],      ao: 0.92 },
-      { cx: rT * c45 * s,   z: -rT * c45 * s, n: [0.33 * s,   0.88, -0.33 * s],      ao: 0.92 },
-      { cx: rT * s,         z:  0.00,         n: [0.47 * s,   0.88,  0.00],          ao: 0.92 },
-      { cx: rT * c45 * s,   z:  rT * c45 * s, n: [0.33 * s,   0.88,  0.33 * s],      ao: 0.92 },
-      { cx: 0.0001 * s,     z:  rT * s,       n: [0.00,       0.88,  0.47 * s],      ao: 0.92 },
-    ];
-    const botPts = [
-      { cx: 0.0001 * s,     z: -rB * s,       n: [0.00,       0.00, -1.00 * s],      ao: 0.24 },
-      { cx: rB * c45 * s,   z: -rB * c45 * s, n: [c45 * s,    0.00, -c45 * s],       ao: 0.24 },
-      { cx: rB * s,         z:  0.00,         n: [1.00 * s,   0.00,  0.00],          ao: 0.24 },
-      { cx: rB * c45 * s,   z:  rB * c45 * s, n: [c45 * s,    0.00,  c45 * s],       ao: 0.24 },
-      { cx: 0.0001 * s,     z:  rB * s,       n: [0.00,       0.00,  1.00 * s],      ao: 0.24 },
-    ];
-    const upN = [0, 1, 0];
-    const dnN = [0, -1, 0];
-    // Top cap fan (5 verts, 3 tris, +Y outward)
-    const tc = topPts.map((pt) => addVert([xBase, yT, pt.z], upN, 0.92, pt.cx));
-    idx.push(tc[0], tc[4], tc[3], tc[0], tc[3], tc[2], tc[0], tc[2], tc[1]);
-    // Bottom cap fan (5 verts, 3 tris, -Y outward)
-    const bc = botPts.map((pt) => addVert([xBase, yB, pt.z], dnN, 0.72, pt.cx));
-    idx.push(bc[0], bc[3], bc[4], bc[0], bc[2], bc[3], bc[0], bc[1], bc[2]);
-    // 4 outer rounded side-wall quads (10 verts, 8 tris)
-    const ts = topPts.map((pt) => addVert([xBase, yT, pt.z], pt.n, pt.ao, pt.cx));
-    const bs = botPts.map((pt) => addVert([xBase, yB, pt.z], pt.n, pt.ao, pt.cx));
-    for (let k = 0; k < 4; k++) {
-      idx.push(ts[k], ts[k + 1], bs[k], ts[k + 1], bs[k + 1], bs[k]);
-    }
-  };
-  addEndCap(+1);
-  addEndCap(-1);
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  geo.setAttribute('aCapX', new THREE.Float32BufferAttribute(capX, 1));
-  geo.setIndex(idx);
-  return geo;
-}
-
 // Ultra-lean indexed closed trapezoidal stadium bead (12 tris, 20 verts vs 30 tris / 90 verts):
 // Used for massive >200k-segment base stacks while close-up hiResPatch & active topMesh keep full rounded caps!
 // Cuts base triangles by 2.5x and vertex-shader invocations by 4.5x with identical crown/groove shading & solid underside.
@@ -265,7 +165,7 @@ export const _MITER_MAX = 3.0;
 export const _MITER_I8_MAX = 125;
 export const _MITER_OPEN_I8 = 127;
 export const _MITER_COS_LIMIT = -0.80; // Exact vertex-welded miters up to ~143 deg; extreme hairpins stay closed-capped
-export function _packMiterI8(m) {
+function _packMiterI8(m) {
   const q = Math.round((m / _MITER_MAX) * _MITER_I8_MAX);
   return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
 }
@@ -278,7 +178,7 @@ export function _featHyBias(featIdx) {
   return -0.015;
 }
 
-export function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
+function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
   if (cos <= _MITER_COS_LIMIT) return null;
   const sin = u0x * u1z - u0z * u1x;
@@ -489,7 +389,7 @@ export function makeJointCapGeometry(THREE, radialSegs = 12) {
 
 // IEC 61966-2-1 sRGB [0..255] -> Linear [0..255] LUT so normalized Uint8 vertex colors match
 // Three.js r163 linear working color space (identical to THREE.Color(hex) under ACES tone mapping).
-export const SRGB_TO_LINEAR_U8 = (() => {
+const SRGB_TO_LINEAR_U8 = (() => {
   const lut = new Uint8Array(256);
   for (let i = 0; i < 256; i++) {
     const c = i / 255;

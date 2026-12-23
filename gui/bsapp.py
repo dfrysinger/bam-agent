@@ -22,7 +22,6 @@ from PIL import Image
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"   # override to test another copy
 FRAME = (0, 30, 1920, 964)           # x, y, w, h in screen points (the visible screen); coordinates below are window points
 STATE_DIR = os.path.expanduser("~/Library/Application Support/printer-gateway/gui")
-REF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "refs")
 KEYS = {"0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, ".": 47,
         "return": 36, "escape": 53, "delete": 51, "tab": 48, "a": 0}
 
@@ -363,27 +362,6 @@ def save_shot(im, tag):
     return p
 
 
-def diff(im, box, ref_name):
-    """Mean absolute difference (0..255) between a crop and a saved reference crop."""
-    ref = Image.open(os.path.join(REF_DIR, ref_name + ".png")).convert("RGB")
-    crop = im.crop(box).resize(ref.size)
-    a, b = crop.tobytes(), ref.tobytes()
-    return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-
-
-def save_ref(im, box, ref_name):
-    os.makedirs(REF_DIR, exist_ok=True)
-    im.crop(box).save(os.path.join(REF_DIR, ref_name + ".png"))
-
-
-def pixel(im, x, y):
-    return im.getpixel((x, y))
-
-
-def near(c1, c2, tol=40):
-    return all(abs(a - b) <= tol for a, b in zip(c1, c2))
-
-
 # ------------------------------------------------------------------ input
 def idle_seconds():
     return Quartz.CGEventSourceSecondsSinceLastEventType(Quartz.kCGEventSourceStateHIDSystemState,
@@ -556,10 +534,6 @@ def _offsets(sx, sy, cover_pid=None):
     return first + [(dx, dy) for *_, dx, dy in sorted(out)]
 
 
-class _Covered(Exception):
-    pass
-
-
 def _covered_by(pid, sx, sy):
     opid, name = owner_at(sx, sy)
     return None if opid is None or opid == pid else (opid, name)
@@ -676,15 +650,3 @@ def _front_app():
     process without a run loop and then names the wrong app to hand focus back to)."""
     p = front_pid()
     return NSRunningApplication.runningApplicationWithProcessIdentifier_(p) if p else None
-
-
-def move(x, y, origin=None):
-    """Move the pointer to window point (x, y)."""
-    ox, oy = origin or FRAME[:2]
-    _mouse(Quartz.kCGEventMouseMoved, ox + x, oy + y)
-
-
-def scroll(px):
-    """Scroll wheel under the pointer by px pixels (positive = content moves down / towards the top)."""
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap,
-                       Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 1, int(px)))

@@ -214,10 +214,6 @@ class run:
 
 
 # ---------------------------------------------------------------- module-level calls used by the GUI code
-def current():
-    return _current.get()
-
-
 def step(what, **seen):
     r = _current.get()
     if r:

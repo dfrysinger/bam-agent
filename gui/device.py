@@ -232,13 +232,6 @@ class Device:
                         consts={"Device.CONTROL_REGION": self.CONTROL_REGION})
         return self
 
-    def on_device_status(self):
-        """Without clicking: is the app already on Device > Status? (for passive polling)"""
-        try:
-            return tabs.read(self.im, self.words)["selected"] == "Device" and self.control_header() is not None
-        except bsapp.GuiError:
-            return False
-
     # ------------------------------------------------------------- geometry
     # Anchors, chosen to belong to what they locate (2026-12-17, both themes, ±2 px across captures):
     #   "Control" header (1351,96)   -> the control column; Lamp label = header + LAMP_FROM_CONTROL
@@ -442,19 +435,6 @@ class Device:
             time.sleep(0.3)
             bsapp.click(xy[0], xy[1])
             time.sleep(settle)
-
-    def _wait(self, pred, timeout, every=2.0):
-        end = time.time() + timeout
-        while time.time() < end:
-            time.sleep(every)
-            self.refresh()
-            try:
-                v = pred()
-            except bsapp.GuiError:
-                v = None
-            if v:
-                return v
-        return None
 
     def _wait_both(self, screen_pred, cloud_pred, timeout, every=1.5, use_cloud=None):
         """Wait for verification: when a cloud report is live, cloud_pred(c) is authoritative (and we refresh

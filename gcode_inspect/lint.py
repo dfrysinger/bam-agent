@@ -16,7 +16,7 @@ Pure Python + Pillow (no shapely/trimesh/matplotlib required).
 import math
 from collections import defaultdict
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageDraw
 
 from gcode_inspect.parser import (
     NON_MODEL_FEATURES,

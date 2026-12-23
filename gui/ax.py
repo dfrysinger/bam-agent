@@ -2,7 +2,6 @@
 NSColorPanel, window list) are reachable and far more reliable than clicks."""
 import time
 
-import Quartz
 from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
                                  AXUIElementPerformAction, AXUIElementSetAttributeValue)
 
