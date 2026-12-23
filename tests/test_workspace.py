@@ -663,6 +663,76 @@ def test_static_path_traversal_and_slice_region_3d(tmp_path):
         srv.server_close()
 
 
+def test_arrange_file_and_orchestrator_lock_decoupling(tmp_path):
+    """Prove HUB.lock is decoupled from PrintOrchestrator and slow arrange_file never stalls /api/state."""
+    import shutil
+
+    f3mf = _make_cube_3mf(tmp_path / "arrange_lock_test.3mf")
+    hub = ws_server.WorkspaceHub()
+    assert hub.lock is not hub.orchestrator.lock, "PrintOrchestrator must have its own lock, not share HUB.lock"
+
+    hub.open_file(f3mf, world="print")
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_arrange = ws_server.gui_slicer.arrange_file
+
+    def _slow_arrange(src_path, out_path, timeout=120):
+        entered.set()
+        release.wait(timeout=3.0)
+        shutil.copy2(src_path, out_path)
+        return {"ok": True, "out": out_path}
+
+    ws_server.gui_slicer.arrange_file = _slow_arrange
+    edit_res = {}
+    edit_err = []
+
+    def _run_edit():
+        try:
+            edit_res["val"] = hub.plate_edit("consolidate", {"engine": "bambu_cli"})
+        except Exception as exc:  # noqa: BLE001
+            edit_err.append(exc)
+
+    try:
+        t_edit = threading.Thread(target=_run_edit, daemon=True)
+        t_edit.start()
+        assert entered.wait(timeout=5.0), "mocked arrange_file was not invoked"
+
+        # 1. Direct hub.snapshot_state() must respond immediately (<250 ms)
+        t0 = time.monotonic()
+        st = hub.snapshot_state()
+        dt_snap = time.monotonic() - t0
+        assert st.get("active_plate_id"), "snapshot_state missing active_plate_id"
+        assert dt_snap < 0.25, f"snapshot_state stalled behind arrange_file ({dt_snap:.3f}s)"
+
+        # 2. HTTP GET /api/state must respond immediately (<250 ms)
+        t1 = time.monotonic()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=2.0) as resp:
+            assert resp.status == 200
+            http_st = json.loads(resp.read().decode("utf-8"))
+        dt_http = time.monotonic() - t1
+        assert http_st.get("active_plate_id") == st.get("active_plate_id")
+        assert dt_http < 0.25, f"GET /api/state stalled behind arrange_file ({dt_http:.3f}s)"
+
+        release.set()
+        t_edit.join(timeout=5.0)
+        assert not t_edit.is_alive(), "plate_edit thread did not finish"
+        assert not edit_err, f"plate_edit raised: {edit_err[0]}"
+        assert edit_res["val"]["ok"] is True
+        assert edit_res["val"]["engine"] == "bambu_cli"
+        assert edit_res["val"]["can_undo"] is True
+    finally:
+        release.set()
+        ws_server.gui_slicer.arrange_file = orig_arrange
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -673,6 +743,7 @@ if __name__ == "__main__":
         test_stable_plate_ids_and_cache_keys,
         test_video_recording_auto_recovery,
         test_static_path_traversal_and_slice_region_3d,
+        test_arrange_file_and_orchestrator_lock_decoupling,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

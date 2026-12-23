@@ -23,12 +23,12 @@ import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
-from workspace import assembly, layout
+from workspace import assembly, layout, plate_thumbs, threemf
 
-MAX_ZIP_ENTRIES = 2000
-MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GB (high-poly MakerWorld 3MF XML meshes easily reach 300-600 MB)
-MAX_ZIP_ENTRY_RATIO = 120.0
-ZIP_RATIO_CHECK_MIN_BYTES = 50 * 1024 * 1024
+MAX_ZIP_ENTRIES = threemf.MAX_ZIP_ENTRIES
+MAX_ZIP_UNCOMPRESSED_BYTES = threemf.MAX_ZIP_UNCOMPRESSED_BYTES
+MAX_ZIP_ENTRY_RATIO = threemf.MAX_ZIP_ENTRY_RATIO
+ZIP_RATIO_CHECK_MIN_BYTES = threemf.ZIP_RATIO_CHECK_MIN_BYTES
 MAX_UNDO_DEPTH = 20
 PLATE_STRIDE_MM = 307.2  # 256 mm bed * 1.2 Bambu Studio plate spacing
 
@@ -43,89 +43,25 @@ BED_TYPES = {
     "Engineering Plate": {"label": "Engineering", "default_temp_c": 100, "asset": "plate-engineering.png"},
 }
 
-NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
-NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
-ET.register_namespace("", NS_CORE)
-ET.register_namespace("p", NS_PROD)
+NS_CORE = threemf.NS_CORE
+NS_PROD = threemf.NS_PROD
 
-
-class Unsafe3MFError(ValueError):
-    """Raised when an untrusted .3mf fails zip-slip, symlink, or size bounds."""
-
-
-def validate_3mf_zip(path):
-    """Validate an untrusted .3mf ZIP archive before reading or copying (fail-closed)."""
-    ap = os.path.abspath(os.path.expanduser(path))
-    if not os.path.isfile(ap):
-        raise Unsafe3MFError("file not found: %s" % path)
-    if not zipfile.is_zipfile(ap):
-        raise Unsafe3MFError("not a valid .3mf ZIP archive")
-    with zipfile.ZipFile(ap, "r") as z:
-        infos = z.infolist()
-        if len(infos) > MAX_ZIP_ENTRIES:
-            raise Unsafe3MFError("archive exceeds max entry count (%d)" % MAX_ZIP_ENTRIES)
-        total_bytes = 0
-        for info in infos:
-            fn = info.filename
-            norm = os.path.normpath(fn).replace("\\", "/")
-            if fn.startswith("/") or fn.startswith("\\") or norm.startswith("..") or "/../" in ("/" + norm + "/"):
-                raise Unsafe3MFError("unsafe archive path traversal: %s" % fn)
-            # Reject Unix symlinks inside ZIP (S_IFLNK = 0o120000 in upper 16 bits of external_attr)
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise Unsafe3MFError("symlinks forbidden in archive: %s" % fn)
-            total_bytes += info.file_size
-            if total_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
-                raise Unsafe3MFError("archive exceeds max uncompressed size (1 GB)")
-            if info.file_size >= ZIP_RATIO_CHECK_MIN_BYTES:
-                comp = max(1, int(info.compress_size or 0))
-                if (info.file_size / comp) > MAX_ZIP_ENTRY_RATIO:
-                    raise Unsafe3MFError("suspicious zip compression ratio in entry: %s" % fn)
-        if "3D/3dmodel.model" not in set(z.namelist()):
-            raise Unsafe3MFError("missing 3D/3dmodel.model")
-    return True
-
-
-def _format_3mf_transform(m):
-    """Convert 4x4 column-vector matrix list[16] to 3MF 12-float row-vector transform string."""
-    # _parse_3mf_transform maps row-vector [m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32]
-    # to column-vector [m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, 0,0,0,1]
-    vals = [
-        m[0], m[4], m[8],
-        m[1], m[5], m[9],
-        m[2], m[6], m[10],
-        m[3], m[7], m[11],
-    ]
-    return " ".join("%.6g" % (0.0 if abs(v) < 1e-9 else v) for v in vals)
-
-
-def _mat_translate(dx, dy, dz=0.0):
-    return [
-        1.0, 0.0, 0.0, float(dx),
-        0.0, 1.0, 0.0, float(dy),
-        0.0, 0.0, 1.0, float(dz),
-        0.0, 0.0, 0.0, 1.0,
-    ]
-
-
-def _mat_rot_z(deg):
-    r = math.radians(float(deg))
-    c, s = math.cos(r), math.sin(r)
-    return [
-        c, -s, 0.0, 0.0,
-        s,  c, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ]
-
-
-def _mat_scale(sx, sy, sz):
-    return [
-        float(sx), 0.0, 0.0, 0.0,
-        0.0, float(sy), 0.0, 0.0,
-        0.0, 0.0, float(sz), 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ]
+# Backwards-compatible aliases to workspace.threemf & workspace.plate_thumbs
+Unsafe3MFError = threemf.Unsafe3MFError
+validate_3mf_zip = threemf.validate_3mf_zip
+_format_3mf_transform = threemf.format_transform
+_mat_translate = threemf.mat_translate
+_mat_rot_z = threemf.mat_rot_z
+_mat_scale = threemf.mat_scale
+_set_meta = threemf.set_meta
+_get_meta = threemf.get_meta
+_del_meta = threemf.del_meta
+_hex_to_rgb = plate_thumbs._hex_to_rgb
+render_empty_plate_thumb_png = plate_thumbs.render_empty_plate_thumb_png
+_render_plate_thumb_png = plate_thumbs.render_plate_thumb_png
+render_plate_thumb_png = plate_thumbs.render_plate_thumb_png
+render_plate_thumb_from_file = plate_thumbs.render_plate_thumb_from_file
+_transform_obj_2d_for_thumb = plate_thumbs.transform_obj_2d_for_thumb
 
 
 def _plate_grid_origin(plate_num):
@@ -162,8 +98,8 @@ def _resolve_plate_origin(plate_num, plate_el, plate_items, ms_objs=None, persis
             ]
             if non_parked:
                 active = non_parked
-        xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in active]
-        ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in active]
+        xs = [threemf.parse_transform(it.get("transform"))[3] for it in active]
+        ys = [threemf.parse_transform(it.get("transform"))[7] for it in active]
         col = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM)
         row = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM)
         ox, oy = (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
@@ -196,389 +132,12 @@ def _ensure_model_settings_xml(raw_bytes, build_items):
     return root
 
 
-def _set_meta(elem, key, value):
-    for m in elem.findall("metadata"):
-        if m.get("key") == key:
-            m.set("value", str(value))
-            return
-    m = ET.SubElement(elem, "metadata")
-    m.set("key", str(key))
-    m.set("value", str(value))
-
-
-def _get_meta(elem, key, default=None):
-    for m in elem.findall("metadata"):
-        if m.get("key") == key:
-            return m.get("value")
-    return default
-
-
-def _del_meta(elem, key):
-    for m in list(elem.findall("metadata")):
-        if m.get("key") == key:
-            elem.remove(m)
-
-
 def _strip_plate_gcode(names_to_drop, plate_nums):
     for pn in plate_nums:
         names_to_drop.add("Metadata/plate_%d.gcode" % int(pn))
         names_to_drop.add("Metadata/plate_%d.gcode.md5" % int(pn))
         names_to_drop.add("Metadata/plate_%d.json" % int(pn))
         names_to_drop.add("Metadata/plate_%d.png" % int(pn))
-
-
-def _hex_to_rgb(hex_s, default=(120, 136, 162)):
-    s = str(hex_s or "").strip().lstrip("#")
-    if len(s) >= 6:
-        try:
-            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
-        except ValueError:
-            pass
-    return default
-
-
-_EMPTY_PLATE_THUMB_CACHE = {}
-
-
-def render_empty_plate_thumb_png(size=160):
-    """Render a crisp isometric 3D empty build-plate PNG matching the zoomed-in 3D object style."""
-    cached = _EMPTY_PLATE_THUMB_CACHE.get(size)
-    if cached is not None:
-        return cached
-    try:
-        from PIL import Image, ImageDraw
-        import io
-    except ImportError:
-        return None
-
-    ss = size * 2
-    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    # Isometric projection matching the 3D object thumbnails (azimuth -38 deg, elevation 32 deg)
-    az = math.radians(-38.0)
-    el = math.radians(32.0)
-    ca, sa = math.cos(az), math.sin(az)
-    ce, se = math.cos(el), math.sin(el)
-    rx, ry, rz = -sa, ca, 0.0
-    ux, uy, uz = -ca * se, -sa * se, ce
-
-    def proj(x, y, z):
-        return (x * rx + y * ry + z * rz, x * ux + y * uy + z * uz)
-
-    # Normalized plate [-1..1] x [-1..1], thickness 0.09
-    corners = [proj(x, y, z) for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-0.09, 0.0)]
-    min_u = min(p[0] for p in corners)
-    max_u = max(p[0] for p in corners)
-    min_v = min(p[1] for p in corners)
-    max_v = max(p[1] for p in corners)
-    span = max(max_u - min_u, max_v - min_v, 1e-3)
-    scale = (ss * 0.78) / span
-    cu = (min_u + max_u) * 0.5
-    cv = (min_v + max_v) * 0.5
-
-    def to_px(x, y, z=0.0):
-        u, v = proj(x, y, z)
-        return (ss * 0.5 + (u - cu) * scale, ss * 0.52 - (v - cv) * scale)
-
-    # Visible front/side slab thickness edges (z=0 down to z=-0.09)
-    # Front-left edge (y=-1) & Front-right edge (x=+1) are camera-facing for az=-38 deg
-    e_front = [to_px(-1, -1, 0), to_px(1, -1, 0), to_px(1, -1, -0.09), to_px(-1, -1, -0.09)]
-    e_right = [to_px(1, -1, 0), to_px(1, 1, 0), to_px(1, 1, -0.09), to_px(1, -1, -0.09)]
-    draw.polygon(e_front, fill=(42, 50, 65, 255))
-    draw.polygon(e_right, fill=(30, 36, 48, 255))
-
-    # Top textured dark build-plate surface
-    top_pts = [to_px(-1, -1, 0), to_px(1, -1, 0), to_px(1, 1, 0), to_px(-1, 1, 0)]
-    draw.polygon(top_pts, fill=(38, 45, 58, 255))
-
-    # Subtle 4x4 isometric grid lines on top face
-    for i in range(1, 4):
-        t = -1.0 + (2.0 * i / 4.0)
-        draw.line([to_px(t, -1, 0), to_px(t, 1, 0)], fill=(54, 64, 82, 255), width=2)
-        draw.line([to_px(-1, t, 0), to_px(1, t, 0)], fill=(54, 64, 82, 255), width=2)
-
-    # Subtle front tab handle & crisp rim highlight
-    tab_pts = [to_px(-0.28, -1.0, 0), to_px(0.28, -1.0, 0), to_px(0.22, -1.12, 0), to_px(-0.22, -1.12, 0)]
-    draw.polygon(tab_pts, fill=(56, 66, 84, 255), outline=(88, 102, 128, 255))
-    draw.line(top_pts + [top_pts[0]], fill=(84, 98, 122, 255), width=3)
-
-    # Crisp subtle center crosshair hinting "empty plate"
-    cx0, cy0 = to_px(-0.22, 0, 0)
-    cx1, cy1 = to_px(0.22, 0, 0)
-    dx0, dy0 = to_px(0, -0.22, 0)
-    dx1, dy1 = to_px(0, 0.22, 0)
-    draw.line([(cx0, cy0), (cx1, cy1)], fill=(78, 92, 118, 255), width=3)
-    draw.line([(dx0, dy0), (dx1, dy1)], fill=(78, 92, 118, 255), width=3)
-
-    out = img.resize((size, size), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True)
-    png = buf.getvalue()
-    _EMPTY_PLATE_THUMB_CACHE[size] = png
-    return png
-
-
-def _render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
-    """Render a zoomed-in isometric 3D shaded PNG thumbnail matching Bambu Studio's 3D style.
-
-    Renders a clean isometric empty build plate when no visible objects exist.
-    """
-    try:
-        from PIL import Image, ImageDraw
-        import io
-    except ImportError:
-        return None
-
-    # Gather 3D triangles (or fallback extruded bbox/2D triangles) across all visible objects
-    raw_tris = []  # (p0, p1, p2, base_rgb)
-    for obj in (objs or ()):
-        if obj.get("hidden"):
-            continue
-        subparts = obj.get("subparts") or [{
-            "triangles_3d": obj.get("triangles_3d") or [],
-            "triangles_2d": obj.get("triangles_2d") or [],
-            "color_hex": obj.get("color_hex"),
-        }]
-        bb = obj.get("bbox") or [0, 0, 0, 20, 20, 10]
-        z_hi = max(1.0, float(bb[5]) if len(bb) >= 6 else 10.0)
-        z_lo = float(bb[2]) if len(bb) >= 6 else 0.0
-        for sp in subparts:
-            col = _hex_to_rgb(sp.get("color_hex") or obj.get("color_hex"))
-            t3 = sp.get("triangles_3d")
-            if t3:
-                for tri in t3:
-                    if len(tri) == 3:
-                        raw_tris.append((tri[0], tri[1], tri[2], col))
-            else:
-                for tri in (sp.get("triangles_2d") or ()):
-                    if len(tri) == 3:
-                        raw_tris.append((
-                            (tri[0][0], tri[0][1], z_hi),
-                            (tri[1][0], tri[1][1], z_hi),
-                            (tri[2][0], tri[2][1], z_hi),
-                            col,
-                        ))
-                        raw_tris.append((
-                            (tri[0][0], tri[0][1], z_lo),
-                            (tri[1][0], tri[1][1], z_lo),
-                            (tri[2][0], tri[2][1], z_lo),
-                            col,
-                        ))
-
-    if not raw_tris:
-        return render_empty_plate_thumb_png(size=size)
-
-    # Isometric 3/4 view matching Bambu Studio's plate thumbnails (azimuth -38 deg, elevation 46 deg)
-    az = math.radians(-38.0)
-    el = math.radians(46.0)
-    ca, sa = math.cos(az), math.sin(az)
-    ce, se = math.cos(el), math.sin(el)
-    # Camera basis: R (screen right), U (screen up), V (toward camera)
-    rx, ry, rz = -sa, ca, 0.0
-    ux, uy, uz = -ca * se, -sa * se, ce
-    vx, vy, vz = ca * ce, sa * ce, se
-
-    # 3-point studio directional lights (normalized)
-    l1x, l1y, l1z = -0.45, -0.42, 0.79   # Key: upper front-left
-    l2x, l2y, l2z = 0.64, 0.28, 0.71     # Fill: upper right
-
-    projected = []
-    min_u = min_v = float("inf")
-    max_u = max_v = float("-inf")
-
-    for p0, p1, p2, col in raw_tris:
-        x0, y0, z0 = p0[0], p0[1], p0[2]
-        x1, y1, z1 = p1[0], p1[1], p1[2]
-        x2, y2, z2 = p2[0], p2[1], p2[2]
-
-        # Compute face normal & back-face cull FIRST (cuts draw list in half & hides underside faces!)
-        ax, ay, az_ = x1 - x0, y1 - y0, z1 - z0
-        bx, by, bz = x2 - x0, y2 - y0, z2 - z0
-        nx = ay * bz - az_ * by
-        ny = az_ * bx - ax * bz
-        nz = ax * by - ay * bx
-        nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
-        if nlen < 1e-8:
-            continue
-        inv_n = 1.0 / nlen
-        nx *= inv_n
-        ny *= inv_n
-        nz *= inv_n
-        ndv = nx * vx + ny * vy + nz * vz
-        if ndv <= 0.0:
-            continue
-
-        # Project vertices to (u, v)
-        u0 = x0 * rx + y0 * ry + z0 * rz
-        v0 = x0 * ux + y0 * uy + z0 * uz
-        u1 = x1 * rx + y1 * ry + z1 * rz
-        v1 = x1 * ux + y1 * uy + z1 * uz
-        u2 = x2 * rx + y2 * ry + z2 * rz
-        v2 = x2 * ux + y2 * uy + z2 * uz
-
-        if u0 < min_u: min_u = u0
-        if u1 < min_u: min_u = u1
-        if u2 < min_u: min_u = u2
-        if u0 > max_u: max_u = u0
-        if u1 > max_u: max_u = u1
-        if u2 > max_u: max_u = u2
-        if v0 < min_v: min_v = v0
-        if v1 < min_v: min_v = v1
-        if v2 < min_v: min_v = v2
-        if v0 > max_v: max_v = v0
-        if v1 > max_v: max_v = v1
-        if v2 > max_v: max_v = v2
-
-        k_dot = max(0.0, nx * l1x + ny * l1y + nz * l1z)
-        f_dot = max(0.0, nx * l2x + ny * l2y + nz * l2z)
-        top_lift = max(0.0, nz) * 0.14
-        rim = (1.0 - min(1.0, ndv)) * 0.18
-        shade = 0.34 + 0.52 * k_dot + 0.22 * f_dot + top_lift
-
-        # Subtle lift on very dark charcoal/black filaments so 3D form pops cleanly on dark cards
-        r0, g0, b0 = col
-        luma = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
-        dark_lift = max(0.0, (55.0 - luma) / 55.0) * 28.0
-        spec = rim * (34.0 + dark_lift * 0.9)
-        rr = min(255, int(r0 * shade + dark_lift * (0.45 + 0.55 * k_dot) + spec))
-        gg = min(255, int(g0 * shade + dark_lift * (0.48 + 0.55 * k_dot) + spec))
-        bb_c = min(255, int(b0 * shade + dark_lift * (0.55 + 0.55 * k_dot) + spec))
-
-        # Depth along camera view vector (uniform gentle Z lift keeps top layers above buried sub-meshes
-        # while preserving vertical walls/pegs rising above flat decks!)
-        avg_z = (z0 + z1 + z2) * 0.3333333
-        depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333 + avg_z * 6.0
-        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c)))
-
-    if not projected or max_u <= min_u or max_v <= min_v:
-        return render_empty_plate_thumb_png(size=size)
-
-    # Painter's sort back-to-front (smaller dot(C, V) = farther from camera)
-    projected.sort(key=lambda t: t[0])
-
-    ss = size * 2
-    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    span = max(max_u - min_u, max_v - min_v, 1e-3)
-    scale = (ss * 0.80) / span
-    cu = (min_u + max_u) * 0.5
-    cv = (min_v + max_v) * 0.5
-    half = ss * 0.5
-
-    for _, u0, v0, u1, v1, u2, v2, fill_rgb in projected:
-        pts = (
-            (half + (u0 - cu) * scale, half - (v0 - cv) * scale),
-            (half + (u1 - cu) * scale, half - (v1 - cv) * scale),
-            (half + (u2 - cu) * scale, half - (v2 - cv) * scale),
-        )
-        draw.polygon(pts, fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], 255))
-
-    out = img.resize((size, size), Image.Resampling.LANCZOS)
-    from PIL.PngImagePlugin import PngInfo
-    pnginfo = PngInfo()
-    pnginfo.add_text("bam_thumb_style", "iso3d_v2")
-    buf = io.BytesIO()
-    out.save(buf, format="PNG", optimize=True, pnginfo=pnginfo)
-    return buf.getvalue()
-
-
-def render_plate_thumb_from_file(path, plate_num=1, size=160):
-    """Render a zoomed-in isometric 3D PNG thumbnail directly from a .3mf/.stl/.obj file."""
-    ap = os.path.abspath(os.path.expanduser(path))
-    if ap.lower().endswith(".3mf"):
-        objs = _read_3mf_parts_for_layout(ap, plate_num)
-        return _render_plate_thumb_png(objs, size=size)
-    asm = assembly.load(ap, plate_num=plate_num)
-    parts = asm.get("parts") or []
-    buffers = asm.get("buffers") or {}
-    objs = []
-    import struct, array
-    for p in parts:
-        buf = buffers.get(p["id"])
-        t3 = []
-        if buf and len(buf) >= 8:
-            nv, ni = struct.unpack_from("<II", buf, 0)
-            v_end = 8 + nv * 12
-            if len(buf) >= v_end:
-                verts = array.array("f")
-                verts.frombytes(buf[8:v_end])
-                if ni > 0 and len(buf) >= v_end + ni * 4:
-                    idxs = array.array("I")
-                    idxs.frombytes(buf[v_end:v_end + ni * 4])
-                    step = max(1, (ni // 3) // 1800)
-                    for ti in range(0, ni - 2, 3 * step):
-                        i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
-                        if i0 < nv and i1 < nv and i2 < nv:
-                            t3.append([
-                                (verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]),
-                                (verts[i1 * 3], verts[i1 * 3 + 1], verts[i1 * 3 + 2]),
-                                (verts[i2 * 3], verts[i2 * 3 + 1], verts[i2 * 3 + 2]),
-                            ])
-                else:
-                    nt = nv // 3
-                    step = max(1, nt // 1800)
-                    for ti in range(0, nt, step):
-                        b = ti * 9
-                        t3.append([
-                            (verts[b], verts[b + 1], verts[b + 2]),
-                            (verts[b + 3], verts[b + 4], verts[b + 5]),
-                            (verts[b + 6], verts[b + 7], verts[b + 8]),
-                        ])
-        objs.append({
-            "hidden": bool(p.get("hidden")),
-            "bbox": p.get("bbox"),
-            "color_hex": p.get("color_hex"),
-            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
-        })
-    return _render_plate_thumb_png(objs, size=size)
-
-
-def _transform_obj_2d_for_thumb(obj, x_mm, y_mm, rot_z_deg=0.0):
-    """Rotate & translate an object's 3D/2D subparts in memory for instant thumbnail rendering."""
-    cx, cy = float(obj["center"][0]), float(obj["center"][1])
-    tx, ty = float(x_mm), float(y_mm)
-    rad = math.radians(float(rot_z_deg or 0.0))
-    c, s = math.cos(rad), math.sin(rad)
-
-    def _xform_tris_2d(tris):
-        out = []
-        for tri in (tris or ()):
-            if len(tri) == 3:
-                pts = []
-                for px, py in tri:
-                    dx, dy = px - cx, py - cy
-                    pts.append((dx * c - dy * s + tx, dx * s + dy * c + ty))
-                out.append(pts)
-        return out
-
-    def _xform_tris_3d(tris):
-        out = []
-        for tri in (tris or ()):
-            if len(tri) == 3:
-                pts = []
-                for px, py, pz in tri:
-                    dx, dy = px - cx, py - cy
-                    pts.append((dx * c - dy * s + tx, dx * s + dy * c + ty, pz))
-                out.append(pts)
-        return out
-
-    sps = obj.get("subparts") or [{
-        "triangles_3d": obj.get("triangles_3d") or [],
-        "triangles_2d": obj.get("triangles_2d") or [],
-        "color_hex": obj.get("color_hex"),
-    }]
-    return {
-        "hidden": bool(obj.get("hidden")),
-        "bbox": obj.get("bbox"),
-        "color_hex": obj.get("color_hex"),
-        "subparts": [{
-            "triangles_3d": _xform_tris_3d(sp.get("triangles_3d")),
-            "triangles_2d": _xform_tris_2d(sp.get("triangles_2d")),
-            "color_hex": sp.get("color_hex"),
-        } for sp in sps],
-    }
 
 
 def _part_matches_ids(p, want):
@@ -1176,7 +735,7 @@ class PlateWorkingSession:
             ms_raw = z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
             if ms_raw is None:
                 model_root = ET.fromstring(model_bytes)
-                build_el = next((ch for ch in model_root if assembly._local(ch.tag) == "build"), None)
+                build_el = next((ch for ch in model_root if threemf.local_tag(ch.tag) == "build"), None)
                 ms_root = _ensure_model_settings_xml(None, list(build_el) if build_el is not None else [])
                 ms_bytes = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
             else:
@@ -1364,6 +923,40 @@ class PlateWorkingSession:
         with self._io_lock:
             if self.undo_stack and isinstance(self.undo_stack[-1], dict):
                 self.undo_stack[-1]["meta"] = meta
+
+    def save_history(self):
+        """Persist undo/redo history atomically under the session lock."""
+        with self._io_lock:
+            self._save_history_locked()
+
+    def push_file_undo(self, label, meta=None):
+        """Flush pending edits and push a full working.3mf snapshot onto the undo stack."""
+        self._push_undo(label, meta=meta)
+
+    def pop_undo_entry(self):
+        """Discard and clean up the most recent undo entry (e.g. collapsing multi-step edits)."""
+        with self._io_lock:
+            if not self.undo_stack:
+                return None
+            entry = self.undo_stack.pop()
+            self._cleanup_entry(entry)
+            self._save_history_locked()
+            return entry
+
+    def replace_working_file(self, src_path, label="Replace working file"):
+        """Atomically replace working.3mf with an externally generated 3MF after saving an undo snapshot."""
+        self._push_undo(label)
+        with self._io_lock:
+            os.replace(src_path, self.working_path)
+            self._xml_cache = None
+            self._dirty_overrides.clear()
+            self._dirty_drops.clear()
+            self._remove_journal_locked()
+            self.revision += 1
+            self.geometry_rev += 1
+            self.layout_rev += 1
+            self._save_history_locked()
+            return self.revision
 
     def undo(self, current_meta=None, defer_disk=False):
         with self._io_lock:
@@ -1556,7 +1149,7 @@ class PlateWorkingSession:
         build_el = None
         res_el = None
         for ch in model_root:
-            tag = assembly._local(ch.tag)
+            tag = threemf.local_tag(ch.tag)
             if tag == "build":
                 build_el = ch
             elif tag == "resources":
@@ -1762,7 +1355,7 @@ class PlateWorkingSession:
             if item is None:
                 continue
             seen_oids.add(oid)
-            cur_m = assembly._parse_3mf_transform(item.get("transform"))
+            cur_m = threemf.parse_transform(item.get("transform"))
             cx, cy = float(p["center"][0]), float(p["center"][1])
             target_x = float(tr["x_mm"]) if tr.get("x_mm") is not None else (cx + float(tr.get("dx_mm") or 0.0))
             target_y = float(tr["y_mm"]) if tr.get("y_mm") is not None else (cy + float(tr.get("dy_mm") or 0.0))
@@ -1778,12 +1371,12 @@ class PlateWorkingSession:
             # Rotate/scale about part's current world XY center (cx + po_x, cy + po_y), then translate to target
             w_cx, w_cy = cx + po_x, cy + po_y
             w_tx, w_ty = target_x + po_x, target_y + po_y
-            m = assembly._mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), cur_m)
+            m = threemf.mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), cur_m)
             if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
-                m = assembly._mat_mul(_mat_scale(sx, sy, sz), m)
+                m = threemf.mat_mul(_mat_scale(sx, sy, sz), m)
             if abs(rot_z) > 1e-6:
-                m = assembly._mat_mul(_mat_rot_z(rot_z), m)
-            m = assembly._mat_mul(_mat_translate(w_tx, w_ty, 0.0), m)
+                m = threemf.mat_mul(_mat_rot_z(rot_z), m)
+            m = threemf.mat_mul(_mat_translate(w_tx, w_ty, 0.0), m)
             item.set("transform", _format_3mf_transform(m))
 
             # Clear parked flag if part is explicitly moved back inside legal bed
@@ -1863,7 +1456,7 @@ class PlateWorkingSession:
                     deleted += 1
         if res_el is not None:
             for obj in list(res_el):
-                if assembly._local(obj.tag) == "object" and str(obj.get("id")) in oids:
+                if threemf.local_tag(obj.tag) == "object" and str(obj.get("id")) in oids:
                     res_el.remove(obj)
         for obj in list(ms_root.findall("object")):
             if str(obj.get("id")) in oids:
@@ -1923,7 +1516,7 @@ class PlateWorkingSession:
                     build_el.remove(it)
         if res_el is not None and oids:
             for obj in list(res_el):
-                if assembly._local(obj.tag) == "object" and str(obj.get("id")) in oids:
+                if threemf.local_tag(obj.tag) == "object" and str(obj.get("id")) in oids:
                     res_el.remove(obj)
         if oids:
             for obj in list(ms_root.findall("object")):
@@ -1970,7 +1563,7 @@ class PlateWorkingSession:
             if build_el is not None:
                 for it in build_el:
                     if str(it.get("objectid")) == oid:
-                        m = assembly._parse_3mf_transform(it.get("transform"))
+                        m = threemf.parse_transform(it.get("transform"))
                         m[3] += dx
                         m[7] += dy
                         it.set("transform", _format_3mf_transform(m))
@@ -2010,9 +1603,9 @@ class PlateWorkingSession:
         if res_el is None or build_el is None:
             raise ValueError("3D/3dmodel.model missing resources/build")
 
-        used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
+        used_oids = {str(o.get("id")) for o in res_el if threemf.local_tag(o.tag) == "object"}
         used_oids |= {str(it.get("objectid")) for it in build_el}
-        res_by_oid = {str(o.get("id")): o for o in res_el if assembly._local(o.tag) == "object"}
+        res_by_oid = {str(o.get("id")): o for o in res_el if threemf.local_tag(o.tag) == "object"}
         build_by_oid = {str(it.get("objectid")): it for it in build_el}
         ms_by_oid = {str(o.get("id")): o for o in ms_root.findall("object")}
         part_by_pid = {p["id"]: p for p in parts}
@@ -2066,12 +1659,12 @@ class PlateWorkingSession:
             new_it.set("objectid", new_oid)
             tgt_pn = plate_num if not auto_pack else group_to_dest_pn.get(int(np_item["plate_num"]), plate_num)
             dst_ox, dst_oy = _plate_grid_origin(tgt_pn)
-            cur_m = assembly._parse_3mf_transform(new_it.get("transform"))
+            cur_m = threemf.parse_transform(new_it.get("transform"))
             cx, cy = float(src_part["center"][0]) + src_po_x, float(src_part["center"][1]) + src_po_y
-            m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+            m = threemf.mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
             if abs(float(np_item["rot_z_deg"])) > 1e-6:
-                m = assembly._mat_mul(_mat_rot_z(np_item["rot_z_deg"]), m)
-            m = assembly._mat_mul(_mat_translate(np_item["x_mm"] + dst_ox, np_item["y_mm"] + dst_oy, 0.0), m)
+                m = threemf.mat_mul(_mat_rot_z(np_item["rot_z_deg"]), m)
+            m = threemf.mat_mul(_mat_translate(np_item["x_mm"] + dst_ox, np_item["y_mm"] + dst_oy, 0.0), m)
             new_it.set("transform", _format_3mf_transform(m))
             build_el.append(new_it)
 
@@ -2123,13 +1716,13 @@ class PlateWorkingSession:
                         p_orig = part_by_pid.get(pid)
                         oid = str(p_orig.get("object_id") or "") if p_orig else None
                         if oid and oid in build_by_oid:
-                            cur_m = assembly._parse_3mf_transform(build_by_oid[oid].get("transform"))
+                            cur_m = threemf.parse_transform(build_by_oid[oid].get("transform"))
                             cx = float(p_orig["center"][0]) + src_po_x
                             cy = float(p_orig["center"][1]) + src_po_y
-                            m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+                            m = threemf.mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
                             if abs(float(item_pos["rot_z_deg"])) > 1e-6:
-                                m = assembly._mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
-                            m = assembly._mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
+                                m = threemf.mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
+                            m = threemf.mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
                             build_by_oid[oid].set("transform", _format_3mf_transform(m))
                     if oid:
                         mi = ET.SubElement(tpl, "model_instance")
@@ -2185,8 +1778,8 @@ class PlateWorkingSession:
         with zipfile.ZipFile(src_path, "r") as szip:
             s_names = set(szip.namelist())
             s_model = ET.fromstring(szip.read("3D/3dmodel.model"))
-            s_res = next((ch for ch in s_model if assembly._local(ch.tag) == "resources"), None)
-            s_build = next((ch for ch in s_model if assembly._local(ch.tag) == "build"), None)
+            s_res = next((ch for ch in s_model if threemf.local_tag(ch.tag) == "resources"), None)
+            s_build = next((ch for ch in s_model if threemf.local_tag(ch.tag) == "build"), None)
             if s_res is None or s_build is None:
                 raise ValueError("source .3mf missing resources/build")
             s_ms_raw = szip.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in s_names else None
@@ -2197,7 +1790,7 @@ class PlateWorkingSession:
                     s_cfg = json.loads(szip.read("Metadata/project_settings.config"))
                 except ValueError:
                     pass
-            s_res_by_oid = {str(o.get("id")): o for o in s_res if assembly._local(o.tag) == "object"}
+            s_res_by_oid = {str(o.get("id")): o for o in s_res if threemf.local_tag(o.tag) == "object"}
             s_build_by_oid = {str(it.get("objectid")): it for it in s_build}
             s_ms_by_oid = {str(o.get("id")): o for o in s_ms.findall("object")}
 
@@ -2214,7 +1807,7 @@ class PlateWorkingSession:
                 visited.add(oid)
                 obj_el = s_res_by_oid[oid]
                 for el in obj_el.iter():
-                    if assembly._local(el.tag) == "component":
+                    if threemf.local_tag(el.tag) == "component":
                         p_attr = next((el.get(k) for k in el.attrib if k == "path" or k.endswith("}path")), None)
                         if p_attr:
                             rel_p = p_attr.lstrip("/")
@@ -2239,16 +1832,16 @@ class PlateWorkingSession:
             d_rels_raw = dzip.read("3D/_rels/3dmodel.model.rels") if "3D/_rels/3dmodel.model.rels" in d_names else None
             # Collect ALL object IDs used anywhere in destination (3dmodel.model AND all 3D/Objects/*.model)
             # because Bambu Studio indexes <object id="..."> globally across all sub-model files!
-            used_oids = {str(o.get("id")) for o in res_el if assembly._local(o.tag) == "object"}
+            used_oids = {str(o.get("id")) for o in res_el if threemf.local_tag(o.tag) == "object"}
             used_oids |= {str(it.get("objectid")) for it in build_el}
             for fn in d_names:
                 if fn.startswith("3D/Objects/") and fn.endswith(".model"):
                     try:
                         sm_root = ET.fromstring(dzip.read(fn))
                         for ch in sm_root:
-                            if assembly._local(ch.tag) == "resources":
+                            if threemf.local_tag(ch.tag) == "resources":
                                 for obj in ch:
-                                    if assembly._local(obj.tag) == "object" and obj.get("id"):
+                                    if threemf.local_tag(obj.tag) == "object" and obj.get("id"):
                                         used_oids.add(str(obj.get("id")))
                     except ET.ParseError:
                         pass
@@ -2259,7 +1852,7 @@ class PlateWorkingSession:
             try:
                 rroot = ET.fromstring(d_rels_raw)
                 for r in rroot:
-                    if assembly._local(r.tag) == "Relationship":
+                    if threemf.local_tag(r.tag) == "Relationship":
                         rid = r.get("Id") or ""
                         used_rel_ids.add(rid)
                         existing_rels.append((r.get("Target") or "", rid, r.get("Type") or ""))
@@ -2299,9 +1892,9 @@ class PlateWorkingSession:
                 sm_root = ET.fromstring(raw_bytes)
                 inner_map = {}
                 for ch in sm_root:
-                    if assembly._local(ch.tag) == "resources":
+                    if threemf.local_tag(ch.tag) == "resources":
                         for obj in ch:
-                            if assembly._local(obj.tag) == "object" and obj.get("id"):
+                            if threemf.local_tag(obj.tag) == "object" and obj.get("id"):
                                 old_inner = str(obj.get("id"))
                                 new_inner = _next_numeric_id(used_oids)
                                 used_oids.add(new_inner)
@@ -2312,7 +1905,7 @@ class PlateWorkingSession:
                                     obj.set(k, str(uuid.uuid4()))
                 if inner_map:
                     for el in sm_root.iter():
-                        if assembly._local(el.tag) == "component":
+                        if threemf.local_tag(el.tag) == "component":
                             ref_id = str(el.get("objectid") or "")
                             if ref_id in inner_map:
                                 el.set("objectid", inner_map[ref_id])
@@ -2363,7 +1956,7 @@ class PlateWorkingSession:
             _refresh_uuid(obj_copy)
             pmap = {}
             for el in obj_copy.iter():
-                if assembly._local(el.tag) == "component":
+                if threemf.local_tag(el.tag) == "component":
                     _refresh_uuid(el)
                     p_key = next((k for k in el.attrib if k == "path" or k.endswith("}path")), None)
                     if p_key:
@@ -2394,7 +1987,7 @@ class PlateWorkingSession:
             it_copy = copy.deepcopy(s_build_by_oid[old_oid])
             it_copy.set("objectid", new_oid)
             _refresh_uuid(it_copy)
-            m = assembly._parse_3mf_transform(it_copy.get("transform"))
+            m = threemf.parse_transform(it_copy.get("transform"))
             m[3] += dx
             m[7] += dy
             it_copy.set("transform", _format_3mf_transform(m))
@@ -2594,13 +2187,13 @@ class PlateWorkingSession:
                 src_pn = part_src_plate[p["id"]]
                 src_ox, src_oy = src_origins.get(src_pn, _plate_grid_origin(src_pn))
                 if oid in build_by_oid:
-                    cur_m = assembly._parse_3mf_transform(build_by_oid[oid].get("transform"))
+                    cur_m = threemf.parse_transform(build_by_oid[oid].get("transform"))
                     cx = float(p["center"][0]) + src_ox
                     cy = float(p["center"][1]) + src_oy
-                    m = assembly._mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
+                    m = threemf.mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
                     if abs(float(item_pos["rot_z_deg"])) > 1e-6:
-                        m = assembly._mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
-                    m = assembly._mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
+                        m = threemf.mat_mul(_mat_rot_z(item_pos["rot_z_deg"]), m)
+                    m = threemf.mat_mul(_mat_translate(item_pos["x_mm"] + dst_ox, item_pos["y_mm"] + dst_oy, 0.0), m)
                     build_by_oid[oid].set("transform", _format_3mf_transform(m))
                 mi = ET.SubElement(tpl, "model_instance")
                 _set_meta(mi, "object_id", oid)

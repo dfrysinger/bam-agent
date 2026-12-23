@@ -14,6 +14,7 @@ import struct
 import xml.etree.ElementTree as ET
 import zipfile
 
+from workspace import threemf
 from workspace.filaments import infer_finish, normalize_hex
 
 DEFAULT_PART_COLORS = [
@@ -42,50 +43,12 @@ def infer_printed(name="", explicit=None):
     if PRINTED_HINT_RE.search(s):
         return True
     return not bool(NON_PRINTED_RE.search(s))
-def _local(tag):
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
-
-
-def _mat_identity():
-    # Row-major 4x4 matrix stored as 16 floats (standard column-vector multiply M * v)
-    return [1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0]
-
-
-def _parse_3mf_transform(s):
-    """Parse 3MF 12-float affine transform string into 4x4 column-vector matrix.
-
-    3MF spec defines row-vector transform:
-      [x' y' z' 1] = [x y z 1] * [[m00 m01 m02 0], [m10 m11 m12 0], [m20 m21 m22 0], [m30 m31 m32 1]]
-    So x' = m00*x + m10*y + m20*z + m30.
-    """
-    if not s:
-        return _mat_identity()
-    vals = [float(v) for v in s.split()]
-    if len(vals) != 12:
-        return _mat_identity()
-    m00, m01, m02, m10, m11, m12, m20, m21, m22, m30, m31, m32 = vals
-    return [
-        m00, m10, m20, m30,
-        m01, m11, m21, m31,
-        m02, m12, m22, m32,
-        0.0, 0.0, 0.0, 1.0,
-    ]
-
-
-def _mat_mul(a, b):
-    out = [0.0] * 16
-    for r in range(4):
-        for c in range(4):
-            out[r * 4 + c] = (
-                a[r * 4 + 0] * b[0 * 4 + c]
-                + a[r * 4 + 1] * b[1 * 4 + c]
-                + a[r * 4 + 2] * b[2 * 4 + c]
-                + a[r * 4 + 3] * b[3 * 4 + c]
-            )
-    return out
+# Backwards-compatible aliases to workspace.threemf primitives
+_local = threemf.local_tag
+_mat_identity = threemf.mat_identity
+_parse_3mf_transform = threemf.parse_transform
+_mat_mul = threemf.mat_mul
+_set_xml_meta = threemf.set_meta
 
 
 def _convex_hull_2d(verts_flat):
@@ -983,16 +946,6 @@ def export_recolored_3mf(src_3mf, palette, out_3mf):
                     pass
             zout.writestr(info, data)
     return {"ok": True, "out_3mf": out_3mf, "filament_colours": unique_hex, "parts_updated": len(part_slot)}
-
-
-def _set_xml_meta(elem, key, value):
-    for m in elem.findall("metadata"):
-        if m.get("key") == key:
-            m.set("value", value)
-            return
-    m = ET.SubElement(elem, "metadata")
-    m.set("key", key)
-    m.set("value", value)
 
 
 def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):

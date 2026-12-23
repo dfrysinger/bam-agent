@@ -17,8 +17,8 @@ import json
 import os
 import threading
 import time
-import urllib.error
-import urllib.request
+
+from workspace.printers import DirectPlugAdapter, _http_json  # noqa: F401 (re-exported for backwards compat)
 
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
@@ -65,96 +65,6 @@ def update_automation_store(key, value, path=None, subkey=None):
             store[key] = value
         _save_automation_store(store, path)
         return store
-
-
-def _http_json(method, url, body=None, timeout=5.0):
-    data = None
-    headers = {"Accept": "application/json"}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        code = resp.getcode()
-    try:
-        parsed = json.loads(raw.decode("utf-8")) if raw else {}
-    except ValueError:
-        parsed = {"raw": raw.decode("utf-8", errors="replace")}
-    return code, parsed
-
-
-class DirectPlugAdapter:
-    """Zero-HA LAN smart plug adapter (Shelly Gen2 RPC / Gen1 HTTP / gateway fallback)."""
-
-    @staticmethod
-    def status(printer, gateway_plug_fn=None):
-        """Return dict: {state: 'ON'|'OFF'|None, power_w: float|None, reachable: bool, backend: str}."""
-        backend = str(printer.get("plug_backend") or "").strip().lower()
-        host = str(printer.get("plug_host") or "").strip()
-        if backend == "none":
-            return {"state": None, "power_w": None, "reachable": False, "backend": "none"}
-        if backend == "shelly_gen2" and host:
-            base = host if host.startswith("http") else ("http://" + host)
-            try:
-                _, d = _http_json("GET", base.rstrip("/") + "/rpc/Switch.GetStatus?id=0", timeout=4.0)
-                st = "ON" if d.get("output") else "OFF"
-                pw = d.get("apower")
-                return {
-                    "state": st,
-                    "power_w": float(pw) if isinstance(pw, (int, float)) else None,
-                    "reachable": True,
-                    "backend": "shelly_gen2",
-                }
-            except Exception:
-                return {"state": None, "power_w": None, "reachable": False, "backend": "shelly_gen2"}
-        if backend == "shelly_gen1" and host:
-            base = host if host.startswith("http") else ("http://" + host)
-            try:
-                _, d = _http_json("GET", base.rstrip("/") + "/status", timeout=4.0)
-                relays = d.get("relays") or [{}]
-                meters = d.get("meters") or [{}]
-                st = "ON" if relays[0].get("ison") else "OFF"
-                pw = meters[0].get("power")
-                return {
-                    "state": st,
-                    "power_w": float(pw) if isinstance(pw, (int, float)) else None,
-                    "reachable": True,
-                    "backend": "shelly_gen1",
-                }
-            except Exception:
-                return {"state": None, "power_w": None, "reachable": False, "backend": "shelly_gen1"}
-        if gateway_plug_fn is not None:
-            res = gateway_plug_fn(printer)
-            if isinstance(res, dict):
-                return {
-                    "state": res.get("state"),
-                    "power_w": res.get("power_w"),
-                    "reachable": bool(res.get("reachable", res.get("state") is not None)),
-                    "backend": "gateway",
-                }
-            return {"state": res, "power_w": None, "reachable": res is not None, "backend": "gateway"}
-        return {"state": None, "power_w": None, "reachable": False, "backend": "none"}
-
-    @staticmethod
-    def set_power(printer, on, gateway_set_fn=None):
-        backend = str(printer.get("plug_backend") or "").strip().lower()
-        host = str(printer.get("plug_host") or "").strip()
-        if backend == "none":
-            raise RuntimeError("no smart plug configured for printer %r" % printer.get("id"))
-        if backend == "shelly_gen2" and host:
-            base = host if host.startswith("http") else ("http://" + host)
-            val = "true" if on else "false"
-            _, d = _http_json("GET", base.rstrip("/") + "/rpc/Switch.Set?id=0&on=" + val, timeout=6.0)
-            return {"ok": True, "action": "on" if on else "off", "backend": "shelly_gen2", "response": d}
-        if backend == "shelly_gen1" and host:
-            base = host if host.startswith("http") else ("http://" + host)
-            turn = "on" if on else "off"
-            _, d = _http_json("GET", base.rstrip("/") + "/relay/0?turn=" + turn, timeout=6.0)
-            return {"ok": True, "action": turn, "backend": "shelly_gen1", "response": d}
-        if gateway_set_fn is not None:
-            return gateway_set_fn(printer, on)
-        raise RuntimeError("no smart plug backend available for printer %r" % printer.get("id"))
 
 
 def _default_policy():

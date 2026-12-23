@@ -142,6 +142,7 @@ class PrintOrchestrator:
 
         self.selected_printer_id = self.pm.printers[0]["id"]
         self.owned_wake_printers = set()
+        self._powering_off = set()    # printer_ids mid plug-off (blocks start_print without holding self.lock across I/O)
         self.wake_started_at = {}     # printer_id -> monotonic timestamp when wake/plug-on began
         self.jobs = {}                # printer_id -> current job dict
         self._cancel_events = {}      # job_id -> threading.Event
@@ -167,6 +168,36 @@ class PrintOrchestrator:
 
     def _persist(self):
         self.persist_cb(self.export_persisted_state())
+
+    # --- Public Read Accessors (avoid direct callers touching private caches or self.lock) ---
+
+    def has_active_job(self):
+        """Return True if any printer has a non-terminal print job."""
+        with self.lock:
+            return any(
+                str(j.get("state") or "") in NON_TERMINAL_STATES
+                for j in self.jobs.values()
+            )
+
+    def active_jobs_snapshot(self):
+        """Return a thread-safe shallow copy of all tracked jobs keyed by printer_id."""
+        with self.lock:
+            return {pid: dict(j) for pid, j in self.jobs.items()}
+
+    def get_cached_slice(self, key):
+        """Return cached slice result package for `key` (updating LRU order), or None."""
+        with self.lock:
+            return self._get_slice_cache_locked(key)
+
+    def is_active_slice_key(self, scope, key, fallback_scope=None):
+        """Return True if `key` matches (or no active key is tracked for) `scope`."""
+        if not key:
+            return True
+        with self.lock:
+            cur = self._active_slice_keys.get(scope)
+            if cur is None and fallback_scope is not None and fallback_scope != scope:
+                cur = self._active_slice_keys.get(fallback_scope)
+            return cur is None or cur == key
 
     def recover_orphaned_jobs(self, saved_state):
         """Restore owned_wake_printers, reconcile already-running prints, auto-resume safe jobs,
@@ -323,7 +354,7 @@ class PrintOrchestrator:
             with self.lock:
                 self.owned_wake_printers.add(pr["id"])
                 self.wake_started_at[pr["id"]] = self.clock()
-                self._persist()
+            self._persist()
             return {"ok": True, "woke": True, "owned_wake": True, "status": st}
         if pr["id"] in self.owned_wake_printers and st.get("plug_state") == "ON":
             with self.lock:
@@ -369,7 +400,7 @@ class PrintOrchestrator:
                 has_active_job = bool(prev_job and prev_job.get("state") in NON_TERMINAL_STATES)
                 if not has_active_job:
                     should_check_prev = True
-            self._persist()
+        self._persist()
 
         if should_check_prev and prev_id:
             prev_pr = self.pm.get(prev_id)
@@ -387,11 +418,13 @@ class PrintOrchestrator:
                 and bed_t is not None
                 and (bed_tgt is not None or float(bed_t) < 45.0)
             )
+            claimed_cut = False
             with self.lock:
                 prev_job = self.jobs.get(prev_id)
                 has_active_job = bool(prev_job and prev_job.get("state") in NON_TERMINAL_STATES)
                 safe_to_cut = (
                     prev_id in self.owned_wake_printers
+                    and prev_id not in self._powering_off
                     and not has_active_job
                     and telemetry_valid
                     and not st["busy"]
@@ -401,13 +434,20 @@ class PrintOrchestrator:
                     and float(bed_t) < 45.0
                 )
                 if safe_to_cut:
-                    try:
-                        self.pm.set_plug(prev_pr, False)
+                    self._powering_off.add(prev_id)
+                    claimed_cut = True
+            if claimed_cut:
+                try:
+                    self.pm.set_plug(prev_pr, False)
+                    with self.lock:
                         self.owned_wake_printers.discard(prev_id)
-                        powered_off_prev = True
-                        self._persist()
-                    except printers.AdapterError:
-                        pass
+                    powered_off_prev = True
+                    self._persist()
+                except printers.AdapterError:
+                    pass
+                finally:
+                    with self.lock:
+                        self._powering_off.discard(prev_id)
 
         wake_res = self.wake_printer(new_printer_id) if wake_new else {"ok": True}
         return {
@@ -431,7 +471,7 @@ class PrintOrchestrator:
         with self.lock:
             self.owned_wake_printers.add(pr["id"])
             self.wake_started_at[pr["id"]] = self.clock()
-            self._persist()
+        self._persist()
         return {"ok": True, "printer_id": pr["id"], "cycled": True}
 
     # --- Single-Lane Server-Owned Slice Queue (§5.3 / CHK-06(i)) ---
@@ -782,7 +822,7 @@ class PrintOrchestrator:
             job.update(updates)
             job["updated_at"] = time.time()
             snap = dict(job)
-            self._persist()
+        self._persist()
         self._emit_job(snap)
         return snap
 
@@ -920,21 +960,25 @@ class PrintOrchestrator:
         }
 
         with self.lock:
+            if pr["id"] in self._powering_off:
+                raise ValueError("printer %s is powering off" % pr["name"])
             existing = self.jobs.get(pr["id"])
             if existing and existing.get("state") in NON_TERMINAL_STATES:
                 raise ValueError("printer %s already has an active print job" % pr["name"])
             self.jobs[pr["id"]] = job
             self._cancel_events[job_id] = cancel_ev
-            try:
-                self._persist()
-            except Exception:
-                # Roll back in-memory registration cleanly if initial persistence fails!
-                if existing is not None:
-                    self.jobs[pr["id"]] = existing
-                else:
-                    self.jobs.pop(pr["id"], None)
+        try:
+            self._persist()
+        except Exception:
+            # Roll back in-memory registration cleanly if initial persistence fails!
+            with self.lock:
+                if self.jobs.get(pr["id"]) is job:
+                    if existing is not None:
+                        self.jobs[pr["id"]] = existing
+                    else:
+                        self.jobs.pop(pr["id"], None)
                 self._cancel_events.pop(job_id, None)
-                raise
+            raise
 
         self._emit_job(job)
 
@@ -970,10 +1014,10 @@ class PrintOrchestrator:
             if not job or job.get("state") in NON_TERMINAL_STATES:
                 return {"ok": False, "error": "cannot dismiss active job"}
             self.jobs.pop(pr["id"], None)
-            try:
-                self._persist()
-            except Exception:
-                pass
+        try:
+            self._persist()
+        except Exception:
+            pass
         return {"ok": True}
 
     def get_job(self, printer_id=None):
@@ -1006,12 +1050,12 @@ class PrintOrchestrator:
                         j["verb"] = "Idle"
                     j["updated_at"] = time.time()
                     changed_job = dict(j)
-                    try:
-                        self._persist()
-                    except Exception:
-                        pass
             ret = dict(j) if j else None
         if changed_job is not None:
+            try:
+                self._persist()
+            except Exception:
+                pass
             self._emit_job(changed_job)
         return ret
 

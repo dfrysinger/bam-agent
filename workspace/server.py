@@ -10,13 +10,11 @@ canonical JSON state and on-demand canvas snapshot capture:
     When no browser is open in slice mode, falls back cleanly to headless gcode_inspect/view.py.
 """
 import argparse
-import base64
 import gzip
 import hashlib
 import io
 import json
 import math
-import mimetypes
 import os
 import queue
 import re
@@ -27,11 +25,9 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
-import urllib.request
 import uuid
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
@@ -39,24 +35,21 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from gcode_inspect import lint as gc_lint, parser as gc_parser, view as gc_view
-from gcode_inspect.parser import (
-    NON_MODEL_FEATURES,
-    SEG_DZ,
-    SEG_FAN,
-    SEG_FEAT,
-    SEG_FIL,
-    SEG_FLOW,
-    SEG_OBJ,
-    SEG_SPEED,
-    SEG_TEMP,
-    SEG_W,
-    SEG_X0,
-    SEG_X1,
-    SEG_Y0,
-    SEG_Y1,
-    SEG_ZTOP,
+from workspace import (
+    assembly,
+    auto_power,
+    filaments,
+    http_routes,
+    layout,
+    plate_ops,
+    plate_thumbs,
+    print_pipeline,
+    printers,
+    slice_stream,
+    slice_summary,
+    threemf,
+    video_recorder,
 )
-from workspace import assembly, auto_power, filaments, layout, plate_ops, print_pipeline, printers, slice_summary, video_recorder
 from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
@@ -65,190 +58,18 @@ DEFAULT_SESSION_PATH = os.path.expanduser(
     os.environ.get("BAM_WORKSPACE_SESSION") or "~/.bam-agent/workspace_session.json"
 )
 
-FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
-FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
-FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
-
-
-def _detect_capabilities(path):
-    """Return (has_slice, has_assembly) for a file or STL directory."""
-    ap = os.path.abspath(os.path.expanduser(path))
-    if os.path.isdir(ap):
-        return False, True
-    low = ap.lower()
-    if low.endswith(".gcode"):
-        return True, False
-    if low.endswith((".stl", ".obj", ".glb", ".gltf")):
-        return False, True
-    if low.endswith(".3mf"):
-        has_slice = has_mesh = False
-        with zipfile.ZipFile(ap) as z:
-            for n in z.namelist():
-                if n.startswith("Metadata/plate_") and n.endswith(".gcode"):
-                    has_slice = True
-                if n.startswith("3D/Objects/") and n.endswith(".model"):
-                    has_mesh = True
-            if not has_mesh and "3D/3dmodel.model" in z.namelist():
-                # Check if 3dmodel.model contains inline <mesh>
-                if b"<mesh" in z.read("3D/3dmodel.model"):
-                    has_mesh = True
-        return has_slice, has_mesh
-    return False, False
-
-
-_INTERIOR_FEATS = frozenset((
-    "Inner wall",
-    "Sparse infill",
-    "Internal solid infill",
-))
-_OUTER_FEATS = frozenset((
-    "Outer wall",
-    "Overhang wall",
-    "Support",
-    "Support interface",
-))
-_SURFACE_FEATS = frozenset((
-    "Top surface",
-    "Bottom surface",
-    "Bridge",
-    "Gap infill",
-))
-
-
-def _has_open_shell_config(cfg):
-    """Return True if slicer config sets 0 walls, 0 top shells, or 0 bottom shells (intentionally exposed infill)."""
-    if not isinstance(cfg, dict):
-        return False
-    for key in ("wall_loops", "top_shell_layers", "bottom_shell_layers"):
-        v = cfg.get(key)
-        if v is None:
-            continue
-        vals = v if isinstance(v, (list, tuple)) else [v]
-        for item in vals:
-            try:
-                if int(float(str(item).strip())) == 0:
-                    return True
-            except (TypeError, ValueError):
-                pass
-    return False
-
-
-def _simplify_layer_segs(segs, tol_mm, max_len_mm=8.0, scarf_top_ids=None, feat_tol_map=None):
-    """Streaming chord-merge polyline simplifier for dense below-layer toolpaths.
-
-    Merges consecutive connected sub-millimeter chords sharing (feature, filament)
-    whenever every skipped intermediate vertex stays within feature-specific `tol_mm`
-    of the merged chord and total chord length <= `max_len_mm`. Preserves all scarf
-    segments, sharp corners, and exact chain endpoints.
-    """
-    if not segs or (tol_mm <= 0.0 and not feat_tol_map):
-        return segs
-    out = []
-    default_tol2 = tol_mm * tol_mm
-    default_max2 = max_len_mm * max_len_mm
-    scarf_tops = scarf_top_ids or ()
-    n = len(segs)
-    i = 0
-    while i < n:
-        s0 = segs[i]
-        feat = s0[SEG_FEAT]
-        fil = s0[SEG_FIL]
-        ztop0 = s0[SEG_ZTOP] if len(s0) > SEG_ZTOP else None
-        if abs(s0[SEG_DZ]) > 1e-4 or id(s0) in scarf_tops:
-            out.append(s0)
-            i += 1
-            continue
-        if feat_tol_map is not None:
-            ft_pair = feat_tol_map.get(feat)
-            if ft_pair is not None:
-                tol2, max_len2 = ft_pair
-            else:
-                tol2, max_len2 = default_tol2, default_max2
-        else:
-            tol2, max_len2 = default_tol2, default_max2
-        if tol2 <= 0.0:
-            out.append(s0)
-            i += 1
-            continue
-        ax, ay = s0[SEG_X0], s0[SEG_Y0]
-        bx, by = s0[SEG_X1], s0[SEG_Y1]
-        mids = []
-        j = i + 1
-        while j < n:
-            sj = segs[j]
-            if sj[SEG_FEAT] != feat or sj[SEG_FIL] != fil or abs(sj[SEG_DZ]) > 1e-4 or id(sj) in scarf_tops:
-                break
-            if ztop0 is not None and len(sj) > SEG_ZTOP and abs(sj[SEG_ZTOP] - ztop0) > 0.005:
-                break
-            if (sj[SEG_X0] - bx) ** 2 + (sj[SEG_Y0] - by) ** 2 > 1e-4:
-                break
-            cx, cy = sj[SEG_X1], sj[SEG_Y1]
-            dx, dy = cx - ax, cy - ay
-            len2 = dx * dx + dy * dy
-            if len2 > max_len2 or len2 < 1e-8:
-                break
-            inv_len2 = 1.0 / len2
-            ok = True
-            t = ((bx - ax) * dx + (by - ay) * dy) * inv_len2
-            if t < -0.02 or t > 1.02:
-                ok = False
-            else:
-                px = ax + t * dx
-                py = ay + t * dy
-                if (bx - px) ** 2 + (by - py) ** 2 > tol2:
-                    ok = False
-            if ok and mids:
-                for mx, my in mids:
-                    tm = ((mx - ax) * dx + (my - ay) * dy) * inv_len2
-                    if tm < -0.02 or tm > 1.02:
-                        ok = False
-                        break
-                    qdx = mx - (ax + tm * dx)
-                    qdy = my - (ay + tm * dy)
-                    if qdx * qdx + qdy * qdy > tol2:
-                        ok = False
-                        break
-            if not ok:
-                break
-            mids.append((bx, by))
-            bx, by = cx, cy
-            j += 1
-        if j == i + 1:
-            out.append(s0)
-        else:
-            merged = list(s0)
-            merged[SEG_X1] = bx
-            merged[SEG_Y1] = by
-            out.append(tuple(merged))
-        i = j
-    return out
-
-
-def _read_gcode_bed_type(gcode_3mf_path, plate_num=1):
-    """Read `(curr_bed_type, first_m140_temp_c)` emitted inside a sliced `.gcode.3mf`."""
-    if not gcode_3mf_path or not os.path.isfile(gcode_3mf_path) or not zipfile.is_zipfile(gcode_3mf_path):
-        return None, None
-    try:
-        with zipfile.ZipFile(gcode_3mf_path, "r") as z:
-            names = z.namelist()
-            target = "Metadata/plate_%d.gcode" % int(plate_num or 1)
-            if target not in names:
-                gcs = [n for n in names if n.startswith("Metadata/plate_") and n.endswith(".gcode")]
-                target = gcs[0] if gcs else None
-            if not target:
-                return None, None
-            raw = z.read(target)
-            # Check header (first 128KB) and footer/config block (last 64KB) where BambuStudio writes curr_bed_type & M140
-            head = raw[:131072].decode("utf-8", "ignore")
-            tail = raw[-65536:].decode("utf-8", "ignore") if len(raw) > 131072 else ""
-            combined = head + "\n" + tail
-            m_bed = re.search(r"^;\s*curr_bed_type\s*=\s*(.+?)\s*$", combined, re.M)
-            bed = m_bed.group(1).strip() if m_bed else None
-            m_tmp = re.search(r"^M1[49]0\s+S(\d+(?:\.\d+)?)\b", head, re.M)
-            temp_c = int(round(float(m_tmp.group(1)))) if m_tmp else None
-            return bed, temp_c
-    except Exception:
-        return None, None
+# Backwards-compatible aliases to extracted modules
+FEAT_LIST = slice_stream.FEAT_LIST
+FEAT_INDEX = slice_stream.FEAT_INDEX
+FEAT_HEX = slice_stream.FEAT_HEX
+_INTERIOR_FEATS = slice_stream._INTERIOR_FEATS
+_OUTER_FEATS = slice_stream._OUTER_FEATS
+_SURFACE_FEATS = slice_stream._SURFACE_FEATS
+_detect_capabilities = threemf.detect_capabilities
+_has_open_shell_config = slice_stream._has_open_shell_config
+_simplify_layer_segs = slice_stream._simplify_layer_segs
+_read_gcode_bed_type = threemf.read_gcode_bed_type
+_PayloadTooLargeError = http_routes._PayloadTooLargeError
 
 
 class WorkspaceHub:
@@ -301,6 +122,9 @@ class WorkspaceHub:
         self.lint_report = None
         self.layer_cache = {}
         self._slice_3d_cache = None
+        self._slice_3d_gz_src = None
+        self._slice_3d_gz_cache = None
+        self._slice_3d_gz_lock = threading.Lock()
         self._mesh_gz_cache = {}        # id(bytes) -> gzipped bytes (LRU capped at 12 entries)
         self._region_grid = None
         self._region_grid_slice_id = None
@@ -339,8 +163,11 @@ class WorkspaceHub:
             slice_runner=self._execute_slice_request,
             persist_cb=lambda _snap: self.save_session(strict=True),
             emit_cb=self.broadcast,
-            lock=self.lock,
         )
+
+    def set_persist_path(self, persist_path):
+        with self.lock:
+            self._persist_path = persist_path
 
     def _schedule_save_session(self, immediate=False):
         if not self._persist_path or self._restoring:
@@ -722,6 +549,26 @@ class WorkspaceHub:
                 pass
         self._mesh_gz_cache[bid] = (buf, gz)
         return gz
+
+    def get_slice_3d_pre_gzip(self, buf):
+        """Return (and cache) pre-gzipped bytes for the currently active slice 3D buffer."""
+        if not buf:
+            return None
+        with self._slice_3d_gz_lock:
+            if self._slice_3d_gz_src is buf and self._slice_3d_gz_cache is not None:
+                return self._slice_3d_gz_cache
+        gz_buf = gzip.compress(buf, compresslevel=4)
+        with self._slice_3d_gz_lock:
+            self._slice_3d_gz_src = buf
+            self._slice_3d_gz_cache = gz_buf
+        return gz_buf
+
+    def set_manual_ams_pick(self, plate_id, model_idx, slot, printer_id=None):
+        """Record a manual AMS slot override for a plate's model filament and return updated print context."""
+        with self.lock:
+            pl_id = plate_id or self.state.get("active_plate_id") or ""
+            self._manual_ams_picks.setdefault(pl_id, {})[str(model_idx)] = str(slot).upper()
+        return self.get_print_context(plate_id=pl_id, printer_id=printer_id)
 
     _PLATE_VIEW_KEYS = (
         "plate_view", "layer", "seg_in_layer", "below_mode", "color_mode",
@@ -1429,7 +1276,7 @@ class WorkspaceHub:
             if not pl:
                 return None
             if pl.get("object_count") == 0:
-                return plate_ops.render_empty_plate_thumb_png()
+                return plate_thumbs.render_empty_plate_thumb_png()
             fpath = pl["file"]
             pnum = pl["plate_num"]
             tfile = pl.get("thumb_file")
@@ -1451,9 +1298,9 @@ class WorkspaceHub:
             pl_sess.flush_to_disk(wait=True)
         # Render crisp zoomed-in isometric 3D thumbnail outside self.lock
         try:
-            png = plate_ops.render_plate_thumb_from_file(fpath, plate_num=pnum)
+            png = plate_thumbs.render_plate_thumb_from_file(fpath, plate_num=pnum)
         except Exception:
-            png = assembly.read_3mf_entry(fpath, tfile) if tfile else plate_ops.render_empty_plate_thumb_png()
+            png = assembly.read_3mf_entry(fpath, tfile) if tfile else plate_thumbs.render_empty_plate_thumb_png()
         if png:
             with self.lock:
                 pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
@@ -1480,7 +1327,7 @@ class WorkspaceHub:
             if det_wp != ap and os.path.isfile(det_wp):
                 try:
                     plate_ops.recover_pending_journal(det_wp)
-                    plate_ops.validate_3mf_zip(det_wp)
+                    threemf.validate_3mf_zip(det_wp)
                     ap = det_wp
                 except Exception:
                     ap = raw_ap
@@ -1490,7 +1337,7 @@ class WorkspaceHub:
                 plate_ops.recover_pending_journal(ap)
             except Exception as exc:
                 sys.stderr.write("[server] journal recovery warning for %s: %s\n" % (ap, exc))
-            plate_ops.validate_3mf_zip(ap)
+            threemf.validate_3mf_zip(ap)
             if plate_ops.has_persisted_undo_history(ap):
                 with self.lock:
                     src_k = canonical_src if canonical_src != ap else self.plate_source_map.get(ap, ap)
@@ -1912,6 +1759,11 @@ class WorkspaceHub:
             "folder_error": scan_err[0],
         }
 
+    def fs_list_favorites(self):
+        with self.lock:
+            favs = [dict(f) for f in self.favorite_folders[:self.MAX_FAVORITE_FOLDERS]]
+        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
+
     def fs_add_favorite(self, raw_path, label=None):
         ap = os.path.abspath(os.path.expanduser(str(raw_path or "").strip()))
         if not ap or not os.path.isdir(ap):
@@ -2203,23 +2055,7 @@ class WorkspaceHub:
                 p = self.parsed_slice
                 rep = self.lint_report
                 out_pid = self.state.get("active_plate_id")
-            if not p:
-                return None
-            return {
-                "plate_id": out_pid,
-                "file": p["file"],
-                "plate": p["plate"],
-                "bbox": [round(v, 2) for v in p["bbox"]],
-                "layers": p["layer_nums"],
-                "layer_z": {str(ln): p["layers"][ln]["z"] for ln in p["layer_nums"]},
-                "header": p["header"],
-                "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
-                "filament_types": p["config"].get("filament_type") or [],
-                "filament_vendors": p["config"].get("filament_vendor") or [],
-                "feat_names": FEAT_LIST,
-                "feat_colors": FEAT_HEX,
-                "lint": rep,
-            }
+        return slice_stream.build_slice_meta(p, rep=rep, plate_id=out_pid)
 
     def slice_layer_payload(self, layer_num, include_support=False):
         with self.lock:
@@ -2229,59 +2065,12 @@ class WorkspaceHub:
             ck = (layer_num, bool(include_support))
             if ck in self.layer_cache:
                 return self.layer_cache[ck]
-            ld = p["layers"][layer_num]
-            lnums = p["layer_nums"]
-            idx = lnums.index(layer_num)
-
-            prev_px = None
-            m_x0 = m_y0 = 0.0
-            m_w = m_h = 0
-            if include_support and idx > 0:
-                try:
-                    z_dist = float(p["config"].get("support_top_z_distance") or 0.2)
-                except ValueError:
-                    z_dist = 0.2
-                under = gc_lint._support_window_segs(p, idx, z_dist=z_dist)
-                if under:
-                    pm, m_x0, m_y0, _ = gc_lint._layer_mask(under, p["bbox"], scale=gc_lint.MASK_PX_PER_MM,
-                                                            pad_mm=2.0, include_support=True)
-                    m_w, m_h = pm.size
-                    prev_px = pm.load()
-
-            segs_out = []
-            for s in ld["segs"]:
-                if s[SEG_FEAT] in ("Custom",):
-                    continue
-                supp = -1
-                if prev_px is not None and s[SEG_FEAT] not in NON_MODEL_FEATURES:
-                    ratio = gc_lint._seg_support_ratio(s, prev_px, m_w, m_h, m_x0, m_y0, gc_lint.MASK_PX_PER_MM)
-                    supp = 2 if ratio >= 0.70 else (1 if ratio >= 0.30 else 0)
-                segs_out.append([
-                    round(s[SEG_X0], 2), round(s[SEG_Y0], 2), round(s[SEG_X1], 2), round(s[SEG_Y1], 2),
-                    round(s[SEG_W], 2), round(s[SEG_SPEED], 1), round(s[SEG_FLOW], 1),
-                    FEAT_INDEX.get(s[SEG_FEAT], -1), s[SEG_FIL], 1 if abs(s[SEG_DZ]) > 1e-4 else 0, supp,
-                    round(s[SEG_TEMP], 1), round(s[SEG_FAN], 1),
-                ])
-            travels_out = [[round(a, 2), round(b, 2), round(c, 2), round(d, 2)] for a, b, c, d in ld["travels"]]
-            # Seam start/end markers
-            seams_out = []
-            for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
-                sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
-                ex, ey = ch[-1][SEG_X1], ch[-1][SEG_Y1]
-                scarf = 1 if any(abs(s[SEG_DZ]) > 1e-4 for s in ch) else 0
-                is_open = 1 if ((ex - sx) ** 2 + (ey - sy) ** 2) > 0.36 else 0
-                seams_out.append([round(sx, 2), round(sy, 2), round(ex, 2), round(ey, 2), scarf, is_open])
-            payload = {
-                "layer": layer_num,
-                "z": ld["z"],
-                "height": ld["height"],
-                "filaments": [f + 1 for f in ld["filaments"]],
-                "segs": segs_out,
-                "travels": travels_out,
-                "seams": seams_out,
-            }
-            self.layer_cache[ck] = payload
-            return payload
+        payload = slice_stream.build_slice_layer_payload(p, layer_num, include_support=include_support)
+        if payload is not None:
+            with self.lock:
+                if self.parsed_slice is p:
+                    self.layer_cache[ck] = payload
+        return payload
 
     def slice_layer_gcode(self, layer_num):
         """Return annotated raw G-code lines for `layer_num` synced with segment progression indices."""
@@ -2325,350 +2114,15 @@ class WorkspaceHub:
                 if tpl is not None and tpl.get("_parsed_slice") is p and tpl.get("_slice_3d_cache") is not None:
                     return tpl["_slice_3d_cache"]
 
-            try:
-                default_lh = float(p["config"].get("layer_height") or 0.2)
-            except (TypeError, ValueError):
-                default_lh = 0.2
-
-            # Check persistent disk cache for pre-packed i16_001 slice_3d binary so restarts skip re-simplifying!
-            s3d_disk_path = None
-            try:
-                gfile = p.get("file") or ""
-                gsig = self._file_sig(gfile)
-                ab = mesh_bbox
-                ab_sig = tuple(round(v, 1) for v in ab) if ab else None
-                if gsig:
-                    ck_raw = f"s3d_v5_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
-                    ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
-                    s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
-                    if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
-                        with open(s3d_disk_path, "rb") as f:
-                            blob = f.read()
-                        hlen = struct.unpack_from("<I", blob, 0)[0]
-                        hdr_c = json.loads(blob[4:4 + hlen].decode("utf-8"))
-                        sp_r = hdr_c.get("speed_range") or [10.0, 200.0]
-                        fl_r = hdr_c.get("flow_range") or [1.0, 18.0]
-                        ranges_c = (
-                            float(sp_r[0]), max(1e-3, float(sp_r[1]) - float(sp_r[0])),
-                            float(fl_r[0]), max(1e-3, float(fl_r[1]) - float(fl_r[0])),
-                            default_lh,
-                        )
-                        with self.lock:
-                            tpl = next((x for x in self.plates if x["id"] == target_pl_id), None) if target_pl_id else None
-                            if tpl is not None and tpl.get("_parsed_slice") is p:
-                                tpl["_slice_3d_cache"] = blob
-                                tpl["_slice_3d_ranges"] = ranges_c
-                            if self.parsed_slice is p:
-                                self._slice_3d_ranges = ranges_c
-                                self._slice_3d_cache = blob
-                                self._region_grid = None
-                                self._region_grid_slice_id = id(p)
-                        if hdr_c.get("simplified"):
-                            threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
-                        return blob
-            except Exception:
-                s3d_disk_path = None
-
-            raw_seg_total = sum(
-                sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
-                for ln in p["layer_nums"]
+            gfile = p.get("file") or ""
+            blob, ranges_out, simplified = slice_stream.pack_slice_3d(
+                p,
+                mesh_bbox=mesh_bbox,
+                include_seams=True,
+                cache_dir=self._slice_disk_cache_dir(),
+                file_sig=self._file_sig(gfile),
+                save_disk_cache=True,
             )
-            if raw_seg_total > 4_000_000:
-                outer_tol, surf_tol, inner_tol = 0.09, 0.14, 0.36
-                outer_max, inner_max = 5.5, 12.0
-            elif raw_seg_total > 1_500_000:
-                outer_tol, surf_tol, inner_tol = 0.07, 0.11, 0.28
-                outer_max, inner_max = 5.0, 10.0
-            elif raw_seg_total > 350_000:
-                outer_tol, surf_tol, inner_tol = 0.05, 0.08, 0.20
-                outer_max, inner_max = 4.5, 8.0
-            else:
-                outer_tol, surf_tol, inner_tol = 0.0, 0.0, 0.0
-                outer_max, inner_max = 5.0, 8.0
-            simp_tol_mm = outer_tol
-            simp_max_len = inner_max
-            simplified = inner_tol > 0.0
-            feat_tol_map = None
-            if simplified:
-                feat_tol_map = {}
-                for fn in _OUTER_FEATS:
-                    feat_tol_map[fn] = (outer_tol * outer_tol, outer_max * outer_max)
-                for fn in _SURFACE_FEATS:
-                    feat_tol_map[fn] = (surf_tol * surf_tol, outer_max * outer_max)
-                # Keep Inner wall & Floating vertical shell in tight chord tolerance so
-                # peeking inside concave wall cavities never shows 12mm chords cutting across curved walls!
-                feat_tol_map["Inner wall"] = (surf_tol * surf_tol, outer_max * outer_max)
-                feat_tol_map["Floating vertical shell"] = (surf_tol * surf_tol, outer_max * outer_max)
-                for fn in FEAT_LIST:
-                    if fn not in feat_tol_map:
-                        feat_tol_map[fn] = (inner_tol * inner_tol, inner_max * inner_max)
-
-            # First pass: collect filtered segments, speed/flow ranges, and outer-wall seam positions
-            layers_meta = []
-            filtered_layers = []
-            seams_all = []  # (x, y, z, flags): bit0=scarf, bit1=open_gap
-            sp_lo, sp_hi = 1e9, 0.0
-            fl_lo, fl_hi = 1e9, 0.0
-            t_lo, t_hi = 1e9, 0.0
-            f_lo, f_hi = 1e9, 0.0
-            h_lo, h_hi = 1e9, 0.0
-            w_lo, w_hi = 1e9, 0.0
-            seg_total = 0
-
-            scarf_top_ids = set()
-            for ln in p["layer_nums"]:
-                ld = p["layers"][ln]
-                lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-                raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
-                seg_idx_map = {id(s): (i + 1) for i, s in enumerate(raw_segs)}
-                seam_start = len(seams_all)
-                lay_seams = []  # (seam_seg, x, y, z, flags)
-                # Extract outer wall seams with their exact 1-based seg_in_layer:
-                #   flags (bits 0..2): 0 = standard Z-seam (subtle pearl dot, appears when loop closes),
-                #                      1 = scarf start (shown via bead gradient, no dot),
-                #                      4 = scarf end (shown via bead gradient, no dot)
-                for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
-                    sx, sy = ch[0][SEG_X0], ch[0][SEG_Y0]
-                    end_seg = seg_idx_map.get(id(ch[-1]), seg_idx_map.get(id(ch[0]), 1))
-                    scarf_segs = [s for s in ch if abs(s[SEG_DZ]) > 1e-4]
-                    s0 = ch[0]
-                    denom0 = (s0[SEG_W] or 0.42) * s0[SEG_SPEED]
-                    bh0 = (s0[SEG_FLOW] / denom0 / 0.90) if (denom0 > 1e-4 and s0[SEG_FLOW] > 1e-4) else (ld["height"] or default_lh)
-                    bh0 = max(0.06, min(0.80, bh0))
-                    z_mid = ld["z"] - bh0 * 0.5
-                    if scarf_segs:
-                        # Mark exact Scarf Start & Scarf End (never flag scarf overlap as an open gap!)
-                        sc_sx, sc_sy = scarf_segs[0][SEG_X0], scarf_segs[0][SEG_Y0]
-                        sc_ex, sc_ey = scarf_segs[-1][SEG_X1], scarf_segs[-1][SEG_Y1]
-                        sc_s_seg = seg_idx_map.get(id(scarf_segs[0]), 1)
-                        sc_e_seg = seg_idx_map.get(id(scarf_segs[-1]), end_seg)
-                        lay_seams.append((sc_s_seg, sc_sx, sc_sy, z_mid, 1))
-                        if (sc_ex - sc_sx) ** 2 + (sc_ey - sc_sy) ** 2 > 0.04:
-                            lay_seams.append((sc_e_seg, sc_ex, sc_ey, z_mid, 4))
-                        # Also flag the matching ceiling-down closing taper segments at the tail of this scarf chain
-                        # so BOTH interlocking scarf wedges render with the start->end gradient (visible from above too!).
-                        sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
-                        for ts in reversed(ch):
-                            if abs(ts[SEG_DZ]) > 1e-4:
-                                break
-                            tw = ts[SEG_W] or 0.42
-                            td = tw * ts[SEG_SPEED]
-                            th = (ts[SEG_FLOW] / td / 0.90) if (td > 1e-4 and ts[SEG_FLOW] > 1e-4) else lh_est
-                            mx = (ts[SEG_X0] + ts[SEG_X1]) * 0.5
-                            my = (ts[SEG_Y0] + ts[SEG_Y1]) * 0.5
-                            near_floor = any((mx - fx) ** 2 + (my - fy) ** 2 <= 0.65 for fx, fy in sc_mids)
-                            if th < lh_est * 0.92 or near_floor:
-                                scarf_top_ids.add(id(ts))
-                            else:
-                                break
-                    else:
-                        lay_seams.append((end_seg, sx, sy, z_mid, 0))
-                lay_seams.sort(key=lambda item: item[0])
-                for s_seg, sx, sy, z_mid, flg in lay_seams:
-                    packed_flag = float(((int(s_seg) & 0x1FFFFF) << 3) | (int(flg) & 7))
-                    seams_all.append((sx, sy, z_mid, packed_flag))
-                seam_count = len(seams_all) - seam_start
-
-                segs = _simplify_layer_segs(raw_segs, inner_tol, inner_max, scarf_top_ids, feat_tol_map=feat_tol_map) if simplified else raw_segs
-
-                layers_meta.append({
-                    "layer": ln,
-                    "z": round(ld["z"], 3),
-                    "height": round(ld["height"] or default_lh, 3),
-                    "start": seg_total,
-                    "count": len(segs),
-                    "raw_count": len(raw_segs),
-                    "seam_start": seam_start,
-                    "seam_count": seam_count,
-                })
-                for s in segs:
-                    sp = s[SEG_SPEED]
-                    fl = s[SEG_FLOW]
-                    tm = s[SEG_TEMP]
-                    fn = s[SEG_FAN]
-                    wm = s[SEG_W] or 0.42
-                    if sp > 0:
-                        if sp < sp_lo:
-                            sp_lo = sp
-                        if sp > sp_hi:
-                            sp_hi = sp
-                    if fl > 0:
-                        if fl < fl_lo:
-                            fl_lo = fl
-                        if fl > fl_hi:
-                            fl_hi = fl
-                    if tm > 0:
-                        if tm < t_lo:
-                            t_lo = tm
-                        if tm > t_hi:
-                            t_hi = tm
-                    if fn < f_lo:
-                        f_lo = fn
-                    if fn > f_hi:
-                        f_hi = fn
-                    if wm < w_lo:
-                        w_lo = wm
-                    if wm > w_hi:
-                        w_hi = wm
-                filtered_layers.append((ld, segs))
-                seg_total += len(segs)
-
-            if sp_lo > sp_hi:
-                sp_lo, sp_hi = 10.0, 200.0
-            if fl_lo > fl_hi:
-                fl_lo, fl_hi = 1.0, 18.0
-            if t_lo > t_hi:
-                t_lo, t_hi = 190.0, 230.0
-            if f_lo > f_hi:
-                f_lo, f_hi = 0.0, 100.0
-            if w_lo > w_hi:
-                w_lo, w_hi = 0.35, 0.55
-            sp_span = max(1e-3, sp_hi - sp_lo)
-            fl_span = max(1e-3, fl_hi - fl_lo)
-
-            # Pack coordinates as compact Int16 (0.01mm relative to bbox center -> covers 655mm bed at half the bytes!)
-            bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
-            coord_ox = round((float(bb[0]) + float(bb[2])) * 0.5, 2)
-            coord_oy = round((float(bb[1]) + float(bb[3])) * 0.5, 2)
-            coords = bytearray(seg_total * 8)
-            attrs = bytearray(seg_total * 4)
-            dims = bytearray(seg_total * 4)  # [uint16 w_code, uint16 h_x200]
-            env = bytearray(seg_total * 4)   # [uint16 temp_x10, uint16 fan_x10]
-            seam_buf = bytearray(len(seams_all) * 16)
-            pack_h4 = struct.Struct("<hhhh").pack_into
-            pack_f4 = struct.Struct("<ffff").pack_into
-            pack_u2u2 = struct.Struct("<HH").pack_into
-
-            idx = 0
-            for ld, segs in filtered_layers:
-                lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-                for s in segs:
-                    qx0 = max(-32767, min(32767, int(round((s[SEG_X0] - coord_ox) * 100.0))))
-                    qy0 = max(-32767, min(32767, int(round((s[SEG_Y0] - coord_oy) * 100.0))))
-                    qx1 = max(-32767, min(32767, int(round((s[SEG_X1] - coord_ox) * 100.0))))
-                    qy1 = max(-32767, min(32767, int(round((s[SEG_Y1] - coord_oy) * 100.0))))
-                    pack_h4(coords, idx * 8, qx0, qy0, qx1, qy1)
-                    fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-                    fil = max(0, min(255, int(s[SEG_FIL])))
-                    sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-                    fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-                    aoff = idx * 4
-                    attrs[aoff] = fi
-                    attrs[aoff + 1] = fil
-                    attrs[aoff + 2] = sp_u8
-                    attrs[aoff + 3] = fl_u8
-                    w_mm = s[SEG_W] or 0.42
-                    is_scarf = abs(s[SEG_DZ]) > 1e-4
-                    is_scarf_top = (not is_scarf) and (id(s) in scarf_top_ids)
-                    w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-                    if is_scarf:
-                        w_code |= 0x8000
-                    elif is_scarf_top:
-                        w_code |= 0x4000
-                    # True physical bead height from volumetric flow (allows thin scarf start AND closing taper wedges!)
-                    denom = w_mm * s[SEG_SPEED]
-                    h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
-                    if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                        phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-                    else:
-                        phys_h = max(0.06, min(0.80, lh_fallback))
-                    if not is_scarf:
-                        if phys_h < h_lo:
-                            h_lo = phys_h
-                        if phys_h > h_hi:
-                            h_hi = phys_h
-                    h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-                    zoff_u8 = 0
-                    if not is_scarf and len(s) > SEG_ZTOP:
-                        z_diff = ld["z"] - s[SEG_ZTOP]
-                        if z_diff > 0.004:
-                            zoff_u8 = min(255, int(round(z_diff * 200.0)))
-                    h_code = h_u8 | (zoff_u8 << 8)
-                    pack_u2u2(dims, idx * 4, w_code, h_code)
-                    t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-                    f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-                    pack_u2u2(env, idx * 4, t_code, f_code)
-                    idx += 1
-
-            if h_lo > h_hi:
-                h_lo, h_hi = 0.08, 0.24
-
-            for si, (sx, sy, sz, sflags) in enumerate(seams_all):
-                pack_f4(seam_buf, si * 16, sx, sy, sz, sflags)
-
-            # Compute exact XY alignment offset between sliced G-code and 3MF plate meshes
-            # (e.g. Bambu P1S/X1C G-code has an exact -2.0 mm Y bed-origin shift relative to 3MF build-plate coords)
-            align_dx, align_dy = 0.0, 0.0
-            if mesh_bbox:
-                ow_x0, ow_x1 = 1e9, -1e9
-                ow_y0, ow_y1 = 1e9, -1e9
-                for _, segs in filtered_layers:
-                    for s in segs:
-                        if s[SEG_FEAT] == "Outer wall":
-                            x0, y0, x1, y1 = s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1]
-                            if x0 < ow_x0:
-                                ow_x0 = x0
-                            if x1 < ow_x0:
-                                ow_x0 = x1
-                            if x0 > ow_x1:
-                                ow_x1 = x0
-                            if x1 > ow_x1:
-                                ow_x1 = x1
-                            if y0 < ow_y0:
-                                ow_y0 = y0
-                            if y1 < ow_y0:
-                                ow_y0 = y1
-                            if y0 > ow_y1:
-                                ow_y1 = y0
-                            if y1 > ow_y1:
-                                ow_y1 = y1
-                if ow_x0 < ow_x1 and ow_y0 < ow_y1:
-                    ab = mesh_bbox
-                    raw_dx = ((ab[0] + ab[3]) * 0.5) - ((ow_x0 + ow_x1) * 0.5)
-                    raw_dy = ((ab[1] + ab[4]) * 0.5) - ((ow_y0 + ow_y1) * 0.5)
-                    # Snap near half-millimeter printer origin offsets (e.g. 1.978 -> 2.000) to avoid overhang bias
-                    snap_dx = round(raw_dx * 2.0) / 2.0
-                    snap_dy = round(raw_dy * 2.0) / 2.0
-                    align_dx = snap_dx if abs(raw_dx - snap_dx) <= 0.12 else round(raw_dx, 3)
-                    align_dy = snap_dy if abs(raw_dy - snap_dy) <= 0.12 else round(raw_dy, 3)
-
-            hdr = {
-                "layers": layers_meta,
-                "seg_total": seg_total,
-                "raw_seg_total": raw_seg_total,
-                "simplified": simplified,
-                "simplify_tol_mm": simp_tol_mm,
-                "coords_fmt": "i16_001",
-                "coord_origin": [coord_ox, coord_oy],
-                "has_open_shell": _has_open_shell_config(p.get("config")),
-                "seam_total": len(seams_all),
-                "bbox": [round(v, 2) for v in p["bbox"]],
-                "align_offset": [align_dx, align_dy],
-                "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
-                "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
-                "temp_range": [round(t_lo, 1), round(t_hi, 1)],
-                "fan_range": [round(f_lo, 1), round(f_hi, 1)],
-                "height_range": [round(h_lo, 3), round(h_hi, 3)],
-                "width_range": [round(w_lo, 2), round(w_hi, 2)],
-                "feat_names": FEAT_LIST,
-                "feat_colors": FEAT_HEX,
-                "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
-                "filament_types": p["config"].get("filament_type") or [],
-                "filament_vendors": p["config"].get("filament_vendor") or [],
-            }
-            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
-            pad = (-len(hdr_bytes)) & 3
-            hdr_padded = hdr_bytes + (b" " * pad)
-            blob = (
-                struct.pack("<I", len(hdr_padded))
-                + hdr_padded
-                + bytes(coords)
-                + bytes(attrs)
-                + bytes(dims)
-                + bytes(env)
-                + bytes(seam_buf)
-            )
-            ranges_out = (sp_lo, sp_span, fl_lo, fl_span, default_lh)
             with self.lock:
                 tpl = next((x for x in self.plates if x["id"] == target_pl_id), None) if target_pl_id else None
                 if tpl is not None and tpl.get("_parsed_slice") is p:
@@ -2679,16 +2133,6 @@ class WorkspaceHub:
                     self._slice_3d_cache = blob
                     self._region_grid = None
                     self._region_grid_slice_id = id(p)
-            if s3d_disk_path and raw_seg_total > 200_000:
-                def _save_s3d_bg(fp_dst, raw_blob):
-                    try:
-                        tmp_fp = fp_dst + f".{uuid.uuid4().hex[:6]}.tmp"
-                        with open(tmp_fp, "wb") as f:
-                            f.write(raw_blob)
-                        os.replace(tmp_fp, fp_dst)
-                    except OSError:
-                        pass
-                threading.Thread(target=_save_s3d_bg, args=(s3d_disk_path, blob), daemon=True).start()
             if simplified:
                 # Warm the 16x16x16 spatial region index in the background so zoom-in raw patches respond fast!
                 threading.Thread(target=self._ensure_region_grid, args=(p,), daemon=True).start()
@@ -2708,103 +2152,7 @@ class WorkspaceHub:
             cached = getattr(self, "_region_grid", None)
             if cached is not None and getattr(self, "_region_grid_slice_id", None) == pid:
                 return cached
-            bb = p.get("bbox") or [0.0, 0.0, 256.0, 256.0]
-            layer_nums = p["layer_nums"]
-            layers = p["layers"]
-            gx0, gy0 = float(bb[0]) - 0.5, float(bb[1]) - 0.5
-            gx1, gy1 = float(bb[2]) + 0.5, float(bb[3]) + 0.5
-            z_first = float(layers[layer_nums[0]]["z"])
-            z_last = float(layers[layer_nums[-1]]["z"])
-            gz0 = min(0.0, z_first - 0.5)
-            gz1 = max(gz0 + 1.0, z_last + 0.5)
-            gn = 16
-            inv_x = gn / max(1.0, gx1 - gx0)
-            inv_y = gn / max(1.0, gy1 - gy0)
-            inv_z = gn / max(1.0, gz1 - gz0)
-            n_bricks = gn * gn * gn
-            shell_bricks = [None] * n_bricks
-            int_bricks = [None] * n_bricks
-            shell_tot = [0] * n_bricks
-            int_tot = [0] * n_bricks
-            shell_len = [0.0] * n_bricks
-            int_len = [0.0] * n_bricks
-            slab_li0 = [10**9] * gn
-            slab_li1 = [-1] * gn
-            li_to_bz = [0] * len(layer_nums)
-
-            for li, ln in enumerate(layer_nums):
-                ld = layers[ln]
-                bz = (li * gn) // len(layer_nums)
-                if bz < 0:
-                    bz = 0
-                elif bz >= gn:
-                    bz = gn - 1
-                li_to_bz[li] = bz
-                if li < slab_li0[bz]:
-                    slab_li0[bz] = li
-                if li > slab_li1[bz]:
-                    slab_li1[bz] = li
-                z_off = bz << 8
-                segs = ld["segs"]
-                for s in segs:
-                    feat = s[SEG_FEAT]
-                    if feat == "Custom":
-                        continue
-                    x0_s, y0_s, x1_s, y1_s = s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1]
-                    mx = (x0_s + x1_s) * 0.5
-                    my = (y0_s + y1_s) * 0.5
-                    bx = int((mx - gx0) * inv_x)
-                    if bx < 0:
-                        bx = 0
-                    elif bx >= gn:
-                        bx = gn - 1
-                    by = int((my - gy0) * inv_y)
-                    if by < 0:
-                        by = 0
-                    elif by >= gn:
-                        by = gn - 1
-                    bid = z_off | (by << 4) | bx
-                    slen = abs(x1_s - x0_s) + abs(y1_s - y0_s)
-                    if feat in _INTERIOR_FEATS:
-                        bdict = int_bricks[bid]
-                        if bdict is None:
-                            int_bricks[bid] = {li: [s]}
-                        else:
-                            lst = bdict.get(li)
-                            if lst is None:
-                                bdict[li] = [s]
-                            else:
-                                lst.append(s)
-                        int_tot[bid] += 1
-                        int_len[bid] += slen
-                    else:
-                        bdict = shell_bricks[bid]
-                        if bdict is None:
-                            shell_bricks[bid] = {li: [s]}
-                        else:
-                            lst = bdict.get(li)
-                            if lst is None:
-                                bdict[li] = [s]
-                            else:
-                                lst.append(s)
-                        shell_tot[bid] += 1
-                        shell_len[bid] += slen
-
-            grid = {
-                "gn": gn,
-                "gx0": gx0, "gy0": gy0, "gz0": gz0,
-                "gx1": gx1, "gy1": gy1, "gz1": gz1,
-                "inv_x": inv_x, "inv_y": inv_y, "inv_z": inv_z,
-                "shell": shell_bricks,
-                "interior": int_bricks,
-                "shell_tot": shell_tot,
-                "int_tot": int_tot,
-                "shell_len": shell_len,
-                "int_len": int_len,
-                "slab_li0": slab_li0,
-                "slab_li1": slab_li1,
-                "li_to_bz": li_to_bz,
-            }
+            grid = slice_stream.ensure_region_grid(p)
             if self.parsed_slice is p:
                 self._region_grid = grid
                 self._region_grid_slice_id = pid
@@ -2816,631 +2164,32 @@ class WorkspaceHub:
             p = self.parsed_slice
             if not p or layer_num not in p["layers"]:
                 return None
-            ld = p["layers"][layer_num]
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
-            if ranges:
-                sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
-            else:
-                sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
-            lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-            raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
-            scarf_top_ids = set()
-            for ch in gc_lint._extract_wall_chains(ld["segs"], "Outer wall"):
-                scarf_segs = [s for s in ch if abs(s[SEG_DZ]) > 1e-4]
-                if not scarf_segs:
-                    continue
-                sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
-                for ts in reversed(ch):
-                    if abs(ts[SEG_DZ]) > 1e-4:
-                        break
-                    tw = ts[SEG_W] or 0.42
-                    td = tw * ts[SEG_SPEED]
-                    th = (ts[SEG_FLOW] / td / 0.90) if (td > 1e-4 and ts[SEG_FLOW] > 1e-4) else lh_fallback
-                    mx = (ts[SEG_X0] + ts[SEG_X1]) * 0.5
-                    my = (ts[SEG_Y0] + ts[SEG_Y1]) * 0.5
-                    near_floor = any((mx - fx) ** 2 + (my - fy) ** 2 <= 0.65 for fx, fy in sc_mids)
-                    if th < lh_fallback * 0.92 or near_floor:
-                        scarf_top_ids.add(id(ts))
-                    else:
-                        break
-
-            cnt = len(raw_segs)
-            coords = bytearray(cnt * 16)
-            attrs = bytearray(cnt * 4)
-            dims = bytearray(cnt * 4)
-            env = bytearray(cnt * 4)
-            pack_f4 = struct.Struct("<ffff").pack_into
-            pack_u2u2 = struct.Struct("<HH").pack_into
-            for idx, s in enumerate(raw_segs):
-                pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
-                fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-                fil = max(0, min(255, int(s[SEG_FIL])))
-                sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-                fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-                aoff = idx * 4
-                attrs[aoff] = fi
-                attrs[aoff + 1] = fil
-                attrs[aoff + 2] = sp_u8
-                attrs[aoff + 3] = fl_u8
-                w_mm = s[SEG_W] or 0.42
-                is_scarf = abs(s[SEG_DZ]) > 1e-4
-                is_scarf_top = (not is_scarf) and (id(s) in scarf_top_ids)
-                w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-                if is_scarf:
-                    w_code |= 0x8000
-                elif is_scarf_top:
-                    w_code |= 0x4000
-                denom = w_mm * s[SEG_SPEED]
-                h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
-                if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                    phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-                else:
-                    phys_h = max(0.06, min(0.80, lh_fallback))
-                h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-                zoff_u8 = 0
-                if not is_scarf and len(s) > SEG_ZTOP:
-                    z_diff = ld["z"] - s[SEG_ZTOP]
-                    if z_diff > 0.004:
-                        zoff_u8 = min(255, int(round(z_diff * 200.0)))
-                h_code = h_u8 | (zoff_u8 << 8)
-                pack_u2u2(dims, idx * 4, w_code, h_code)
-                t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-                f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-                pack_u2u2(env, idx * 4, t_code, f_code)
-
-            hdr = {"layer": int(layer_num), "z": round(ld["z"], 3), "height": round(lh_fallback, 3), "count": cnt}
-            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
-            pad = (-len(hdr_bytes)) & 3
-            hdr_padded = hdr_bytes + (b" " * pad)
-            return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
+        return slice_stream.build_slice_layer_3d_payload(p, layer_num, ranges=ranges)
 
     def slice_region_3d_payload(
         self, x0, y0, x1, y1, lmin=0, lmax=999999, max_segs=240000,
         include_interior=True, cam_pos=None, cam_dir=None, overlap_mm=3.2,
         cam_right=None, cam_up=None, fov_deg=None, aspect=None, cam_near=0.0,
     ):
-        """Pack per-ray surface-hugging high-detail segments into a 16x16x16 masked patch.
-
-        - Marches a 20x20 screen-space ray grid through the 16x16x16 brick occupancy grid so each
-          ray stops at its OWN front solid skin (handling pointy spikes, steep slopes, and hollow
-          shells without grabbing hidden back walls or buried interior).
-        - Tree supports & sparse edges are marked visible WITHOUT stopping the ray so the solid
-          wall behind them is smoothed too.
-        - Rays entering open cuts / 0-shell cavities peer up to 3 bricks into exposed infill.
-        - Zero-bailout center-out priority budget: outer walls + supports first, then exposed
-          interior with remaining budget. Returns a 4096-byte 3D brick mask (0=base, 128=shell
-          patched, 255=shell+interior patched) so unpatched regions stay cleanly on the base stack.
-        """
+        """Pack per-ray surface-hugging high-detail segments into a 16x16x16 masked patch."""
         with self.lock:
             p = self.parsed_slice
             if not p or not p.get("layer_nums"):
                 return None
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             ranges = (active_pl.get("_slice_3d_ranges") if active_pl else None) or getattr(self, "_slice_3d_ranges", None)
-
-        if True:
-            layer_nums = p["layer_nums"]
-            n_layers = len(layer_nums)
-            li0 = max(0, min(n_layers - 1, int(lmin)))
-            li1 = max(li0, min(n_layers - 1, int(lmax)))
-            rx0, rx1 = (float(x0), float(x1)) if x0 <= x1 else (float(x1), float(x0))
-            ry0, ry1 = (float(y0), float(y1)) if y0 <= y1 else (float(y1), float(y0))
-            ov = max(0.0, min(8.0, float(overlap_mm)))
-            cap = max(10000, min(400000, int(max_segs)))
-
-            if ranges:
-                sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
-            else:
-                sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
-
-            grid = self._ensure_region_grid(p)
-            if grid is None:
-                return None
-
-            gn = grid["gn"]
-            gx0, gy0, gz0 = grid["gx0"], grid["gy0"], grid["gz0"]
-            gx1, gy1, gz1 = grid["gx1"], grid["gy1"], grid["gz1"]
-            inv_x, inv_y, inv_z = grid["inv_x"], grid["inv_y"], grid["inv_z"]
-            bw = (gx1 - gx0) / gn
-            bh = (gy1 - gy0) / gn
-            bd = (gz1 - gz0) / gn
-            shell_bricks = grid["shell"]
-            int_bricks = grid["interior"]
-            shell_tot = grid["shell_tot"]
-            int_tot = grid["int_tot"]
-            shell_len = grid["shell_len"]
-            int_len = grid["int_len"]
-            slab_li0 = grid["slab_li0"]
-            slab_li1 = grid["slab_li1"]
-            li_to_bz = grid["li_to_bz"]
-            bot_cut_bz = li_to_bz[li0]
-            top_cut_bz = li_to_bz[li1]
-            layers_dict = p["layers"]
-
-            has_cam = (cam_pos is not None and len(cam_pos) == 3)
-            if has_cam:
-                cpx, cpy, cpz = float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2])
-            else:
-                cpx = cpy = cpz = 0.0
-            has_dir = (has_cam and cam_dir is not None and len(cam_dir) == 3)
-            if has_dir:
-                cdx, cdy, cdz = float(cam_dir[0]), float(cam_dir[1]), float(cam_dir[2])
-                cdl = math.sqrt(cdx * cdx + cdy * cdy + cdz * cdz)
-                if cdl > 1e-6:
-                    cdx, cdy, cdz = cdx / cdl, cdy / cdl, cdz / cdl
-                else:
-                    has_dir = False
-                    cdx = cdy = cdz = 0.0
-            else:
-                cdx = cdy = cdz = 0.0
-
-            has_frustum = (
-                has_dir
-                and cam_right is not None and len(cam_right) == 3
-                and cam_up is not None and len(cam_up) == 3
-                and fov_deg is not None and aspect is not None
-            )
-
-            # Universal per-brick active stats: (seg_count, plastic_len_mm, has_int_included)
-            # Zero feature-name branching: treats parts, supports, inner walls, and infill identically!
-            bstat_cache = {}
-
-            def _brick_stats(bid, bz):
-                if slab_li1[bz] < li0 or slab_li0[bz] > li1:
-                    return (0, 0.0, False)
-                use_int = bool(include_interior or bz == 0)
-                if li0 <= slab_li0[bz] and slab_li1[bz] <= li1:
-                    ns = shell_tot[bid]
-                    ls = shell_len[bid]
-                    if use_int:
-                        ni = int_tot[bid]
-                        return (ns + ni, ls + int_len[bid], ni > 0)
-                    return (ns, ls, False)
-                cached_s = bstat_cache.get(bid)
-                if cached_s is not None:
-                    return cached_s
-                cnt_b = 0
-                len_b = 0.0
-                has_i = False
-                sd = shell_bricks[bid]
-                if sd is not None:
-                    for li_k, segs_k in sd.items():
-                        if li0 <= li_k <= li1:
-                            cnt_b += len(segs_k)
-                            for s in segs_k:
-                                len_b += abs(s[SEG_X1] - s[SEG_X0]) + abs(s[SEG_Y1] - s[SEG_Y0])
-                if use_int:
-                    li_hi_i = li1 if include_interior else min(li1, 2)
-                    id_ = int_bricks[bid]
-                    if id_ is not None:
-                        for li_k, segs_k in id_.items():
-                            if li0 <= li_k <= li_hi_i:
-                                cnt_b += len(segs_k)
-                                has_i = True
-                                for s in segs_k:
-                                    len_b += abs(s[SEG_X1] - s[SEG_X0]) + abs(s[SEG_Y1] - s[SEG_Y0])
-                res = (cnt_b, len_b, has_i)
-                bstat_cache[bid] = res
-                return res
-
-            def _brick_cam_metrics(bx, by, bz):
-                """Fallback (d_cam, r_ndc) for hole-filled or legacy box bricks."""
-                if not has_cam:
-                    return (0.0, 0.0)
-                bmx = gx0 + (bx + 0.5) * bw
-                bmy = gy0 + (by + 0.5) * bh
-                bmz = gz0 + (bz + 0.5) * bd
-                vx = bmx - cpx
-                vy = bmy - cpy
-                vz = bmz - cpz
-                d_cam = math.sqrt(vx * vx + vy * vy + vz * vz)
-                if has_frustum:
-                    proj_fwd = vx * cdx + vy * cdy + vz * cdz
-                    denom_f = max(4.0, proj_fwd)
-                    ndc_x = (vx * crx + vy * cry + vz * crz) / (denom_f * tan_half * asp)
-                    ndc_y = (vx * cux + vy * cuy + vz * cuz) / (denom_f * tan_half)
-                    r_ndc = math.sqrt(ndc_x * ndc_x + ndc_y * ndc_y)
-                    if proj_fwd < 0.0:
-                        r_ndc += 1.5
-                else:
-                    r_ndc = 0.0
-                    if has_dir:
-                        proj = vx * cdx + vy * cdy + vz * cdz
-                        if proj > 0.0:
-                            rx_d = vx - proj * cdx
-                            ry_d = vy - proj * cdy
-                            rz_d = vz - proj * cdz
-                            r_ndc = math.sqrt(rx_d * rx_d + ry_d * ry_d + rz_d * rz_d) / max(15.0, proj * 0.35)
-                return (d_cam, r_ndc)
-
-            hit_bricks = {}   # bid -> (min_t_hit, min_ray_r_ndc) for primary front-surface bricks
-            deep_bricks = {}  # bid -> (min_t_hit, min_ray_r_ndc) for deeper bricks along same screen rays (budget spillover)
-            # ~70 mm of filament/layer across a ~15mm brick (~13% solid area) = opaque wall (1.0);
-            # thinner branches / hollow tubes (~25-35 mm/layer) = ~0.35-0.50 so rays peer down tubes & past twigs!
-            solid_ref_mm = max(35.0, (bw + bh) * 2.5)
-
-            if has_frustum:
-                crx, cry, crz = float(cam_right[0]), float(cam_right[1]), float(cam_right[2])
-                cux, cuy, cuz = float(cam_up[0]), float(cam_up[1]), float(cam_up[2])
-                tan_half = math.tan(math.radians(max(5.0, min(110.0, float(fov_deg))) * 0.5))
-                asp = max(0.25, min(4.0, float(aspect)))
-                az0 = max(gz0, float(layers_dict[layer_nums[li0]]["z"]) - 1.0)
-                az1 = min(gz1, float(layers_dict[layer_nums[li1]]["z"]) + 0.5)
-                if az1 <= az0:
-                    az1 = az0 + 0.5
-
-                n_ray = 26
-                ndc_span = 1.22
-                ndc_step = (2.0 * ndc_span) / (n_ray - 1)
-                for iy in range(n_ray):
-                    ny = -ndc_span + iy * ndc_step
-                    sy = ny * tan_half
-                    for ix in range(n_ray):
-                        nx = -ndc_span + ix * ndc_step
-                        ray_r_ndc = math.sqrt(nx * nx + ny * ny)
-                        sx = nx * tan_half * asp
-                        rdx = cdx + crx * sx + cux * sy
-                        rdy = cdy + cry * sx + cuy * sy
-                        rdz = cdz + crz * sx + cuz * sy
-                        rl = math.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
-                        if rl < 1e-8:
-                            continue
-                        rdx /= rl
-                        rdy /= rl
-                        rdz /= rl
-
-                        # Intersect ray with active 3D AABB, starting at the camera cutaway plane so
-                        # clipped foreground bricks never waste high-res budget or block rays into the cutaway!
-                        near_start = max(0.0, float(cam_near or 0.0) - 2.0)
-                        tmin = near_start
-                        tmax = 1e9
-                        if abs(rdx) > 1e-8:
-                            t1 = (gx0 - cpx) / rdx
-                            t2 = (gx1 - cpx) / rdx
-                            if t1 > t2:
-                                t1, t2 = t2, t1
-                            if t1 > tmin:
-                                tmin = t1
-                            if t2 < tmax:
-                                tmax = t2
-                        elif cpx < gx0 or cpx > gx1:
-                            continue
-                        if abs(rdy) > 1e-8:
-                            t1 = (gy0 - cpy) / rdy
-                            t2 = (gy1 - cpy) / rdy
-                            if t1 > t2:
-                                t1, t2 = t2, t1
-                            if t1 > tmin:
-                                tmin = t1
-                            if t2 < tmax:
-                                tmax = t2
-                        elif cpy < gy0 or cpy > gy1:
-                            continue
-                        if abs(rdz) > 1e-8:
-                            t1 = (az0 - cpz) / rdz
-                            t2 = (az1 - cpz) / rdz
-                            if t1 > t2:
-                                t1, t2 = t2, t1
-                            if t1 > tmin:
-                                tmin = t1
-                            if t2 < tmax:
-                                tmax = t2
-                        elif cpz < az0 or cpz > az1:
-                            continue
-                        if tmin > tmax:
-                            continue
-
-                        t_cur = tmin + 1e-4
-                        px = cpx + rdx * t_cur
-                        py = cpy + rdy * t_cur
-                        pz = cpz + rdz * t_cur
-                        bx = max(0, min(gn - 1, int((px - gx0) * inv_x)))
-                        by = max(0, min(gn - 1, int((py - gy0) * inv_y)))
-                        bz = max(0, min(gn - 1, int((pz - gz0) * inv_z)))
-
-                        step_x = 1 if rdx > 0.0 else (-1 if rdx < 0.0 else 0)
-                        step_y = 1 if rdy > 0.0 else (-1 if rdy < 0.0 else 0)
-                        step_z = 1 if rdz > 0.0 else (-1 if rdz < 0.0 else 0)
-                        tdx = (bw / abs(rdx)) if step_x != 0 else 1e9
-                        tdy = (bh / abs(rdy)) if step_y != 0 else 1e9
-                        tdz = (bd / abs(rdz)) if step_z != 0 else 1e9
-                        if step_x > 0:
-                            tmx = t_cur + ((gx0 + (bx + 1) * bw) - px) / rdx
-                        elif step_x < 0:
-                            tmx = t_cur + ((gx0 + bx * bw) - px) / rdx
-                        else:
-                            tmx = 1e9
-                        if step_y > 0:
-                            tmy = t_cur + ((gy0 + (by + 1) * bh) - py) / rdy
-                        elif step_y < 0:
-                            tmy = t_cur + ((gy0 + by * bh) - py) / rdy
-                        else:
-                            tmy = 1e9
-                        if step_z > 0:
-                            tmz = t_cur + ((gz0 + (bz + 1) * bd) - pz) / rdz
-                        elif step_z < 0:
-                            tmz = t_cur + ((gz0 + bz * bd) - pz) / rdz
-                        else:
-                            tmz = 1e9
-
-                        cam_inside_box = (tmin <= near_start + 8.0)
-                        opaque_stop = 4.2 if cam_inside_box else 2.0
-                        deep_stop = 5.5
-                        opaque_depth = 0.0
-                        t_brick = t_cur
-                        for step_i in range(gn * 3 + 4):
-                            bid = (bz << 8) | (by << 4) | bx
-                            cnt_b, len_b, _ = _brick_stats(bid, bz)
-                            if cnt_b > 0:
-                                bucket = hit_bricks if opaque_depth < opaque_stop else deep_bricks
-                                prev = bucket.get(bid)
-                                if prev is None:
-                                    bucket[bid] = (t_brick, ray_r_ndc)
-                                else:
-                                    nd = t_brick if t_brick < prev[0] else prev[0]
-                                    nr = ray_r_ndc if ray_r_ndc < prev[1] else prev[1]
-                                    if nd != prev[0] or nr != prev[1]:
-                                        bucket[bid] = (nd, nr)
-                                # Universal physical density opacity (independent of part/support/infill labels!)
-                                if not (cam_inside_box and step_i == 0):
-                                    act_l = max(1, min(slab_li1[bz], li1) - max(slab_li0[bz], li0) + 1)
-                                    mm_per_layer = len_b / float(act_l)
-                                    brick_op = mm_per_layer / solid_ref_mm
-                                    if brick_op > 1.0:
-                                        brick_op = 1.0
-                                    opaque_depth += brick_op
-                                    if opaque_depth >= deep_stop:
-                                        break
-
-                            if tmx <= tmy and tmx <= tmz:
-                                t_brick = tmx
-                                bx += step_x
-                                if bx < 0 or bx >= gn or tmx > tmax:
-                                    break
-                                tmx += tdx
-                            elif tmy <= tmz:
-                                t_brick = tmy
-                                by += step_y
-                                if by < 0 or by >= gn or tmy > tmax:
-                                    break
-                                tmy += tdy
-                            else:
-                                t_brick = tmz
-                                bz += step_z
-                                if bz < 0 or bz >= gn or tmz > tmax:
-                                    break
-                                tmz += tdz
-            else:
-                # Legacy rectangular XY box fallback (used when no camera frustum vectors are provided)
-                bx0 = max(0, min(gn - 1, int((rx0 - gx0) * inv_x)))
-                bx1 = max(0, min(gn - 1, int((rx1 - gx0) * inv_x)))
-                by0 = max(0, min(gn - 1, int((ry0 - gy0) * inv_y)))
-                by1 = max(0, min(gn - 1, int((ry1 - gy0) * inv_y)))
-                for bz in range(bot_cut_bz, top_cut_bz + 1):
-                    for by in range(by0, by1 + 1):
-                        for bx in range(bx0, bx1 + 1):
-                            bid = (bz << 8) | (by << 4) | bx
-                            cnt_b, _, _ = _brick_stats(bid, bz)
-                            if cnt_b > 0:
-                                hit_bricks[bid] = _brick_cam_metrics(bx, by, bz)
-
-            # Close any single-brick interior holes on the same Z-slab so grazing curved surfaces never drop a brick
-            if hit_bricks:
-                adds = {}
-                for bid in list(hit_bricks.keys()):
-                    bx = bid & 15
-                    by = (bid >> 4) & 15
-                    bz = bid >> 8
-                    for dbx, dby in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                        nbx, nby = bx + dbx, by + dby
-                        if nbx < 0 or nbx >= gn or nby < 0 or nby >= gn:
-                            continue
-                        nbid = (bz << 8) | (nby << 4) | nbx
-                        if nbid in hit_bricks or nbid in adds:
-                            continue
-                        cnt_n, _, _ = _brick_stats(nbid, bz)
-                        if cnt_n <= 0:
-                            continue
-                        adj = 0
-                        for d2x, d2y in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                            ax, ay = nbx + d2x, nby + d2y
-                            if 0 <= ax < gn and 0 <= ay < gn:
-                                if ((bz << 8) | (ay << 4) | ax) in hit_bricks:
-                                    adj += 1
-                        if adj >= 2:
-                            adds[nbid] = _brick_cam_metrics(nbx, nby, bz)
-                hit_bricks.update(adds)
-
-            # ONE universal zoom-invariant screen-space foveal + proximity priority queue!
-            # Primary front bricks always go first; any unused segment budget automatically spills over
-            # into deeper bricks along the same screen rays (smoothing deep holes, shafts, and grazing walls!).
-            min_d_cam = min((bm[0] for bm in hit_bricks.values()), default=0.0)
-            depth_norm = max(35.0, min_d_cam * 0.45)
-
-            def _foveal_score(bm):
-                d_cam, r_ndc = bm
-                d_rel = max(0.0, d_cam - min_d_cam) / depth_norm
-                return r_ndc * 0.80 + d_rel * 0.65
-
-            ordered_primary = sorted(((bid, _foveal_score(bm), False) for bid, bm in hit_bricks.items()), key=lambda kv: kv[1])
-            ordered_deep = sorted(
-                ((bid, _foveal_score(bm), True) for bid, bm in deep_bricks.items() if bid not in hit_bricks),
-                key=lambda kv: kv[1],
-            )
-            ordered_bricks = ordered_primary + ordered_deep
-            primary_raw_segs = sum(_brick_stats(bid, bid >> 8)[0] for bid, _, _ in ordered_primary)
-            total_raw_segs = primary_raw_segs + sum(_brick_stats(bid, bid >> 8)[0] for bid, _, _ in ordered_deep)
-            all_fits_raw = total_raw_segs <= cap
-            fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc, _ in ordered_primary if fsc < 0.65)
-            tight_fovea = (not all_fits_raw) and (fovea_raw > int(cap * 0.85))
-
-            def _tol_for(fsc):
-                if all_fits_raw:
-                    return 0.0
-                if fsc < 0.65:
-                    return 0.012 if tight_fovea else 0.0
-                if fsc < 1.15:
-                    return 0.025
-                return 0.055
-
-            mask = bytearray(gn * gn * gn)
-            accepted_shell = 0
-            accepted_int = 0
-            layer_buckets = {}  # li -> [segs]
-            used_segs = 0
-            max_tol_used = 0.0
-            raw_matched = total_raw_segs
-
-            def _extract_brick_segs(bdict, li_lo, li_hi, tol):
-                out_map = {}
-                tot = 0
-                if bdict is None:
-                    return out_map, 0
-                for li_k, segs_k in bdict.items():
-                    if li_k < li_lo or li_k > li_hi:
-                        continue
-                    ss = _simplify_layer_segs(segs_k, tol, 4.0) if tol > 0.0 else segs_k
-                    if ss:
-                        out_map[li_k] = ss
-                        tot += len(ss)
-                return out_map, tot
-
-            # Single unified contiguous pass: every accepted brick upgrades ALL active features inside it together!
-            deep_cap = int(cap * 0.72)
-            for bid, fsc, is_deep in ordered_bricks:
-                if used_segs >= (deep_cap if is_deep else cap):
-                    break
-                bz = bid >> 8
-                tol = _tol_for(fsc)
-                sm, scnt = _extract_brick_segs(shell_bricks[bid], li0, li1, tol)
-                use_int = bool(include_interior or bz == 0)
-                if use_int:
-                    li_hi_i = li1 if include_interior else min(li1, 2)
-                    im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_i, tol) if li_hi_i >= li0 else ({}, 0)
-                else:
-                    im, icnt = {}, 0
-                btot = scnt + icnt
-                if btot <= 0:
-                    continue
-                lim = deep_cap if is_deep else cap
-                if accepted_shell and (used_segs + btot > lim):
-                    break
-                accepted_shell += 1
-                if icnt > 0:
-                    accepted_int += 1
-                mask[bid] = 255 if use_int else 128
-                if tol > max_tol_used:
-                    max_tol_used = tol
-                for li_k, ss in sm.items():
-                    dst = layer_buckets.get(li_k)
-                    if dst is None:
-                        layer_buckets[li_k] = list(ss)
-                    else:
-                        dst.extend(ss)
-                for li_k, ss in im.items():
-                    dst = layer_buckets.get(li_k)
-                    if dst is None:
-                        layer_buckets[li_k] = list(ss)
-                    else:
-                        dst.extend(ss)
-                used_segs += btot
-
-            per_layer = []
-            for li_k in sorted(layer_buckets.keys()):
-                segs_k = layer_buckets[li_k]
-                if segs_k:
-                    per_layer.append((li_k, layers_dict[layer_nums[li_k]], segs_k))
-
-            cnt = min(used_segs, cap)
-            truncated = False
-            patch_tol = max_tol_used
-            coords = bytearray(cnt * 16)
-            attrs = bytearray(cnt * 4)
-            dims = bytearray(cnt * 4)
-            env = bytearray(cnt * 4)
-            lay_idx = bytearray(cnt * 2)
-            pack_f4 = struct.Struct("<ffff").pack_into
-            pack_u2u2 = struct.Struct("<HH").pack_into
-            pack_u2 = struct.Struct("<H").pack_into
-
-            idx = 0
-            for li, ld, segs in per_layer:
-                lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-                for s in segs:
-                    if idx >= cnt:
-                        break
-                    pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
-                    fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-                    fil = max(0, min(255, int(s[SEG_FIL])))
-                    sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-                    fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-                    aoff = idx * 4
-                    attrs[aoff] = fi
-                    attrs[aoff + 1] = fil
-                    attrs[aoff + 2] = sp_u8
-                    attrs[aoff + 3] = fl_u8
-                    w_mm = s[SEG_W] or 0.42
-                    is_scarf = abs(s[SEG_DZ]) > 1e-4
-                    w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-                    if is_scarf:
-                        w_code |= 0x8000
-                    denom = w_mm * s[SEG_SPEED]
-                    h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
-                    if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                        phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-                    else:
-                        phys_h = max(0.06, min(0.80, lh_fallback))
-                    h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-                    zoff_u8 = 0
-                    if not is_scarf and len(s) > SEG_ZTOP:
-                        z_diff = ld["z"] - s[SEG_ZTOP]
-                        if z_diff > 0.004:
-                            zoff_u8 = min(255, int(round(z_diff * 200.0)))
-                    h_code = h_u8 | (zoff_u8 << 8)
-                    pack_u2u2(dims, idx * 4, w_code, h_code)
-                    t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-                    f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-                    pack_u2u2(env, idx * 4, t_code, f_code)
-                    pack_u2(lay_idx, idx * 2, li)
-                    idx += 1
-                if idx >= cnt:
-                    break
-
-            # Pad lay_idx to 4-byte boundary before appending 4096-byte 3D brick mask
-            lay_pad = b"\x00\x00" if ((cnt * 2) & 3) else b""
-            hdr = {
-                "count": cnt,
-                "raw_matched": raw_matched,
-                "truncated": truncated,
-                "tol_mm": round(patch_tol, 4),
-                "box": [round(rx0, 2), round(ry0, 2), round(rx1, 2), round(ry1, 2)],
-                "lmin": li0,
-                "lmax": li1,
-                "include_interior": bool(include_interior),
-                "has_mask": True,
-                "mask_grid": [gn, gn, gn],
-                "total_layers": n_layers,
-                "grid_bounds": [round(gx0, 3), round(gy0, 3), round(gz0, 3), round(gx1, 3), round(gy1, 3), round(gz1, 3)],
-                "bricks_hit": len(hit_bricks),
-                "bricks_shell": accepted_shell,
-                "bricks_int": accepted_int,
-                "ray_mode": bool(has_frustum),
-            }
-            hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
-            pad = (-len(hdr_bytes)) & 3
-            hdr_padded = hdr_bytes + (b" " * pad)
-            return (
-                struct.pack("<I", len(hdr_padded))
-                + hdr_padded
-                + bytes(coords)
-                + bytes(attrs)
-                + bytes(dims)
-                + bytes(env)
-                + bytes(lay_idx)
-                + lay_pad
-                + bytes(mask)
-            )
+        grid = self._ensure_region_grid(p)
+        return slice_stream.build_slice_region_3d_payload(
+            p, grid, x0, y0, x1, y1,
+            lmin=lmin, lmax=lmax, max_segs=max_segs,
+            include_interior=include_interior,
+            cam_pos=cam_pos, cam_dir=cam_dir, overlap_mm=overlap_mm,
+            cam_right=cam_right, cam_up=cam_up,
+            fov_deg=fov_deg, aspect=aspect, cam_near=cam_near,
+            ranges=ranges,
+        )
 
     def record_telemetry(self, payload):
         """Append client crash / WebGL / perf event to local JSONL ring log."""
@@ -3652,8 +2401,7 @@ class WorkspaceHub:
         for s in sessions:
             try:
                 s.flush_to_disk(wait=True)
-                with s._io_lock:
-                    s._save_history_locked()
+                s.save_history()
             except Exception as exc:
                 sys.stderr.write("[server] shutdown flush failed for %s: %s\n" % (s.working_path, exc))
         try:
@@ -4094,8 +2842,80 @@ class WorkspaceHub:
             if new_pid:
                 pin["plate_id"] = new_pid
 
+    def _plate_edit_bambu_cli_arrange(self, body):
+        """Run external Bambu Studio CLI arrange outside `self.lock` so state/HTTP stays responsive."""
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            pn = int(body.get("plate_num") or pl["plate_num"])
+            pl_id = pl["id"]
+            working_path = sess.working_path
+            work_dir = sess.work_dir
+            plates_before = len(self.plates)
+            rev_before = sess.revision
+
+        # Blocking disk flush + external CLI process runs strictly OUTSIDE self.lock
+        sess.flush_to_disk(wait=True)
+        in_tmp = os.path.join(work_dir, "cli_arrange_in_%s.3mf" % uuid.uuid4().hex[:8])
+        out_tmp = os.path.join(work_dir, "cli_arranged_%s.3mf" % uuid.uuid4().hex[:8])
+        try:
+            shutil.copy2(working_path, in_tmp)
+            gui_slicer.arrange_file(in_tmp, out_tmp)
+        except Exception:
+            for tmp_p in (in_tmp, out_tmp):
+                try:
+                    if os.path.isfile(tmp_p):
+                        os.remove(tmp_p)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                if os.path.isfile(in_tmp):
+                    os.remove(in_tmp)
+            except OSError:
+                pass
+
+        # Validate & commit under self.lock
+        try:
+            with self.lock:
+                if sess.revision != rev_before:
+                    raise RuntimeError("plate was modified while arrange was running; please retry")
+                sess.replace_working_file(out_tmp, label="Bambu CLI Arrange")
+                out_tmp = None
+                self._sync_plates_after_edit_locked(sess, preferred_plate_num=pn)
+                res = {
+                    "ok": True,
+                    "engine": "bambu_cli",
+                    "plates_before": plates_before,
+                    "plates_after": len(assembly.inspect_3mf_plates(sess.working_path)),
+                    "utilization_pct": 0,
+                    "revision": sess.revision,
+                    "can_undo": bool(sess.undo_stack),
+                    "can_redo": bool(sess.redo_stack),
+                }
+                edited_pids = [x["id"] for x in self.plates if x["file"] == sess.working_path]
+                if pl_id and pl_id not in edited_pids:
+                    edited_pids.append(pl_id)
+        finally:
+            if out_tmp and os.path.isfile(out_tmp):
+                try:
+                    os.remove(out_tmp)
+                except OSError:
+                    pass
+
+        for pid in edited_pids:
+            self.orchestrator.cancel_slice(plate_id=pid)
+        st = self.snapshot_state()
+        res["state"] = st
+        res["violations"] = self.get_plate_violations(st.get("active_plate_id"))
+        self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
+        return res
+
     def plate_edit(self, op, body):
         """Dispatch a non-destructive .3mf plate edit, broadcast updated state, and return result."""
+        if op == "consolidate" and str(body.get("engine") or "outline_2d") == "bambu_cli":
+            return self._plate_edit_bambu_cli_arrange(body)
         with self.lock:
             import copy as _copy
             pins_before_edit = _copy.deepcopy(self.state.get("pins") or [])
@@ -4276,95 +3096,79 @@ class WorkspaceHub:
                     sess = tgt_sess
                     pref_pn = tgt_pl["plate_num"]
             elif op == "consolidate":
-                engine = str(body.get("engine") or "outline_2d")
-                if engine == "bambu_cli":
-                    sess.flush_to_disk(wait=True)
-                    out_tmp = os.path.join(sess.work_dir, "cli_arranged.3mf")
-                    gui_slicer.arrange_file(sess.working_path, out_tmp)
-                    sess._push_undo("Bambu CLI Arrange")
-                    os.replace(out_tmp, sess.working_path)
-                    sess._xml_cache = None
-                    sess.revision += 1
-                    sess.geometry_rev += 1
-                    sess.layout_rev += 1
-                    res = {"ok": True, "engine": "bambu_cli", "plates_before": len(self.plates),
-                           "plates_after": len(assembly.inspect_3mf_plates(sess.working_path)),
-                           "utilization_pct": 0, "revision": sess.revision}
-                    pref_pn = pn
+                pids = body.get("plate_ids")
+                part_ids_filter = body.get("part_ids")
+                other_file_plates = [
+                    x for x in self.plates
+                    if x["file"] != sess.working_path and (not pids or x["id"] in set(pids))
+                ] if not part_ids_filter else []
+                total_before = len(self.plates) if not pids else len(pids)
+                if other_file_plates:
+                    # Cross-.3mf Consolidate: import selected other-file plates onto the anchored plate's working .3mf, then pack!
+                    same_file_pnums = [
+                        x["plate_num"] for x in self.plates
+                        if x["file"] == sess.working_path and x["id"] in set(pids)
+                    ] if pids else None
+                    if same_file_pnums is not None and pn not in same_file_pnums:
+                        same_file_pnums.append(pn)
+                    sess.push_file_undo("Consolidate across %d plates" % total_before)
+                    saved_others = []
+                    src_sessions_to_sync = []
+                    other_ids = {x["id"] for x in other_file_plates}
+                    for opl in other_file_plates:
+                        osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
+                        osess.flush_to_disk(wait=True)
+                        sess.import_from_3mf(
+                            osess.working_path, opl_ref["plate_num"], pn,
+                            auto_pack=False, push_undo=False,
+                            bed_mm=bed_mm, exclude_mm=excl_mm,
+                        )
+                        remaining_in_other = [
+                            x for x in self.plates
+                            if x["file"] == osess.working_path and x["id"] not in other_ids
+                        ]
+                        if remaining_in_other:
+                            osess.delete_plate(opl_ref["plate_num"])
+                            if osess not in src_sessions_to_sync:
+                                src_sessions_to_sync.append(osess)
+                        else:
+                            saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
+                    self.plates = [x for x in self.plates if x["id"] not in other_ids]
+                    for osess in src_sessions_to_sync:
+                        self._sync_plates_after_edit_locked(osess, preferred_plate_num=None)
+                    res = sess.consolidate(
+                        plate_nums=same_file_pnums,
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
+                    if len(sess.undo_stack) >= 2:
+                        sess.pop_undo_entry()
+                    self.cross_file_undo.append({
+                        "dst_wp": sess.working_path,
+                        "dst_rev": sess.revision,
+                        "src_sessions": src_sessions_to_sync,
+                        "restored_plates": saved_others,
+                    })
+                    res["plates_before"] = total_before
+                    pref_pn = (res.get("plate_nums") or [pn])[0]
                 else:
-                    pids = body.get("plate_ids")
-                    part_ids_filter = body.get("part_ids")
-                    other_file_plates = [
-                        x for x in self.plates
-                        if x["file"] != sess.working_path and (not pids or x["id"] in set(pids))
-                    ] if not part_ids_filter else []
-                    total_before = len(self.plates) if not pids else len(pids)
-                    if other_file_plates:
-                        # Cross-.3mf Consolidate: import selected other-file plates onto the anchored plate's working .3mf, then pack!
-                        same_file_pnums = [
-                            x["plate_num"] for x in self.plates
-                            if x["file"] == sess.working_path and x["id"] in set(pids)
-                        ] if pids else None
-                        if same_file_pnums is not None and pn not in same_file_pnums:
-                            same_file_pnums.append(pn)
-                        sess._push_undo("Consolidate across %d plates" % total_before)
-                        saved_others = []
-                        src_sessions_to_sync = []
-                        other_ids = {x["id"] for x in other_file_plates}
-                        for opl in other_file_plates:
-                            osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
-                            osess.flush_to_disk(wait=True)
-                            sess.import_from_3mf(
-                                osess.working_path, opl_ref["plate_num"], pn,
-                                auto_pack=False, push_undo=False,
-                                bed_mm=bed_mm, exclude_mm=excl_mm,
-                            )
-                            remaining_in_other = [
-                                x for x in self.plates
-                                if x["file"] == osess.working_path and x["id"] not in other_ids
-                            ]
-                            if remaining_in_other:
-                                osess.delete_plate(opl_ref["plate_num"])
-                                if osess not in src_sessions_to_sync:
-                                    src_sessions_to_sync.append(osess)
-                            else:
-                                saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
-                        self.plates = [x for x in self.plates if x["id"] not in other_ids]
-                        for osess in src_sessions_to_sync:
-                            self._sync_plates_after_edit_locked(osess, preferred_plate_num=None)
-                        res = sess.consolidate(
-                            plate_nums=same_file_pnums,
-                            spacing_mm=float(body.get("spacing_mm") or 4.0),
-                            add_brim=bool(body.get("add_brim", False)),
-                            auto_rotate=bool(body.get("auto_rotate", True)),
-                            split_by_material=bool(body.get("split_by_material", True)),
-                            split_by_color=bool(body.get("split_by_color", False)),
-                            bed_mm=bed_mm, exclude_mm=excl_mm,
-                        )
-                        # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
-                        if len(sess.undo_stack) >= 2:
-                            sess._cleanup_entry(sess.undo_stack.pop())
-                        self.cross_file_undo.append({
-                            "dst_wp": sess.working_path,
-                            "dst_rev": sess.revision,
-                            "src_sessions": src_sessions_to_sync,
-                            "restored_plates": saved_others,
-                        })
-                        res["plates_before"] = total_before
-                        pref_pn = (res.get("plate_nums") or [pn])[0]
-                    else:
-                        pnums = [x["plate_num"] for x in self.plates if x["file"] == sess.working_path and x["id"] in set(pids)] if pids else None
-                        res = sess.consolidate(
-                            plate_nums=pnums,
-                            part_ids=part_ids_filter,
-                            spacing_mm=float(body.get("spacing_mm") or 4.0),
-                            add_brim=bool(body.get("add_brim", False)),
-                            auto_rotate=bool(body.get("auto_rotate", True)),
-                            split_by_material=bool(body.get("split_by_material", True)),
-                            split_by_color=bool(body.get("split_by_color", False)),
-                            bed_mm=bed_mm, exclude_mm=excl_mm,
-                        )
-                        pref_pn = (res.get("plate_nums") or [pn])[0]
+                    pnums = [x["plate_num"] for x in self.plates if x["file"] == sess.working_path and x["id"] in set(pids)] if pids else None
+                    res = sess.consolidate(
+                        plate_nums=pnums,
+                        part_ids=part_ids_filter,
+                        spacing_mm=float(body.get("spacing_mm") or 4.0),
+                        add_brim=bool(body.get("add_brim", False)),
+                        auto_rotate=bool(body.get("auto_rotate", True)),
+                        split_by_material=bool(body.get("split_by_material", True)),
+                        split_by_color=bool(body.get("split_by_color", False)),
+                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    )
+                    pref_pn = (res.get("plate_nums") or [pn])[0]
             elif op == "autofix":
                 known_parts = self._known_parts_from_mesh(prev_mesh)
                 prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
@@ -4654,12 +3458,9 @@ class WorkspaceHub:
                 if plate_id else None
             ) or next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
             scope_key = (pl["id"] if pl is not None else plate_id) or plate_num
-            cur_active_key = self.orchestrator._active_slice_keys.get(scope_key)
-            if cur_active_key is None and scope_key != plate_num:
-                cur_active_key = self.orchestrator._active_slice_keys.get(plate_num)
             still_current = (
                 (not req_sig or cur_sig == req_sig)
-                and (not req_key or cur_active_key is None or cur_active_key == req_key)
+                and self.orchestrator.is_active_slice_key(scope_key, req_key, fallback_scope=plate_num)
             )
             if not still_current:
                 return False
@@ -4699,11 +3500,13 @@ class WorkspaceHub:
                     self._capture_active_plate_view_locked()
             return True
 
-    def _derive_canonical_mapping(self, pl, parts, printer_id):
-        """Derive the exact same AMS auto-matched mapping as Print Drawer so Sliced tab & Print share one slice_key."""
-        pr = self.printer_mgr.get(printer_id)
-        status = self.printer_mgr.get_status(pr, include_plug=False)
-        picks = self._manual_ams_picks.get(pl["id"] if pl else "") or {}
+    def _derive_canonical_mapping(self, pl, parts, printer_id, status=None):
+        """Derive the exact same AMS auto-matched mapping as Print Drawer (non-blocking cached status)."""
+        if status is None:
+            pr = self.printer_mgr.get(printer_id)
+            status = self.printer_mgr.get_status_cached(pr)
+        with self.lock:
+            picks = dict(self._manual_ams_picks.get(pl["id"] if pl else "") or {})
         seen_ext = {}
         for p in parts:
             if p.get("hidden") or p.get("parked"):
@@ -4787,7 +3590,7 @@ class WorkspaceHub:
             preempt=bool(body.get("preempt", False)),
         )
         if res.get("state") == "done" and res.get("cached"):
-            cached_pkg = self.orchestrator._slice_cache.get(skey)
+            cached_pkg = self.orchestrator.get_cached_slice(skey)
             if cached_pkg:
                 if self._publish_slice_result_if_current(f, pn, print_sig, skey, cached_pkg, plate_id=pl_id):
                     self.broadcast("loaded", self.snapshot_state())
@@ -4996,8 +3799,8 @@ class WorkspaceHub:
             arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
             if arch_path and os.path.isfile(arch_path):
                 try:
-                    plate_ops.validate_3mf_zip(arch_path)
-                except (plate_ops.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+                    threemf.validate_3mf_zip(arch_path)
+                except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
                     sys.stderr.write("[server] rejected unsafe archive %r: %s\n" % (aid, exc))
                     try:
                         os.remove(arch_path)
@@ -5115,143 +3918,16 @@ class WorkspaceHub:
 
     def _pack_slice_3d_for_parsed(self, p, mesh_bbox=None):
         """Pack an arbitrary parsed G-code dict into the standard s3d_v5_i16 binary payload for the Dashboard 3D view."""
-        try:
-            default_lh = float(p["config"].get("layer_height") or 0.2)
-        except (TypeError, ValueError):
-            default_lh = 0.2
         gfile = p.get("file") or ""
-        gsig = self._file_sig(gfile)
-        ab_sig = tuple(round(v, 1) for v in mesh_bbox) if mesh_bbox else None
-        s3d_disk_path = None
-        if gsig:
-            ck_raw = f"s3d_v5_i16|{gsig}|{p.get('plate') or 1}|{ab_sig}"
-            ck_h = hashlib.sha256(ck_raw.encode("utf-8")).hexdigest()[:20]
-            s3d_disk_path = os.path.join(self._slice_disk_cache_dir(), f"s3d_{ck_h}.v4.bin")
-            if os.path.isfile(s3d_disk_path) and os.path.getsize(s3d_disk_path) > 16:
-                try:
-                    with open(s3d_disk_path, "rb") as f:
-                        return f.read()
-                except OSError:
-                    pass
-        raw_seg_total = sum(
-            sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
-            for ln in p["layer_nums"]
+        blob, _ranges, _simplified = slice_stream.pack_slice_3d(
+            p,
+            mesh_bbox=mesh_bbox,
+            include_seams=False,
+            cache_dir=self._slice_disk_cache_dir(),
+            file_sig=self._file_sig(gfile),
+            save_disk_cache=False,
         )
-        # Keep dashboard 3D view snappy on mobile by capping simplified tolerance reasonably
-        if raw_seg_total > 1_500_000:
-            tol_mm, max_len = 0.12, 6.0
-        elif raw_seg_total > 350_000:
-            tol_mm, max_len = 0.06, 5.0
-        else:
-            tol_mm, max_len = 0.0, 5.0
-        layers_meta = []
-        filtered_layers = []
-        seg_total = 0
-        sp_lo, sp_hi = 1e9, 0.0
-        fl_lo, fl_hi = 1e9, 0.0
-        t_lo, t_hi = 1e9, 0.0
-        f_lo, f_hi = 1e9, 0.0
-        h_lo, h_hi = 1e9, 0.0
-        w_lo, w_hi = 1e9, 0.0
-        for ln in p["layer_nums"]:
-            ld = p["layers"][ln]
-            raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
-            segs = _simplify_layer_segs(raw_segs, tol_mm, max_len) if tol_mm > 0.0 else raw_segs
-            layers_meta.append({
-                "layer": ln,
-                "z": round(ld["z"], 3),
-                "height": round(ld["height"] or default_lh, 3),
-                "start": seg_total,
-                "count": len(segs),
-                "seam_start": 0,
-                "seam_count": 0,
-            })
-            filtered_layers.append((ld, segs))
-            seg_total += len(segs)
-            for s in segs:
-                sp, fl, tp, fn_v, w_v = s[SEG_SPEED], s[SEG_FLOW], s[SEG_TEMP], s[SEG_FAN], s[SEG_W] or 0.42
-                if sp > 0.01:
-                    sp_lo = min(sp_lo, sp); sp_hi = max(sp_hi, sp)
-                if fl > 0.01:
-                    fl_lo = min(fl_lo, fl); fl_hi = max(fl_hi, fl)
-                if tp > 0.1:
-                    t_lo = min(t_lo, tp); t_hi = max(t_hi, tp)
-                f_lo = min(f_lo, fn_v); f_hi = max(f_hi, fn_v)
-                w_lo = min(w_lo, w_v); w_hi = max(w_hi, w_v)
-        if sp_lo > sp_hi:
-            sp_lo, sp_hi = 10.0, 200.0
-        if fl_lo > fl_hi:
-            fl_lo, fl_hi = 1.0, 18.0
-        if t_lo > t_hi:
-            t_lo, t_hi = 190.0, 240.0
-        if f_lo > f_hi:
-            f_lo, f_hi = 0.0, 100.0
-        if w_lo > w_hi:
-            w_lo, w_hi = 0.35, 0.55
-        sp_span = max(1e-3, sp_hi - sp_lo)
-        fl_span = max(1e-3, fl_hi - fl_lo)
-        bb = p["bbox"]
-        coord_ox = round((bb[0] + bb[2]) * 0.5, 2)
-        coord_oy = round((bb[1] + bb[3]) * 0.5, 2)
-        coords = bytearray(seg_total * 8)
-        attrs = bytearray(seg_total * 4)
-        dims = bytearray(seg_total * 4)
-        env = bytearray(seg_total * 4)
-        pack_h4 = struct.Struct("<hhhh").pack_into
-        pack_u2u2 = struct.Struct("<HH").pack_into
-        idx = 0
-        for ld, segs in filtered_layers:
-            lh_fb = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-            for s in segs:
-                qx0 = max(-32767, min(32767, int(round((s[SEG_X0] - coord_ox) * 100.0))))
-                qy0 = max(-32767, min(32767, int(round((s[SEG_Y0] - coord_oy) * 100.0))))
-                qx1 = max(-32767, min(32767, int(round((s[SEG_X1] - coord_ox) * 100.0))))
-                qy1 = max(-32767, min(32767, int(round((s[SEG_Y1] - coord_oy) * 100.0))))
-                pack_h4(coords, idx * 8, qx0, qy0, qx1, qy1)
-                aoff = idx * 4
-                attrs[aoff] = FEAT_INDEX.get(s[SEG_FEAT], 255)
-                attrs[aoff + 1] = max(0, min(255, int(s[SEG_FIL])))
-                attrs[aoff + 2] = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-                attrs[aoff + 3] = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-                w_mm = s[SEG_W] or 0.42
-                w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-                denom = w_mm * s[SEG_SPEED]
-                phys_h = max(0.06, min(0.80, s[SEG_FLOW] / denom / 0.90)) if (denom > 1e-4 and s[SEG_FLOW] > 1e-4) else max(0.06, min(0.80, lh_fb))
-                h_lo = min(h_lo, phys_h); h_hi = max(h_hi, phys_h)
-                h_code = max(1, min(255, int(round(phys_h * 200.0))))
-                pack_u2u2(dims, idx * 4, w_code, h_code)
-                pack_u2u2(env, idx * 4, max(0, min(65535, int(round(s[SEG_TEMP] * 10.0)))), max(0, min(1000, int(round(s[SEG_FAN] * 10.0)))))
-                idx += 1
-        if h_lo > h_hi:
-            h_lo, h_hi = 0.08, 0.24
-        hdr = {
-            "layers": layers_meta,
-            "seg_total": seg_total,
-            "raw_seg_total": raw_seg_total,
-            "simplified": tol_mm > 0.0,
-            "simplify_tol_mm": tol_mm,
-            "coords_fmt": "i16_001",
-            "coord_origin": [coord_ox, coord_oy],
-            "has_open_shell": _has_open_shell_config(p.get("config")),
-            "seam_total": 0,
-            "bbox": [round(v, 2) for v in bb],
-            "align_offset": [0.0, 0.0],
-            "speed_range": [round(sp_lo, 1), round(sp_hi, 1)],
-            "flow_range": [round(fl_lo, 1), round(fl_hi, 1)],
-            "temp_range": [round(t_lo, 1), round(t_hi, 1)],
-            "fan_range": [round(f_lo, 1), round(f_hi, 1)],
-            "height_range": [round(h_lo, 3), round(h_hi, 3)],
-            "width_range": [round(w_lo, 2), round(w_hi, 2)],
-            "feat_names": FEAT_LIST,
-            "feat_colors": FEAT_HEX,
-            "filament_colours": p["config"].get("filament_colour") or ["#DCDCDC", "#50AFFF", "#FF9137", "#4BDC82"],
-            "filament_types": p["config"].get("filament_type") or [],
-            "filament_vendors": p["config"].get("filament_vendor") or [],
-        }
-        hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
-        pad = (-len(hdr_bytes)) & 3
-        hdr_padded = hdr_bytes + (b" " * pad)
-        return struct.pack("<I", len(hdr_padded)) + hdr_padded + bytes(coords) + bytes(attrs) + bytes(dims) + bytes(env)
+        return blob
 
     def get_printer_dashboard(self, printer_id=None):
         pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
@@ -5407,964 +4083,10 @@ class WorkspaceHub:
 HUB = WorkspaceHub()
 
 
-class _PayloadTooLargeError(Exception):
-    """Raised when an HTTP request body exceeds the configured size limit."""
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def handle(self):
-        try:
-            super().handle()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
-
-    def _accepts_gzip(self):
-        ae = self.headers.get("Accept-Encoding") or ""
-        return "gzip" in ae.lower()
-
-    def _send_json(self, code, obj, cache_control="no-store"):
-        body = json.dumps(obj, separators=(",", ":"), default=str).encode("utf-8")
-        use_gz = self._accepts_gzip() and len(body) > 8192
-        if use_gz:
-            body = gzip.compress(body, compresslevel=4)
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        if use_gz:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache_control)
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None, cache_control="no-store"):
-        use_gz = self._accepts_gzip() and (pre_gzip is not None or len(data) > 16384)
-        body = pre_gzip if (use_gz and pre_gzip is not None) else (gzip.compress(data, compresslevel=4) if use_gz else data)
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        if use_gz:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache_control)
-        self.end_headers()
-        self.wfile.write(body)
-
-    MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
-    MAX_UPLOAD_BODY_BYTES = 256 * 1024 * 1024
-
-    def _read_body(self, max_bytes=None):
-        self._body_read = True
-        raw_cl = self.headers.get("Content-Length")
-        if raw_cl is None or str(raw_cl).strip() == "":
-            n = 0
-        else:
-            try:
-                n = int(str(raw_cl).strip())
-            except ValueError:
-                raise ValueError("invalid Content-Length")
-            if n < 0:
-                raise ValueError("negative Content-Length")
-        limit = self.MAX_JSON_BODY_BYTES if max_bytes is None else int(max_bytes)
-        if n > limit:
-            self.close_connection = True
-            raise _PayloadTooLargeError("request body exceeds %d bytes limit" % limit)
-        return self.rfile.read(n) if n > 0 else b""
-
-    def _drain_unread_body(self):
-        if getattr(self, "_body_read", False):
-            return
-        self._body_read = True
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            n = 0
-        if n > 0:
-            if n <= 65536:
-                try:
-                    self.rfile.read(n)
-                except OSError:
-                    self.close_connection = True
-            else:
-                self.close_connection = True
-
-    def _read_json(self):
-        raw = self._read_body()
-        return json.loads(raw) if raw else {}
-
-    def _serve_video_range(self, file_path, head_only=False):
-        st = os.stat(file_path)
-        size = st.st_size
-        etag = '"%x-%x"' % (int(st.st_mtime), size)
-        rng = self.headers.get("Range")
-        start, end = 0, max(0, size - 1)
-        code = 200
-        if rng and rng.startswith("bytes="):
-            part = rng[6:].split(",")[0].strip()
-            s_str, _, e_str = part.partition("-")
-            try:
-                if s_str:
-                    start = int(s_str)
-                    end = int(e_str) if e_str else (size - 1)
-                elif e_str:
-                    length = int(e_str)
-                    start = max(0, size - length)
-                    end = size - 1
-                if start >= size or start < 0:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                end = max(start, min(end, size - 1))
-                code = 206
-            except ValueError:
-                start, end, code = 0, max(0, size - 1), 200
-        length = ((end - start) + 1) if size > 0 else 0
-        self.send_response(code)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        self.send_header("ETag", etag)
-        self.send_header("Last-Modified", self.date_time_string(st.st_mtime))
-        if code == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Cache-Control", "private, max-age=3600")
-        self.end_headers()
-        if head_only or length <= 0:
-            return
-        with open(file_path, "rb") as fh:
-            fh.seek(start)
-            rem = length
-            while rem > 0:
-                chunk = fh.read(min(65536, rem))
-                if not chunk:
-                    break
-                try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    self.close_connection = True
-                    break
-                rem -= len(chunk)
-
-    def do_HEAD(self):
-        u = urllib.parse.urlsplit(self.path)
-        p = u.path
-        if p.startswith("/api/videos/") and p.endswith(".mp4"):
-            rel = p[len("/api/videos/"):-len(".mp4")]
-            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
-            if len(parts_v) == 2:
-                fpath = HUB.video_mgr.resolve_clip_path(parts_v[0], parts_v[1])
-                if fpath:
-                    self._serve_video_range(fpath, head_only=True)
-                    return
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        if p.startswith("/api/videos/") and p.endswith(".jpg"):
-            rel = p[len("/api/videos/"):-len(".jpg")]
-            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
-            if len(parts_v) == 2:
-                fpath = HUB.video_mgr.resolve_poster_path(parts_v[0], parts_v[1])
-                if fpath:
-                    st = os.stat(fpath)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(st.st_size))
-                    self.send_header("Cache-Control", "private, max-age=3600")
-                    self.end_headers()
-                    return
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def _proxy_camera_stream(self, pr):
-        url = HUB.printer_mgr.camera_stream_url(pr)
-        if not url:
-            self._send_json(404, {"ok": False, "error": "camera stream unavailable"})
-            return
-        try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                ctype = resp.headers.get("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Accel-Buffering", "no")
-                self.end_headers()
-                while True:
-                    chunk = resp.read(16384)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            try:
-                self._send_json(502, {"ok": False, "error": str(e)[:160]})
-            except Exception:
-                pass
-        self.close_connection = True
-
-    def _serve_static(self, rel_path):
-        rel = rel_path.lstrip("/") or "index.html"
-        web_root = os.path.realpath(WEB_DIR)
-        target = os.path.realpath(os.path.join(web_root, rel))
-        try:
-            in_root = os.path.commonpath([web_root, target]) == web_root
-        except ValueError:
-            in_root = False
-        if not in_root or not os.path.isfile(target):
-            self._send_json(404, {"ok": False, "error": "not found"})
-            return
-        ctype, _ = mimetypes.guess_type(target)
-        if target.endswith(".js"):
-            ctype = "application/javascript; charset=utf-8"
-        elif target.endswith(".css"):
-            ctype = "text/css; charset=utf-8"
-        elif target.endswith(".html"):
-            ctype = "text/html; charset=utf-8"
-        elif target.endswith(".webmanifest"):
-            ctype = "application/manifest+json; charset=utf-8"
-        self._send_bytes(200, open(target, "rb").read(), ctype or "application/octet-stream")
-
-    def do_GET(self):
-        u = urllib.parse.urlsplit(self.path)
-        p = u.path
-        qs = urllib.parse.parse_qs(u.query)
-
-        if p == "/health":
-            st = HUB.snapshot_state()
-            self._send_json(200, {"ok": True, "pid": os.getpid(), "clients": st["clients"],
-                                  "mode": st["mode"], "file": st["file"]})
-            return
-        if p == "/api/state":
-            self._send_json(200, HUB.snapshot_state())
-            return
-        if p == "/api/events":
-            q = HUB.subscribe()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            try:
-                init = "event: state\ndata: %s\n\n" % json.dumps(HUB.snapshot_state(), separators=(",", ":"))
-                self.wfile.write(init.encode("utf-8"))
-                self.wfile.flush()
-                while True:
-                    try:
-                        msg = q.get(timeout=15)
-                        self.wfile.write(msg.encode("utf-8"))
-                    except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                HUB.unsubscribe(q)
-            return
-        if p == "/api/slice/meta":
-            pl_q = qs.get("plate_id", [None])[0]
-            meta = HUB.slice_meta(plate_id=pl_q)
-            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no slice loaded"}, cache_control=cc)
-            return
-        if p == "/api/slice/3d":
-            pl_q = qs.get("plate_id", [None])[0]
-            buf = HUB.slice_3d_payload(plate_id=pl_q)
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "no slice loaded"})
-            else:
-                gz_buf = getattr(HUB, "_slice_3d_gz_cache", None)
-                if getattr(HUB, "_slice_3d_gz_src", None) is not buf:
-                    gz_buf = gzip.compress(buf, compresslevel=4)
-                    HUB._slice_3d_gz_src = buf
-                    HUB._slice_3d_gz_cache = gz_buf
-                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
-                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf, cache_control=cc)
-            return
-        if p == "/api/telemetry/recent":
-            lim = int(qs.get("limit", ["50"])[0] or 50)
-            self._send_json(200, {"ok": True, "events": HUB.recent_telemetry(limit=lim)})
-            return
-        if p == "/api/slice/region":
-            try:
-                rx0 = float(qs.get("x0", ["0"])[0])
-                ry0 = float(qs.get("y0", ["0"])[0])
-                rx1 = float(qs.get("x1", ["256"])[0])
-                ry1 = float(qs.get("y1", ["256"])[0])
-                lmin = int(qs.get("lmin", ["0"])[0])
-                lmax = int(qs.get("lmax", ["999999"])[0])
-                max_segs = int(qs.get("max_segs", ["240000"])[0])
-                inc_int = (qs.get("interior", ["1"])[0] not in ("0", "false", "no"))
-                cam_pos = None
-                cam_dir = None
-                cam_right = None
-                cam_up = None
-                fov_deg = None
-                aspect = None
-                if "cx" in qs and "cy" in qs and "cz" in qs:
-                    cam_pos = (float(qs["cx"][0]), float(qs["cy"][0]), float(qs["cz"][0]))
-                if "dx" in qs and "dy" in qs and "dz" in qs:
-                    cam_dir = (float(qs["dx"][0]), float(qs["dy"][0]), float(qs["dz"][0]))
-                if "rx" in qs and "ry" in qs and "rz" in qs:
-                    cam_right = (float(qs["rx"][0]), float(qs["ry"][0]), float(qs["rz"][0]))
-                if "ux" in qs and "uy" in qs and "uz" in qs:
-                    cam_up = (float(qs["ux"][0]), float(qs["uy"][0]), float(qs["uz"][0]))
-                if "fov" in qs:
-                    fov_deg = float(qs["fov"][0])
-                if "asp" in qs:
-                    aspect = float(qs["asp"][0])
-                cam_near = float(qs.get("near", ["0"])[0])
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "invalid region parameters"})
-                return
-            buf = HUB.slice_region_3d_payload(
-                rx0, ry0, rx1, ry1, lmin, lmax,
-                max_segs=max_segs, include_interior=inc_int,
-                cam_pos=cam_pos, cam_dir=cam_dir,
-                cam_right=cam_right, cam_up=cam_up,
-                fov_deg=fov_deg, aspect=aspect, cam_near=cam_near,
-            )
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "no slice loaded"})
-            else:
-                self._send_bytes(200, buf, "application/octet-stream")
-            return
-        if p.startswith("/api/slice/layer/") and p.endswith("/3d"):
-            mid = p[len("/api/slice/layer/"):-len("/3d")]
-            try:
-                ln = int(mid)
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "invalid layer number"})
-                return
-            buf = HUB.slice_layer_3d_payload(ln)
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "layer not found"})
-            else:
-                self._send_bytes(200, buf, "application/octet-stream")
-            return
-        if p.startswith("/api/slice/layer/") and p.endswith("/gcode"):
-            mid = p[len("/api/slice/layer/"):-len("/gcode")]
-            try:
-                ln = int(mid)
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "invalid layer number"})
-                return
-            data = HUB.slice_layer_gcode(ln)
-            self._send_json(200 if data else 404, data or {"ok": False, "error": "layer gcode not found"})
-            return
-        if p.startswith("/api/slice/layer/"):
-            try:
-                ln = int(p.rsplit("/", 1)[-1])
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "invalid layer number"})
-                return
-            inc_supp = (qs.get("support", ["0"])[0] in ("1", "true", "yes"))
-            data = HUB.slice_layer_payload(ln, include_support=inc_supp)
-            self._send_json(200 if data else 404, data or {"ok": False, "error": "layer not found"})
-            return
-        if p == "/api/projects/recent":
-            self._send_json(200, HUB.list_recent_projects())
-            return
-        if p == "/api/fs/list":
-            raw_path = qs.get("path", [None])[0]
-            try:
-                self._send_json(200, HUB.fs_list(raw_path))
-            except (FileNotFoundError, ValueError) as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
-            return
-        if p == "/api/fs/favorites":
-            with HUB.lock:
-                favs = [dict(f) for f in HUB.favorite_folders[:HUB.MAX_FAVORITE_FOLDERS]]
-            self._send_json(200, {"ok": True, "favorites": favs, "max_favorites": HUB.MAX_FAVORITE_FOLDERS})
-            return
-        if p == "/api/assembly/meta":
-            meta = HUB.assembly_meta()
-            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"}, cache_control=cc)
-            return
-        if p.startswith("/api/assembly/mesh/"):
-            pid = urllib.parse.unquote(p[len("/api/assembly/mesh/"):])
-            buf = HUB.assembly_buffer(pid)
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "part buffer not found"})
-            else:
-                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
-                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf), cache_control=cc)
-            return
-        if p == "/api/print/meta":
-            pl_q = qs.get("plate_id", [None])[0]
-            meta = HUB.print_meta(plate_id=pl_q)
-            cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
-            self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no print plate mesh loaded"}, cache_control=cc)
-            return
-        if p.startswith("/api/print/mesh/"):
-            pid = urllib.parse.unquote(p[len("/api/print/mesh/"):])
-            pl_q = qs.get("plate_id", [None])[0]
-            buf = HUB.print_buffer(pid, plate_id=pl_q)
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "plate mesh buffer not found"})
-            else:
-                cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
-                self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf), cache_control=cc)
-            return
-        if p.startswith("/api/plates/") and p.endswith("/thumb"):
-            pl_id = urllib.parse.unquote(p[len("/api/plates/"):-len("/thumb")])
-            png = HUB.plate_thumb(pl_id)
-            if png is None:
-                self._send_json(404, {"ok": False, "error": "thumbnail not found"})
-            else:
-                cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
-                self._send_bytes(200, png, "image/png", cache_control=cc)
-            return
-        if p == "/api/assembly/gltf":
-            meta = HUB.assembly_meta()
-            if not meta or meta["format"] != "gltf":
-                self._send_json(404, {"ok": False, "error": "no gltf loaded"})
-                return
-            ctype = "model/gltf-binary" if meta["file"].lower().endswith(".glb") else "model/gltf+json"
-            self._send_bytes(200, open(meta["file"], "rb").read(), ctype)
-            return
-        if p == "/api/filaments":
-            refresh = (qs.get("refresh", ["0"])[0] == "1")
-            cat = HUB.get_catalog(refresh=refresh)
-            self._send_json(200, {
-                "ok": True,
-                "ams": filaments.load_ams_spools(),
-                "my_spools": filaments.load_my_spools(),
-                "catalog": cat,
-            })
-            return
-        if p == "/api/filaments/profiles":
-            mat = (qs.get("material", ["ALL"])[0] or "ALL")
-            profs = filaments.load_bambu_profiles(material=mat)
-            slim = [
-                {k: v for k, v in pr.items() if k != "resolved"}
-                for pr in profs
-            ]
-            self._send_json(200, {"ok": True, "material": mat, "count": len(slim), "profiles": slim})
-            return
-        if p == "/api/plates/violations":
-            pl_id = (qs.get("plate_id", [""])[0] or None)
-            self._send_json(200, {"ok": True, "violations": HUB.get_plate_violations(pl_id)})
-            return
-        if p == "/api/printers":
-            self._send_json(200, {
-                "ok": True,
-                "selected_printer_id": HUB.orchestrator.selected_printer_id,
-                "owned_wake_printers": sorted(HUB.orchestrator.owned_wake_printers),
-                "printers": HUB.printer_mgr.list_public(),
-            })
-            return
-        if p.startswith("/api/printers/") and p.endswith("/status"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/status")])
-            pr = HUB.printer_mgr.get(pr_id)
-            st = HUB.printer_mgr.get_status(pr, include_plug=True)
-            job = HUB.orchestrator.reconcile_job_with_status(pr["id"], st)
-            self._send_json(200, {"ok": True, "status": st, "job": job})
-            return
-        if p.startswith("/api/printers/") and p.endswith("/dashboard"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/dashboard")])
-            self._send_json(200, HUB.get_printer_dashboard(pr_id))
-            return
-        if p.startswith("/api/printers/") and p.endswith("/camera/snapshot"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/snapshot")])
-            pr = HUB.printer_mgr.get(pr_id)
-            jpg, stamp = HUB.printer_mgr.fetch_camera_snapshot(pr)
-            if not jpg:
-                self._send_json(404, {"ok": False, "error": "no camera frame"})
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(jpg)))
-            if stamp:
-                self.send_header("X-Camera-Timestamp", str(stamp))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(jpg)
-            return
-        if p.startswith("/api/printers/") and p.endswith("/camera/stream"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/camera/stream")])
-            pr = HUB.printer_mgr.get(pr_id)
-            self._proxy_camera_stream(pr)
-            return
-        if p.startswith("/api/printers/") and p.endswith("/active-slice3d"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-slice3d")])
-            blob = HUB.get_active_print_3d(pr_id, kind="slice3d")
-            if blob is None:
-                self._send_json(404, {"ok": False, "error": "no active print slice3d"})
-                return
-            self._send_bytes(200, blob, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(blob))
-            return
-        if p.startswith("/api/printers/") and p.endswith("/active-mesh"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-mesh")])
-            meta = HUB.get_active_print_3d(pr_id, kind="mesh_meta")
-            if meta is None:
-                self._send_json(404, {"ok": False, "error": "no active print mesh"})
-                return
-            self._send_json(200, meta)
-            return
-        if p.startswith("/api/printers/") and "/active-mesh-part/" in p:
-            head, pid_enc = p.split("/active-mesh-part/", 1)
-            pr_id = urllib.parse.unquote(head[len("/api/printers/"):])
-            part_id = urllib.parse.unquote(pid_enc)
-            buf = HUB.get_active_print_3d(pr_id, kind="mesh_part", part_id=part_id)
-            if buf is None:
-                self._send_json(404, {"ok": False, "error": "no active print mesh part"})
-                return
-            self._send_bytes(200, buf, "application/octet-stream", pre_gzip=HUB.get_pre_gzip(buf))
-            return
-        if p.startswith("/api/printers/") and p.endswith("/auto-power"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
-            self._send_json(200, {"ok": True, "auto_power": HUB.auto_power.get_state(pr_id)})
-            return
-        if p.startswith("/api/printers/") and p.endswith("/videos"):
-            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/videos")])
-            self._send_json(200, {
-                "ok": True,
-                "video": HUB.video_mgr.get_status(pr_id),
-                "clips": HUB.video_mgr.list_clips(pr_id, limit=20),
-            })
-            return
-        if p == "/api/printers/overview":
-            pr_list = []
-            for pr in HUB.printer_mgr.printers:
-                st = HUB.printer_mgr.get_status(pr, include_plug=True)
-                pr_list.append({
-                    "id": pr["id"],
-                    "name": pr["name"],
-                    "model": pr.get("model") or "P1S",
-                    "asset": pr.get("asset") or "printer-p1s.png",
-                    "connected": bool(st.get("connected")),
-                    "state": st.get("state") or "UNKNOWN",
-                    "stage_label": st.get("stage_label") or "",
-                    "progress": st.get("progress"),
-                    "busy": bool(st.get("busy")),
-                    "drying": bool(st.get("drying")),
-                    "plug_state": st.get("plug_state") or "UNKNOWN",
-                    "subtask_name": st.get("subtask_name") or "",
-                })
-            hist_count = len(HUB.video_mgr.list_history(limit=200))
-            with HUB.orchestrator.lock:
-                has_active_job = any(
-                    str(j.get("state") or "") in print_pipeline.NON_TERMINAL_STATES
-                    for j in HUB.orchestrator.jobs.values()
-                )
-            self._send_json(200, {
-                "ok": True,
-                "selected_printer_id": HUB.orchestrator.selected_printer_id,
-                "printers": pr_list,
-                "history_count": hist_count,
-                "has_active_job": has_active_job,
-            })
-            return
-        if p == "/api/history":
-            pr_f = (qs.get("printer_id", [""])[0] or None)
-            kind_f = (qs.get("kind", [""])[0] or None)
-            try:
-                lim = max(1, min(200, int(qs.get("limit", ["50"])[0])))
-            except ValueError:
-                lim = 50
-            items = HUB.video_mgr.list_history(printer_id=pr_f, kind=kind_f, limit=lim)
-            self._send_json(200, {
-                "ok": True,
-                "items": items,
-                "printers": HUB.printer_mgr.list_public(),
-                "total": len(items),
-            })
-            return
-        if p.startswith("/api/history/"):
-            rel = p[len("/api/history/"):]
-            parts_h = [urllib.parse.unquote(x) for x in rel.split("/") if x]
-            if len(parts_h) == 2:
-                detail = HUB.video_mgr.get_history_detail(parts_h[0], parts_h[1])
-                if detail:
-                    self._send_json(200, {"ok": True, "item": detail})
-                    return
-            self._send_json(404, {"ok": False, "error": "history item not found"})
-            return
-        if p.startswith("/api/videos/") and p.endswith(".jpg"):
-            rel = p[len("/api/videos/"):-len(".jpg")]
-            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
-            if len(parts_v) == 2:
-                fpath = HUB.video_mgr.resolve_poster_path(parts_v[0], parts_v[1])
-                if fpath:
-                    self._send_bytes(200, open(fpath, "rb").read(), "image/jpeg", cache_control="private, max-age=3600")
-                    return
-            self._send_json(404, {"ok": False, "error": "poster not found"})
-            return
-        if p.startswith("/api/videos/") and p.endswith(".mp4"):
-            rel = p[len("/api/videos/"):-len(".mp4")]
-            parts_v = [urllib.parse.unquote(x) for x in rel.split("/") if x]
-            if len(parts_v) == 2:
-                fpath = HUB.video_mgr.resolve_clip_path(parts_v[0], parts_v[1])
-                if fpath:
-                    self._serve_video_range(fpath)
-                    return
-            self._send_json(404, {"ok": False, "error": "video clip not found"})
-            return
-        if p == "/api/print/context":
-            pl_id = (qs.get("plate_id", [""])[0] or None)
-            pr_id = (qs.get("printer_id", [""])[0] or None)
-            self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=pr_id))
-            return
-        if p == "/api/print/job":
-            pr_id = (qs.get("printer_id", [""])[0] or None)
-            self._send_json(200, {"ok": True, "job": HUB.orchestrator.get_job(pr_id)})
-            return
-        self._serve_static(p)
-
-    def do_POST(self):
-        self._body_read = False
-        u = urllib.parse.urlsplit(self.path)
-        p = u.path
-        qs = urllib.parse.parse_qs(u.query)
-
-        try:
-            if p == "/api/telemetry":
-                self._send_json(200, HUB.record_telemetry(self._read_json()))
-                return
-            if p == "/api/open":
-                body = self._read_json()
-                st = HUB.open_file(
-                    body["file"], mode=body.get("mode"), plate=body.get("plate"),
-                    world=body.get("world"), append_plate=bool(body.get("append_plate")),
-                )
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/projects/open":
-                body = self._read_json()
-                st = HUB.open_file(
-                    body["path"],
-                    world=body.get("world") or "print",
-                    append_plate=bool(body.get("append", True)),
-                    resume_working=bool(body.get("resume_working", True)),
-                )
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/projects/close":
-                body = self._read_json()
-                self._send_json(200, HUB.close_project(body.get("project_id")))
-                return
-            if p == "/api/projects/revert":
-                body = self._read_json()
-                self._send_json(200, HUB.revert_project(body.get("project_id")))
-                return
-            if p == "/api/projects/rename":
-                body = self._read_json()
-                self._send_json(200, HUB.rename_project(body.get("project_id"), body.get("name")))
-                return
-            if p == "/api/fs/favorites":
-                body = self._read_json()
-                self._send_json(200, HUB.fs_add_favorite(body.get("path"), label=body.get("label")))
-                return
-            if p == "/api/plates/select":
-                body = self._read_json()
-                st = HUB.select_plate(body["plate_id"])
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/plates/transform":
-                self._send_json(200, HUB.plate_edit("transform", self._read_json()))
-                return
-            if p == "/api/plates/duplicate":
-                self._send_json(200, HUB.plate_edit("duplicate", self._read_json()))
-                return
-            if p == "/api/plates/move-parts":
-                self._send_json(200, HUB.plate_edit("move_parts", self._read_json()))
-                return
-            if p == "/api/plates/parts/visibility":
-                self._send_json(200, HUB.plate_edit("visibility", self._read_json()))
-                return
-            if p == "/api/plates/parts/delete":
-                self._send_json(200, HUB.plate_edit("delete_parts", self._read_json()))
-                return
-            if p == "/api/plates/create":
-                self._send_json(200, HUB.plate_edit("create_plate", self._read_json()))
-                return
-            if p == "/api/plates/delete-bulk":
-                body = self._read_json()
-                self._send_json(200, HUB.remove_plates(body.get("plate_ids") or []))
-                return
-            if p == "/api/plates/merge":
-                self._send_json(200, HUB.plate_edit("merge", self._read_json()))
-                return
-            if p == "/api/plates/consolidate":
-                self._send_json(200, HUB.plate_edit("consolidate", self._read_json()))
-                return
-            if p == "/api/plates/autofix":
-                self._send_json(200, HUB.plate_edit("autofix", self._read_json()))
-                return
-            if p == "/api/plates/bed-type":
-                self._send_json(200, HUB.plate_edit("bed_type", self._read_json()))
-                return
-            if p == "/api/plates/undo":
-                self._send_json(200, HUB.plate_edit("undo", self._read_json()))
-                return
-            if p == "/api/plates/redo":
-                self._send_json(200, HUB.plate_edit("redo", self._read_json()))
-                return
-            if p == "/api/plates/flush":
-                body = self._read_json()
-                try:
-                    self._send_json(200, HUB.flush_plate(body.get("plate_id")))
-                except Exception as exc:
-                    st = HUB.snapshot_state()
-                    self._send_json(500, {"ok": False, "error": str(exc), "save_status": st.get("save_status"), "state": st})
-                return
-            if p == "/api/slice/run":
-                self._send_json(200, HUB.start_background_slice(self._read_json()))
-                return
-            if p == "/api/slice/cancel":
-                body = self._read_json()
-                self._send_json(200, HUB.orchestrator.cancel_slice(
-                    plate_id=body.get("plate_id"),
-                    cancel_all=bool(body.get("all", False)),
-                ))
-                return
-            if p == "/api/slice/prioritize":
-                body = self._read_json()
-                self._send_json(200, HUB.orchestrator.prioritize_slice(body.get("plate_id")))
-                return
-            if p == "/api/print/start":
-                self._send_json(200, HUB.start_print_job(self._read_json()))
-                return
-            if p == "/api/print/cancel":
-                body = self._read_json()
-                self._send_json(200, HUB.orchestrator.cancel_print(body.get("printer_id")))
-                return
-            if p == "/api/print/dismiss":
-                body = self._read_json()
-                self._send_json(200, HUB.orchestrator.dismiss_job(body.get("printer_id")))
-                return
-            if p == "/api/print/manual-pick":
-                body = self._read_json()
-                pl_id = body.get("plate_id") or HUB.state.get("active_plate_id") or ""
-                with HUB.lock:
-                    HUB._manual_ams_picks.setdefault(pl_id, {})[str(body["model_idx"])] = str(body["slot"]).upper()
-                self._send_json(200, HUB.get_print_context(plate_id=pl_id, printer_id=body.get("printer_id")))
-                return
-            if p.startswith("/api/printers/") and p.endswith("/wake"):
-                self._read_json()
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/wake")])
-                self._send_json(200, HUB.orchestrator.wake_printer(pr_id))
-                return
-            if p.startswith("/api/printers/") and p.endswith("/select"):
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/select")])
-                body = self._read_json()
-                self._send_json(200, HUB.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True))))
-                return
-            if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):
-                self._read_json()
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/cycle-plug")])
-                self._send_json(200, HUB.orchestrator.cycle_plug(pr_id))
-                return
-            if p.startswith("/api/printers/") and p.endswith("/control"):
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/control")])
-                self._send_json(200, HUB.control_printer(pr_id, self._read_json()))
-                return
-            if p.startswith("/api/printers/") and p.endswith("/auto-power"):
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
-                self._send_json(200, {"ok": True, "auto_power": HUB.auto_power.configure(pr_id, self._read_json())})
-                return
-            if p.startswith("/api/printers/") and p.endswith("/video/config"):
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/video/config")])
-                body = self._read_json()
-                self._send_json(200, {"ok": True, "video": HUB.video_mgr.set_mode(pr_id, body.get("mode"))})
-                return
-            if p.startswith("/api/printers/") and p.endswith("/ams/override"):
-                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
-                body = self._read_json()
-                slot = body["slot"]
-                ov = filaments.save_ams_override(pr_id, slot, {
-                    "profile_id": body.get("profile_id"),
-                    "profile_name": body.get("profile_name"),
-                    "material": body.get("material"),
-                    "color_hex": body.get("color_hex"),
-                    "name": body.get("name"),
-                })
-                sync_res = None
-                if body.get("sync_printer") and not body.get("is_rfid"):
-                    pr = HUB.printer_mgr.get(pr_id)
-                    sync_res = HUB.printer_mgr.ams_set_best_effort(
-                        pr, slot, color_hex=body.get("color_hex"), preset=body.get("profile_name")
-                    )
-                self._send_json(200, {"ok": True, "override": ov, "sync": sync_res})
-                return
-            if p == "/api/upload":
-                raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "dropped.3mf")
-                safe_name = os.path.basename(raw_name.replace("\\", "/")).strip() or "dropped.3mf"
-                ext = os.path.splitext(safe_name)[1].lower()
-                if ext not in (".3mf", ".stl", ".obj", ".glb", ".gltf"):
-                    self._send_json(400, {"ok": False, "error": "unsupported file type: %s" % (ext or safe_name)})
-                    return
-                data = self._read_body(max_bytes=self.MAX_UPLOAD_BODY_BYTES)
-                if not data:
-                    self._send_json(400, {"ok": False, "error": "empty upload"})
-                    return
-                up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bam-agent")
-                up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads")
-                os.makedirs(up_dir, exist_ok=True)
-                dest = os.path.join(up_dir, safe_name)
-                with open(dest, "wb") as f:
-                    f.write(data)
-                if ext == ".3mf":
-                    try:
-                        plate_ops.validate_3mf_zip(dest)
-                    except plate_ops.Unsafe3MFError:
-                        try:
-                            os.remove(dest)
-                        except OSError:
-                            pass
-                        raise
-                req_world = (self.headers.get("X-World") or "").strip().lower() or None
-                append_pl = (self.headers.get("X-Append-Plate") or "").strip().lower() in ("1", "true", "yes")
-                st = HUB.open_file(dest, world=req_world, append_plate=append_pl)
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/state":
-                body = self._read_json()
-                src = body.pop("source", "agent")
-                st = HUB.update_state(body, source=src)
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/focus":
-                body = self._read_json()
-                st = HUB.focus_view(body)
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if p == "/api/pins":
-                body = self._read_json()
-                pin = HUB.add_pin(body)
-                self._send_json(200, {"ok": True, "pin": pin, "state": HUB.snapshot_state()})
-                return
-            if p.startswith("/api/pins/"):
-                pid = urllib.parse.unquote(p.rsplit("/", 1)[-1])
-                body = self._read_json()
-                pin, st = HUB.update_pin(pid, body)
-                if pin is None:
-                    self._send_json(404, {"ok": False, "error": "pin not found"})
-                    return
-                self._send_json(200, {"ok": True, "pin": pin, "state": st})
-                return
-            if p == "/api/snapshot":
-                cid = self.headers.get("X-Capture-Id") or (qs.get("id", [""])[0])
-                png = self._read_body()
-                HUB.submit_snapshot(cid, png)
-                self._send_json(200, {"ok": True, "bytes": len(png)})
-                return
-            if p == "/api/see":
-                body = self._read_json()
-                timeout_s = float(body.get("timeout_s") or 4.0)
-                png, st, src = HUB.request_live_capture(timeout_s=timeout_s)
-                if png is None:
-                    self._send_json(409, {"ok": False, "error": "no browser tab connected and no slice loaded for fallback",
-                                          "source": src, "state": st})
-                    return
-                out_path = body.get("out_path")
-                if out_path:
-                    ap = os.path.abspath(os.path.expanduser(out_path))
-                    os.makedirs(os.path.dirname(ap) or ".", exist_ok=True)
-                    with open(ap, "wb") as f:
-                        f.write(png)
-                    self._send_json(200, {"ok": True, "image": ap, "bytes": len(png), "source": src, "state": st})
-                else:
-                    self._send_json(200, {
-                        "ok": True,
-                        "png_b64": base64.b64encode(png).decode("ascii"),
-                        "bytes": len(png),
-                        "source": src,
-                        "state": st,
-                    })
-                return
-            if p == "/api/filaments/spools":
-                body = self._read_json()
-                action = body.get("action") or "toggle"
-                spool = body.get("spool") or {}
-                spools = filaments.load_my_spools()
-                sid = spool.get("id")
-                if action == "remove":
-                    spools = [s for s in spools if s["id"] != sid]
-                elif action == "add":
-                    spools = [s for s in spools if s["id"] != sid] + [spool]
-                else:
-                    if any(s["id"] == sid for s in spools):
-                        spools = [s for s in spools if s["id"] != sid]
-                    else:
-                        spools.append(spool)
-                saved_path = filaments.save_my_spools(spools)
-                self._send_json(200, {"ok": True, "path": saved_path, "my_spools": filaments.load_my_spools()})
-                return
-            if p == "/api/export/palette":
-                body = self._read_json()
-                st = HUB.snapshot_state()
-                pal = st["palette"]
-                res = {"ok": True, "palette": pal}
-                if body.get("out_json"):
-                    jp = os.path.abspath(os.path.expanduser(body["out_json"]))
-                    os.makedirs(os.path.dirname(jp) or ".", exist_ok=True)
-                    with open(jp, "w", encoding="utf-8") as f:
-                        json.dump({"file": st["file"], "palette": pal}, f, indent=2)
-                        f.write("\n")
-                    res["out_json"] = jp
-                if body.get("out_3mf"):
-                    if not st["file"] or not st["file"].lower().endswith(".3mf"):
-                        self._send_json(400, {"ok": False, "error": "active file is not a .3mf"})
-                        return
-                    res["export_3mf"] = assembly.export_recolored_3mf(st["file"], pal, body["out_3mf"])
-                self._send_json(200, res)
-                return
-            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
-        except _PayloadTooLargeError as e:
-            self._send_json(413, {"ok": False, "error": str(e)})
-        except (FileNotFoundError, ValueError, KeyError) as e:
-            self._send_json(400, {"ok": False, "error": str(e)})
-        except Exception as e:  # noqa: BLE001
-            self._send_json(500, {"ok": False, "error": str(e)})
-        finally:
-            self._drain_unread_body()
-
-    def do_DELETE(self):
-        self._body_read = False
-        try:
-            u = urllib.parse.urlsplit(self.path)
-            if u.path == "/api/fs/favorites":
-                body = self._read_json()
-                self._send_json(200, HUB.fs_remove_favorite(body.get("path")))
-                return
-            if u.path == "/api/projects/recent":
-                body = self._read_json()
-                self._send_json(200, HUB.remove_recent_project(body.get("path")))
-                return
-            if u.path.startswith("/api/pins/"):
-                pid = u.path.rsplit("/", 1)[-1]
-                st = HUB.delete_pin(pid)
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            if u.path.startswith("/api/plates/"):
-                pl_id = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
-                st = HUB.remove_plate(pl_id)
-                self._send_json(200, {"ok": True, "state": st})
-                return
-            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
-        except _PayloadTooLargeError as e:
-            self._send_json(413, {"ok": False, "error": str(e)})
-        except (FileNotFoundError, ValueError, KeyError) as e:
-            self._send_json(400, {"ok": False, "error": str(e)})
-        finally:
-            self._drain_unread_body()
+Handler = http_routes.make_handler(
+    hub_getter=lambda: HUB,
+    web_dir_getter=lambda: WEB_DIR,
+)
 
 
 class WorkspaceHTTPServer(ThreadingHTTPServer):
@@ -6377,10 +4099,10 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
     srv = WorkspaceHTTPServer((host, port), Handler)
     if initial_file:
         if persist_path:
-            HUB._persist_path = persist_path
+            HUB.set_persist_path(persist_path)
         HUB.open_file(initial_file, mode=initial_mode)
     elif persist_path:
-        HUB._persist_path = persist_path
+        HUB.set_persist_path(persist_path)
         with HUB.lock:
             HUB.state["restoring"] = True
 
