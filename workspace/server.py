@@ -78,6 +78,8 @@ class WorkspaceHub:
 
     def __init__(self, persist_path=None):
         self.lock = threading.RLock()
+        self.server_boot_id = uuid.uuid4().hex[:12]
+        self.state_rev = 0
         self._persist_path = persist_path
         self._save_timer = None
         self._restoring = False
@@ -165,6 +167,11 @@ class WorkspaceHub:
             persist_cb=lambda _snap: self.save_session(strict=True),
             emit_cb=self.broadcast,
         )
+
+    def _bump_state_rev_locked(self):
+        self.state_rev += 1
+        self.state["version"] = int(self.state.get("version") or 0) + 1
+        return self.state_rev
 
     def set_persist_path(self, persist_path):
         with self.lock:
@@ -385,7 +392,7 @@ class WorkspaceHub:
                             restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
                     self._manual_ams_picks = restored_picks
                 self._sync_active_world_fields()
-                self.state["version"] += 1
+                self._bump_state_rev_locked()
         finally:
             self._restoring = False
         if migrated_plate_ids:
@@ -401,7 +408,7 @@ class WorkspaceHub:
                             self.state["has_assembly"] = True
                             self.state["has_assembly_world"] = True
                             self._sync_active_world_fields()
-                            self.state["version"] += 1
+                            self._bump_state_rev_locked()
                 except Exception:
                     pass
             threading.Thread(target=_bg_load_asm, args=(defer_asm_file,), daemon=True).start()
@@ -480,6 +487,8 @@ class WorkspaceHub:
     def snapshot_state(self):
         with self.lock:
             st = json.loads(json.dumps(self.state))
+            st["server_boot_id"] = self.server_boot_id
+            st["state_rev"] = self.state_rev
             st["clients"] = len(self.clients)
             st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
@@ -829,7 +838,7 @@ class WorkspaceHub:
                 cur_pl["_lint_report"] = rep
                 if self.state.get("active_plate_id") == target_pid:
                     self.lint_report = rep
-                    self.state["version"] += 1
+                    self._bump_state_rev_locked()
                     broadcast_needed = True
                 self._sync_active_world_fields()
                 if summary_ctx is not None:
@@ -1107,6 +1116,7 @@ class WorkspaceHub:
             pv = "3d_sliced"
         self.state["plate_view"] = pv
         self._sync_active_world_fields()
+        self._bump_state_rev_locked()
         return pl
 
     def select_plate(self, plate_id):
@@ -1204,7 +1214,7 @@ class WorkspaceHub:
                 raise KeyError("plate not found: %s" % plate_id)
             self.state["world"] = "print"
             self._sync_active_world_fields()
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -1266,7 +1276,7 @@ class WorkspaceHub:
                     if self.loaded_assembly is not None:
                         self.state["world"] = "assembly"
             self._sync_active_world_fields()
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -1390,7 +1400,7 @@ class WorkspaceHub:
                     for p in asm["parts"]
                 }
                 self._sync_active_world_fields()
-                self.state["version"] += 1
+                self._bump_state_rev_locked()
                 st = self.snapshot_state()
             self.broadcast("loaded", st)
             self._schedule_save_session(immediate=True)
@@ -1510,7 +1520,7 @@ class WorkspaceHub:
                     }
                     for p in self.print_loaded_mesh["parts"]
                 }
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -1583,7 +1593,7 @@ class WorkspaceHub:
                     if self.loaded_assembly is not None:
                         self.state["world"] = "assembly"
             self._sync_active_world_fields()
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -1628,7 +1638,7 @@ class WorkspaceHub:
                 if r.get("project_id") == pid:
                     r["name"] = clean
             self._sync_active_world_fields()
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("state", st)
         self._schedule_save_session(immediate=True)
@@ -1869,7 +1879,7 @@ class WorkspaceHub:
                         self.state["world"] = "print"
                         self.state["plate_view"] = "2d"
                         self._sync_active_world_fields()
-                self.state["version"] += 1
+                self._bump_state_rev_locked()
             st = self.snapshot_state()
         if changed:
             self._schedule_save_session(immediate=False)
@@ -1973,7 +1983,7 @@ class WorkspaceHub:
             }
             self.state["pins"].append(pin)
             self._sync_active_world_fields()
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
@@ -2026,7 +2036,7 @@ class WorkspaceHub:
                         }
                     except (TypeError, ValueError):
                         pass
-            self.state["version"] += 1
+            self._bump_state_rev_locked()
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
@@ -2038,7 +2048,7 @@ class WorkspaceHub:
             self.state["pins"] = [p for p in self.state["pins"] if p["id"] != pin_id]
             if len(self.state["pins"]) != before:
                 self._sync_active_world_fields()
-                self.state["version"] += 1
+                self._bump_state_rev_locked()
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
@@ -2395,7 +2405,10 @@ class WorkspaceHub:
 
     def _on_plate_save_state_change(self, sess, status):
         try:
-            self.broadcast("state", self.snapshot_state())
+            with self.lock:
+                self._bump_state_rev_locked()
+                st = self.snapshot_state()
+            self.broadcast("state", st)
         except Exception:
             pass
 
@@ -2414,7 +2427,10 @@ class WorkspaceHub:
                     targets.append(s)
         for s in targets:
             s.flush_to_disk(wait=True)
-        st = self.snapshot_state()
+        with self.lock:
+            if targets:
+                self._bump_state_rev_locked()
+            st = self.snapshot_state()
         self.broadcast("state", st)
         return {"ok": True, "flushed": len(targets), "save_status": st.get("save_status"), "state": st}
 
@@ -2716,7 +2732,7 @@ class WorkspaceHub:
             self.state["plate_view"] = "3d_model"
             self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
         self._sync_active_world_fields()
-        self.state["version"] += 1
+        self._bump_state_rev_locked()
         return self.snapshot_state()
 
     def _sync_plates_after_edit_locked(self, sess, preferred_plate_num=None, preloaded_meshes=None):
@@ -2783,7 +2799,7 @@ class WorkspaceHub:
             target = self.plates[0]
         if target:
             self._activate_plate_locked(target["id"], preferred_view="3d_model")
-        self.state["version"] += 1
+        self._bump_state_rev_locked()
         return self.snapshot_state()
 
     def _transform_pins_for_moved_objects_locked(self, moved_objects, wp, old_plate_id_by_pnum, new_plate_id_by_pnum):
@@ -3581,7 +3597,7 @@ class WorkspaceHub:
                         pl["view_state"]["layer"] = top_layer
                         pl["view_state"]["seg_in_layer"] = None
                 self.state["plates"] = self._public_plates()
-                self.state["version"] += 1
+                self._bump_state_rev_locked()
                 if self.state.get("active_plate_id") == pl["id"]:
                     self.parsed_slice = parsed
                     self.lint_report = lint_rep
@@ -4212,7 +4228,7 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
             finally:
                 with HUB.lock:
                     HUB.state["restoring"] = False
-                    HUB.state["version"] = int(HUB.state.get("version") or 0) + 1
+                    HUB._bump_state_rev_locked()
                 HUB.broadcast("loaded", HUB.snapshot_state())
 
         threading.Thread(target=_bg_restore, daemon=True).start()

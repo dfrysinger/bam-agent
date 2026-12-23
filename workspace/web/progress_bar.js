@@ -150,8 +150,9 @@ export function createTimeoutProgress({
 }
 
 export function createProgressBarManager() {
-  const tracks = new Map(); // key -> { ctrl, bindings: [{ fillEl, pctEl }], onDone, doneFired }
+  const tracks = new Map(); // canonical string key -> { ctrl, bindings: [{ fillEl, pctEl }], onDone, doneFired }
   let rafId = null;
+  const normKey = (k) => (Array.isArray(k) ? JSON.stringify(k) : String(k));
 
   function applyDom(track, p, force = false) {
     const clamped = Math.max(0, Math.min(1, p));
@@ -228,7 +229,8 @@ export function createProgressBarManager() {
   }
 
   function ensure(key, { steps, initialElapsedMs = 0 } = {}) {
-    let track = tracks.get(key);
+    const nk = normKey(key);
+    let track = tracks.get(nk);
     if (!track || track.ctrl.getStatus() === 'done' || track.ctrl.getStatus() === 'error') {
       track = {
         ctrl: createTimeoutProgress({ steps, initialElapsedMs }),
@@ -238,18 +240,18 @@ export function createProgressBarManager() {
         lastAppliedPct: null,
         lastRoundedPct: null,
       };
-      tracks.set(key, track);
+      tracks.set(nk, track);
     }
     ensureLoop();
     return track.ctrl;
   }
 
   function get(key) {
-    return tracks.get(key)?.ctrl || null;
+    return tracks.get(normKey(key))?.ctrl || null;
   }
 
   function bind(key, fillEl, pctEl = null) {
-    const track = tracks.get(key);
+    const track = tracks.get(normKey(key));
     if (!track) return;
     track.bindings = track.bindings.filter((b) => (b.fillEl && b.fillEl.isConnected) || (b.pctEl && b.pctEl.isConnected));
     if (fillEl || pctEl) {
@@ -261,9 +263,10 @@ export function createProgressBarManager() {
   }
 
   function complete(key, onDone = null) {
-    const track = tracks.get(key);
+    const nk = normKey(key);
+    const track = tracks.get(nk);
     if (!track) {
-      if (typeof onDone === 'function') onDone(key);
+      if (typeof onDone === 'function') onDone(nk);
       return false;
     }
     if (onDone) track.onDone = onDone;
@@ -279,14 +282,14 @@ export function createProgressBarManager() {
   }
 
   function fail(key) {
-    const track = tracks.get(key);
+    const track = tracks.get(normKey(key));
     if (!track) return;
     track.ctrl.fail();
     applyDom(track, track.ctrl.getProgress(), true);
   }
 
   function clear(key) {
-    tracks.delete(key);
+    tracks.delete(normKey(key));
   }
 
   return { ensure, get, bind, complete, fail, clear };

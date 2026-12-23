@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import {
+  acceptRevision,
   escHtml,
   safeCssColor,
   safeClassToken,
@@ -72,6 +73,40 @@ import {
   assert.equal(fmtRelTime(nowSec - 300, nowMs), '5m ago');
   assert.equal(fmtRelTime(nowSec - 7200, nowMs), '2h ago');
   assert.equal(fmtRelTime(nowSec - 3 * 86400, nowMs), '3d ago');
+}
+
+// 2b. shared/utils.js — acceptRevision monotonic fencing & server-restart reset
+{
+  const tracker = { bootId: null, rev: -1 };
+  // Monotonic accept
+  assert.equal(acceptRevision(tracker, 'boot-a', 0), true);
+  assert.deepEqual(tracker, { bootId: 'boot-a', rev: 0 });
+  assert.equal(acceptRevision(tracker, 'boot-a', 1), true);
+  assert.equal(acceptRevision(tracker, 'boot-a', 5), true);
+  assert.deepEqual(tracker, { bootId: 'boot-a', rev: 5 });
+
+  // Stale out-of-order drop
+  assert.equal(acceptRevision(tracker, 'boot-a', 3), false);
+  assert.equal(acceptRevision(tracker, 'boot-a', 0), false);
+  assert.deepEqual(tracker, { bootId: 'boot-a', rev: 5 });
+
+  // Same-rev accept (allows forceReload / duplicate SSE+HTTP at latest rev)
+  assert.equal(acceptRevision(tracker, 'boot-a', 5), true);
+  assert.deepEqual(tracker, { bootId: 'boot-a', rev: 5 });
+
+  // Server restart (different bootId) resets tracker cleanly even if rev starts back at 0
+  assert.equal(acceptRevision(tracker, 'boot-b', 0), true);
+  assert.deepEqual(tracker, { bootId: 'boot-b', rev: 0 });
+  assert.equal(acceptRevision(tracker, 'boot-b', 2), true);
+  assert.equal(acceptRevision(tracker, 'boot-b', 1), false);
+  assert.deepEqual(tracker, { bootId: 'boot-b', rev: 2 });
+
+  // Backwards-safe when nextRev is missing or non-finite
+  assert.equal(acceptRevision(tracker, 'boot-b', undefined), true);
+  assert.equal(acceptRevision(tracker, 'boot-b', null), true);
+  assert.equal(acceptRevision(tracker, 'boot-b', Number.NaN), true);
+  assert.equal(acceptRevision(tracker, 'boot-b', '1'), true);
+  assert.deepEqual(tracker, { bootId: 'boot-b', rev: 2 });
 }
 
 // 3. three/bead_geometry.js — pure miter math (open corner, closed loop, Z-seam snap, hairpin guard)

@@ -10,7 +10,7 @@ import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
-import { escHtml, safeCssColor, safeClassToken, showToast as toast } from './shared/utils.js';
+import { acceptRevision, escHtml, safeCssColor, safeClassToken, showToast as toast } from './shared/utils.js';
 import { apiGet } from './shared/api.js';
 import {
   CACHE_SCHEMA_VER,
@@ -29,6 +29,7 @@ import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 const $ = (id) => document.getElementById(id);
 
 let state = null;
+const stateRevTracker = { bootId: null, rev: -1 };
 let sliceMeta = null;
 let asmMeta = null;
 let printMeta = null;
@@ -39,6 +40,7 @@ let loadedGeometrySig = null;
 let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
 let plateSwitchPending = false;
 let pendingSwitchTargetId = null;
+let slicedIntentPlateId = null;
 let worldThumbs = { assembly: null, print: null };
 let loadingProgressTimer = null;
 let loadingHideSeq = 0;
@@ -118,6 +120,67 @@ function loadingStepFromHint(pctOrStage) {
 
 let workspaceBooted = false;
 
+const canvasProgress = (() => {
+  let owner = null;
+  let onYield = null;
+  const PRIORITY = { load: 1, slice: 2 };
+  const els = () => ({
+    card: $('canvas-progress'),
+    title: $('cp-title'),
+    sub: $('cp-sub'),
+    fill: $('cp-fill'),
+    pct: $('cp-pct'),
+    acts: $('cp-acts'),
+  });
+
+  function claim(nextOwner, { title = null, sub = null, showActs = false, onRelease = null } = {}) {
+    const refs = els();
+    if (!refs.card) return null;
+    const curPrio = PRIORITY[owner] || 0;
+    const nextPrio = PRIORITY[nextOwner] || 0;
+    if (owner && owner !== nextOwner && !refs.card.classList.contains('hidden') && nextPrio < curPrio) {
+      return null;
+    }
+    const changed = (owner !== nextOwner) || refs.card.classList.contains('hidden');
+    if (owner && owner !== nextOwner && typeof onYield === 'function') {
+      const cb = onYield;
+      onYield = null;
+      cb();
+    }
+    owner = nextOwner;
+    onYield = typeof onRelease === 'function' ? onRelease : null;
+    refs.card.dataset.owner = nextOwner;
+    refs.card.classList.remove('hidden');
+    if (refs.acts) refs.acts.classList.toggle('hidden', !showActs);
+    if (title != null && refs.title) refs.title.textContent = title;
+    if (sub != null && refs.sub) refs.sub.textContent = sub;
+    return { changed, ...refs };
+  }
+
+  function release(curOwner, { hide = true } = {}) {
+    const { card } = els();
+    if (owner !== curOwner) return false;
+    owner = null;
+    onYield = null;
+    if (card) {
+      if (hide) card.classList.add('hidden');
+      delete card.dataset.owner;
+    }
+    return true;
+  }
+
+  function isOwner(checkOwner) {
+    return owner === checkOwner;
+  }
+
+  function isVisible() {
+    const { card } = els();
+    return Boolean(card && !card.classList.contains('hidden'));
+  }
+
+  return { claim, release, isOwner, isVisible, els };
+})();
+
 function dismissLaunchCurtain() {
   workspaceBooted = true;
   $('loading-overlay')?.classList.add('hidden');
@@ -134,46 +197,37 @@ function showLoading(title, pct = null, sub = '') {
     }
     return;
   }
-  const cp = $('canvas-progress');
-  if (!cp) return;
-  // Never stomp on foreground slicing card when it owns #canvas-progress
-  if (cp.dataset.owner === 'slice' && !cp.classList.contains('hidden')) return;
+  const claimed = canvasProgress.claim('load', {
+    title,
+    sub,
+    showActs: false,
+    onRelease: () => {
+      loadProgMgr.clear(APP_LOAD_KEY);
+      loadingHideSeq += 1;
+    },
+  });
+  if (!claimed) return;
   loadingHideSeq += 1;
-  const wasHidden = cp.classList.contains('hidden') || cp.dataset.owner !== 'load';
-  cp.dataset.owner = 'load';
-  $('cp-acts')?.classList.add('hidden');
-  cp.classList.remove('hidden');
-  if (wasHidden) {
+  if (claimed.changed) {
     loadProgMgr.clear(APP_LOAD_KEY);
   }
   const ctrl = loadProgMgr.ensure(APP_LOAD_KEY, { steps: APP_LOAD_STEPS });
   if (pct != null) {
     ctrl.setActiveStep(loadingStepFromHint(pct));
   }
-  loadProgMgr.bind(APP_LOAD_KEY, $('cp-fill'), $('cp-pct'));
-  if (title != null) {
-    const tEl = $('cp-title');
-    if (tEl) tEl.textContent = title;
-  }
-  if (sub != null) {
-    const subEl = $('cp-sub');
-    if (subEl) subEl.textContent = sub;
-  }
+  loadProgMgr.bind(APP_LOAD_KEY, claimed.fill, claimed.pct);
 }
 
 function hideLoading({ immediate = false } = {}) {
   dismissLaunchCurtain();
   clearTimeout(loadingProgressTimer);
   loadingProgressTimer = null;
-  const cp = $('canvas-progress');
-  if (!cp || cp.dataset.owner !== 'load') return;
+  if (!canvasProgress.isOwner('load')) return;
   const hideNow = () => {
-    if (cp.dataset.owner !== 'load') return;
-    cp.classList.add('hidden');
-    delete cp.dataset.owner;
+    if (!canvasProgress.release('load')) return;
     loadProgMgr.clear(APP_LOAD_KEY);
   };
-  if (immediate || cp.classList.contains('hidden')) {
+  if (immediate || !canvasProgress.isVisible()) {
     loadingHideSeq += 1;
     hideNow();
     return;
@@ -209,11 +263,17 @@ async function pushState(patch) {
     if (state?.active_plate_id && !body.for_plate_id) {
       body.for_plate_id = state.active_plate_id;
     }
-    await fetch('/api/state', {
+    const r = await fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (r.ok) {
+      const d = await r.json().catch(() => null);
+      if (d?.state) {
+        acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev);
+      }
+    }
   } catch (_) {}
 }
 
@@ -480,6 +540,7 @@ function resetPrintPlateContext({ keepViewMode = false } = {}) {
   printHiddenParts.clear();
   printView.clearSlice3D?.({ keepViewMode });
   printView.clearModel?.();
+  printView.clearShadowMap?.();
   printView.setPins([]);
   printView.setNozzlePose?.(null);
   printView.setHighlightedFinding?.(null);
@@ -487,17 +548,36 @@ function resetPrintPlateContext({ keepViewMode = false } = {}) {
   printView.selectParts?.([]);
 }
 
-function enterPrintViewSkeleton(targetPv, { showCard = false, title = '', pct = 10, sub = '' } = {}) {
+function enterPlateTransition(targetPv, {
+  clearPlateContext = false,
+  keepViewMode = false,
+  plateLoading = false,
+  showCard = false,
+  title = '',
+  pct = 10,
+  sub = '',
+} = {}) {
   const nextPv = (targetPv === '3d_model') ? '3d_model' : '3d_sliced';
-  closePinPopover();
+  // Atomic pre-transition cleanup: close popovers without re-rendering stale pins,
+  // clear 3D pins, clear WebGL ground shadow map, and guard Print button while loading.
+  closePinPopover({ skipRender: true });
   closeColorMenu();
+  printView.setPins([]);
+  if (clearPlateContext) {
+    resetPrintPlateContext({ keepViewMode });
+  } else if (nextPv !== '3d_model' || printView.partMeshes.size === 0) {
+    printView.clearShadowMap?.();
+  }
   if (nextPv === '3d_model' && gcodeInspector.isOpen()) {
     gcodeInspector.setOpen(false, false);
+  }
+  if (plateLoading) {
+    printUI?.setPlateLoading?.(true);
   }
   if (state) {
     if (state.world !== 'print') {
       state.world = 'print';
-      $('asm-host')?.classList.add('hidden');
+      $('assembly-host')?.classList.add('hidden');
       $('print-host')?.classList.remove('hidden');
     }
     state.plate_view = nextPv;
@@ -515,7 +595,9 @@ function enterPrintViewSkeleton(targetPv, { showCard = false, title = '', pct = 
     printView.resize();
   }
   updatePlateViewControls();
-  renderPins();
+  if (!clearPlateContext && !plateLoading) {
+    renderPins();
+  }
   platesUI?.renderSelectionUI();
   renderContextChip();
   if (showCard) {
@@ -531,9 +613,9 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
     : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
   plateSwitchPending = true;
   pendingSwitchTargetId = pid || null;
+  slicedIntentPlateId = null;
   loadedPlateKey = null;
   platesUI?.setPendingPlateId?.(pid);
-  resetPrintPlateContext({ keepViewMode: targetPv === '3d_sliced' });
   if (state) {
     state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
   }
@@ -548,13 +630,22 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
       ? `Loading ${targetPl.name}…`
       : `Loading Plate ${targetPl?.plate_num || ''}…`
   );
-  enterPrintViewSkeleton(targetPv, { showCard: true, title: autoLbl.trim(), pct: 10, sub: 'Preparing plate' });
+  enterPlateTransition(targetPv, {
+    clearPlateContext: true,
+    keepViewMode: targetPv === '3d_sliced',
+    plateLoading: true,
+    showCard: true,
+    title: autoLbl.trim(),
+    pct: 10,
+    sub: 'Preparing plate',
+  });
 }
 
 function abortPlateSwitchTransition() {
   plateSwitchPending = false;
   pendingSwitchTargetId = null;
   platesUI?.clearPendingPlateId?.();
+  printUI?.setPlateLoading?.(false);
   updatePlateViewControls();
   hideLoading();
 }
@@ -711,7 +802,7 @@ function schedulePendingPinEdit() {
   }, 350);
 }
 
-function closePinPopover({ skipFlush = false, keepPreview = false } = {}) {
+function closePinPopover({ skipFlush = false, keepPreview = false, skipRender = false } = {}) {
   if (!skipFlush) flushPendingPinEdit();
   if (pinEditTimer) { clearTimeout(pinEditTimer); pinEditTimer = null; }
   pinDirty = false;
@@ -723,7 +814,7 @@ function closePinPopover({ skipFlush = false, keepPreview = false } = {}) {
   }
   asmView.setActivePin(null);
   printView.setActivePin(null);
-  renderPins();
+  if (!skipRender) renderPins();
   platesUI?.updateZHandlePosition?.();
 }
 
@@ -870,7 +961,9 @@ async function dropAndCreatePin(view, pinDraft) {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
-    if (d.state) state = d.state;
+    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
+      state = d.state;
+    }
     const savedPin = d.pin;
     // Let the drop animation settle briefly before swapping preview -> real pin + popover
     const elapsed = performance.now() - t0;
@@ -931,7 +1024,9 @@ async function commitPinReposition(view, pin, dropInfo, rollbackFn) {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
-    if (d.state) state = d.state;
+    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
+      state = d.state;
+    }
     view.clearMovingPin();
     view.clearPinPreview();
     renderPins();
@@ -1635,6 +1730,7 @@ async function setPlateView(pv, sync = true) {
   // Golden navigation rule: switch immediately to the target view's skeleton on frame 1 (zero wait),
   // keeping Model / Sliced / Print clickable while on-canvas progress runs asynchronously!
   if (nextPv === '3d_sliced') {
+    if (sync) slicedIntentPlateId = state.active_plate_id || null;
     const needWork = Boolean(!printView.slice3d && printMeta);
     const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
     const plName = activePl?.name && !/^plate\s+\d+$/i.test(activePl.name)
@@ -1647,7 +1743,7 @@ async function setPlateView(pv, sync = true) {
       ? 'Applying layout changes'
       : (state.has_slice ? 'Reading 3D layers' : 'Checking plate layout');
 
-    enterPrintViewSkeleton('3d_sliced', {
+    enterPlateTransition('3d_sliced', {
       showCard: needWork,
       title: cardTitle,
       pct: 12,
@@ -1698,6 +1794,7 @@ async function setPlateView(pv, sync = true) {
         if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
         const blocking = (vd.violations || []).filter((v) => v && v.blocking !== false);
         if (blocking.length > 0) {
+          slicedIntentPlateId = null;
           hideLoading({ immediate: true });
           await setPlateView('3d_model', sync);
           platesUI?.showViolationOn3D(blocking[0]);
@@ -1711,21 +1808,21 @@ async function setPlateView(pv, sync = true) {
 
     // Layout is valid — release loadProgMgr and hand #canvas-progress cleanly to foreground slicing!
     loadProgMgr.clear(APP_LOAD_KEY);
-    const cpEl = $('canvas-progress');
-    if (cpEl && cpEl.dataset.owner === 'load') delete cpEl.dataset.owner;
+    canvasProgress.release('load', { hide: false });
     printUI?.autoSliceForSlicedTab();
     if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
     return;
   }
 
   // Switching to Model view: instant frame-1 navigation; hydrate deferred CAD mesh on-canvas if needed!
+  slicedIntentPlateId = null;
   const needMeshHydrate = Boolean(printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0);
   const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
   const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
   if (!needMeshHydrate) {
     hideLoading({ immediate: true });
   }
-  enterPrintViewSkeleton('3d_model', {
+  enterPlateTransition('3d_model', {
     showCard: needMeshHydrate,
     title: plTitle,
     pct: 18,
@@ -2066,6 +2163,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     }
     if (mySeq !== printLoadSeq) return false;
     plateSwitchPending = false;
+    printUI?.setPlateLoading?.(false);
     updatePlateViewControls();
     if (!samePlateReload || (!reuseMesh && wantMeshNow)) {
       const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
@@ -2107,6 +2205,12 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
 }
 
 async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
+  if (!st) return;
+  const prevBootId = stateRevTracker.bootId;
+  if (!acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev)) return;
+  if (prevBootId && stateRevTracker.bootId && prevBootId !== stateRevTracker.bootId) {
+    lastHandledLoadedVersion = -1;
+  }
   if (st?.restoring) {
     state = st;
     showLoading('Restoring Workspace…', 18, 'Loading previous plates');
@@ -2148,9 +2252,12 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
   const wasWaitingSliced = Boolean(samePlate && state?.plate_view === '3d_sliced' && !printView.slice3d);
-  if (wasWaitingSliced && (st?.has_slice || pendingPlateEditPromise)) {
-    // Preserve Sliced tab (never let server's stale plate_view='3d_model' bump back out of Sliced!)
+  if (wasWaitingSliced && (st?.has_slice || pendingPlateEditPromise || slicedIntentPlateId === st?.active_plate_id)) {
+    // Preserve Sliced tab (never let server's stale plate_view='3d_model' from a pre-click plate_edit kick back out of Sliced!)
     st = { ...st, plate_view: '3d_sliced' };
+  }
+  if (st?.has_slice && slicedIntentPlateId === st?.active_plate_id) {
+    slicedIntentPlateId = null;
   }
   const drawerOpen = Boolean(printUI?.isDrawerOpen() || mobDrawer === 'left' || mobDrawer === 'right');
   const hideOverlay = Boolean(!hadPlateSwitchPending && (silent || samePlate || wasWaitingSliced || drawerOpen));
@@ -2173,7 +2280,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     optimisticPlateCanUndo = false;
     updateUndoRedoBtns();
     renderSaveStatusBar();
-    closePinPopover();
+    closePinPopover({ skipRender: true });
     // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
     renderPlateList();
 
@@ -2270,6 +2377,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       }
       if (hadPlateSwitchPending && plateSwitchPending && !platesUI?.getDesiredPlateId?.() && !pendingSwitchTargetId) {
         plateSwitchPending = false;
+        printUI?.setPlateLoading?.(false);
         updatePlateViewControls();
       }
       if (!hideOverlay || hadPlateSwitchPending) hideLoading();
@@ -2369,6 +2477,12 @@ async function applyRemoteFocus(focus, st) {
 }
 
 async function applyRemoteState(st) {
+  if (!st) return;
+  const prevBootId = stateRevTracker.bootId;
+  if (!acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev)) return;
+  if (prevBootId && stateRevTracker.bootId && prevBootId !== stateRevTracker.bootId) {
+    lastHandledLoadedVersion = -1;
+  }
   const plateKey = buildPlateKey(st);
   if (!state || st.assembly_file !== loadedAsmFile || plateKey !== loadedPlateKey) {
     await handleLoaded(st);
@@ -2566,7 +2680,7 @@ function connectSSE() {
         const stRes = await fetch('/api/state');
         if (stRes.ok) {
           const fresh = await stRes.json();
-          if (state && fresh.projects) {
+          if (state && fresh.projects && acceptRevision(stateRevTracker, fresh.server_boot_id, fresh.state_rev)) {
             state.projects = fresh.projects;
             state.plates = fresh.plates || state.plates;
             platesUI?.renderPlatesDrawer();
@@ -2656,7 +2770,7 @@ $('btn-save-retry')?.addEventListener('click', async () => {
       body: JSON.stringify({ plate_id: state?.save_status?.plate_id || state?.active_plate_id || null }),
     });
     const d = await r.json().catch(() => ({}));
-    if (d.state) {
+    if (d.state && acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev)) {
       state = d.state;
     }
     if (!r.ok || d.ok === false) {
@@ -3371,12 +3485,9 @@ setInterval(() => {
 printUI = createPrintUI({
   $,
   progMgr: loadProgMgr,
+  canvasProgress,
   getState: () => state,
   isPlateLoading: () => Boolean(plateSwitchPending || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
-  onClaimCanvasProgress: () => {
-    loadProgMgr.clear(APP_LOAD_KEY);
-    loadingHideSeq += 1;
-  },
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onStateUpdated: async (st, opts) => {

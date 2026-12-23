@@ -155,6 +155,8 @@ class PrintOrchestrator:
         self._slice_queue = []        # FIFO list of pending job dicts
         self._slice_worker = None     # single background slicer thread
         self._slice_timeout_s = 180.0
+        self.queue_boot_id = uuid.uuid4().hex[:12]
+        self.queue_rev = 0
 
     # --- Persistence & Startup Orphan Recovery (I4 / §5.5) ---
 
@@ -506,6 +508,10 @@ class PrintOrchestrator:
             "position": int(position),
         }
 
+    def _bump_queue_rev_locked(self):
+        self.queue_rev += 1
+        return self.queue_rev
+
     def get_slice_queue_state(self):
         """Return authoritative single-lane slice queue snapshot for UI hydration & SSE."""
         with self.lock:
@@ -523,6 +529,8 @@ class PrintOrchestrator:
                         entry["running_label"] = running["plate_label"]
                     by_plate[pid] = entry
             return {
+                "queue_boot_id": self.queue_boot_id,
+                "queue_rev": self.queue_rev,
                 "running": running,
                 "queued": queued,
                 "queued_count": len(queued),
@@ -551,12 +559,14 @@ class PrintOrchestrator:
                     job["state"] = "cancelled"
                     self._slice_inflight.pop(job["slice_key"], None)
                     job["done_event"].set()
+                    self._bump_queue_rev_locked()
                     continue
                 job["state"] = "running"
                 job["started_at"] = self.clock()
                 job["pct"] = max(5, int(job.get("pct") or 5))
                 job["stage"] = "Slicing…"
                 self._slice_running = job
+                self._bump_queue_rev_locked()
             self._emit_slice_queue()
 
             key = job["slice_key"]
@@ -572,6 +582,8 @@ class PrintOrchestrator:
                     job["pct"] = int(pct)
                     job["stage"] = stage
                     is_current = (self._active_slice_keys.get(scope_key) == key)
+                    if is_current:
+                        self._bump_queue_rev_locked()
                 if is_current:
                     self.emit_cb("slice_progress", {
                         "plate_id": plate_id, "plate_num": plate_num,
@@ -624,6 +636,7 @@ class PrintOrchestrator:
                     if self._slice_inflight.get(key) is job:
                         self._slice_inflight.pop(key, None)
                     job["done_event"].set()
+                    self._bump_queue_rev_locked()
                 self._emit_slice_queue()
 
     def _cancel_jobs_for_scope_locked(self, scope_key, keep_key=None):
@@ -648,6 +661,8 @@ class PrintOrchestrator:
         ):
             self._slice_running["cancel_event"].set()
             changed = True
+        if changed:
+            self._bump_queue_rev_locked()
         return changed
 
     def start_slice(self, slice_req, priority=False, preempt=False):
@@ -671,8 +686,10 @@ class PrintOrchestrator:
             else:
                 # 2. Exact match already running -> join without restarting!
                 if self._slice_running is not None and self._slice_running["slice_key"] == key and not self._slice_running["cancel_event"].is_set():
-                    if priority:
+                    if priority and not self._slice_running.get("priority"):
                         self._slice_running["priority"] = True
+                        self._bump_queue_rev_locked()
+                        emit_after = True
                     pub = self._public_slice_job_locked(self._slice_running, 0)
                     res_out = {"ok": True, "state": "running", "joined": True, "pct": pub["pct"], "elapsed_s": pub["elapsed_s"], "job": pub}
                 else:
@@ -681,7 +698,9 @@ class PrintOrchestrator:
                     if existing_idx is not None:
                         job = self._slice_queue[existing_idx]
                         if priority:
-                            job["priority"] = True
+                            if not job.get("priority"):
+                                job["priority"] = True
+                                emit_after = True
                             if existing_idx > 0:
                                 self._slice_queue.pop(existing_idx)
                                 self._slice_queue.insert(0, job)
@@ -689,6 +708,8 @@ class PrintOrchestrator:
                             if preempt and self._slice_running is not None and not self._slice_running.get("priority"):
                                 self._slice_running["cancel_event"].set()
                                 emit_after = True
+                            if emit_after:
+                                self._bump_queue_rev_locked()
                         pos = self._slice_queue.index(job) + 1
                         pub = self._public_slice_job_locked(job, pos)
                         res_out = {"ok": True, "state": "queued", "joined": True, "position": pos, "job": pub}
@@ -724,6 +745,7 @@ class PrintOrchestrator:
                         else:
                             self._slice_queue.append(job)
                         self._slice_inflight[key] = job
+                        self._bump_queue_rev_locked()
                         self._ensure_slice_worker_locked()
                         emit_after = True
                         will_run_now = (self._slice_running is None and self._slice_queue and self._slice_queue[0] is job)
@@ -766,6 +788,8 @@ class PrintOrchestrator:
                     cancelled.append(plate_id)
                 if self._active_slice_keys.get(plate_id):
                     self._active_slice_keys.pop(plate_id, None)
+            if cancelled:
+                self._bump_queue_rev_locked()
         if cancelled:
             self._emit_slice_queue()
         return {"ok": True, "cancelled": cancelled, "queue": self.get_slice_queue_state()}
@@ -783,6 +807,7 @@ class PrintOrchestrator:
                     if not self._slice_running.get("priority"):
                         self._slice_running["cancel_event"].set()
                 promoted = True
+                self._bump_queue_rev_locked()
         if promoted:
             self._emit_slice_queue()
         return {"ok": True, "promoted": promoted, "queue": self.get_slice_queue_state()}

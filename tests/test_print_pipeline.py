@@ -921,6 +921,80 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertNotIn(keys[1], self.orch._slice_cache)
         self.assertIn(keys[4], self.orch._slice_cache)
 
+    def test_q_queue_rev_monotonic_across_lifecycle(self):
+        """H1: queue_boot_id + monotonically increasing queue_rev across enqueue, run, prioritize, cancel, and complete."""
+        started_a = threading.Event()
+        release_a = threading.Event()
+        emitted_queues = []
+
+        def _gated_slicer(req, prog_cb):
+            if req.get("plate_id") == "pl_a":
+                started_a.set()
+                release_a.wait(timeout=5.0)
+            prog_cb(60, "Slicing…")
+            return {
+                "file": self.sliced_path,
+                "summary": {"blocking_errors": [], "warnings": []},
+            }
+
+        orch = print_pipeline.PrintOrchestrator(
+            self.pm,
+            _gated_slicer,
+            emit_cb=lambda ev, payload: emitted_queues.append(payload) if ev == "slice_queue" else None,
+            clock=self.clock.now,
+            sleeper=self.clock.sleep,
+        )
+        snap0 = orch.get_slice_queue_state()
+        boot_id = snap0["queue_boot_id"]
+        self.assertTrue(isinstance(boot_id, str) and len(boot_id) >= 8)
+        self.assertEqual(snap0["queue_rev"], 0)
+
+        k_a = print_pipeline.build_slice_key("sig-a", 1, "Textured PEI Plate", False, (), ())
+        k_b = print_pipeline.build_slice_key("sig-b", 2, "Textured PEI Plate", False, (), ())
+        k_c = print_pipeline.build_slice_key("sig-c", 3, "Textured PEI Plate", False, (), ())
+
+        r_a = orch.start_slice({"slice_key": k_a, "plate_id": "pl_a", "plate_num": 1, "plate_label": "Plate 1"})
+        self.assertGreater(r_a["queue"]["queue_rev"], snap0["queue_rev"])
+        self.assertTrue(started_a.wait(timeout=3.0), "Slice A should enter running state")
+
+        rev_after_a_run = orch.get_slice_queue_state()["queue_rev"]
+        r_b = orch.start_slice({"slice_key": k_b, "plate_id": "pl_b", "plate_num": 2, "plate_label": "Plate 2"})
+        self.assertGreater(r_b["queue"]["queue_rev"], rev_after_a_run)
+
+        r_c = orch.start_slice({"slice_key": k_c, "plate_id": "pl_c", "plate_num": 3, "plate_label": "Plate 3"})
+        self.assertGreater(r_c["queue"]["queue_rev"], r_b["queue"]["queue_rev"])
+
+        # Prioritize C ahead of B -> advances queue_rev
+        r_prio = orch.prioritize_slice("pl_c")
+        self.assertTrue(r_prio["promoted"])
+        self.assertGreater(r_prio["queue"]["queue_rev"], r_c["queue"]["queue_rev"])
+
+        # Cancel B -> advances queue_rev
+        r_cancel = orch.cancel_slice(plate_id="pl_b")
+        self.assertIn("pl_b", r_cancel["cancelled"])
+        self.assertGreater(r_cancel["queue"]["queue_rev"], r_prio["queue"]["queue_rev"])
+
+        # Release A so A and C run to completion -> advances queue_rev further
+        rev_before_done = r_cancel["queue"]["queue_rev"]
+        release_a.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qst = orch.get_slice_queue_state()
+            if qst["running"] is None and qst["queued_count"] == 0:
+                break
+            time.sleep(0.02)
+        snap_end = orch.get_slice_queue_state()
+        self.assertIsNone(snap_end["running"])
+        self.assertEqual(snap_end["queued_count"], 0)
+        self.assertEqual(snap_end["queue_boot_id"], boot_id)
+        self.assertGreater(snap_end["queue_rev"], rev_before_done)
+
+        # Every emitted slice_queue event must carry the same queue_boot_id and non-decreasing queue_rev
+        self.assertTrue(emitted_queues)
+        emitted_revs = [q["queue_rev"] for q in emitted_queues]
+        self.assertTrue(all(q["queue_boot_id"] == boot_id for q in emitted_queues))
+        self.assertEqual(emitted_revs, sorted(emitted_revs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

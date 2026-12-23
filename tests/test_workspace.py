@@ -762,6 +762,110 @@ def test_printer_dashboard_endpoint_returns_valid_urls(tmp_path):
         srv.server_close()
 
 
+def test_state_rev_monotonic_and_plate_view_keys_reset(tmp_path):
+    """H1: server_boot_id + monotonically increasing state_rev across mutations, and clean _PLATE_VIEW_KEYS reset."""
+    f1 = _make_cube_3mf(tmp_path / "plate_one.3mf")
+    f2 = str(tmp_path / "plate_two.3mf")
+    assembly.write_assembly_3mf([
+        {
+            "name": "FreshPart",
+            "vertices": [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0), (0, 0, 10), (10, 0, 10), (10, 10, 10), (0, 10, 10)],
+            "triangles": [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6)],
+            "color_hex": "#3DA5FF",
+        },
+    ], f2, title="Fresh Plate")
+
+    hub = ws_server.WorkspaceHub()
+    st0 = hub.snapshot_state()
+    boot_id = st0["server_boot_id"]
+    assert isinstance(boot_id, str) and len(boot_id) >= 8
+    assert st0["state_rev"] == 0
+    revs = [st0["state_rev"]]
+
+    def _assert_advanced(st, label):
+        assert st["server_boot_id"] == boot_id, f"{label}: boot_id mutated"
+        assert st["state_rev"] > revs[-1], f"{label}: state_rev did not increase ({revs[-1]} -> {st['state_rev']})"
+        revs.append(st["state_rev"])
+
+    # 1. Open plate 1 (sliced) and append plate 2 (fresh unsliced)
+    st_open1 = hub.open_file(f1, world="print")
+    _assert_advanced(st_open1, "open_file plate 1")
+    pl1_id = st_open1["active_plate_id"]
+
+    st_open2 = hub.open_file(f2, world="print", append_plate=True)
+    _assert_advanced(st_open2, "open_file plate 2")
+    pl2_id = st_open2["active_plate_id"]
+    assert pl2_id != pl1_id
+
+    # Switch back to plate 1 and mutate ALL _PLATE_VIEW_KEYS
+    st_sel1 = hub.select_plate(pl1_id)
+    _assert_advanced(st_sel1, "select_plate 1")
+
+    st_upd = hub.update_state({
+        "plate_view": "3d_sliced",
+        "layer": 1,
+        "seg_in_layer": 2,
+        "below_mode": "single",
+        "color_mode": "speed",
+        "show_seams": False,
+        "top_2d": True,
+        "gcode_open": True,
+        "camera_print": {"pos": [120, 90, 140], "target": [0, 5, 0], "fov": 42},
+        "viewport_2d": {"bbox": [1, 2, 3, 4]},
+        "selection": {"part_id": "p_custom", "finding_id": "F1", "point_mm": [5, 5, 1]},
+    }, source="agent")
+    _assert_advanced(st_upd, "update_state view keys")
+
+    # Pins add / update / delete advance state_rev
+    pin = hub.add_pin({"mode": "print", "plate_id": pl1_id, "x": 1.0, "y": 2.0, "z": 3.0, "title": "P"})
+    _assert_advanced(hub.snapshot_state(), "add_pin")
+    _, st_pin_upd = hub.update_pin(pin["id"], {"note": "updated"})
+    _assert_advanced(st_pin_upd, "update_pin")
+    st_pin_del = hub.delete_pin(pin["id"])
+    _assert_advanced(st_pin_del, "delete_pin")
+
+    # Rename project advances state_rev
+    proj_id = st_sel1["plates"][0]["project_id"]
+    st_ren = hub.rename_project(proj_id, "Renamed Project")["state"]
+    _assert_advanced(st_ren, "rename_project")
+
+    # Switch to fresh plate 2: EVERY key in _PLATE_VIEW_KEYS must reset cleanly (zero bleed from plate 1!)
+    st_sel2 = hub.select_plate(pl2_id)
+    _assert_advanced(st_sel2, "select_plate 2")
+    assert st_sel2["plate_view"] == "3d_model"
+    assert st_sel2["layer"] is None
+    assert st_sel2["seg_in_layer"] is None
+    assert st_sel2["below_mode"] == "solid"
+    assert st_sel2["color_mode"] == "feature"
+    assert st_sel2["show_seams"] is True
+    assert st_sel2["top_2d"] is False
+    assert st_sel2["gcode_open"] is False
+    assert st_sel2["camera_print"] == {"pos": None, "target": None, "fov": 38}
+    assert st_sel2["viewport_2d"] == {"bbox": None}
+    assert st_sel2["selection"] == {"part_id": None, "finding_id": None, "point_mm": None}
+
+    # Plate edit (visibility) on plate 2 advances state_rev
+    part_id = hub.print_loaded_mesh["parts"][0]["id"]
+    st_edit = hub.plate_edit("visibility", {"plate_id": pl2_id, "part_ids": [part_id], "hidden": True})["state"]
+    _assert_advanced(st_edit, "plate_edit visibility")
+
+    # Switching back to plate 1 restores plate 1's saved view state
+    st_back1 = hub.select_plate(pl1_id)
+    _assert_advanced(st_back1, "select_plate back to 1")
+    assert st_back1["layer"] == 1
+    assert st_back1["seg_in_layer"] == 2
+    assert st_back1["below_mode"] == "single"
+    assert st_back1["color_mode"] == "speed"
+    assert st_back1["show_seams"] is False
+    assert st_back1["top_2d"] is True
+    assert st_back1["gcode_open"] is True
+    assert st_back1["camera_print"]["pos"] == [120, 90, 140]
+
+    # Close project advances state_rev
+    st_close = hub.close_project(proj_id)["state"]
+    _assert_advanced(st_close, "close_project")
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -774,6 +878,7 @@ if __name__ == "__main__":
         test_static_path_traversal_and_slice_region_3d,
         test_arrange_file_and_orchestrator_lock_decoupling,
         test_printer_dashboard_endpoint_returns_valid_urls,
+        test_state_rev_monotonic_and_plate_view_keys_reset,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

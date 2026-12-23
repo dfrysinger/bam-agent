@@ -1421,12 +1421,29 @@ export class AssemblyView {
     return false;
   }
 
+  clearShadowMap() {
+    if (this.ground) this.ground.visible = false;
+    if (this.keyLight?.shadow?.map) {
+      this.keyLight.shadow.map.dispose();
+      this.keyLight.shadow.map = null;
+    }
+    if (this.renderer?.shadowMap) {
+      this.renderer.shadowMap.enabled = false;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+    this.markDirty(2);
+  }
+
   _syncGroundShadowVisibility() {
     const show = Boolean(this.view3dMode === 'model' && this.partMeshes.size > 0);
-    if (this.ground) this.ground.visible = show;
+    if (!show) {
+      this.clearShadowMap();
+      return;
+    }
+    if (this.ground) this.ground.visible = true;
     if (this.renderer?.shadowMap) {
-      this.renderer.shadowMap.enabled = show;
-      if (show) this.renderer.shadowMap.needsUpdate = true;
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.needsUpdate = true;
     }
   }
 

@@ -1,7 +1,7 @@
 // BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from './progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
-import { escHtml as esc, fmtDuration } from './shared/utils.js';
+import { acceptRevision, escHtml as esc, fmtDuration } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 import {
   normalizeVideoMode,
@@ -32,7 +32,7 @@ export function createPrintUI(ctx) {
   const {
     $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    isPlateLoading, onClaimCanvasProgress, progMgr: sharedProgMgr,
+    isPlateLoading, canvasProgress, progMgr: sharedProgMgr,
   } = ctx;
 
   let drawerOpen = false;
@@ -52,6 +52,8 @@ export function createPrintUI(ctx) {
   let wakingManual = false;
   let autoPowerRulesOpen = false;
   let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
+  const queueRevTracker = { bootId: null, rev: -1 };
+  let plateLoadingFlag = false;
   let lastRunningSliceKey = null;
   let lastRunningPlateId = null;
   let loading3DPlateId = null;
@@ -60,6 +62,11 @@ export function createPrintUI(ctx) {
   let pollTimer = null;
   let bgStatusTimer = null;
   const progMgr = sharedProgMgr || createProgressBarManager();
+
+  function canonicalSliceKey(k) {
+    if (k == null) return null;
+    return Array.isArray(k) ? JSON.stringify(k) : String(k);
+  }
 
   function sliceTimeoutMs(job = null) {
     return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 180) * 1000);
@@ -80,11 +87,12 @@ export function createPrintUI(ctx) {
 
   function applySliceQueue(sq, { fromHttp = false } = {}) {
     if (!sq || typeof sq !== 'object') return;
+    if (!acceptRevision(queueRevTracker, sq.queue_boot_id, sq.queue_rev)) return;
     const prevRunPid = lastRunningPlateId;
     const prevRunKey = lastRunningSliceKey;
     const nextQueued = Array.isArray(sq.queued) ? sq.queued : [];
-    // Guard against stale HTTP response arriving AFTER SSE already promoted the job from queued -> running!
-    if (fromHttp && !sq.running && sliceQueue.running && nextQueued.some((q) => q.plate_id === sliceQueue.running.plate_id)) {
+    // Backwards-safe fallback for any snapshot without queue_rev
+    if (fromHttp && sq.queue_rev == null && !sq.running && sliceQueue.running && nextQueued.some((q) => q.plate_id === sliceQueue.running.plate_id)) {
       return;
     }
     sliceQueue = {
@@ -96,7 +104,7 @@ export function createPrintUI(ctx) {
     const run = sliceQueue.running;
     if (run && run.plate_id) {
       const skey = sliceTrackKey(run.plate_id);
-      const runKeyStr = run.slice_key != null ? JSON.stringify(run.slice_key) : null;
+      const runKeyStr = canonicalSliceKey(run.slice_key);
       const isNewJob = Boolean(prevRunKey && runKeyStr && prevRunKey !== runKeyStr && prevRunPid === run.plate_id);
       if (isNewJob) progMgr.clear(skey);
       // Seed monotonic 2-step bar (slice + load_3d) from server elapsed_s — NEVER restarts or jumps backward!
@@ -271,7 +279,7 @@ export function createPrintUI(ctx) {
     const pSt = livePrinterStatus || printCtx?.status || null;
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     const isActivelyPrinting = isPrinterActivelyPrinting();
-    const plateBusy = Boolean(isPlateLoading?.() && !isPipelineActive && !isActivelyPrinting);
+    const plateBusy = Boolean((plateLoadingFlag || isPlateLoading?.()) && !isPipelineActive && !isActivelyPrinting);
     btn.disabled = plateBusy;
     if (plateBusy) {
       btn.classList.add('is-pending');
@@ -305,7 +313,6 @@ export function createPrintUI(ctx) {
 
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
-    const cp = $('canvas-progress');
     const st = getState();
     const run = sliceQueue.running;
     const activePid = st?.active_plate_id || null;
@@ -321,57 +328,56 @@ export function createPrintUI(ctx) {
     const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
     const activePlateRunning = Boolean(run && runPid === activePid);
     const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
-    if (cp) {
+    if (canvasProgress) {
       if (showCenterCard) {
-        if (cp.dataset.owner !== 'slice') onClaimCanvasProgress?.();
-        cp.dataset.owner = 'slice';
-        cp.classList.remove('hidden');
-        const titleEl = $('cp-title');
-        const subEl = $('cp-sub');
-        const fillEl = $('cp-fill');
-        const pctEl = $('cp-pct');
-        const actsEl = $('cp-acts');
-        const prioBtn = $('btn-cp-prioritize');
-        const cancelBtn = $('btn-cp-cancel');
-        const actKey = activePid ? sliceTrackKey(activePid) : skey;
-        const actCtrl = actKey ? progMgr.get(actKey) : null;
-        // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
-        const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid && !activePlateLoading3D);
-        if (waitingOnOtherPlate) {
-          if (titleEl) titleEl.textContent = 'Queued to slice…';
-          const otherPl = (st?.plates || []).find((p) => p.id === runPid);
-          const otherLbl = otherPl?.name || run.plate_label || `Plate ${run.plate_num || 1}`;
-          if (subEl) subEl.textContent = `Behind ${otherLbl} (${Math.round(run.pct || 0)}%)`;
-          if (pctEl) pctEl.textContent = 'Queued';
-          if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
-          if (actsEl) actsEl.classList.remove('hidden');
-          if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
-          if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = activePid || ''; }
-        } else {
-          const curPlate = (st?.plates || []).find((p) => p.id === activePid);
-          const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
-          if (titleEl) titleEl.textContent = lbl;
-          if (subEl) subEl.textContent = activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
-          if (prioBtn) prioBtn.classList.add('hidden');
-          const hideCancel = activePlateLoading3D || (actCtrl?.getStatus() === 'completing');
-          if (cancelBtn) {
-            cancelBtn.classList.toggle('hidden', hideCancel);
-            cancelBtn.dataset.plateId = activePid || runPid || '';
-          }
-          if (actsEl) actsEl.classList.toggle('hidden', hideCancel);
-          const bindKey = actCtrl ? actKey : skey;
-          const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
-          if (bindCtrl && bindKey) {
-            progMgr.bind(bindKey, fillEl, pctEl);
+        const cp = canvasProgress.claim('slice');
+        if (cp) {
+          const titleEl = cp.title;
+          const subEl = cp.sub;
+          const fillEl = cp.fill;
+          const pctEl = cp.pct;
+          const actsEl = cp.acts;
+          const prioBtn = $('btn-cp-prioritize');
+          const cancelBtn = $('btn-cp-cancel');
+          const actKey = activePid ? sliceTrackKey(activePid) : skey;
+          const actCtrl = actKey ? progMgr.get(actKey) : null;
+          // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
+          const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid && !activePlateLoading3D);
+          if (waitingOnOtherPlate) {
+            if (titleEl) titleEl.textContent = 'Queued to slice…';
+            const otherPl = (st?.plates || []).find((p) => p.id === runPid);
+            const otherLbl = otherPl?.name || run.plate_label || `Plate ${run.plate_num || 1}`;
+            if (subEl) subEl.textContent = `Behind ${otherLbl} (${Math.round(run.pct || 0)}%)`;
+            if (pctEl) pctEl.textContent = 'Queued';
+            if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
+            if (actsEl) actsEl.classList.remove('hidden');
+            if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
+            if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = activePid || ''; }
           } else {
-            const f = Math.max(0.04, Math.min(1, (run?.pct || 5) / 100));
-            if (fillEl) fillEl.style.transform = `scaleX(${f.toFixed(4)})`;
-            if (pctEl) pctEl.textContent = `${Math.round(run?.pct || 5)}%`;
+            const curPlate = (st?.plates || []).find((p) => p.id === activePid);
+            const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
+            if (titleEl) titleEl.textContent = lbl;
+            if (subEl) subEl.textContent = activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
+            if (prioBtn) prioBtn.classList.add('hidden');
+            const hideCancel = activePlateLoading3D || (actCtrl?.getStatus() === 'completing');
+            if (cancelBtn) {
+              cancelBtn.classList.toggle('hidden', hideCancel);
+              cancelBtn.dataset.plateId = activePid || runPid || '';
+            }
+            if (actsEl) actsEl.classList.toggle('hidden', hideCancel);
+            const bindKey = actCtrl ? actKey : skey;
+            const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
+            if (bindCtrl && bindKey) {
+              progMgr.bind(bindKey, fillEl, pctEl);
+            } else {
+              const f = Math.max(0.04, Math.min(1, (run?.pct || 5) / 100));
+              if (fillEl) fillEl.style.transform = `scaleX(${f.toFixed(4)})`;
+              if (pctEl) pctEl.textContent = `${Math.round(run?.pct || 5)}%`;
+            }
           }
         }
-      } else if (cp.dataset.owner === 'slice') {
-        cp.classList.add('hidden');
-        delete cp.dataset.owner;
+      } else {
+        canvasProgress.release('slice');
       }
     }
 
@@ -1867,7 +1873,7 @@ export function createPrintUI(ctx) {
       onOpenDashboard(resolvePrinterId() || 'p1s-default');
       return;
     }
-    if (!isPipelineActive && isPlateLoading?.()) return;
+    if (!isPipelineActive && (plateLoadingFlag || isPlateLoading?.())) return;
     if (drawerOpen) closeDrawer();
     else openDrawer({ speculative: true });
   });
@@ -1894,6 +1900,10 @@ export function createPrintUI(ctx) {
     closeDrawer,
     refreshContext,
     isDrawerOpen: () => drawerOpen,
+    setPlateLoading(loading) {
+      plateLoadingFlag = Boolean(loading);
+      updateTopbarPrintBtn();
+    },
     updateTopbarPrintBtn,
     triggerSpeculativeSlice,
     async autoSliceForSlicedTab() {

@@ -70,6 +70,22 @@ export function fmtDateTime(ts) {
   return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
+export function acceptRevision(tracker, nextBootId, nextRev) {
+  if (!tracker || typeof nextRev !== 'number' || !Number.isFinite(nextRev)) return true;
+  const bootId = nextBootId ? String(nextBootId) : '';
+  if (bootId && tracker.bootId && bootId !== tracker.bootId) {
+    tracker.bootId = bootId;
+    tracker.rev = nextRev;
+    return true;
+  }
+  if (typeof tracker.rev === 'number' && Number.isFinite(tracker.rev) && nextRev < tracker.rev) {
+    return false;
+  }
+  if (bootId) tracker.bootId = bootId;
+  tracker.rev = nextRev;
+  return true;
+}
+
 export function showToast(msg, opts = 2400) {
   if (typeof document === 'undefined') return;
   const el = document.getElementById('toast');
