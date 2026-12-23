@@ -3993,12 +3993,26 @@ function updatePlateViewControls() {
 async function setPlateView(pv, sync = true) {
   if (!state) return;
   const nextPv = (pv === '3d_model') ? '3d_model' : '3d_sliced';
+  const slicedBtn = document.querySelector('#top-plate-mode [data-pview="3d_sliced"]');
+  const setSlicedBusy = (busy) => {
+    if (!slicedBtn) return;
+    if (busy) {
+      if (!slicedBtn.dataset.origLabel) slicedBtn.dataset.origLabel = slicedBtn.textContent;
+      slicedBtn.innerHTML = '<span class="pd-mini-spin"></span>';
+      slicedBtn.classList.add('is-busy');
+    } else if (slicedBtn.classList.contains('is-busy')) {
+      slicedBtn.textContent = slicedBtn.dataset.origLabel || 'Sliced';
+      slicedBtn.classList.remove('is-busy');
+    }
+  };
   if (nextPv === '3d_sliced' && pendingPlateEditPromise) {
     // Wait for any in-flight drag/rotate save to commit before checking layout / triggering slicing
+    setSlicedBusy(true);
     try { await pendingPlateEditPromise; } catch (_) {}
   }
   if (nextPv === '3d_sliced' && !printView.slice3d && printMeta) {
     if (state.has_slice) {
+      setSlicedBusy(false);
       // Slice already completed on server — load its 3D toolpaths immediately instead of re-slicing!
       const pk = buildPlateKey(state, true);
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
@@ -4006,6 +4020,7 @@ async function setPlateView(pv, sync = true) {
     } else {
       // Pre-flight physical layout check: if a part is off the build plate or in the cutter zone,
       // stay in Model view and illuminate the exact violation + Fix / Fix & Slice controls instead of failing CLI slicing!
+      setSlicedBusy(true);
       try {
         const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
         const vr = await fetch(`/api/plates/violations${q}`);
@@ -4013,6 +4028,7 @@ async function setPlateView(pv, sync = true) {
           const vd = await vr.json();
           const blocking = (vd.violations || []).filter((v) => v && v.blocking !== false);
           if (blocking.length > 0) {
+            setSlicedBusy(false);
             if (state.plate_view !== '3d_model') {
               state.plate_view = '3d_model';
               printView.setView3DMode('model');
@@ -4025,6 +4041,7 @@ async function setPlateView(pv, sync = true) {
           }
         }
       } catch (_) {}
+      setSlicedBusy(false);
       // Switch right into Sliced view (empty build plate + instant centered progress bar) while slicing runs!
       state.plate_view = '3d_sliced';
       printView.setView3DMode('sliced');
@@ -4220,6 +4237,9 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const wantSliceNow = Boolean(st.has_slice && (forceSlice || st.plate_view !== '3d_model'));
     const reuseMesh = Boolean(samePlateReload && sig && sig === loadedPrintSig && printMeta && printView.partMeshes.size > 0);
     const reuseSlice = Boolean(samePlateReload && sliceSig && sliceSig === loadedSliceCacheKey && printView.slice3d);
+    // Snapshot inPlaceTransformPending SYNCHRONOUSLY before any await so SSE vs HTTP arrival order can NEVER race!
+    const wantInPlaceSync = Boolean(inPlaceTransformPending && samePlateReload && !forceMesh && printView.partMeshes.size > 0);
+    if (wantInPlaceSync) inPlaceTransformPending = false;
     const preservedCam = samePlateReload ? printView.getCameraState() : null;
     const preservedSel = samePlateReload ? [...printView.selectedIds] : [];
     loadedPlateKey = plateKey;
@@ -4283,30 +4303,38 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     }
 
     const canSyncInPlace = Boolean(
-      inPlaceTransformPending && samePlateReload && !forceMesh && pm && printView.partMeshes.size > 0
+      wantInPlaceSync && pm && printView.partMeshes.size > 0
       && (pm.parts || []).length === printView.partMeshes.size
       && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))
     );
+    let showedMeshReloadBar = false;
     if (canSyncInPlace) {
       // GPU meshes were already moved/rotated smoothly in-place at 60 FPS — just sync fresh 2KB metadata
       // instead of wiping the model and re-downloading 30+ MB of unchanged triangles over cellular!
-      inPlaceTransformPending = false;
       printView.syncPartMetadata(pm);
       loadedPrintSig = sig || null;
     } else if (wantMeshNow && !reuseMesh && pm) {
-      if (showUi) showLoading(plTitle, 20, 'Loading 3D model mesh');
+      const displayBar = Boolean(showUi || samePlateReload);
+      if (displayBar) {
+        showedMeshReloadBar = true;
+        showLoading(plTitle, 20, 'Loading 3D model mesh');
+      }
       const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
       const fetchPart = (pid) => {
         const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
         return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}${plQuery}`, sig, loadSig);
       };
-      await printView.loadAssembly(printMeta, null, (done, total) => {
-        if (mySeq !== printLoadSeq) return;
-        if (showUi) {
-          const span = wantSliceNow ? 30 : 74;
-          showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
-        }
-      }, fetchPart, { skipFit: Boolean(targetSavedCam) });
+      try {
+        await printView.loadAssembly(printMeta, null, (done, total) => {
+          if (mySeq !== printLoadSeq) return;
+          if (displayBar) {
+            const span = wantSliceNow ? 30 : 74;
+            showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
+          }
+        }, fetchPart, { skipFit: Boolean(targetSavedCam) });
+      } finally {
+        if (showedMeshReloadBar && !showUi && !wantSliceNow) hideLoading();
+      }
       if (mySeq !== printLoadSeq) return false;
       loadedPrintSig = sig || null;
       if (hiddenFromMeta.length) printView.setHiddenParts(hiddenFromMeta);
@@ -4425,7 +4453,12 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   }
   clearTimeout(restorePollTimer);
   restorePollTimer = null;
-  if (st?.version != null && st.version === lastHandledLoadedVersion) return;
+  if (st?.version != null && st.version === lastHandledLoadedVersion) {
+    if (inFlightPrintLoad?.promise) {
+      try { await inFlightPrintLoad.promise; } catch (_) {}
+    }
+    return;
+  }
   if (st?.version != null) lastHandledLoadedVersion = st.version;
   // If user already tapped a newer plate (drawer or pin), skip heavy 3D load for this superseded SSE broadcast!
   const queuedPid = platesUI?.getDesiredPlateId?.() || pendingSwitchTargetId;
@@ -4806,18 +4839,24 @@ $('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'le
 $('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
 $('mob-scrim').onclick = () => setMobDrawer(null);
 
-// Prevent iOS Safari from scrolling/dragging the page or 3D canvas underneath open drawers
-// when a drawer's content fits on screen (scrollHeight <= clientHeight bypasses overscroll-behavior: contain!)
-for (const id of ['left-panel', 'right-panel', 'print-drawer']) {
-  const el = $(id);
-  if (!el) continue;
-  el.addEventListener('touchmove', (e) => {
-    if (e.target.closest('input[type="range"], .pl-grip')) return;
-    if (el.scrollHeight <= el.clientHeight + 1) {
-      e.preventDefault();
-    }
-  }, { passive: false });
-}
+// Prevent iOS Safari from rubber-band scrolling the document viewport when dragging floating
+// toolbars, violation banners, context chips, notifications, or non-scrollable drawer areas!
+document.addEventListener('touchmove', (e) => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest('input[type="range"], .pl-grip, canvas')) return;
+  let el = t.nodeType === 1 ? t : t.parentElement;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const st = getComputedStyle(el);
+    const oy = st.overflowY;
+    const ox = st.overflowX;
+    const canScrollY = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1;
+    const canScrollX = (ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 1;
+    if (canScrollY || canScrollX) return;
+    el = el.parentElement;
+  }
+  e.preventDefault();
+}, { passive: false });
 $('mob-scrim')?.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
 $('btn-undo').onclick = doUndo;
 $('btn-redo').onclick = doRedo;

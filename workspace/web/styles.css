@@ -36,21 +36,31 @@
 }
 * { box-sizing: border-box; }
 html {
+  position: fixed; inset: 0;
   margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   background: var(--bg);
+  overscroll-behavior: none;
 }
 body {
+  position: fixed; inset: 0;
   margin: 0; padding: 0;
   width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text);
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   overscroll-behavior: none;
-  touch-action: manipulation;
+  touch-action: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
 button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
   touch-action: manipulation;
+}
+#topbar, #violation-bar, #context-chip, #toast, #print-bulk-chip, #dup-dock, #z-rot-handle,
+.canvas-hud-cluster, .canvas-portal, #plate-view-switcher, #slice-v-rail, #slice-prog-bar, #cp-center-bar {
+  touch-action: none;
+}
+.scroll-list, #left-panel, #right-panel, #print-drawer, .pd-sheet, .dash-body, .hist-body, #gcode-list {
+  touch-action: pan-y;
 }
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }

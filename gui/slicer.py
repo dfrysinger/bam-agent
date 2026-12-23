@@ -175,12 +175,12 @@ def _sanitize_3mf_for_cli(src_path, target_plate, out_dir):
 
             new_ms = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             tmp_in = os.path.join(out_dir, "_cli_sanitized_input.3mf")
-            with zipfile.ZipFile(tmp_in, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            with zipfile.ZipFile(tmp_in, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
                 for info in zin.infolist():
                     if info.filename == "Metadata/model_settings.config":
-                        zout.writestr(info, new_ms)
+                        zout.writestr(info.filename, new_ms, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
                     else:
-                        zout.writestr(info, zin.read(info.filename))
+                        zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
             return tmp_in, cli_plate, True
     except Exception:
         return src_path, int(target_plate), False

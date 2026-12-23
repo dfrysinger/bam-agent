@@ -1608,6 +1608,18 @@ export function createPlatesUI(ctx) {
       if (!activeViolation) return;
       const pid = activePlateId();
       const targetPartIds = activeViolation.part_id ? [activeViolation.part_id] : undefined;
+      const btnFix = $('btn-viol-autofix');
+      const btnFixSlice = $('btn-viol-fixslice');
+      const origFixHtml = btnFix?.innerHTML || 'Auto-Fix';
+      const origSliceHtml = btnFixSlice?.innerHTML || 'Fix &amp; Slice';
+      if (btnFix) {
+        btnFix.disabled = true;
+        if (!thenSlice) btnFix.innerHTML = '<span class="pd-mini-spin"></span> Fixing…';
+      }
+      if (btnFixSlice) {
+        btnFixSlice.disabled = true;
+        if (thenSlice) btnFixSlice.innerHTML = '<span class="pd-mini-spin"></span> Fixing…';
+      }
       const work = async () => {
         const res = await apiPost('/api/plates/autofix', {
           plate_id: pid,
@@ -1633,6 +1645,9 @@ export function createPlatesUI(ctx) {
         }
       } catch (err) {
         toast(`${thenSlice ? 'Fix & Slice' : 'Auto-Fix'} failed: ${err.message}`, 3000);
+      } finally {
+        if (btnFix) { btnFix.disabled = false; btnFix.innerHTML = origFixHtml; }
+        if (btnFixSlice) { btnFixSlice.disabled = false; btnFixSlice.innerHTML = origSliceHtml; }
       }
     };
     $('btn-viol-autofix')?.addEventListener('click', () => runAutofix({ thenSlice: false }));

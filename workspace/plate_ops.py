@@ -599,19 +599,19 @@ def _atomic_rewrite_3mf(src_path, dst_path, overrides, drop_names=None):
     tmp_path = dst_path + ".tmp.%d" % os.getpid()
     written = set()
     try:
-        with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
             for info in zin.infolist():
                 fn = info.filename
                 if fn in drop:
                     continue
                 if fn in overrides:
-                    zout.writestr(fn, overrides[fn])
+                    zout.writestr(fn, overrides[fn], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
                     written.add(fn)
                 else:
-                    zout.writestr(info, zin.read(fn))
+                    zout.writestr(fn, zin.read(fn), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
             for fn, data in overrides.items():
                 if fn not in written and fn not in drop:
-                    zout.writestr(fn, data)
+                    zout.writestr(fn, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
         os.replace(tmp_path, dst_path)
     finally:
         if os.path.exists(tmp_path):

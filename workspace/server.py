@@ -305,6 +305,7 @@ class WorkspaceHub:
         self._region_grid_slice_id = None
         self._region_grid_lock = threading.Lock()
         self._slice_3d_build_lock = threading.Lock()
+        self._mesh_reload_lock = threading.Lock()
         self.loaded_assembly = None         # Assembled World mesh payload
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
@@ -2885,17 +2886,24 @@ class WorkspaceHub:
         if not reload_info:
             return None
         pid_r, f_r, pn_r = reload_info
-        try:
-            fresh = assembly.load(f_r, plate_num=pn_r)
-        except Exception:
-            return None
-        with self.lock:
-            pl = next((x for x in self.plates if x["id"] == pid_r), None)
-            if pl and pl.get("file") == f_r and pl.get("plate_num") == pn_r:
-                pl["_loaded_mesh"] = fresh
-                if self.state.get("active_plate_id") == pid_r:
-                    self.print_loaded_mesh = fresh
-            return (fresh.get("buffers") or {}).get(part_id)
+        # Serialize lazy reloads so 4 parallel browser mesh requests never trigger a 4x assembly.load() GIL stampede!
+        with self._mesh_reload_lock:
+            with self.lock:
+                pl = next((x for x in self.plates if x["id"] == pid_r), None)
+                a = pl.get("_loaded_mesh") if pl else None
+                if a and not a.get("_buffers_stale") and pl.get("file") == f_r and pl.get("plate_num") == pn_r:
+                    return (a.get("buffers") or {}).get(part_id)
+            try:
+                fresh = assembly.load(f_r, plate_num=pn_r)
+            except Exception:
+                return None
+            with self.lock:
+                pl = next((x for x in self.plates if x["id"] == pid_r), None)
+                if pl and pl.get("file") == f_r and pl.get("plate_num") == pn_r:
+                    pl["_loaded_mesh"] = fresh
+                    if self.state.get("active_plate_id") == pid_r:
+                        self.print_loaded_mesh = fresh
+                return (fresh.get("buffers") or {}).get(part_id)
 
     def submit_snapshot(self, capture_id, png_bytes):
         with self.lock:
