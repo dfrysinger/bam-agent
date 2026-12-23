@@ -83,14 +83,16 @@ class TestSliceSummary(unittest.TestCase):
         self.assertEqual(out["split_color_tip"]["action"], "split_by_color")
         self.assertGreater(out["split_color_tip"]["saves_g"], 5.0)
 
-        # 5. Severity-tiered errors vs warnings (cutter zone + AIR_PRINT blocking; SPEED_JUMP warning)
+        # 5. Severity-tiered errors vs warnings: physical violations hard-block, heuristic lint never blocks
         block_kinds = {e["kind"] for e in out["blocking_errors"]}
         self.assertIn("cutter_zone", block_kinds)
-        self.assertIn("AIR_PRINT", block_kinds)
+        self.assertNotIn("AIR_PRINT", block_kinds)
         cutter_err = next(e for e in out["blocking_errors"] if e["kind"] == "cutter_zone")
         self.assertEqual(cutter_err["autofix_kind"], "move_inside")
         self.assertEqual(len(cutter_err["clip_bbox"]), 6)
-        self.assertEqual([w["kind"] for w in out["warnings"]], ["SPEED_JUMP"])
+        self.assertEqual([w["kind"] for w in out["warnings"]], ["AIR_PRINT", "SPEED_JUMP"])
+        self.assertFalse(out["warnings"][0]["blocking"])
+        self.assertEqual(out["warnings"][0]["severity"], "error")
 
     def test_split_color_tip_suppressed_for_multicolor_painted_object(self):
         # Same object uses BOTH filaments -> cannot be split by color!

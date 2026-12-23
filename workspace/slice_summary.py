@@ -343,16 +343,21 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
             "message": "Single-color parts — saves %.1fg & %dm." % (waste_g, max(1, int(round(swap_time_s / 60.0)))),
         }
 
-    # Severity-tiered Blocking Errors vs Lint Warnings
+    # Severity-tiered Blocking Errors vs Non-Blocking Lint Warnings:
+    # Only true physical/hardware impossibilities (plate out-of-bounds, cutter exclusion zone,
+    # slicer OUTSIDE_BUILD_PLATE) hard-block printing; heuristic G-code lint findings are always
+    # surfaced as non-blocking warnings (high-severity lint errors sorted first).
     blocking_errors = []
     warnings = []
     if plate_parts:
         blocking_errors.extend(layout.detect_plate_violations(plate_parts, bed_mm=bed_mm, exclude_mm=exclude_mm))
 
+    HARD_BLOCK_LINT_CATEGORIES = frozenset({"OUTSIDE_BUILD_PLATE"})
     rep = lint_report if lint_report is not None else gc_lint.lint(parsed)
     for idx, f in enumerate(rep.get("findings") or (), 1):
         sev = str(f.get("severity") or "warn").lower()
         cat = str(f.get("category") or "LINT")
+        is_hard_block = (sev == "error") and (cat in HARD_BLOCK_LINT_CATEGORIES)
         cat_title = str(f.get("title") or (gc_lint.CATEGORY_META.get(cat) or {}).get("title") or cat.replace("_", " ").title())
         hint = str(f.get("hint") or (gc_lint.CATEGORY_META.get(cat) or {}).get("hint") or "")
         part_nm = str(f.get("object") or "")
@@ -360,7 +365,7 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
             "id": "lint_%d_%s" % (idx, cat),
             "finding_id": f.get("id"),
             "severity": "error" if sev == "error" else "warn",
-            "blocking": sev == "error",
+            "blocking": is_hard_block,
             "kind": cat,
             "category": cat,
             "autofix_kind": None,
@@ -372,10 +377,11 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
             "hint": hint,
             "bbox": f.get("bbox"),
         }
-        if sev == "error":
+        if is_hard_block:
             blocking_errors.append(item)
         else:
             warnings.append(item)
+    warnings.sort(key=lambda w: 0 if w.get("severity") == "error" else 1)
 
     bed_type = str(cfg.get("curr_bed_type") or "Textured PEI Plate")
     bt_low = bed_type.lower()
