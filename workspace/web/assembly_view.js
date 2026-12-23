@@ -2625,7 +2625,7 @@ export class AssemblyView {
         this._transitionTrail,
         this._amsStations,
         this.selectionHelpers,
-        this.plateGroup,
+        this.cutterZoneGroup,
       ]) {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }

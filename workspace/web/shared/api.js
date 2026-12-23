@@ -14,11 +14,12 @@ export async function apiGet(url, opts = {}) {
 }
 
 export async function apiPost(url, body = {}, opts = {}) {
+  const { headers, ...rest } = opts || {};
   return apiJson(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     body: JSON.stringify(body ?? {}),
-    ...opts,
+    ...rest,
+    headers: { 'Content-Type': 'application/json', ...(headers || {}) },
   });
 }
 

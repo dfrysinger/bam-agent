@@ -733,6 +733,35 @@ def test_arrange_file_and_orchestrator_lock_decoupling(tmp_path):
         srv.server_close()
 
 
+def test_printer_dashboard_endpoint_returns_valid_urls(tmp_path):
+    """Regression guard: GET /api/printers/<id>/dashboard must quote camera URLs without NameError."""
+    hub = ws_server.WorkspaceHub()
+    orig_get_status = hub.printer_mgr.get_status
+    hub.printer_mgr.get_status = lambda pr, include_plug=True: {
+        "ok": True, "online": True, "state": "IDLE", "plug": {"state": "ON"},
+    }
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        pr_id = hub.printer_mgr.list_public()[0]["id"]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/printers/{urllib.parse.quote(pr_id, safe='')}/dashboard",
+            timeout=5.0,
+        ) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["ok"] is True
+        assert body["camera"]["snapshot_url"].endswith("/camera/snapshot")
+        assert body["camera"]["stream_url"].endswith("/camera/stream")
+    finally:
+        hub.printer_mgr.get_status = orig_get_status
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -744,6 +773,7 @@ if __name__ == "__main__":
         test_video_recording_auto_recovery,
         test_static_path_traversal_and_slice_region_3d,
         test_arrange_file_and_orchestrator_lock_decoupling,
+        test_printer_dashboard_endpoint_returns_valid_urls,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))
