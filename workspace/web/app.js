@@ -7,6 +7,7 @@ import { createPlatesUI } from './plates_ui.js';
 import { createPrintUI } from './print_ui.js';
 import { createDashboardUI } from './dashboard_ui.js';
 import { createHistoryUI } from './history_ui.js';
+import { createOpenProjectUI } from './open_project_ui.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 
@@ -2279,11 +2280,79 @@ function renderFindingList() {
   }
 }
 
+async function activatePinFromSidebar(pin) {
+  if (!pin) return;
+  if (isMobileViewport()) setMobDrawer(null);
+  if (pendingPin?.id === pin.id) { closePinPopover(); return; }
+  const targetPv = (pin.mode === 'print' || pin.mode === 'slice') ? pinPlateView(pin) : null;
+  if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
+    const ok = await ensurePrintPlateActive(pin.plate_id, {
+      preferredView: targetPv,
+    });
+    if (!ok) {
+      toast('That pin’s plate is no longer open', 2400);
+      return;
+    }
+    if (targetPv === '3d_model') {
+      if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
+    } else {
+      if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
+      if (printView.slice3d && pin.layer != null) {
+        const layers = getLayerList();
+        const idx = layers.findIndex((l) => l.layer === pin.layer);
+        if (idx >= 0) {
+          await setActiveLayerIndex(idx, {
+            prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
+          });
+        }
+      }
+    }
+    if (pin.camera?.pos && pin.camera?.target) {
+      printView.animateToCameraState(pin.camera, 280, () => {
+        const proj = printView.projectPinToClient(pin);
+        openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+      });
+    } else {
+      printView.focusPin(pin, (proj) => {
+        openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+      });
+    }
+  } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
+    if (state?.world !== 'assembly') await switchWorld('assembly', true);
+    if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
+    if (pin.camera?.pos && pin.camera?.target) {
+      asmView.animateToCameraState(pin.camera, 280, () => {
+        const proj = asmView.projectPinToClient(pin);
+        openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+      });
+    } else {
+      asmView.focusPin(pin, (proj) => {
+        openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+      });
+    }
+  }
+}
+
+async function activateLintFindingFromSidebar(f) {
+  if (!f) return;
+  if (isMobileViewport()) setMobDrawer(null);
+  if (f.plate_id && state?.active_plate_id !== f.plate_id) {
+    const ok = await ensurePrintPlateActive(f.plate_id, { preferredView: '3d_sliced' });
+    if (!ok) return;
+  }
+  if (state?.selection?.finding_id === f.id) {
+    clearFindingHighlight(true);
+    return;
+  }
+  await focusLintFinding(f, { sync: true });
+}
+
 function renderPins() {
   const list = $('pin-list');
   const pins = state?.pins || [];
-  $('pin-badge').textContent = String(pins.length);
-  asmView.setPins(pins.filter((p) => p.mode === 'assembly'));
+  const asmPins = pins.filter((p) => p.mode === 'assembly');
+  $('pin-badge').textContent = String(state?.world === 'assembly' ? asmPins.length : pins.length);
+  asmView.setPins(asmPins);
   const curPv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
   const viewHasGeometry = curPv === '3d_sliced' ? Boolean(printView.slice3d) : (printView.partMeshes.size > 0);
   const printCanvasReady = Boolean(
@@ -2296,8 +2365,10 @@ function renderPins() {
       : []
   );
   renderVLayerPinTicks();
+  platesUI?.renderPlatesDrawer();
   list.innerHTML = '';
-  for (const pin of pins) {
+  const sidebarPins = state?.world === 'assembly' ? asmPins : pins;
+  for (const pin of sidebarPins) {
     const el = document.createElement('div');
     el.className = `pin-row ${pin.author}`;
     if (pendingPin?.id === pin.id) el.classList.add('active-pin');
@@ -2321,54 +2392,7 @@ function renderPins() {
     `;
     el.onclick = async (e) => {
       if (e.target.closest('.pin-del')) return;
-      if (isMobileViewport()) setMobDrawer(null);
-      if (pendingPin?.id === pin.id) { closePinPopover(); return; }
-      if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
-        const ok = await ensurePrintPlateActive(pin.plate_id, {
-          preferredView: targetPv,
-        });
-        if (!ok) {
-          toast('That pin’s plate is no longer open', 2400);
-          return;
-        }
-        if (targetPv === '3d_model') {
-          if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
-        } else {
-          if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
-          if (printView.slice3d && pin.layer != null) {
-            const layers = getLayerList();
-            const idx = layers.findIndex((l) => l.layer === pin.layer);
-            if (idx >= 0) {
-              await setActiveLayerIndex(idx, {
-                prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
-              });
-            }
-          }
-        }
-        if (pin.camera?.pos && pin.camera?.target) {
-          printView.animateToCameraState(pin.camera, 280, () => {
-            const proj = printView.projectPinToClient(pin);
-            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-          });
-        } else {
-          printView.focusPin(pin, (proj) => {
-            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-          });
-        }
-      } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
-        if (state?.world !== 'assembly') await switchWorld('assembly', true);
-        if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
-        if (pin.camera?.pos && pin.camera?.target) {
-          asmView.animateToCameraState(pin.camera, 280, () => {
-            const proj = asmView.projectPinToClient(pin);
-            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-          });
-        } else {
-          asmView.focusPin(pin, (proj) => {
-            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-          });
-        }
-      }
+      await activatePinFromSidebar(pin);
     };
     el.ondblclick = (e) => {
       if (e.target.closest('.pin-del')) return;
@@ -4355,6 +4379,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   updateUndoRedoBtns();
   $('assembly-sidebar').classList.toggle('hidden', !inAsm);
   $('print-sidebar').classList.toggle('hidden', !inPrint);
+  $('global-pins-section')?.classList.toggle('hidden', inPrint);
   $('right-panel').classList.toggle('hidden', !inAsm);
   $('btn-mob-right')?.classList.toggle('hidden', !inAsm);
   $('assembly-host').classList.toggle('hidden', !inAsm);
@@ -4758,8 +4783,11 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     loadedGeometrySig = null;
     sliceMeta = null;
     printMeta = null;
+    printView.clearModel();
     printView.clearSlice3D();
+    printView.selectParts([]);
     renderFindingList();
+    renderContextChip();
   }
 
   // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
@@ -5060,6 +5088,15 @@ function connectSSE() {
     try {
       const info = JSON.parse(e.data || '{}');
       const targetPid = info.plate_id || state?.active_plate_id || '';
+      const stRes = await fetch('/api/state');
+      if (stRes.ok) {
+        const fresh = await stRes.json();
+        if (state && fresh.projects) {
+          state.projects = fresh.projects;
+          state.plates = fresh.plates || state.plates;
+          platesUI?.renderPlatesDrawer();
+        }
+      }
       if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
       const pq = targetPid ? `?plate_id=${encodeURIComponent(targetPid)}` : '';
       const r = await fetch(`/api/slice/meta${pq}`);
@@ -5609,9 +5646,9 @@ async function uploadModelFile(file) {
     'Content-Type': 'application/octet-stream',
     'X-Filename': encodeURIComponent(file.name),
   };
-  if (isPrintWorld || looksSliced) {
+  if (isPrintWorld || looksSliced || file.name.toLowerCase().endsWith('.3mf')) {
     headers['X-World'] = 'print';
-    if (isPrintWorld && (state?.plates?.length || 0) > 0) headers['X-Append-Plate'] = '1';
+    if ((state?.plates?.length || 0) > 0) headers['X-Append-Plate'] = '1';
   }
   setMobDrawer(null);
   showLoading(`Uploading ${file.name}…`, 18, `${(file.size / 1048576).toFixed(1)} MB`);
@@ -5631,8 +5668,9 @@ async function uploadModelFile(file) {
 }
 
 const filePickerInput = $('file-picker-input');
-$('btn-empty-open')?.addEventListener('click', () => filePickerInput?.click());
-$('btn-add-plate')?.addEventListener('click', () => filePickerInput?.click());
+let openProjectUI = null;
+$('btn-empty-open')?.addEventListener('click', () => openProjectUI ? openProjectUI.open() : filePickerInput?.click());
+$('btn-add-plate')?.addEventListener('click', () => openProjectUI ? openProjectUI.open() : filePickerInput?.click());
 filePickerInput?.addEventListener('change', async () => {
   const f = filePickerInput.files?.[0];
   filePickerInput.value = '';
@@ -5876,6 +5914,7 @@ $('btn-export-3mf').onclick = async () => {
 
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
+    if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
     if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
@@ -6068,6 +6107,19 @@ syncViewportHeight();
 setTimeout(syncViewportHeight, 160);
 setTimeout(syncViewportHeight, 520);
 
+// Open Project Modal (Recent, Host Computer Browser + Favorites, This Device Upload)
+openProjectUI = createOpenProjectUI({
+  $,
+  toast,
+  triggerDeviceFilePicker: () => filePickerInput?.click(),
+  onProjectOpened: async (st) => {
+    if (isMobileViewport()) setMobDrawer(null);
+    loadedPlateKey = null;
+    lastHandledLoadedVersion = -1;
+    await handleLoaded(st, { silent: false });
+  },
+});
+
 // Instantiate Phase 1 Plates & Unified Print Controllers
 platesUI = createPlatesUI({
   $,
@@ -6075,8 +6127,16 @@ platesUI = createPlatesUI({
   getPrintMeta: () => printMeta,
   printView,
   toast,
-  openFilePicker: () => $('file-picker-input')?.click(),
+  openFilePicker: () => openProjectUI ? openProjectUI.open() : $('file-picker-input')?.click(),
   renderContextChip,
+  onClickPin: (pin) => activatePinFromSidebar(pin),
+  onDblClickPin: (pin) => zoomIntoPin(pin),
+  onDeletePin: async (pin) => {
+    if (pendingPin?.id === pin.id) closePinPopover({ skipFlush: true });
+    await fetch(`/api/pins/${encodeURIComponent(pin.id)}`, { method: 'DELETE' });
+  },
+  onClickLintFinding: (f) => activateLintFindingFromSidebar(f),
+  getActivePinId: () => pendingPin?.id || null,
   onStateUpdated: (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;

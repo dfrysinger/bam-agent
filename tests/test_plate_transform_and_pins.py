@@ -916,6 +916,99 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertAlmostEqual(p_back["pose"]["scale_y"], 1.0, places=4)
             self.assertAlmostEqual(p_back["pose"]["scale_z"], 1.0, places=4)
 
+    def test_project_hierarchy_close_reopen_pins_and_fs_favorites(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                src_a = os.path.join(td, "crane_demo.3mf")
+                src_b = os.path.join(td, "gear_demo.3mf")
+                _make_multi_subpart_3mf(src_a, plate1_xy=(128.0, 128.0), plate2_xy=(128.0, 128.0))
+                _make_multi_subpart_3mf(src_b, plate1_xy=(128.0, 128.0))
+
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+
+                # Open two projects appended -> state.projects has 2 distinct project groups
+                hub.open_file(src_a, world="print", append_plate=True)
+                hub.open_file(src_b, world="print", append_plate=True)
+                st = hub.snapshot_state()
+                self.assertEqual(len(st["projects"]), 2)
+                proj_a = next(p for p in st["projects"] if p["source_file"] == os.path.abspath(src_a))
+                proj_b = next(p for p in st["projects"] if p["source_file"] == os.path.abspath(src_b))
+                self.assertEqual(proj_a["name"], "crane demo")
+                self.assertEqual(proj_a["plate_count"], 2)
+                self.assertEqual(proj_b["plate_count"], 1)
+
+                # Add a pin to Project A -> scoped count increments on Project A only
+                pin_a = hub.add_pin({
+                    "mode": "print",
+                    "plate_id": proj_a["plate_ids"][0],
+                    "plate_view": "3d_model",
+                    "x": 5.0, "y": 5.0, "z": 10.0,
+                    "title": "Crane check",
+                })
+                st_pin = hub.snapshot_state()
+                pa_after = next(p for p in st_pin["projects"] if p["id"] == proj_a["id"])
+                pb_after = next(p for p in st_pin["projects"] if p["id"] == proj_b["id"])
+                self.assertEqual(pa_after["pin_count"], 1)
+                self.assertEqual(pb_after["pin_count"], 0)
+
+                # Edit Project A so it creates a working copy, then Close Project A
+                part_a = hub.print_meta(proj_a["plate_ids"][0])["parts"][0]["id"]
+                hub.plate_edit("transform", {
+                    "plate_id": proj_a["plate_ids"][0],
+                    "transforms": [{"part_id": part_a, "dx_mm": 18.0}],
+                })
+                c_res = hub.close_project(proj_a["id"])
+                self.assertTrue(c_res["ok"])
+                self.assertEqual(len(c_res["state"]["projects"]), 1)
+                self.assertEqual(c_res["state"]["projects"][0]["id"], proj_b["id"])
+                # Project A's pin is hidden while Project A is closed!
+                self.assertEqual(len(c_res["state"]["pins"]), 0)
+                # Project A appears in Recent Projects with has_working_edits=True
+                rec = hub.list_recent_projects()["recent"]
+                rec_a = next(r for r in rec if r["path"] == os.path.abspath(src_a))
+                self.assertFalse(rec_a["is_open"])
+                self.assertTrue(rec_a["has_working_edits"])
+
+                # Reopen Project A -> resumes working copy edits AND restores stashed pin!
+                st_re = hub.open_file(src_a, world="print", append_plate=True)
+                self.assertEqual(len(st_re["projects"]), 2)
+                self.assertTrue(any(p["id"] == pin_a["id"] for p in st_re["pins"]))
+                pa_re = next(p for p in st_re["projects"] if p["id"] == proj_a["id"])
+                self.assertTrue(pa_re["can_revert"])
+                self.assertAlmostEqual(hub.print_meta(pa_re["plate_ids"][0])["parts"][0]["center"][0], 146.0, places=2)
+
+                # Revert Project A to original -> restores original x=128.0
+                rev_res = hub.revert_project(proj_a["id"])
+                self.assertTrue(rev_res["reverted"])
+                pa_rev = next(p for p in rev_res["state"]["projects"] if p["id"] == proj_a["id"])
+                self.assertAlmostEqual(hub.print_meta(pa_rev["plate_ids"][0])["parts"][0]["center"][0], 128.0, places=2)
+
+                # Host FS browser + up to 10 favorite folders cap
+                listing = hub.fs_list(td)
+                self.assertEqual(listing["path"], os.path.abspath(td))
+                self.assertEqual(len(listing["files"]), 2)
+                for i in range(10):
+                    sub = os.path.join(td, f"fav_{i}")
+                    os.makedirs(sub, exist_ok=True)
+                    fav_res = hub.fs_add_favorite(sub)
+                    self.assertEqual(len(fav_res["favorites"]), i + 1)
+                sub_extra = os.path.join(td, "fav_10")
+                os.makedirs(sub_extra, exist_ok=True)
+                with self.assertRaises(ValueError):
+                    hub.fs_add_favorite(sub_extra)
+                rem_res = hub.fs_remove_favorite(os.path.join(td, "fav_0"))
+                self.assertEqual(len(rem_res["favorites"]), 9)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
 
 if __name__ == "__main__":
     unittest.main()

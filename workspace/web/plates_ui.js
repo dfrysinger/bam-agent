@@ -6,6 +6,7 @@ export function createPlatesUI(ctx) {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onSwitchToSlicedAfterFix, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
+    onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, getActivePinId,
   } = ctx;
 
   const packOpts = {
@@ -28,6 +29,11 @@ export function createPlatesUI(ctx) {
   let selectInFlight = false;
   const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
   const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
+  const projectGroupCache = new Map(); // projectId -> reconciled project folder container
+  const collapsedProjectIds = new Set(); // projectId -> collapsed state
+  const expandedProjectPins = new Set(); // projectId -> pins subsection expanded
+  const expandedProjectLint = new Set(); // projectId -> lint subsection expanded
+  let openProjectMenuId = null;
   const platePartsCache = new Map(); // plateId -> { sig, objs } (instant revisit preview while server switches active plate)
   const SKEL_WIDTHS = [62, 48, 74, 54, 68, 44, 58, 70];
   let dupBarOpen = false;
@@ -281,16 +287,62 @@ export function createPlatesUI(ctx) {
 
   // ==================== DIRECT-ACTION LEFT PLATES DRAWER ====================
 
-  async function createEmptyPlate() {
+  async function createEmptyPlate(forPlateId = null) {
     await withPlateBusy('Creating plate…', async () => {
       try {
-        const res = await apiPost('/api/plates/create', {});
+        const body = forPlateId ? { plate_id: forPlateId } : {};
+        const res = await apiPost('/api/plates/create', body);
         if (res.state) await onStateUpdated(res.state, { silent: true });
         toast(`Created Plate ${res.plate_num}`, 1600);
       } catch (e) {
         toast(e.message, 2500);
       }
     });
+  }
+
+  async function closeProject(projectId, projectName) {
+    openProjectMenuId = null;
+    await withPlateBusy(`Closing ${projectName || 'project'}…`, async () => {
+      try {
+        const res = await apiPost('/api/projects/close', { project_id: projectId });
+        collapsedProjectIds.delete(projectId);
+        expandedProjectPins.delete(projectId);
+        expandedProjectLint.delete(projectId);
+        if (res.state) await onStateUpdated(res.state, { forceReload: true });
+        toast(`Closed ${projectName || 'project'}`, 1800);
+      } catch (e) {
+        toast(`Close failed: ${e.message}`, 2800);
+      }
+    });
+  }
+
+  async function revertProject(projectId, projectName) {
+    openProjectMenuId = null;
+    await withPlateBusy(`Reverting ${projectName || 'project'}…`, async () => {
+      try {
+        const res = await apiPost('/api/projects/revert', { project_id: projectId });
+        if (res.state) await onStateUpdated(res.state, { forceReload: true });
+        toast(`Reverted ${projectName || 'project'} to original`, 2000);
+      } catch (e) {
+        toast(`Revert failed: ${e.message}`, 2800);
+      }
+    });
+  }
+
+  async function renameProject(projectId, curName) {
+    openProjectMenuId = null;
+    renderPlatesDrawer();
+    const next = window.prompt('Rename project:', curName || '');
+    if (next == null) return;
+    const clean = next.trim();
+    if (!clean || clean === curName) return;
+    try {
+      const res = await apiPost('/api/projects/rename', { project_id: projectId, name: clean });
+      if (res.state) await onStateUpdated(res.state, { silent: true });
+      toast(`Renamed to ${clean}`, 1600);
+    } catch (e) {
+      toast(`Rename failed: ${e.message}`, 2600);
+    }
   }
 
   async function executePlateDrop(payload, targetPlate, targetDisplayName) {
@@ -442,7 +494,23 @@ export function createPlatesUI(ctx) {
     if (!list || !st) return;
 
     const plates = st.plates || [];
+    const projects = (st.projects && st.projects.length)
+      ? st.projects
+      : (plates.length ? [{
+          id: plates[0].project_id || 'default',
+          name: plates[0].project_name || 'Project',
+          plate_ids: plates.map((p) => p.id),
+          plate_count: plates.length,
+          pin_count: 0,
+          lint_count: 0,
+          lint_status: 'unsliced',
+          lint_severity: 'unsliced',
+          lint_findings: [],
+          has_working_edits: false,
+          can_revert: false,
+        }] : []);
     const plateIdSet = new Set(plates.map((p) => p.id));
+    const projectIdSet = new Set(projects.map((p) => p.id));
     for (const pid of [...selectedPlateIds]) {
       if (!plateIdSet.has(pid)) selectedPlateIds.delete(pid);
     }
@@ -451,7 +519,7 @@ export function createPlatesUI(ctx) {
       selectedPlateIds.clear();
     }
 
-    if (badge) badge.textContent = String(plates.length);
+    if (badge) badge.textContent = String(projects.length);
     if (pendingPlateId && !plateIdSet.has(pendingPlateId)) pendingPlateId = null;
     if (pendingPlateId && st.active_plate_id === pendingPlateId && !desiredPlateId) {
       pendingPlateId = null;
@@ -751,7 +819,8 @@ export function createPlatesUI(ctx) {
       }
     }
 
-    const desiredNodes = [];
+    // Reconcile every plate card in place (stored in plateCardCache)
+    const cardsByPlateId = new Map();
     plates.forEach((pl, idx) => {
       const isAct = pl.id === effectiveActiveId;
       const isExp = !plateSelectMode && expandedPlateIds.has(pl.id);
@@ -917,37 +986,306 @@ export function createPlatesUI(ctx) {
         });
       }
 
-      desiredNodes.push(card);
+      cardsByPlateId.set(pl.id, card);
     });
     for (const url of [...thumbImgCache.keys()]) {
       if (!activeThumbUrls.has(url)) thumbImgCache.delete(url);
     }
 
-    // End-of-list plate-like "+ New Plate" card (reused in place so it never flashes)
-    let addCard = list.querySelector('#btn-new-plate');
-    if (!plateSelectMode && plates.length > 0) {
-      if (!addCard) {
-        addCard = document.createElement('div');
-        addCard.id = 'btn-new-plate';
-        addCard.className = 'pl-new-card';
-        addCard.dataset.plateId = '__new__';
-        addCard.dataset.plateLabel = 'New Plate';
-        addCard.innerHTML = `
-          <div class="pl-card-main">
-            <div class="pl-thumb-box pl-new-thumb" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            </div>
-            <div class="pl-info">
-              <div class="pl-title">New Plate</div>
-              <div class="pl-meta"><span>Tap to add · Drop parts here</span></div>
-            </div>
-          </div>
-        `;
-        addCard.onclick = () => createEmptyPlate();
+    // Prune closed projects from projectGroupCache
+    for (const projId of [...projectGroupCache.keys()]) {
+      if (!projectIdSet.has(projId)) {
+        const old = projectGroupCache.get(projId);
+        if (old?.root?.parentNode) old.root.remove();
+        projectGroupCache.delete(projId);
       }
-      desiredNodes.push(addCard);
-    } else if (addCard) {
-      addCard.remove();
+    }
+
+    const allPins = (st.pins || []).filter((p) => p.mode === 'print' || p.mode === 'slice');
+    const activePinId = getActivePinId ? getActivePinId() : null;
+    const plateById = new Map(plates.map((p) => [p.id, p]));
+
+    const getOrCreateProjectGroup = (proj) => {
+      let g = projectGroupCache.get(proj.id);
+      if (g) return g;
+      const root = document.createElement('div');
+      root.className = 'proj-group';
+      root.dataset.projectId = proj.id;
+      root.innerHTML = `
+        <div class="proj-head">
+          <button class="proj-toggle" type="button" aria-label="Toggle project">
+            <span class="proj-chev">${SVG_CHEVRON}</span>
+            <span class="proj-title"></span>
+          </button>
+          <div class="proj-badges"></div>
+          <button class="proj-menu-btn" type="button" title="Project actions" aria-label="Project actions">⋯</button>
+          <div class="proj-menu hidden"></div>
+        </div>
+        <div class="proj-body">
+          <div class="proj-plates"></div>
+          <div class="proj-sub pins hidden"></div>
+          <div class="proj-sub lint hidden"></div>
+        </div>
+      `;
+      const newCard = document.createElement('div');
+      newCard.className = 'pl-new-card proj-new-plate';
+      newCard.dataset.plateId = '__new__';
+      newCard.dataset.plateLabel = 'New Plate';
+      newCard.innerHTML = `
+        <div class="pl-card-main">
+          <div class="pl-thumb-box pl-new-thumb" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </div>
+          <div class="pl-info">
+            <div class="pl-title">New Plate</div>
+            <div class="pl-meta"><span>Tap to add · Drop parts here</span></div>
+          </div>
+        </div>
+      `;
+      g = {
+        id: proj.id,
+        proj,
+        root,
+        toggleBtn: root.querySelector('.proj-toggle'),
+        chevEl: root.querySelector('.proj-chev'),
+        titleEl: root.querySelector('.proj-title'),
+        badgesEl: root.querySelector('.proj-badges'),
+        menuBtn: root.querySelector('.proj-menu-btn'),
+        menuEl: root.querySelector('.proj-menu'),
+        bodyEl: root.querySelector('.proj-body'),
+        platesBox: root.querySelector('.proj-plates'),
+        pinsBox: root.querySelector('.proj-sub.pins'),
+        lintBox: root.querySelector('.proj-sub.lint'),
+        newCard,
+      };
+      g.toggleBtn.onclick = () => {
+        if (collapsedProjectIds.has(g.id)) collapsedProjectIds.delete(g.id);
+        else collapsedProjectIds.add(g.id);
+        renderPlatesDrawer();
+      };
+      g.menuBtn.onclick = (e) => {
+        e.stopPropagation();
+        openProjectMenuId = openProjectMenuId === g.id ? null : g.id;
+        renderPlatesDrawer();
+      };
+      newCard.onclick = () => createEmptyPlate(g.proj?.plate_ids?.[0] || null);
+      projectGroupCache.set(proj.id, g);
+      return g;
+    };
+
+    const desiredNodes = [];
+    if (projects.length === 0) {
+      let emptyEl = list.querySelector('.proj-empty');
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'proj-empty';
+        emptyEl.innerHTML = `
+          <div class="proj-empty-txt">No open projects</div>
+          <button class="proj-empty-btn" type="button">+ Open Project</button>
+        `;
+        emptyEl.querySelector('.proj-empty-btn').onclick = () => openFilePicker();
+      }
+      desiredNodes.push(emptyEl);
+    } else {
+      for (const proj of projects) {
+        const g = getOrCreateProjectGroup(proj);
+        g.proj = proj;
+        const projPlateIds = proj.plate_ids || [];
+        const projPlateIdSet = new Set(projPlateIds);
+        const isActiveProject = Boolean(effectiveActiveId && projPlateIdSet.has(effectiveActiveId));
+        const isCollapsed = collapsedProjectIds.has(proj.id) && !plateSelectMode;
+        const menuOpen = openProjectMenuId === proj.id;
+
+        g.root.className = 'proj-group'
+          + (isActiveProject ? ' active' : '')
+          + (isCollapsed ? ' collapsed' : '')
+          + (menuOpen ? ' menu-open' : '');
+        if (g.titleEl.textContent !== proj.name) g.titleEl.textContent = proj.name;
+        g.titleEl.title = proj.source_file || proj.name;
+        g.chevEl.classList.toggle('open', !isCollapsed);
+
+        // Project header status badges: plate count, pin count, lint status/count
+        const projPins = allPins.filter((pin) => pin.project_id === proj.id || (pin.plate_id && projPlateIdSet.has(pin.plate_id)));
+        const projFindings = proj.lint_findings || [];
+        const lintStatus = proj.lint_status || 'unsliced';
+        const lintCount = proj.lint_count ?? projFindings.length;
+        const lintSev = proj.lint_severity || 'clean';
+
+        const badgeParts = [];
+        badgeParts.push(`<span class="proj-pill pl" title="${projPlateIds.length} plate${projPlateIds.length === 1 ? '' : 's'}">${projPlateIds.length}p</span>`);
+        if (projPins.length > 0) {
+          badgeParts.push(`<button class="proj-pill pin" data-proj-jump="pins" type="button" title="${projPins.length} pin${projPins.length === 1 ? '' : 's'}">📍${projPins.length}</button>`);
+        }
+        if (lintStatus === 'processing') {
+          badgeParts.push(`<span class="proj-pill lint proc" title="Running lint checks…"><span class="pd-mini-spin"></span></span>`);
+        } else if (lintCount > 0) {
+          const sevCls = lintSev === 'error' ? 'err' : (lintSev === 'warn' ? 'warn' : 'info');
+          badgeParts.push(`<button class="proj-pill lint ${sevCls}" data-proj-jump="lint" type="button" title="${lintCount} lint finding${lintCount === 1 ? '' : 's'}">⚠${lintCount}</button>`);
+        } else if (lintStatus === 'ready') {
+          badgeParts.push(`<span class="proj-pill lint ok" title="Clean slice — no lint findings">✓</span>`);
+        }
+        g.badgesEl.innerHTML = badgeParts.join('');
+        g.badgesEl.querySelector('[data-proj-jump="pins"]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          collapsedProjectIds.delete(proj.id);
+          if (expandedProjectPins.has(proj.id)) expandedProjectPins.delete(proj.id);
+          else expandedProjectPins.add(proj.id);
+          renderPlatesDrawer();
+        });
+        g.badgesEl.querySelector('[data-proj-jump="lint"]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          collapsedProjectIds.delete(proj.id);
+          if (expandedProjectLint.has(proj.id)) expandedProjectLint.delete(proj.id);
+          else expandedProjectLint.add(proj.id);
+          renderPlatesDrawer();
+        });
+
+        // Project ⋯ dropdown menu
+        g.menuEl.classList.toggle('hidden', !menuOpen);
+        if (menuOpen) {
+          g.menuEl.innerHTML = `
+            <button class="proj-menu-item" data-pact="newplate" type="button">+ New Plate</button>
+            <button class="proj-menu-item" data-pact="rename" type="button">Rename Project…</button>
+            ${proj.can_revert ? '<button class="proj-menu-item" data-pact="revert" type="button">Revert to Original</button>' : ''}
+            <button class="proj-menu-item danger" data-pact="close" type="button">Close Project</button>
+          `;
+          g.menuEl.querySelectorAll('.proj-menu-item').forEach((btn) => {
+            btn.onclick = (e) => {
+              e.stopPropagation();
+              const act = btn.dataset.pact;
+              if (act === 'newplate') { openProjectMenuId = null; createEmptyPlate(projPlateIds[0] || null); }
+              else if (act === 'rename') renameProject(proj.id, proj.name);
+              else if (act === 'revert') revertProject(proj.id, proj.name);
+              else if (act === 'close') closeProject(proj.id, proj.name);
+            };
+          });
+        }
+
+        g.bodyEl.classList.toggle('hidden', isCollapsed);
+        if (!isCollapsed) {
+          // Reconcile this project's plate cards in place
+          const projNodes = [];
+          for (const pid of projPlateIds) {
+            const c = cardsByPlateId.get(pid);
+            if (c) projNodes.push(c);
+          }
+          if (!plateSelectMode && isActiveProject) {
+            projNodes.push(g.newCard);
+          }
+          const pSet = new Set(projNodes);
+          for (const ch of [...g.platesBox.children]) {
+            if (!pSet.has(ch)) ch.remove();
+          }
+          projNodes.forEach((node, i) => {
+            const cur = g.platesBox.children[i];
+            if (cur !== node) g.platesBox.insertBefore(node, cur || null);
+          });
+
+          // Scoped Pins subsection inside this project
+          if (projPins.length > 0 && !plateSelectMode) {
+            g.pinsBox.classList.remove('hidden');
+            const pinsOpen = expandedProjectPins.has(proj.id);
+            g.pinsBox.innerHTML = `
+              <button class="proj-sub-head" type="button">
+                <span class="proj-sub-chev ${pinsOpen ? 'open' : ''}">${SVG_CHEVRON}</span>
+                <span>Pins</span>
+                <span class="badge">${projPins.length}</span>
+              </button>
+              <div class="proj-sub-list ${pinsOpen ? '' : 'hidden'}"></div>
+            `;
+            g.pinsBox.querySelector('.proj-sub-head').onclick = () => {
+              if (expandedProjectPins.has(proj.id)) expandedProjectPins.delete(proj.id);
+              else expandedProjectPins.add(proj.id);
+              renderPlatesDrawer();
+            };
+            if (pinsOpen) {
+              const pList = g.pinsBox.querySelector('.proj-sub-list');
+              for (const pin of projPins) {
+                const el = document.createElement('div');
+                el.className = `pin-row ${pin.author || 'human'}`;
+                if (activePinId && activePinId === pin.id) el.classList.add('active-pin');
+                const pinPlate = pin.plate_id ? plateById.get(pin.plate_id) : null;
+                const plLabel = pinPlate
+                  ? (pinPlate.name && !pinPlate.name.toLowerCase().startsWith('plate ') ? pinPlate.name : `P${pinPlate.plate_num}`)
+                  : (pin.plate_name || '');
+                const plateTag = plLabel ? `${plLabel} · ` : '';
+                const targetPv = (pin.plate_view === '3d_sliced' || pin.mode === 'slice' || pin.layer != null) ? '3d_sliced' : '3d_model';
+                const viewTag = targetPv === '3d_sliced' ? (pin.layer != null ? `L${pin.layer} ` : 'Sliced ') : 'Model ';
+                const loc = `${viewTag}(${pin.x}, ${pin.y}${targetPv === '3d_sliced' ? '' : `, ${pin.z}`})`;
+                const heading = pin.title || pin.part_name || pin.part_id || loc;
+                el.innerHTML = `
+                  <div class="pin-body">
+                    <div class="pin-title" title="${escapeHtml(heading)}">${escapeHtml(heading)}</div>
+                    ${pin.note ? `<div class="pin-note">${escapeHtml(pin.note)}</div>` : ''}
+                    <div class="pin-meta">${escapeHtml(pin.id)} · ${escapeHtml(plateTag + loc)}</div>
+                  </div>
+                  <button class="pin-del" title="Remove" type="button">×</button>
+                `;
+                el.onclick = (e) => {
+                  if (e.target.closest('.pin-del')) return;
+                  if (onClickPin) onClickPin(pin);
+                };
+                el.ondblclick = (e) => {
+                  if (e.target.closest('.pin-del')) return;
+                  if (onDblClickPin) onDblClickPin(pin);
+                };
+                el.querySelector('.pin-del').onclick = (e) => {
+                  e.stopPropagation();
+                  if (onDeletePin) onDeletePin(pin);
+                };
+                pList.appendChild(el);
+              }
+            }
+          } else {
+            g.pinsBox.classList.add('hidden');
+            g.pinsBox.innerHTML = '';
+          }
+
+          // Scoped Lint Findings subsection inside this project
+          if ((lintStatus === 'processing' || projFindings.length > 0) && !plateSelectMode) {
+            g.lintBox.classList.remove('hidden');
+            const lintOpen = expandedProjectLint.has(proj.id);
+            g.lintBox.innerHTML = `
+              <button class="proj-sub-head" type="button">
+                <span class="proj-sub-chev ${lintOpen ? 'open' : ''}">${SVG_CHEVRON}</span>
+                <span>Lint Findings</span>
+                <span class="badge">${lintStatus === 'processing' ? '…' : projFindings.length}</span>
+              </button>
+              <div class="proj-sub-list ${lintOpen ? '' : 'hidden'}"></div>
+            `;
+            g.lintBox.querySelector('.proj-sub-head').onclick = () => {
+              if (expandedProjectLint.has(proj.id)) expandedProjectLint.delete(proj.id);
+              else expandedProjectLint.add(proj.id);
+              renderPlatesDrawer();
+            };
+            if (lintOpen) {
+              const lList = g.lintBox.querySelector('.proj-sub-list');
+              if (lintStatus === 'processing' && !projFindings.length) {
+                lList.innerHTML = '<div class="muted" style="padding:6px;display:flex;align-items:center;gap:6px"><span class="pd-mini-spin"></span><span>Analyzing slice…</span></div>';
+              } else {
+                for (const f of projFindings) {
+                  const el = document.createElement('div');
+                  el.className = `finding-card ${f.severity || 'info'}`;
+                  if (st?.selection?.finding_id === f.id) el.classList.add('selected');
+                  const heading = f.title || String(f.category || 'Lint').replace(/_/g, ' ');
+                  const plTag = projPlateIds.length > 1 ? `P${f.plate_num || 1} · ` : '';
+                  const objTag = f.object ? `${f.object} · ` : '';
+                  const hintHtml = f.hint ? `<div class="finding-hint">${escapeHtml(f.hint)}</div>` : '';
+                  el.innerHTML = `<div class="finding-meta">${escapeHtml(plTag + objTag + heading)} · L${f.layer} (z=${f.z}mm)</div><div>${escapeHtml(f.summary)}</div>${hintHtml}`;
+                  el.onclick = () => {
+                    if (onClickLintFinding) onClickLintFinding(f);
+                  };
+                  lList.appendChild(el);
+                }
+              }
+            }
+          } else {
+            g.lintBox.classList.add('hidden');
+            g.lintBox.innerHTML = '';
+          }
+        }
+        desiredNodes.push(g.root);
+      }
     }
 
     // Reconcile #plate-list children in place without detaching already-ordered nodes
@@ -1479,8 +1817,12 @@ export function createPlatesUI(ctx) {
     ctxMenuOpen = false;
   }
 
-  // Capture-phase outside tap dismisses context menu immediately EVEN WHILE finger 1 stays held!
+  // Capture-phase outside tap dismisses context menu AND project dropdown menus!
   document.addEventListener('pointerdown', (e) => {
+    if (openProjectMenuId && !e.target.closest('.proj-menu') && !e.target.closest('.proj-menu-btn')) {
+      openProjectMenuId = null;
+      renderPlatesDrawer();
+    }
     if (!ctxMenuOpen) return;
     const menu = $('part-ctx-menu');
     if (menu && !menu.contains(e.target)) {

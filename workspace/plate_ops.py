@@ -843,6 +843,35 @@ def has_persisted_undo_history(working_path):
     return os.path.isfile(os.path.join(os.path.dirname(ap), HISTORY_FILENAME))
 
 
+def working_copy_path_for_source(source_path, work_root=None):
+    """Return deterministic `(work_dir, working_path)` for `source_path`."""
+    ap = os.path.abspath(os.path.expanduser(source_path))
+    root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work"))
+    if os.path.basename(ap) == "working.3mf" and os.path.dirname(ap).startswith(root + os.sep):
+        return os.path.dirname(ap), ap
+    key = hashlib.sha256(ap.encode("utf-8")).hexdigest()[:12]
+    wdir = os.path.join(root, key)
+    return wdir, os.path.join(wdir, "working.3mf")
+
+
+def clear_working_copy_for_source(source_path, work_root=None):
+    """Remove persisted working copy, journal, undo history, and snapshots for `source_path`."""
+    wdir, _ = working_copy_path_for_source(source_path, work_root=work_root)
+    if not os.path.isdir(wdir):
+        return False
+    removed = False
+    for name in os.listdir(wdir):
+        if name in ("working.3mf", JOURNAL_FILENAME, HISTORY_FILENAME) or (name.startswith("snap_") and name.endswith(".3mf")):
+            fp = os.path.join(wdir, name)
+            try:
+                if os.path.isfile(fp):
+                    os.remove(fp)
+                    removed = True
+            except OSError:
+                pass
+    return removed
+
+
 def recover_pending_journal(working_path):
     """Replay any uncommitted write-ahead XML journal into `working.3mf` after a crash or forced kill.
 

@@ -320,6 +320,11 @@ class WorkspaceHub:
         self._catalog_cache = None
         self.plate_sessions = {}        # source_file -> PlateWorkingSession
         self.plate_source_map = {}      # working_file -> source_file
+        self.project_names = {}         # project_id -> display name
+        self.recent_projects = []       # [{path, name, dir, last_opened, plate_count}] (max 20)
+        self.favorite_folders = []      # [{path, label}] (max 10)
+        self.last_browse_dir = None
+        self.stashed_project_pins = {}  # project_id -> [pin dicts] hidden while project closed
         self.cross_file_undo = []       # list of undo descriptors for cross-.3mf merges/moves
         self.pin_undo_snapshots = {}    # (working_path, revision) -> deep-copied pins list before mutation
         self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
@@ -366,11 +371,17 @@ class WorkspaceHub:
                     {
                         "id": pl["id"],
                         "file": pl["file"],
+                        "source_file": self._plate_source_file_locked(pl),
                         "plate_num": pl["plate_num"],
                         "view_state": pl.get("view_state"),
                     }
                     for pl in self.plates
                 ],
+                "project_names": dict(self.project_names),
+                "recent_projects": list(self.recent_projects[:20]),
+                "favorite_folders": list(self.favorite_folders[:10]),
+                "last_browse_dir": self.last_browse_dir,
+                "stashed_project_pins": self.stashed_project_pins,
                 "active_plate_file": active_pl["file"] if active_pl else None,
                 "active_plate_num": active_pl["plate_num"] if active_pl else None,
                 "world": self.state.get("world"),
@@ -417,6 +428,21 @@ class WorkspaceHub:
         self._restoring = True
         defer_asm_file = None
         try:
+            with self.lock:
+                if isinstance(data.get("project_names"), dict):
+                    self.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
+                if isinstance(data.get("recent_projects"), list):
+                    self.recent_projects = [dict(r) for r in data["recent_projects"][:20] if isinstance(r, dict) and r.get("path")]
+                if isinstance(data.get("favorite_folders"), list):
+                    self.favorite_folders = [dict(f) for f in data["favorite_folders"][:10] if isinstance(f, dict) and f.get("path")]
+                if isinstance(data.get("last_browse_dir"), str) and data["last_browse_dir"]:
+                    self.last_browse_dir = data["last_browse_dir"]
+                if isinstance(data.get("stashed_project_pins"), dict):
+                    self.stashed_project_pins = {
+                        str(k): [dict(p) for p in v if isinstance(p, dict)]
+                        for k, v in data["stashed_project_pins"].items()
+                        if isinstance(v, list)
+                    }
             asm_file = data.get("assembly_file")
             saved_world = data.get("world")
             if asm_file and os.path.exists(asm_file):
@@ -438,11 +464,12 @@ class WorkspaceHub:
                     try:
                         saved_id = str(pl.get("id") or "")
                         stable_id = saved_id if self._is_stable_plate_id(saved_id) else None
+                        saved_src = pl.get("source_file") or pf
                         # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
                         self.open_file(
                             pf, world="print", plate=pl.get("plate_num"),
                             append_plate=loaded_any_plate, activate=False,
-                            plate_id=stable_id,
+                            plate_id=stable_id, source_file=saved_src, resume_working=False,
                         )
                         loaded_any_plate = True
                         with self.lock:
@@ -715,33 +742,205 @@ class WorkspaceHub:
             "camera_print": {"pos": None, "target": None, "fov": 38},
         }
 
+    MAX_FAVORITE_FOLDERS = 10
+    MAX_RECENT_PROJECTS = 20
+    SUPPORTED_PROJECT_EXTS = (".3mf", ".stl", ".obj", ".glb", ".gltf")
+
+    @staticmethod
+    def _project_id_for_source(src_path):
+        ap = os.path.abspath(os.path.expanduser(src_path or ""))
+        return "pr_" + hashlib.sha256(ap.encode("utf-8")).hexdigest()[:10]
+
+    @staticmethod
+    def _default_project_name(src_path, fallback_plate_name=""):
+        base = os.path.basename(src_path or "")
+        low = base.lower()
+        for suf in (".gcode.3mf", ".3mf", ".stl", ".obj", ".glb", ".gltf"):
+            if low.endswith(suf):
+                base = base[:-len(suf)]
+                break
+        clean = base.replace("_", " ").strip()
+        if not clean or clean.lower() == "working":
+            fb = str(fallback_plate_name or "").strip()
+            if fb and not fb.lower().startswith("plate "):
+                return fb
+            return "Project"
+        return clean
+
+    def _plate_source_file_locked(self, pl):
+        if not pl:
+            return ""
+        src = pl.get("source_file") or self.plate_source_map.get(pl.get("file"), pl.get("file")) or ""
+        return os.path.abspath(os.path.expanduser(src)) if src else ""
+
+    def _plate_project_id_locked(self, pl):
+        if not pl:
+            return ""
+        if pl.get("project_id"):
+            return str(pl["project_id"])
+        src = self._plate_source_file_locked(pl)
+        pid = self._project_id_for_source(src)
+        pl["project_id"] = pid
+        return pid
+
+    def _project_display_name_locked(self, project_id, src_path, fallback_plate_name=""):
+        custom = self.project_names.get(project_id)
+        if custom:
+            return custom
+        return self._default_project_name(src_path, fallback_plate_name=fallback_plate_name)
+
+    def _record_recent_project_locked(self, src_path, name=None, plate_count=None):
+        if not src_path:
+            return
+        ap = os.path.abspath(os.path.expanduser(src_path))
+        pid = self._project_id_for_source(ap)
+        prev = next((r for r in self.recent_projects if os.path.abspath(r.get("path", "")) == ap), None)
+        disp = name or self.project_names.get(pid) or (prev.get("name") if prev else None) or self._default_project_name(ap)
+        entry = {
+            "path": ap,
+            "project_id": pid,
+            "name": disp,
+            "dir": os.path.dirname(ap),
+            "last_opened": int(time.time()),
+            "plate_count": int(plate_count) if plate_count is not None else (prev.get("plate_count") if prev else None),
+        }
+        self.recent_projects = [r for r in self.recent_projects if os.path.abspath(r.get("path", "")) != ap]
+        self.recent_projects.insert(0, entry)
+        self.recent_projects = self.recent_projects[:self.MAX_RECENT_PROJECTS]
+
+    def _public_projects_locked(self):
+        pins = self.state.get("pins") or []
+        plate_to_proj = {}
+        for pl in self.plates:
+            plate_to_proj[pl["id"]] = self._plate_project_id_locked(pl)
+
+        # Ensure every open print/slice pin carries its owning project_id
+        pins_by_proj = {}
+        for pin in pins:
+            if pin.get("mode") not in ("print", "slice"):
+                continue
+            ppid = plate_to_proj.get(pin.get("plate_id")) or pin.get("project_id")
+            if ppid:
+                pin["project_id"] = ppid
+                pins_by_proj.setdefault(ppid, []).append(pin)
+
+        groups = {}
+        order = []
+        for pl in self.plates:
+            proj_id = self._plate_project_id_locked(pl)
+            src_file = self._plate_source_file_locked(pl)
+            g = groups.get(proj_id)
+            if g is None:
+                order.append(proj_id)
+                g = {
+                    "id": proj_id,
+                    "source_file": src_file,
+                    "working_file": pl["file"],
+                    "plates": [],
+                }
+                groups[proj_id] = g
+            g["plates"].append(pl)
+
+        sev_rank = {"error": 3, "warn": 2, "warning": 2, "info": 1, "clean": 0}
+        out = []
+        for proj_id in order:
+            g = groups[proj_id]
+            pls = g["plates"]
+            first_pl = pls[0]
+            src_file = g["source_file"]
+            work_file = first_pl["file"]
+            sess = self._session_for_file_locked(work_file)
+            _, det_wp = plate_ops.working_copy_path_for_source(src_file) if src_file.lower().endswith(".3mf") else ("", "")
+            has_working = bool(
+                (work_file != src_file and os.path.isfile(src_file))
+                or (sess is not None and (sess.is_dirty() or bool(sess.undo_stack)))
+                or (det_wp and det_wp != src_file and os.path.isfile(det_wp) and os.path.isfile(src_file))
+            )
+            proj_findings = []
+            any_processing = False
+            any_sliced = False
+            worst_sev = "clean"
+            for pl in pls:
+                if pl.get("has_gcode") or pl.get("_parsed_slice") is not None:
+                    any_sliced = True
+                rep = pl.get("_lint_report")
+                if isinstance(rep, dict):
+                    if rep.get("status") == "processing":
+                        any_processing = True
+                    for f in (rep.get("findings") or []):
+                        fcopy = dict(f)
+                        fcopy["plate_id"] = pl["id"]
+                        fcopy["plate_num"] = pl["plate_num"]
+                        fcopy["plate_name"] = pl.get("name") or f"Plate {pl['plate_num']}"
+                        proj_findings.append(fcopy)
+                        fsev = str(f.get("severity") or "info").lower()
+                        if fsev == "warning":
+                            fsev = "warn"
+                        if sev_rank.get(fsev, 1) > sev_rank.get(worst_sev, 0):
+                            worst_sev = fsev
+            lint_status = "processing" if any_processing else ("ready" if any_sliced else "unsliced")
+            proj_pins = pins_by_proj.get(proj_id) or []
+            out.append({
+                "id": proj_id,
+                "name": self._project_display_name_locked(proj_id, src_file, fallback_plate_name=first_pl.get("name") or ""),
+                "source_file": src_file,
+                "working_file": work_file,
+                "has_working_edits": has_working,
+                "can_revert": bool(has_working and src_file != work_file and os.path.isfile(src_file)),
+                "plate_ids": [pl["id"] for pl in pls],
+                "plate_count": len(pls),
+                "pin_count": len(proj_pins),
+                "lint_count": len(proj_findings),
+                "lint_status": lint_status,
+                "lint_severity": worst_sev if proj_findings else ("clean" if any_sliced else "unsliced"),
+                "lint_findings": proj_findings[:120],
+            })
+        return out
+
     def _public_plates(self):
-        return [
-            {
+        pins = self.state.get("pins") or []
+        pin_counts = {}
+        for pin in pins:
+            if pin.get("mode") in ("print", "slice") and pin.get("plate_id"):
+                pin_counts[pin["plate_id"]] = pin_counts.get(pin["plate_id"], 0) + 1
+        out = []
+        for pl in self.plates:
+            proj_id = self._plate_project_id_locked(pl)
+            src_file = self._plate_source_file_locked(pl)
+            rep = pl.get("_lint_report") if isinstance(pl.get("_lint_report"), dict) else None
+            lint_status = rep.get("status", "ready") if rep else ("ready" if pl.get("has_gcode") else "unsliced")
+            lint_count = len(rep.get("findings") or []) if rep else 0
+            out.append({
                 "id": pl["id"],
+                "project_id": proj_id,
+                "project_name": self._project_display_name_locked(proj_id, src_file, fallback_plate_name=pl.get("name") or ""),
+                "source_file": src_file,
                 "file": pl["file"],
-                "plate_num": pl["plate_num"],
-                "name": pl["name"],
-                "has_gcode": pl["has_gcode"],
-                "has_mesh": pl["has_mesh"],
+                "plate_num": pl.get("plate_num", 1),
+                "name": pl.get("name", ""),
+                "has_gcode": bool(pl.get("has_gcode")),
+                "has_mesh": bool(pl.get("has_mesh")),
                 "has_thumb": True,
                 "thumb_sig": f"iso3d_v2:{pl['id']}:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
+                "pin_count": pin_counts.get(pl["id"], 0),
+                "lint_count": lint_count,
+                "lint_status": lint_status,
                 "camera_print": (pl.get("view_state") or {}).get("camera_print"),
                 "plate_view": (pl.get("view_state") or {}).get("plate_view"),
                 "color_mode": (pl.get("view_state") or {}).get("color_mode"),
                 "below_mode": (pl.get("view_state") or {}).get("below_mode"),
                 "show_seams": (pl.get("view_state") or {}).get("show_seams"),
-            }
-            for pl in self.plates
-        ]
+            })
+        return out
 
     def _sync_active_world_fields(self):
         w = self.state["world"]
         pv = self.state["plate_view"]
         self.state["plates"] = self._public_plates()
+        self.state["projects"] = self._public_projects_locked()
         self.state["has_assembly_world"] = self.loaded_assembly is not None
         self.state["has_print_world"] = len(self.plates) > 0
         self.state["mode"] = "slice" if (w == "print" and pv == "2d") else "assembly"
@@ -783,6 +982,7 @@ class WorkspaceHub:
                     self.lint_report = rep
                     self.state["version"] += 1
                     broadcast_needed = True
+                self._sync_active_world_fields()
                 if summary_ctx is not None:
                     try:
                         updated_sum = slice_summary.summarize_slice(
@@ -1261,10 +1461,30 @@ class WorkspaceHub:
                     pl2["_generated_thumb"] = png
         return png
 
-    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True, plate_id=None):
-        ap = os.path.abspath(os.path.expanduser(path))
-        if not os.path.exists(ap):
-            raise FileNotFoundError("file not found: %s" % ap)
+    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True,
+                  plate_id=None, source_file=None, project_name=None, resume_working=True):
+        raw_ap = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(raw_ap):
+            raise FileNotFoundError("file not found: %s" % raw_ap)
+        canonical_src = os.path.abspath(os.path.expanduser(source_file)) if source_file else raw_ap
+        ap = raw_ap
+
+        # If reopening a source .3mf that already has a persisted working.3mf on disk, seamlessly resume edits
+        if (
+            resume_working
+            and ap.lower().endswith(".3mf")
+            and os.path.basename(ap) != "working.3mf"
+            and (world or "").lower() != "assembly"
+        ):
+            _, det_wp = plate_ops.working_copy_path_for_source(canonical_src)
+            if det_wp != ap and os.path.isfile(det_wp):
+                try:
+                    plate_ops.recover_pending_journal(det_wp)
+                    plate_ops.validate_3mf_zip(det_wp)
+                    ap = det_wp
+                except Exception:
+                    ap = raw_ap
+
         if ap.lower().endswith(".3mf"):
             try:
                 plate_ops.recover_pending_journal(ap)
@@ -1273,7 +1493,7 @@ class WorkspaceHub:
             plate_ops.validate_3mf_zip(ap)
             if plate_ops.has_persisted_undo_history(ap):
                 with self.lock:
-                    src_k = self.plate_source_map.get(ap, ap)
+                    src_k = canonical_src if canonical_src != ap else self.plate_source_map.get(ap, ap)
                     if src_k not in self.plate_sessions:
                         try:
                             sess = plate_ops.PlateWorkingSession(ap, on_save_state_change=self._on_plate_save_state_change)
@@ -1281,6 +1501,9 @@ class WorkspaceHub:
                             self.plate_source_map[sess.working_path] = src_k
                         except Exception as exc:
                             sys.stderr.write("[server] undo history restore warning for %s: %s\n" % (ap, exc))
+            elif canonical_src != ap:
+                with self.lock:
+                    self.plate_source_map[ap] = canonical_src
         has_slice, has_asm = _detect_capabilities(ap)
         if not has_slice and not has_asm:
             raise ValueError("unsupported file or empty 3MF: %s" % ap)
@@ -1327,7 +1550,7 @@ class WorkspaceHub:
         # Print Plates World (multi-plate Bambu .3mf OR single/appended .gcode.3mf / .3mf)
         plate_specs = inspected or [{
             "plate_num": 1,
-            "name": os.path.splitext(os.path.basename(ap))[0],
+            "name": os.path.splitext(os.path.basename(canonical_src))[0],
             "object_ids": None,
             "has_gcode": has_slice,
             "gcode_file": None,
@@ -1337,14 +1560,21 @@ class WorkspaceHub:
             "object_count": None,
         }]
 
+        proj_id = self._project_id_for_source(canonical_src)
         with self.lock:
             if not append_plate:
                 self.plates = []
+            if project_name:
+                self.project_names[proj_id] = str(project_name).strip()
             used_ids = {x["id"] for x in self.plates}
             added_ids = []
             for ps in plate_specs:
                 existing = next(
-                    (x for x in self.plates if x["file"] == ap and x["plate_num"] == ps["plate_num"]),
+                    (
+                        x for x in self.plates
+                        if (x["file"] == ap or self._plate_source_file_locked(x) == canonical_src)
+                        and x["plate_num"] == ps["plate_num"]
+                    ),
                     None,
                 )
                 if existing is not None:
@@ -1357,6 +1587,8 @@ class WorkspaceHub:
                 used_ids.add(pid)
                 self.plates.append({
                     "id": pid,
+                    "project_id": proj_id,
+                    "source_file": canonical_src,
                     "file": ap,
                     "plate_num": ps["plate_num"],
                     "name": ps["name"],
@@ -1375,9 +1607,34 @@ class WorkspaceHub:
                 })
                 added_ids.append(pid)
 
+            # Restore any pins stashed when this project was previously closed
+            stashed = self.stashed_project_pins.pop(proj_id, None)
+            if stashed:
+                existing_pin_ids = {p.get("id") for p in (self.state.get("pins") or [])}
+                proj_plates = [x for x in self.plates if self._plate_project_id_locked(x) == proj_id]
+                for sp in stashed:
+                    if sp.get("id") in existing_pin_ids:
+                        continue
+                    sp_copy = dict(sp)
+                    pn = sp_copy.get("plate_num")
+                    match_pl = next((x for x in proj_plates if x["plate_num"] == pn), None) or (proj_plates[0] if proj_plates else None)
+                    if match_pl:
+                        sp_copy["plate_id"] = match_pl["id"]
+                        sp_copy["plate_file"] = match_pl["file"]
+                        sp_copy["plate_num"] = match_pl["plate_num"]
+                        sp_copy["project_id"] = proj_id
+                    self.state["pins"].append(sp_copy)
+                    existing_pin_ids.add(sp_copy.get("id"))
+
+            if not self._restoring:
+                proj_pl_count = sum(1 for x in self.plates if self._plate_project_id_locked(x) == proj_id)
+                first_name = plate_specs[0].get("name") if plate_specs else ""
+                disp_name = self._project_display_name_locked(proj_id, canonical_src, fallback_plate_name=first_name)
+                self._record_recent_project_locked(canonical_src, name=disp_name, plate_count=proj_pl_count)
+
             target_id = added_ids[0] if added_ids else (self.plates[0]["id"] if self.plates else None)
             if plate is not None:
-                match = next((x["id"] for x in self.plates if x["file"] == ap and x["plate_num"] == int(plate)), None)
+                match = next((x["id"] for x in self.plates if (x["file"] == ap or self._plate_source_file_locked(x) == canonical_src) and x["plate_num"] == int(plate)), None)
                 if match:
                     target_id = match
 
@@ -1409,6 +1666,279 @@ class WorkspaceHub:
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
         return st
+
+    def close_project(self, project_id):
+        """Close all plates of a project cleanly: flush working edits, stash its pins, keep files on disk."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            raise ValueError("project_id required")
+        with self.lock:
+            proj_plates = [pl for pl in self.plates if self._plate_project_id_locked(pl) == pid]
+            if not proj_plates:
+                return {"ok": True, "closed": 0, "state": self.snapshot_state()}
+            plate_ids = {pl["id"] for pl in proj_plates}
+            src_file = self._plate_source_file_locked(proj_plates[0])
+            work_file = proj_plates[0]["file"]
+            sess = self._session_for_file_locked(work_file)
+            disp_name = self._project_display_name_locked(pid, src_file, fallback_plate_name=proj_plates[0].get("name") or "")
+            pl_count = len(proj_plates)
+
+        # Flush any dirty XML edits to working.3mf BEFORE removing plates so zero edits are lost!
+        if sess is not None and sess.is_dirty():
+            sess.flush_to_disk(wait=True)
+        for pl_id in plate_ids:
+            self.orchestrator.cancel_slice(plate_id=pl_id)
+
+        with self.lock:
+            # Stash pins belonging to this project so they are hidden while closed and restored on reopen
+            keep_pins = []
+            stash_pins = list(self.stashed_project_pins.get(pid) or [])
+            stash_ids = {p.get("id") for p in stash_pins}
+            for pin in (self.state.get("pins") or []):
+                belongs = (
+                    pin.get("mode") in ("print", "slice")
+                    and (pin.get("plate_id") in plate_ids or pin.get("project_id") == pid)
+                )
+                if belongs:
+                    if pin.get("id") not in stash_ids:
+                        p_copy = dict(pin)
+                        p_copy["project_id"] = pid
+                        stash_pins.append(p_copy)
+                        stash_ids.add(pin.get("id"))
+                else:
+                    keep_pins.append(pin)
+            if stash_pins:
+                self.stashed_project_pins[pid] = stash_pins
+            self.state["pins"] = keep_pins
+
+            self._record_recent_project_locked(src_file, name=disp_name, plate_count=pl_count)
+
+            was_active = self.state.get("active_plate_id") in plate_ids
+            self.plates = [pl for pl in self.plates if pl["id"] not in plate_ids]
+            for pl_id in plate_ids:
+                self._manual_ams_picks.pop(pl_id, None)
+
+            if was_active or (self.state.get("active_plate_id") and not any(x["id"] == self.state.get("active_plate_id") for x in self.plates)):
+                if self.plates:
+                    self._activate_plate_locked(self.plates[0]["id"])
+                else:
+                    self.print_loaded_mesh = None
+                    self.parsed_slice = None
+                    self.lint_report = None
+                    self.layer_cache = {}
+                    self._slice_3d_cache = None
+                    self.state["active_plate_id"] = None
+                    self.state["print_file"] = None
+                    self.state["has_slice"] = False
+                    self.state["has_assembly"] = self.loaded_assembly is not None
+                    if self.loaded_assembly is not None:
+                        self.state["world"] = "assembly"
+            self._sync_active_world_fields()
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("loaded", st)
+        self._schedule_save_session(immediate=True)
+        return {"ok": True, "closed": len(plate_ids), "project_id": pid, "state": st}
+
+    def revert_project(self, project_id):
+        """Discard working copy edits for a project and reload cleanly from its untouched source file."""
+        pid = str(project_id or "").strip()
+        if not pid:
+            raise ValueError("project_id required")
+        with self.lock:
+            proj_plates = [pl for pl in self.plates if self._plate_project_id_locked(pl) == pid]
+            if not proj_plates:
+                raise KeyError("project not found: %s" % pid)
+            src_file = self._plate_source_file_locked(proj_plates[0])
+            work_file = proj_plates[0]["file"]
+            if not src_file or not os.path.isfile(src_file):
+                raise FileNotFoundError("original source file not found: %s" % src_file)
+            if src_file == work_file:
+                return {"ok": True, "reverted": False, "state": self.snapshot_state()}
+            plate_ids = {pl["id"] for pl in proj_plates}
+            sess = self.plate_sessions.pop(src_file, None)
+            if sess is not None:
+                self.plate_source_map.pop(sess.working_path, None)
+            self.plate_source_map.pop(work_file, None)
+        for pl_id in plate_ids:
+            self.orchestrator.cancel_slice(plate_id=pl_id)
+        plate_ops.clear_working_copy_for_source(src_file)
+        with self.lock:
+            self.plates = [pl for pl in self.plates if pl["id"] not in plate_ids]
+        st = self.open_file(src_file, world="print", append_plate=bool(self.plates), activate=True, resume_working=False)
+        return {"ok": True, "reverted": True, "project_id": pid, "state": st}
+
+    def rename_project(self, project_id, name):
+        pid = str(project_id or "").strip()
+        clean = str(name or "").strip()[:80]
+        if not pid or not clean:
+            raise ValueError("project_id and name required")
+        with self.lock:
+            self.project_names[pid] = clean
+            for r in self.recent_projects:
+                if r.get("project_id") == pid:
+                    r["name"] = clean
+            self._sync_active_world_fields()
+            self.state["version"] += 1
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session(immediate=True)
+        return {"ok": True, "project_id": pid, "name": clean, "state": st}
+
+    def list_recent_projects(self):
+        with self.lock:
+            open_srcs = {self._plate_source_file_locked(pl) for pl in self.plates}
+            items = []
+            for r in self.recent_projects:
+                ap = os.path.abspath(os.path.expanduser(r.get("path") or ""))
+                if not ap:
+                    continue
+                exists = os.path.isfile(ap)
+                pid = r.get("project_id") or self._project_id_for_source(ap)
+                _, det_wp = plate_ops.working_copy_path_for_source(ap) if ap.lower().endswith(".3mf") else ("", "")
+                has_edits = bool(det_wp and det_wp != ap and os.path.isfile(det_wp))
+                items.append({
+                    "path": ap,
+                    "project_id": pid,
+                    "name": self.project_names.get(pid) or r.get("name") or self._default_project_name(ap),
+                    "dir": os.path.dirname(ap),
+                    "last_opened": r.get("last_opened"),
+                    "plate_count": r.get("plate_count"),
+                    "exists": exists or has_edits,
+                    "is_open": ap in open_srcs,
+                    "has_working_edits": has_edits,
+                })
+        return {"ok": True, "recent": items}
+
+    def remove_recent_project(self, path):
+        ap = os.path.abspath(os.path.expanduser(path or ""))
+        with self.lock:
+            self.recent_projects = [r for r in self.recent_projects if os.path.abspath(os.path.expanduser(r.get("path") or "")) != ap]
+        self._schedule_save_session(immediate=True)
+        return self.list_recent_projects()
+
+    def _fs_presets(self):
+        home = os.path.expanduser("~")
+        cands = [
+            ("Home", home),
+            ("Downloads", os.path.join(home, "Downloads")),
+            ("Desktop", os.path.join(home, "Desktop")),
+            ("Documents", os.path.join(home, "Documents")),
+        ]
+        return [{"label": lbl, "path": os.path.abspath(p)} for lbl, p in cands if os.path.isdir(p)]
+
+    def fs_list(self, raw_path=None):
+        home = os.path.abspath(os.path.expanduser("~"))
+        if raw_path:
+            target = os.path.abspath(os.path.expanduser(str(raw_path).strip()))
+        else:
+            with self.lock:
+                cand = self.last_browse_dir
+            if cand and os.path.isdir(cand):
+                target = os.path.abspath(cand)
+            else:
+                target = home
+        if not os.path.isdir(target):
+            raise FileNotFoundError("folder not found: %s" % target)
+
+        with self.lock:
+            open_srcs = {self._plate_source_file_locked(pl) for pl in self.plates}
+            favs = [dict(f) for f in self.favorite_folders[:self.MAX_FAVORITE_FOLDERS]]
+
+        dirs = []
+        files = []
+        scan_err = [None]
+        done_ev = threading.Event()
+
+        def _do_scan():
+            try:
+                with os.scandir(target) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        full = os.path.abspath(entry.path)
+                        if entry.is_dir():
+                            dirs.append({"name": name, "path": full, "mtime": int(st.st_mtime)})
+                        elif entry.is_file():
+                            ext = os.path.splitext(name)[1].lower()
+                            if ext in self.SUPPORTED_PROJECT_EXTS:
+                                files.append({
+                                    "name": name,
+                                    "path": full,
+                                    "ext": ext,
+                                    "size": int(st.st_size),
+                                    "mtime": int(st.st_mtime),
+                                    "is_open": full in open_srcs,
+                                })
+            except PermissionError:
+                scan_err[0] = "Permission denied for %s — grant folder access on the host computer." % target
+            except OSError as exc:
+                scan_err[0] = str(exc)
+            finally:
+                done_ev.set()
+
+        t_scan = threading.Thread(target=_do_scan, daemon=True)
+        t_scan.start()
+        if not done_ev.wait(2.5):
+            scan_err[0] = "Waiting for macOS permission on %s — approve the access prompt on the host Mac or choose another folder." % target
+
+        if scan_err[0] is None:
+            with self.lock:
+                self.last_browse_dir = target
+            self._schedule_save_session(immediate=False)
+
+        dirs.sort(key=lambda d: d["name"].lower())
+        files.sort(key=lambda f: (-f["mtime"], f["name"].lower()))
+        parent = os.path.dirname(target)
+        if parent == target:
+            parent = None
+        fav_paths = {os.path.abspath(os.path.expanduser(f["path"])) for f in favs}
+        return {
+            "ok": True,
+            "path": target,
+            "parent": parent,
+            "home": home,
+            "presets": self._fs_presets(),
+            "favorites": favs,
+            "max_favorites": self.MAX_FAVORITE_FOLDERS,
+            "is_favorite": target in fav_paths,
+            "dirs": dirs,
+            "files": files,
+            "folder_error": scan_err[0],
+        }
+
+    def fs_add_favorite(self, raw_path, label=None):
+        ap = os.path.abspath(os.path.expanduser(str(raw_path or "").strip()))
+        if not ap or not os.path.isdir(ap):
+            raise FileNotFoundError("folder not found: %s" % (raw_path or ""))
+        lbl = str(label or "").strip() or os.path.basename(ap) or ap
+        with self.lock:
+            existing = next((f for f in self.favorite_folders if os.path.abspath(os.path.expanduser(f["path"])) == ap), None)
+            if existing is not None:
+                existing["label"] = lbl
+            else:
+                if len(self.favorite_folders) >= self.MAX_FAVORITE_FOLDERS:
+                    raise ValueError("maximum of %d favorite folders reached" % self.MAX_FAVORITE_FOLDERS)
+                self.favorite_folders.append({"path": ap, "label": lbl})
+            favs = [dict(f) for f in self.favorite_folders]
+        self._schedule_save_session(immediate=True)
+        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
+
+    def fs_remove_favorite(self, raw_path):
+        ap = os.path.abspath(os.path.expanduser(str(raw_path or "").strip()))
+        with self.lock:
+            self.favorite_folders = [
+                f for f in self.favorite_folders
+                if os.path.abspath(os.path.expanduser(f.get("path") or "")) != ap
+            ]
+            favs = [dict(f) for f in self.favorite_folders]
+        self._schedule_save_session(immediate=True)
+        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
 
     def update_state(self, patch, source="agent"):
         plate_switched = False
@@ -1565,6 +2095,7 @@ class WorkspaceHub:
                 "id": "P%d" % self._pin_seq,
                 "author": pin_data.get("author") or "human",
                 "mode": mode,
+                "project_id": self._plate_project_id_locked(target_pl) if target_pl else pin_data.get("project_id"),
                 "plate_id": target_pid,
                 "plate_file": target_pl["file"] if target_pl else pin_data.get("plate_file"),
                 "plate_num": target_pl["plate_num"] if target_pl else pin_data.get("plate_num"),
@@ -1587,6 +2118,7 @@ class WorkspaceHub:
                 "at": time.strftime("%H:%M:%S"),
             }
             self.state["pins"].append(pin)
+            self._sync_active_world_fields()
             self.state["version"] += 1
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
@@ -1651,6 +2183,7 @@ class WorkspaceHub:
             before = len(self.state["pins"])
             self.state["pins"] = [p for p in self.state["pins"] if p["id"] != pin_id]
             if len(self.state["pins"]) != before:
+                self._sync_active_world_fields()
                 self.state["version"] += 1
             st = self.snapshot_state()
         self._schedule_save_session(immediate=True)
@@ -3414,6 +3947,8 @@ class WorkspaceHub:
         used_ids = {x["id"] for x in other_plates}
         pre_map = preloaded_meshes or {}
         new_for_file = []
+        src_file = self.plate_source_map.get(wp, wp)
+        proj_id = self._project_id_for_source(src_file)
         for ps in inspected:
             pn = ps["plate_num"]
             prev = old_for_file.get(pn)
@@ -3426,6 +3961,8 @@ class WorkspaceHub:
             used_ids.add(pid)
             rec = {
                 "id": pid,
+                "project_id": (prev.get("project_id") if prev else None) or proj_id,
+                "source_file": (prev.get("source_file") if prev else None) or src_file,
                 "file": wp,
                 "plate_num": pn,
                 "name": ps["name"],
@@ -5204,6 +5741,21 @@ class Handler(BaseHTTPRequestHandler):
             data = HUB.slice_layer_payload(ln, include_support=inc_supp)
             self._send_json(200 if data else 404, data or {"ok": False, "error": "layer not found"})
             return
+        if p == "/api/projects/recent":
+            self._send_json(200, HUB.list_recent_projects())
+            return
+        if p == "/api/fs/list":
+            raw_path = qs.get("path", [None])[0]
+            try:
+                self._send_json(200, HUB.fs_list(raw_path))
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/fs/favorites":
+            with HUB.lock:
+                favs = [dict(f) for f in HUB.favorite_folders[:HUB.MAX_FAVORITE_FOLDERS]]
+            self._send_json(200, {"ok": True, "favorites": favs, "max_favorites": HUB.MAX_FAVORITE_FOLDERS})
+            return
         if p == "/api/assembly/meta":
             meta = HUB.assembly_meta()
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
@@ -5458,6 +6010,32 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, {"ok": True, "state": st})
                 return
+            if p == "/api/projects/open":
+                body = self._read_json()
+                st = HUB.open_file(
+                    body["path"],
+                    world=body.get("world") or "print",
+                    append_plate=bool(body.get("append", True)),
+                    resume_working=bool(body.get("resume_working", True)),
+                )
+                self._send_json(200, {"ok": True, "state": st})
+                return
+            if p == "/api/projects/close":
+                body = self._read_json()
+                self._send_json(200, HUB.close_project(body.get("project_id")))
+                return
+            if p == "/api/projects/revert":
+                body = self._read_json()
+                self._send_json(200, HUB.revert_project(body.get("project_id")))
+                return
+            if p == "/api/projects/rename":
+                body = self._read_json()
+                self._send_json(200, HUB.rename_project(body.get("project_id"), body.get("name")))
+                return
+            if p == "/api/fs/favorites":
+                body = self._read_json()
+                self._send_json(200, HUB.fs_add_favorite(body.get("path"), label=body.get("label")))
+                return
             if p == "/api/plates/select":
                 body = self._read_json()
                 st = HUB.select_plate(body["plate_id"])
@@ -5601,7 +6179,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not data:
                     self._send_json(400, {"ok": False, "error": "empty upload"})
                     return
-                up_dir = os.path.join(tempfile.gettempdir(), "bam-agent-workspace-uploads")
+                up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bam-agent")
+                up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads")
                 os.makedirs(up_dir, exist_ok=True)
                 dest = os.path.join(up_dir, safe_name)
                 with open(dest, "wb") as f:
@@ -5724,6 +6303,14 @@ class Handler(BaseHTTPRequestHandler):
         self._body_read = False
         try:
             u = urllib.parse.urlsplit(self.path)
+            if u.path == "/api/fs/favorites":
+                body = self._read_json()
+                self._send_json(200, HUB.fs_remove_favorite(body.get("path")))
+                return
+            if u.path == "/api/projects/recent":
+                body = self._read_json()
+                self._send_json(200, HUB.remove_recent_project(body.get("path")))
+                return
             if u.path.startswith("/api/pins/"):
                 pid = u.path.rsplit("/", 1)[-1]
                 st = HUB.delete_pin(pid)

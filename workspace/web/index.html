@@ -78,24 +78,24 @@
         </button>
       </div>
 
-      <!-- Print Plates sidebar (Plates list + Lint Findings) -->
+      <!-- Print Projects sidebar (Projects -> Plates, Scoped Pins & Lint Findings) -->
       <div id="print-sidebar" class="panel-group hidden">
         <div class="section plates-section">
           <div class="section-title pl-sec-head">
-            Plates <span id="plate-list-badge" class="badge">0</span>
+            Projects <span id="plate-list-badge" class="badge">0</span>
             <div class="pl-head-acts">
               <button id="btn-plates-gear" class="pl-head-ico" title="Layout & pack settings" aria-label="Layout settings">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               </button>
               <button id="btn-plates-select-all" class="pl-link-pill hidden" title="Select or deselect all plates">Select All</button>
               <button id="btn-plates-select-mode" class="pl-link-pill" title="Multi-select plates to consolidate or delete">Select</button>
-              <button id="btn-add-plate" class="mini" title="Open a .gcode.3mf or .3mf file">+ Open</button>
+              <button id="btn-add-plate" class="mini" title="Open a project from Recent, Host Computer, or This Device">+ Open</button>
             </div>
             <div id="plates-gear-pop" class="plates-gear-pop hidden"></div>
           </div>
           <div id="plate-list" class="scroll-list"></div>
         </div>
-        <div class="section findings-section">
+        <div class="section findings-section hidden">
           <div class="section-title">Lint Findings <span id="finding-badge" class="badge">0</span></div>
           <div id="finding-list" class="scroll-list"></div>
         </div>
@@ -123,8 +123,8 @@
         </div>
       </div>
 
-      <!-- Shared Pins -->
-      <div class="section pins-section">
+      <!-- Shared Pins (Assembly world; Print projects render pins scoped inside each project folder) -->
+      <div id="global-pins-section" class="section pins-section">
         <div class="section-title">Shared Pins <span id="pin-badge" class="badge">0</span></div>
         <div id="pin-list" class="scroll-list small-list"></div>
       </div>
@@ -568,6 +568,23 @@
   <!-- Unified Print Drawer (Morphing Summary, Inline Breakdown, Hardware, AMS, Options & Pipeline) -->
   <div id="print-drawer-scrim" class="pd-scrim hidden"></div>
   <aside id="print-drawer" class="print-drawer hidden" aria-label="Print Settings"></aside>
+
+  <!-- Open Project Modal (Recent, Host Computer Browser + Favorites, This Device Upload) -->
+  <div id="open-project-scrim" class="print-scrim hidden"></div>
+  <div id="open-project-modal" class="op-modal hidden" role="dialog" aria-modal="true" aria-label="Open Project">
+    <div class="op-shell">
+      <div class="op-head">
+        <strong>Open Project</strong>
+        <button id="op-modal-close" class="dup-ico-btn" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div class="op-tabs" role="tablist">
+        <button class="op-tab active" data-tab="recent" type="button" role="tab">Recent</button>
+        <button class="op-tab" data-tab="host" type="button" role="tab">Host Computer</button>
+        <button class="op-tab" data-tab="device" type="button" role="tab">This Device</button>
+      </div>
+      <div id="op-modal-body" class="op-body"></div>
+    </div>
+  </div>
 
   <!-- Full-Screen Live Printing Dashboard (Camera + Interactive Live 3D Sliced/Model + Controls + Automation) -->
   <div id="printer-dashboard-scrim" class="pd-scrim hidden"></div>
