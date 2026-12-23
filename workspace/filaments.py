@@ -319,7 +319,7 @@ def load_ams_spools(status_path=None):
 # --- Phase 1: BambuStudio Filament Profile Indexer, AMS Overrides & Auto-Matcher ---
 
 DEFAULT_OVERRIDES_PATH = os.path.expanduser("~/.bam-agent/ams_overrides.json")
-_PROFILE_CACHE = {"key": None, "profiles": []}
+_PROFILE_CACHE = {"key": None, "profiles": [], "by_filament_id": {}}
 
 
 def remain_pct_to_grams(remain, spool_g=1000.0):
@@ -460,14 +460,47 @@ def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
             })
         # User profiles first, then alphabetical
         profiles.sort(key=lambda p: (0 if p["source"] == "user" else 1, p["name"].lower()))
+        by_fid = {}
+        # Prefer stock system profiles for tray_info_idx lookup so user variants that inherit a base
+        # filament_id (e.g. "Bambu PLA Basic - Aux Fan Off" inheriting GFA00) don't mislabel stock spools.
+        for want_src in ("system", "user"):
+            for p in profiles:
+                if p.get("source") != want_src:
+                    continue
+                fid = str(_first_scalar((p.get("resolved") or {}).get("filament_id")) or "").strip()
+                if not fid or fid in by_fid:
+                    continue
+                clean_nm = re.sub(r"\s*@BBL\b.*$", "", str(p.get("name") or "")).strip()
+                by_fid[fid] = clean_nm or p.get("name") or fid
         if data_dirs is None:
             _PROFILE_CACHE["key"] = cache_key
             _PROFILE_CACHE["profiles"] = profiles
+            _PROFILE_CACHE["by_filament_id"] = by_fid
 
     if material and str(material).strip().upper() != "ALL":
         want = str(material).strip().upper()
         return [p for p in profiles if p["material"].upper().startswith(want)]
     return list(profiles)
+
+
+def resolve_tray_info_profile(tray_info_idx, data_dirs=None):
+    """Map a Bambu AMS `tray_info_idx` (e.g. 'GFSNL04', 'GFA00') to a clean profile name."""
+    fid = str(tray_info_idx or "").strip()
+    if not fid:
+        return None
+    if data_dirs is not None:
+        profs = load_bambu_profiles(data_dirs=data_dirs)
+        for want_src in ("system", "user"):
+            for p in profs:
+                if p.get("source") != want_src:
+                    continue
+                pfid = str(_first_scalar((p.get("resolved") or {}).get("filament_id")) or "").strip()
+                if pfid == fid:
+                    return re.sub(r"\s*@BBL\b.*$", "", str(p.get("name") or "")).strip() or p.get("name")
+        return None
+    if not _PROFILE_CACHE["profiles"]:
+        load_bambu_profiles()
+    return _PROFILE_CACHE["by_filament_id"].get(fid)
 
 
 def write_resolved_filament_json(profile, out_path):
@@ -547,22 +580,29 @@ def apply_ams_overrides(trays, printer_id, overrides=None):
                         rec[k] = ov[k]
                 if ov.get("color_hex"):
                     rec["color_hex"] = normalize_hex(ov["color_hex"])
+        detected = resolve_tray_info_profile(rec.get("tray_info_idx"))
+        if detected:
+            rec["detected_profile"] = detected
+        rec["display_profile"] = rec.get("profile_name") or detected or rec.get("name") or rec.get("material")
         by_slot[slot] = rec
         out.append(rec)
 
     # Ensure EXT tray always appears even if not present in AMS list
     if "EXT" not in by_slot:
         ov = ov_map.get("EXT") or {}
+        ext_name = ov.get("name") or "External Spool"
+        ext_prof = ov.get("profile_name")
         out.append({
             "slot": "EXT",
-            "name": ov.get("name") or "External Spool",
+            "name": ext_name,
             "material": ov.get("material") or "PLA",
             "color_hex": normalize_hex(ov.get("color_hex") or "#49556B"),
             "remain_g": None,
             "is_rfid": False,
             "profile_id": ov.get("profile_id"),
-            "profile_name": ov.get("profile_name"),
+            "profile_name": ext_prof,
             "profile_path": ov.get("profile_path"),
+            "display_profile": ext_prof or ext_name,
         })
     return out
 
@@ -659,6 +699,8 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
                     "profile_id": t.get("profile_id"),
                     "profile_name": t.get("profile_name"),
                     "profile_path": t.get("profile_path"),
+                    "detected_profile": t.get("detected_profile"),
+                    "display_profile": t.get("display_profile"),
                 }
                 for _, _, _, t, mm in ranked
             ],

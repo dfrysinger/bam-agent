@@ -1165,9 +1165,15 @@ export function createPrintUI(ctx) {
     `;
   }
 
+  function amsSpoolLabel(t, fallback = '') {
+    if (!t) return fallback;
+    return t.profile_name || t.display_profile || t.detected_profile || t.name || fallback;
+  }
+
   function renderAmsMappingCardHtml(m, amsOffline) {
     const slot = amsOffline ? 'EXT' : (m.slot || 'EXT');
     const tray = m.tray || {};
+    const trayLabel = amsOffline ? 'External Spool' : amsSpoolLabel(tray, slot);
     const isOpen = openAmsDropdownIdx === m.model_idx;
     const remTxt = (!amsOffline && tray.remain_g != null) ? `${m.low_weight_warn ? '⚠ ' : ''}~${tray.remain_g}g` : '';
     const compatOpts = (m.options || []).filter((o) => o.compatible);
@@ -1179,7 +1185,7 @@ export function createPrintUI(ctx) {
           <span class="pd-slot-tag ${slot === 'EXT' ? 'ext' : ''}">${esc(slot)}</span>
           <span class="pd-sw" style="background:${tray.color_hex || '#5a6578'}"></span>
           <span class="pd-name-mat">
-            <span class="pd-spool-nm">${esc(amsOffline ? 'External Spool' : (tray.name || slot))}</span>
+            <span class="pd-spool-nm" title="${esc(trayLabel)}">${esc(trayLabel)}</span>
             <span class="pd-mat-tag ${m.material_match ? 'match' : 'mismatch'}">${esc(tray.material || m.model_material)}</span>
           </span>
           <span class="pd-grams-col ${m.low_weight_warn ? 'low' : ''}">${esc(remTxt)}</span>
@@ -1214,12 +1220,13 @@ export function createPrintUI(ctx) {
 
   function renderAmsDropdownItemHtml(modelIdx, o, isSel, dimmed) {
     const remTxt = o.remain_g != null ? `~${o.remain_g}g` : '';
+    const optLabel = amsSpoolLabel(o, o.slot);
     return `
       <button class="pd-dd-item ${isSel ? 'sel' : ''} ${dimmed ? 'dimmed' : ''}" data-pick-midx="${modelIdx}" data-pick-slot="${esc(o.slot)}">
         <span class="pd-sel-chk">${isSel ? '✓' : ''}</span>
         <span class="pd-slot-tag ${o.slot === 'EXT' ? 'ext' : ''}">${esc(o.slot)}</span>
         <span class="pd-sw-sm" style="background:${o.color_hex || '#5a6578'}"></span>
-        <span class="pd-name-mat"><span class="pd-spool-nm">${esc(o.name)}</span><span class="pd-mat-tag ${o.compatible ? 'match' : ''}">${esc(o.material)}</span></span>
+        <span class="pd-name-mat"><span class="pd-spool-nm" title="${esc(optLabel)}">${esc(optLabel)}</span><span class="pd-mat-tag ${o.compatible ? 'match' : ''}">${esc(o.material)}</span></span>
         <span class="pd-grams-col">${esc(remTxt)}</span>
       </button>
     `;
@@ -1574,8 +1581,8 @@ export function createPrintUI(ctx) {
             <span class="pd-slot-tag ${t.slot === 'EXT' ? 'ext' : ''}">${esc(t.slot)}</span>
             <span class="pd-sw" style="background:${t.color_hex || '#2a3140'}"></span>
             <div class="pd-tray-info">
-              <div class="pd-tray-top"><span class="pd-spool-nm">${esc(t.name || t.slot)}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
-              <div class="pd-tray-sub">${esc(t.profile_name || t.material || 'Unset')}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>
+              <div class="pd-tray-top"><span class="pd-spool-nm">${esc(amsSpoolLabel(t, t.slot))}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
+              <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>
             </div>
             <button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>
           </div>

@@ -71,6 +71,64 @@ class TestPrintDrawerContext(unittest.TestCase):
         self.assertEqual(fils[1]["material"], "PLA")
         self.assertEqual(fils[1]["total_g"], 119.3)
 
+    def test_ams_tray_profile_resolution_and_override_display(self):
+        import json as _json
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as td:
+            sys_dir = os.path.join(td, "sys")
+            usr_dir = os.path.join(td, "usr")
+            os.makedirs(sys_dir)
+            os.makedirs(usr_dir)
+            with open(os.path.join(sys_dir, "sunlu.json"), "w", encoding="utf-8") as f:
+                _json.dump({
+                    "type": "filament",
+                    "name": "SUNLU PLA+ 2.0 @BBL P1P",
+                    "filament_id": "GFSNL04",
+                    "filament_type": ["PLA"],
+                    "instantiation": "true",
+                }, f)
+            with open(os.path.join(usr_dir, "custom.json"), "w", encoding="utf-8") as f:
+                _json.dump({
+                    "type": "filament",
+                    "name": "My Custom SUNLU Aux Off",
+                    "filament_id": "GFSNL04",
+                    "filament_type": ["PLA"],
+                    "instantiation": "true",
+                }, f)
+
+            # System profile wins over user variant for stock tray_info_idx lookup, stripping @BBL suffix
+            resolved = filaments.resolve_tray_info_profile(
+                "GFSNL04", data_dirs=[(sys_dir, "system"), (usr_dir, "user")]
+            )
+            self.assertEqual(resolved, "SUNLU PLA+ 2.0")
+
+            # Explicit override profile_name takes precedence in display_profile without mutating non-overridden trays
+            orig_resolve = filaments.resolve_tray_info_profile
+            filaments.resolve_tray_info_profile = lambda fid, **kw: "SUNLU PLA+ 2.0" if fid == "GFSNL04" else None
+            try:
+                trays = [
+                    {"slot": "A1", "name": "PLA", "material": "PLA", "color_hex": "#898989", "tray_info_idx": "GFSNL04"},
+                    {"slot": "A2", "name": "PLA", "material": "PLA", "color_hex": "#FFFFFF", "tray_info_idx": "GFSNL04"},
+                ]
+                overrides = {"p1s": {"A2": {"profile_id": "user-custom", "profile_name": "My Custom SUNLU Aux Off"}}}
+                merged = filaments.apply_ams_overrides(trays, "p1s", overrides=overrides)
+                a1 = next(t for t in merged if t["slot"] == "A1")
+                a2 = next(t for t in merged if t["slot"] == "A2")
+                self.assertEqual(a1["display_profile"], "SUNLU PLA+ 2.0")
+                self.assertIsNone(a1.get("profile_id"))
+                self.assertEqual(a2["display_profile"], "My Custom SUNLU Aux Off")
+                self.assertEqual(a2["profile_name"], "My Custom SUNLU Aux Off")
+
+                matched = filaments.auto_match_filaments(
+                    [{"model_idx": 0, "name": "Bambu PLA Lite", "material": "PLA", "hex": "#898989", "total_g": 50.0}],
+                    merged,
+                )
+                opts = {o["slot"]: o for o in matched[0]["options"]}
+                self.assertEqual(opts["A1"]["display_profile"], "SUNLU PLA+ 2.0")
+                self.assertEqual(opts["A2"]["display_profile"], "My Custom SUNLU Aux Off")
+            finally:
+                filaments.resolve_tray_info_profile = orig_resolve
+
 
 if __name__ == "__main__":
     unittest.main()
