@@ -551,6 +551,77 @@ def test_video_recording_auto_recovery(tmp_path):
         vr4.stop()
 
 
+def test_static_path_traversal_and_slice_region_3d(tmp_path):
+    """Verify _serve_static blocks path traversal (404) and slice_region_3d_payload returns valid binary patch."""
+    import http.client
+
+    f3mf = _make_cube_3mf(tmp_path / "region_and_static.3mf")
+    hub = ws_server.WorkspaceHub()
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Path traversal attempts against _serve_static must return 404 (never serve workspace/server.py)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            for bad_path in ("/../server.py", "/../../workspace/server.py", "/%2e%2e/server.py"):
+                conn.request("GET", bad_path)
+                resp = conn.getresponse()
+                body = resp.read()
+                assert resp.status == 404, f"expected 404 for {bad_path}, got {resp.status}"
+                assert b"WorkspaceHub" not in body
+            conn.request("GET", "/index.html")
+            ok_resp = conn.getresponse()
+            ok_resp.read()
+            assert ok_resp.status == 200
+        finally:
+            conn.close()
+
+        # 2. Direct & HTTP slice_region_3d_payload on a sliced plate returns valid header + packed buffers + 4096B brick mask
+        hub.open_file(f3mf, mode="slice")
+
+        def _assert_valid_region_payload(raw, expect_ray_mode):
+            assert isinstance(raw, (bytes, bytearray)) and len(raw) > 4 + 4096
+            hdr_len = struct.unpack_from("<I", raw, 0)[0]
+            assert hdr_len > 0 and (hdr_len & 3) == 0
+            hdr = json.loads(raw[4:4 + hdr_len].decode("utf-8"))
+            cnt = hdr["count"]
+            assert cnt > 0
+            assert hdr["has_mask"] is True
+            assert hdr["mask_grid"] == [16, 16, 16]
+            assert hdr["total_layers"] == 2
+            assert hdr["bricks_hit"] > 0 and hdr["bricks_shell"] > 0
+            assert hdr["ray_mode"] is expect_ray_mode
+            lay_pad = 2 if ((cnt * 2) & 3) else 0
+            expected_len = 4 + hdr_len + cnt * (16 + 4 + 4 + 4 + 2) + lay_pad + 4096
+            assert len(raw) == expected_len, f"len {len(raw)} != expected {expected_len}"
+            mask = raw[-4096:]
+            assert any(b != 0 for b in mask), "expected at least one patched brick in 3D mask"
+            return hdr
+
+        direct_box = hub.slice_region_3d_payload(0.0, 0.0, 256.0, 256.0, lmin=0, lmax=10)
+        _assert_valid_region_payload(direct_box, expect_ray_mode=False)
+
+        direct_ray = hub.slice_region_3d_payload(
+            0.0, 0.0, 256.0, 256.0, lmin=0, lmax=10,
+            cam_pos=(15.0, 15.0, 30.0), cam_dir=(0.0, 0.0, -1.0),
+            cam_right=(1.0, 0.0, 0.0), cam_up=(0.0, 1.0, 0.0),
+            fov_deg=45.0, aspect=1.0,
+        )
+        _assert_valid_region_payload(direct_ray, expect_ray_mode=True)
+
+        http_raw = urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/slice/region?x0=0&y0=0&x1=256&y1=256&lmin=0&lmax=10",
+            timeout=10,
+        ).read()
+        _assert_valid_region_payload(http_raw, expect_ray_mode=False)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -560,6 +631,7 @@ if __name__ == "__main__":
         test_workspace_http_and_sse_live_capture,
         test_stable_plate_ids_and_cache_keys,
         test_video_recording_auto_recovery,
+        test_static_path_traversal_and_slice_region_3d,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

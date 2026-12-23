@@ -209,21 +209,9 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         log("%-26s %s  %s" % (name, "PASS" if ok else "FAIL", detail))
 
     # --- Layer 1: zero-GUI offline tests & service health ---
-    for test_name, rel in [
-        ("test_screens", "tests/test_screens.py"),
-        ("test_evidence", "tests/test_evidence.py"),
-        ("test_cloud_verify", "tests/test_cloud_verify.py"),
-        ("test_gcode_inspect", "tests/test_gcode_inspect.py"),
-        ("test_workspace", "tests/test_workspace.py"),
-    ]:
-        r = run_cmd([py, os.path.join(REPO, rel)], timeout=180)
-        record(test_name, r["ok"], "%.1fs" % r["seconds"] if r["ok"] else (r["stderr"] or r["stdout"])[:240])
-
-    r_mcp = run_cmd(["/usr/bin/python3", "-m", "pytest", "-q", "--rootdir=" + REPO,
-                     "-o", "norecursedirs=.git",
-                     os.path.join(REPO, "tests/test_mcp.py"),
-                     os.path.join(REPO, "tests/test_slicer.py")], timeout=60)
-    record("test_mcp_and_slicer", r_mcp["ok"], "%.1fs" % r_mcp["seconds"] if r_mcp["ok"] else (r_mcp["stdout"] or r_mcp["stderr"])[:240])
+    r_tests = run_cmd([py, os.path.join(REPO, "bin/run-tests")], timeout=300)
+    record("offline_tests", r_tests["ok"],
+           "%.1fs" % r_tests["seconds"] if r_tests["ok"] else (r_tests["stderr"] or r_tests["stdout"]).strip()[-240:])
 
     code, bsg = http_json(BSGUI + "/health")
     record("bsgui_health", code == 200 and bsg.get("ok") is True,

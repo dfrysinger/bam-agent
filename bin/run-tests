@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Unified offline test runner for bam-agent.
+
+Runs every offline Python test suite in tests/ (unittest, standalone scripts, and
+pytest-style test functions via a zero-dependency stdlib shim supporting tmp_path
+and monkeypatch), tests/check_public_hygiene.py, and every tests/test_*.mjs via node.
+Exits non-zero immediately if any suite fails.
+"""
+import glob
+import importlib.util
+import inspect
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(HERE)
+TESTS_DIR = os.path.join(REPO, "tests")
+MAIN_RE = re.compile(r'^if\s+__name__\s*==\s*["\']__main__["\']\s*:', re.M)
+
+
+class _MonkeyPatch:
+    _MISSING = object()
+
+    def __init__(self):
+        self._attrs = []
+        self._env = []
+
+    def setattr(self, target, name, value):
+        old = getattr(target, name, self._MISSING)
+        self._attrs.append((target, name, old))
+        setattr(target, name, value)
+
+    def delattr(self, target, name, raising=True):
+        old = getattr(target, name, self._MISSING)
+        if old is self._MISSING:
+            if raising:
+                raise AttributeError(name)
+            return
+        self._attrs.append((target, name, old))
+        delattr(target, name)
+
+    def setenv(self, name, value):
+        self._env.append((name, os.environ.get(name, self._MISSING)))
+        os.environ[name] = str(value)
+
+    def delenv(self, name, raising=True):
+        if name not in os.environ:
+            if raising:
+                raise KeyError(name)
+            return
+        self._env.append((name, os.environ[name]))
+        del os.environ[name]
+
+    def undo(self):
+        for target, name, old in reversed(self._attrs):
+            if old is self._MISSING:
+                if hasattr(target, name):
+                    delattr(target, name)
+            else:
+                setattr(target, name, old)
+        for name, old in reversed(self._env):
+            if old is self._MISSING:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+
+
+def _run_pytest_style_file(path):
+    """Run top-level test_* functions in a pytest-style test module using stdlib only."""
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    mod_name = "_bam_test_" + os.path.splitext(os.path.basename(path))[0]
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    fns = [
+        (name, obj) for name, obj in mod.__dict__.items()
+        if name.startswith("test_") and inspect.isfunction(obj) and obj.__module__ == mod.__name__
+    ]
+    if not fns:
+        print(f"No test_* functions found in {path}", file=sys.stderr)
+        return 1
+
+    for name, fn in fns:
+        params = list(inspect.signature(fn).parameters.keys())
+        mp = _MonkeyPatch()
+        td = tempfile.TemporaryDirectory(prefix="bam-test-") if "tmp_path" in params else None
+        try:
+            kwargs = {}
+            for p in params:
+                if p == "tmp_path":
+                    kwargs[p] = pathlib.Path(td.name)
+                elif p == "monkeypatch":
+                    kwargs[p] = mp
+                else:
+                    raise RuntimeError(f"Unsupported fixture {p!r} in {path}:{name}")
+            fn(**kwargs)
+            print(f"PASS {name}")
+        except Exception:
+            print(f"FAIL {name}", file=sys.stderr)
+            traceback.print_exc()
+            return 1
+        finally:
+            mp.undo()
+            if td is not None:
+                td.cleanup()
+    return 0
+
+
+def _pick_python():
+    env_py = os.environ.get("BAM_TEST_PYTHON")
+    if env_py:
+        return env_py
+    try:
+        import PIL  # noqa: F401
+        return sys.executable
+    except ImportError:
+        bsgui = os.path.expanduser("~/venvs/bsgui/bin/python")
+        if os.path.isfile(bsgui) and os.access(bsgui, os.X_OK):
+            return bsgui
+        return sys.executable
+
+
+def _has_main_block(path):
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return bool(MAIN_RE.search(f.read()))
+
+
+def _build_plan(py):
+    plan = []
+    for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.py"))):
+        rel = os.path.relpath(path, REPO)
+        if _has_main_block(path):
+            plan.append((rel, [py, path]))
+        else:
+            plan.append((rel, [py, os.path.realpath(__file__), "--run-pytest-file", path]))
+    hygiene = os.path.join(TESTS_DIR, "check_public_hygiene.py")
+    if os.path.isfile(hygiene):
+        plan.append((os.path.relpath(hygiene, REPO), [py, hygiene, "--self-test"]))
+    for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.mjs"))):
+        plan.append((os.path.relpath(path, REPO), ["node", path]))
+    return plan
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--run-pytest-file":
+        return _run_pytest_style_file(sys.argv[2])
+
+    py = _pick_python()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    plan = _build_plan(py)
+    t_all = time.monotonic()
+    passed = 0
+
+    for rel, cmd in plan:
+        t0 = time.monotonic()
+        p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        dt = time.monotonic() - t0
+        if p.returncode != 0:
+            print(f"FAIL {rel} ({dt:.2f}s, exit {p.returncode})", flush=True)
+            if p.stdout:
+                sys.stdout.write(p.stdout)
+                if not p.stdout.endswith("\n"):
+                    sys.stdout.write("\n")
+            if p.stderr:
+                sys.stderr.write(p.stderr)
+                if not p.stderr.endswith("\n"):
+                    sys.stderr.write("\n")
+            print(f"FAILED: {passed}/{len(plan)} suites passed before failure in {rel}", file=sys.stderr)
+            return p.returncode or 1
+        passed += 1
+        print(f"PASS {rel} ({dt:.2f}s)", flush=True)
+
+    total_s = time.monotonic() - t_all
+    print(f"ALL PASS: {passed}/{len(plan)} suites passed in {total_s:.2f}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

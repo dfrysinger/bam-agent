@@ -81,10 +81,12 @@ class TestPlateOps(unittest.TestCase):
         self.assertEqual(len(all_oids), len(set(all_oids)), "duplicate created colliding object IDs")
         self.assertEqual(len(all_oids), 6)
 
-        # 3. Hide, bed-type (canonical Bambu Studio CLI enum + legacy UI-label alias normalization), create plate, move part, consolidate, delete
-        sess.set_bed_type("Smooth PEI Plate / High Temp Plate")
-        self.assertEqual(sess.get_bed_type(), "High Temp Plate")
-        sess.set_bed_type("Cool Plate SuperTack")
+        # 3. Hide, bed-type (canonical Bambu Studio CLI enums; legacy UI aliases fail closed), create plate, move part, consolidate, delete
+        with self.assertRaises(ValueError):
+            sess.set_bed_type("Smooth PEI Plate / High Temp Plate")
+        with self.assertRaises(ValueError):
+            sess.set_bed_type("Cool Plate SuperTack")
+        sess.set_bed_type("Supertack Plate")
         self.assertEqual(sess.get_bed_type(), "Supertack Plate")
         sess.set_bed_type("High Temp Plate")
         self.assertEqual(sess.get_bed_type(), "High Temp Plate")

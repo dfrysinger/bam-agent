@@ -354,6 +354,14 @@ def test_confirm_sent_checks_cloud():
             raise AssertionError("expected exit 6 when cloud subtask disagrees")
         except bsapp.GuiError as e:
             assert e.exit_code == 6 and "cloud report" in str(e)
+
+        # Cloud shows wrong total_layers while screen still shows expected 28 -> fails exit 6
+        write_cloud({"gcode_state": "RUNNING", "subtask_name": "bam_test.gcode_Head", "layer_num": 0, "total_layer_num": 99})
+        try:
+            printjob.confirm_sent(d, {"id": 1}, "/tmp/bam_test.gcode.3mf", 1, "Head", {}, timeout=0.05)
+            raise AssertionError("expected exit 6 when cloud total_layers disagrees")
+        except bsapp.GuiError as e:
+            assert e.exit_code == 6 and "layer total" in str(e)
     finally:
         printjob.sliced_layers = old_sl
 

@@ -1,10 +1,15 @@
 """Regression tests for plate transforms (off-plate rotation, multi-subpart dedup) and pin view/camera persistence."""
 import math
 import os
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
 
 from gui import slicer
 from workspace import assembly, layout, plate_ops, server
@@ -1003,6 +1008,46 @@ class PlateTransformAndPinTests(unittest.TestCase):
                     hub.fs_add_favorite(sub_extra)
                 rem_res = hub.fs_remove_favorite(os.path.join(td, "fav_0"))
                 self.assertEqual(len(rem_res["favorites"]), 9)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
+    def test_flush_all_sessions_flushes_dirty_plate_to_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "flush_all_base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+                hub.open_file(src, world="print")
+                pid = hub.plates[0]["id"]
+                part_id = hub.print_meta(pid)["parts"][0]["id"]
+
+                res_mv = hub.plate_edit("transform", {
+                    "plate_id": pid,
+                    "transforms": [{"part_id": part_id, "dx_mm": 24.0, "dy_mm": -16.0}],
+                })
+                self.assertTrue(res_mv["ok"])
+                sess = hub.plate_sessions[src]
+                if sess._flush_timer is not None:
+                    sess._flush_timer.cancel()
+                self.assertTrue(sess.is_dirty())
+                # Before flush_all_sessions, working.3mf on disk still has the original coordinates
+                pre_disk = assembly.load(sess.working_path, plate_num=1)
+                self.assertAlmostEqual(pre_disk["parts"][0]["center"][0], 128.0, places=2)
+
+                hub.flush_all_sessions()
+                self.assertFalse(sess.is_dirty())
+                self.assertTrue(os.path.isfile(sess.history_path))
+                post_disk = assembly.load(sess.working_path, plate_num=1)
+                self.assertAlmostEqual(post_disk["parts"][0]["center"][0], 152.0, places=2)
+                self.assertAlmostEqual(post_disk["parts"][0]["center"][1], 112.0, places=2)
             finally:
                 if orig_work_dir is None:
                     os.environ.pop("BAM_WORK_DIR", None)

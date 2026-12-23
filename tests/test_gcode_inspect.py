@@ -175,6 +175,38 @@ def test_air_print_and_support_z_gap(tmp_path):
     assert 79.0 <= air_mc[0]["bbox"][0] <= 81.0
 
 
+def test_air_print_short_high_speed_severity(tmp_path):
+    # Short 3.0 mm unsupported wall (< 5.0 mm fallback threshold) on Layer 2:
+    # - at 60 mm/s (F3600 >= 50 mm/s) with <15% contact -> MUST be severity "error"
+    # - at 30 mm/s (F1800 < 50 mm/s) with <15% contact -> MUST be severity "warn"
+    def _short_air_gcode(speed_mm_min):
+        return "\n".join([
+            "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END",
+            "M83",
+            "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+            _square_loop(50, 50, 10, speed_mm_min=3000),
+            "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+            _square_loop(50, 50, 10, speed_mm_min=3000),
+            "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+            "G1 X90.000 Y50.000 F12000",
+            "G1 X93.000 Y50.000 E0.15 F%d" % speed_mm_min,
+        ])
+
+    p_fast = parser.parse(_write_3mf(tmp_path / "short_fast_air.gcode.3mf", _short_air_gcode(3600)))
+    air_fast = [f for f in lint.lint(p_fast)["findings"] if f["category"] == "AIR_PRINT"]
+    assert len(air_fast) == 1
+    assert 2.5 <= air_fast[0]["length_mm"] < 5.0
+    assert air_fast[0]["mean_speed"] >= 50.0 and air_fast[0]["contact_pct"] < 15.0
+    assert air_fast[0]["severity"] == "error"
+
+    p_slow = parser.parse(_write_3mf(tmp_path / "short_slow_air.gcode.3mf", _short_air_gcode(1800)))
+    air_slow = [f for f in lint.lint(p_slow)["findings"] if f["category"] == "AIR_PRINT"]
+    assert len(air_slow) == 1
+    assert 2.5 <= air_slow[0]["length_mm"] < 5.0
+    assert air_slow[0]["mean_speed"] < 50.0 and air_slow[0]["contact_pct"] < 15.0
+    assert air_slow[0]["severity"] == "warn"
+
+
 def test_config_and_path_lint_rules(tmp_path):
     # Exercises: PLATE_TYPE_MISMATCH, SCARF_NOOP, MATERIAL_SUPPORT_CONFLICT, FLUSH_MATRIX_STALE,
     # OUTSIDE_BUILD_PLATE, SLICER_WARNING, UNCLOSED_LOOP, SPEED_JUMP, THERMAL_MUSHROOM,
@@ -303,6 +335,7 @@ if __name__ == "__main__":
     for fn in (
         test_clean_two_layer_box_and_baseline,
         test_air_print_and_support_z_gap,
+        test_air_print_short_high_speed_severity,
         test_config_and_path_lint_rules,
         test_arc_linearization_diff_and_views,
     ):
