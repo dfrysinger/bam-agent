@@ -214,6 +214,15 @@ def test_verify_sliced_bed_type_catches_mismatch_and_passes_match(tmp_path, monk
     assert res["layers"] == 12
     assert out_ok.is_file()
 
+    # Valid canonical BambuStudio CLI bed types outside the 4-entry UI picker (e.g. Cool Plate)
+    # must pass prepare_3mf_for_cli while non-canonical UI labels remain rejected.
+    cool_src = tmp_path / "cool_plate.3mf"
+    _make_3mf(cool_src, {1: "Plate 1"}, project_settings={"curr_bed_type": "Cool Plate"})
+    prep_dir = tmp_path / "prep_cool"
+    prep_dir.mkdir()
+    prep = slicer.prepare_3mf_for_cli(str(cool_src), 1, str(prep_dir), expected_bed_type="Cool Plate")
+    assert prep["cli_plate"] == 1
+
 
 def test_bsapp_filter_gui_pids_excludes_cli_slicer_invocations():
     import bsapp

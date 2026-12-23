@@ -206,7 +206,7 @@ try {
     window.__busyObs = obs;
   });
   await page.click('#btn-bulk-plates-del');
-  await page.waitForTimeout(450);
+  await page.waitForSelector('#plate-busy-overlay.hidden', { state: 'attached', timeout: 5000 });
   const busyCheck = await page.evaluate(() => {
     window.__busyObs?.disconnect();
     const ov = document.getElementById('plate-busy-overlay');

@@ -80,6 +80,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
     if (vid) {
       try { vid.pause(); } catch (_) {}
       vid.removeAttribute('src');
+      try { vid.load(); } catch (_) {}
     }
   }
 
@@ -105,6 +106,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
   async function openDetail(printerId, clipId) {
     const reqSeq = ++detailReqSeq;
     stopSyncLoop();
+    detachVideo();
     loadingDetail = true;
     activeDetail = { printer_id: printerId, clip_id: clipId, name: 'Loading…' };
     cursorIdx = 0;

@@ -86,14 +86,14 @@ export function createPrintUI(ctx) {
   }
 
   function applySliceQueue(sq, { fromHttp = false } = {}) {
-    if (!sq || typeof sq !== 'object') return;
-    if (!acceptRevision(queueRevTracker, sq.queue_boot_id, sq.queue_rev)) return;
+    if (!sq || typeof sq !== 'object') return false;
+    if (!acceptRevision(queueRevTracker, sq.queue_boot_id, sq.queue_rev)) return false;
     const prevRunPid = lastRunningPlateId;
     const prevRunKey = lastRunningSliceKey;
     const nextQueued = Array.isArray(sq.queued) ? sq.queued : [];
     // Backwards-safe fallback for any snapshot without queue_rev
     if (fromHttp && sq.queue_rev == null && !sq.running && sliceQueue.running && nextQueued.some((q) => q.plate_id === sliceQueue.running.plate_id)) {
-      return;
+      return false;
     }
     sliceQueue = {
       running: sq.running || null,
@@ -132,6 +132,7 @@ export function createPrintUI(ctx) {
     }
     updateAutoSlicePill();
     if (drawerOpen) renderDrawer();
+    return true;
   }
 
   async function cancelPlateSlice(plateId = null) {
@@ -1934,7 +1935,7 @@ export function createPrintUI(ctx) {
       await triggerSpeculativeSlice();
     },
     onSliceQueueEvent(sq) {
-      applySliceQueue(sq);
+      return applySliceQueue(sq);
     },
     onLintReady() {
       if (drawerOpen) refreshContext().catch(() => {});

@@ -149,6 +149,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         start = max(0, size - length)
                         end = size - 1
+                else:
+                    start, end = size, size - 1
                 if start >= size or start < 0 or end < start:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")

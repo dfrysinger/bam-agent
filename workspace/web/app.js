@@ -271,7 +271,15 @@ async function pushState(patch) {
     });
     if (r.ok) {
       const d = await r.json().catch(() => null);
-      if (d?.state) {
+      // Only advance stateRevTracker if our browser push was the exact next rev with no intervening
+      // server mutation (source="browser" suppresses SSE broadcast, so advancing across a gap would
+      // cause an in-flight SSE event from an intervening server mutation to be silently dropped).
+      if (
+        d?.state
+        && typeof d.state.state_rev === 'number'
+        && (!stateRevTracker.bootId || d.state.server_boot_id === stateRevTracker.bootId)
+        && d.state.state_rev === stateRevTracker.rev + 1
+      ) {
         acceptRevision(stateRevTracker, d.state.server_boot_id, d.state.state_rev);
       }
     }
@@ -2669,8 +2677,9 @@ function connectSSE() {
     curEs.addEventListener('slice_queue', (e) => {
       if (es !== curEs) return;
       const sq = JSON.parse(e.data);
+      const accepted = printUI ? printUI.onSliceQueueEvent(sq) !== false : true;
+      if (!accepted) return;
       if (state) state.slice_queue = sq;
-      printUI?.onSliceQueueEvent(sq);
       platesUI?.renderPlatesDrawer();
     });
     curEs.addEventListener('lint_ready', async (e) => {
@@ -2681,7 +2690,11 @@ function connectSSE() {
         const stRes = await fetch('/api/state');
         if (stRes.ok) {
           const fresh = await stRes.json();
-          if (state && fresh.projects && acceptRevision(stateRevTracker, fresh.server_boot_id, fresh.state_rev)) {
+          // Read-only staleness check: do NOT advance stateRevTracker here, since we only copy
+          // projects/plates and must not drop a full SSE loaded/state event queued in sseQueue.
+          const sameBoot = !fresh.server_boot_id || !stateRevTracker.bootId || fresh.server_boot_id === stateRevTracker.bootId;
+          const isFresh = !sameBoot || typeof fresh.state_rev !== 'number' || fresh.state_rev >= stateRevTracker.rev;
+          if (state && fresh.projects && isFresh) {
             state.projects = fresh.projects;
             state.plates = fresh.plates || state.plates;
             platesUI?.renderPlatesDrawer();

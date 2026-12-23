@@ -39,7 +39,7 @@ export function installTouchScrollGuard(el) {
     const t = e.target;
     const elem = t?.nodeType === 1 ? t : t?.parentElement;
     if (!elem) return;
-    if (elem.closest?.('input[type="range"], .pl-grip, canvas')) return;
+    if (elem.closest?.('input[type="range"], .pl-grip, canvas, video')) return;
     if (hasScrollableAncestor(elem, el)) {
       if (el !== document) e.stopPropagation();
       return;
