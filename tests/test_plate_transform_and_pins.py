@@ -1,0 +1,305 @@
+"""Regression tests for plate transforms (off-plate rotation, multi-subpart dedup) and pin view/camera persistence."""
+import os
+import tempfile
+import unittest
+import zipfile
+
+from workspace import assembly, plate_ops, server
+
+
+def _make_multi_subpart_3mf(path, plate1_xy=(128.0, 128.0), plate2_xy=None):
+    """Build a valid Bambu-style .3mf with a 2-subpart object on Plate 1 (and optional object on Plate 2)."""
+    sub_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="-20" y="-20" z="0"/><vertex x="20" y="-20" z="0"/>
+          <vertex x="20" y="20" z="0"/><vertex x="-20" y="20" z="0"/>
+          <vertex x="-20" y="-20" z="10"/><vertex x="20" y="-20" z="10"/>
+          <vertex x="20" y="20" z="10"/><vertex x="-20" y="20" z="10"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="2" v3="3"/>
+          <triangle v1="4" v2="6" v3="5"/><triangle v1="4" v2="7" v3="6"/>
+          <triangle v1="0" v2="4" v3="5"/><triangle v1="0" v2="5" v3="1"/>
+          <triangle v1="1" v2="5" v3="6"/><triangle v1="1" v2="6" v3="2"/>
+          <triangle v1="2" v2="6" v3="7"/><triangle v1="2" v2="7" v3="3"/>
+          <triangle v1="3" v2="7" v3="4"/><triangle v1="3" v2="4" v3="0"/>
+        </triangles>
+      </mesh>
+    </object>
+    <object id="2" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="-5" y="-5" z="10"/><vertex x="5" y="-5" z="10"/>
+          <vertex x="5" y="5" z="10"/><vertex x="-5" y="5" z="10"/>
+          <vertex x="-5" y="-5" z="14"/><vertex x="5" y="-5" z="14"/>
+          <vertex x="5" y="5" z="14"/><vertex x="-5" y="5" z="14"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="2" v3="3"/>
+          <triangle v1="4" v2="6" v3="5"/><triangle v1="4" v2="7" v3="6"/>
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+</model>
+"""
+    p2_obj = ""
+    p2_item = ""
+    p2_ms_obj = ""
+    p2_plate = ""
+    if plate2_xy is not None:
+        p2_obj = """
+    <object id="6" type="model">
+      <components>
+        <component p:path="/3D/Objects/sub.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+      </components>
+    </object>"""
+        p2_item = '<item objectid="6" transform="1 0 0 0 1 0 0 0 1 %.3f %.3f 0"/>' % plate2_xy
+        p2_ms_obj = """
+  <object id="6">
+    <metadata key="name" value="plate2_part"/>
+    <metadata key="extruder" value="1"/>
+    <part id="1" subtype="normal_part"><metadata key="name" value="body"/></part>
+  </object>"""
+        p2_plate = """
+  <plate>
+    <metadata key="plater_id" value="2"/>
+    <metadata key="plater_name" value="Plate 2"/>
+    <model_instance><metadata key="object_id" value="6"/><metadata key="instance_id" value="0"/></model_instance>
+  </plate>"""
+
+    root_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter"
+  xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+  xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="5" type="model">
+      <components>
+        <component p:path="/3D/Objects/sub.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+        <component p:path="/3D/Objects/sub.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+      </components>
+    </object>%s
+  </resources>
+  <build>
+    <item objectid="5" transform="1 0 0 0 1 0 0 0 1 %.3f %.3f 0"/>
+    %s
+  </build>
+</model>
+""" % (p2_obj, plate1_xy[0], plate1_xy[1], p2_item)
+
+    ms_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <object id="5">
+    <metadata key="name" value="base"/>
+    <metadata key="extruder" value="1"/>
+    <part id="1" subtype="normal_part"><metadata key="name" value="base"/></part>
+    <part id="2" subtype="normal_part"><metadata key="name" value="stripe"/></part>
+  </object>%s
+  <plate>
+    <metadata key="plater_id" value="1"/>
+    <metadata key="plater_name" value="Base"/>
+    <model_instance><metadata key="object_id" value="5"/><metadata key="instance_id" value="0"/></model_instance>
+  </plate>%s
+</config>
+""" % (p2_ms_obj, p2_plate)
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("3D/3dmodel.model", root_xml)
+        z.writestr("3D/Objects/sub.model", sub_xml)
+        z.writestr("Metadata/model_settings.config", ms_xml)
+        z.writestr("Metadata/project_settings.config", '{"filament_colour":["#FFFFFF"],"filament_type":["PLA"]}')
+
+
+class PlateTransformAndPinTests(unittest.TestCase):
+    def test_multi_subpart_dedup_and_off_plate_rotation_plate1(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+
+            parts0 = sess.get_plate_parts(1)
+            self.assertEqual(len(parts0), 1)
+            sub_ids = parts0[0]["part_ids"]
+            self.assertEqual(len(sub_ids), 2)
+
+            # Sending BOTH subpart IDs with dx_mm=-168 must translate ONLY ONCE (to x=-40, partly off-plate)
+            res_mv = sess.transform_parts(1, [
+                {"part_id": sub_ids[0], "dx_mm": -168.0, "dy_mm": 0.0},
+                {"part_id": sub_ids[1], "dx_mm": -168.0, "dy_mm": 0.0},
+            ])
+            self.assertEqual(res_mv["updated"], 1)
+
+            loaded_mv = assembly.load(sess.working_path, plate_num=1)
+            # Plate 1 must NEVER shift by ±307.2mm when part is at x=-40 (would have become +267.2 before fix!)
+            self.assertAlmostEqual(loaded_mv["parts"][0]["center"][0], -40.0, places=2)
+            self.assertAlmostEqual(loaded_mv["parts"][0]["center"][1], 128.0, places=2)
+
+            # Rotating the off-plate multi-subpart object by +45 deg (even with duplicate subpart entries)
+            # must stay centered at (-40, 128) and rotate ONCE (not 2x and not flung by 307.2mm!)
+            res_rot = sess.transform_parts(1, [
+                {"part_id": sub_ids[0], "rot_z_deg": 45.0},
+                {"part_id": sub_ids[1], "rot_z_deg": 45.0},
+            ])
+            self.assertEqual(res_rot["updated"], 1)
+
+            loaded_rot = assembly.load(sess.working_path, plate_num=1)
+            self.assertAlmostEqual(loaded_rot["parts"][0]["center"][0], -40.0, places=2)
+            self.assertAlmostEqual(loaded_rot["parts"][0]["center"][1], 128.0, places=2)
+            # A 40x40 square rotated by 45 deg has bounding width ~56.57mm (whereas 90 deg would stay 40.0mm)
+            bb = loaded_rot["parts"][0]["bbox"]
+            self.assertAlmostEqual(bb[3] - bb[0], 40.0 * (2 ** 0.5), delta=0.2)
+
+    def test_plate2_off_plate_drag_preserves_origin(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "multi.3mf")
+            # Plate 2 placed at Bambu Studio cell (col=1, row=0) -> (+307.2, 0)
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0), plate2_xy=(307.2 + 128.0, 128.0))
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+
+            p2 = sess.get_plate_parts(2)[0]
+            self.assertAlmostEqual(p2["center"][0], 128.0, places=2)
+
+            # Drag Plate 2 part past x < -25.6mm (to x=-40mm local) — persisted bam_origin_x must keep it at -40!
+            sess.transform_parts(2, [{"part_id": p2["id"], "dx_mm": -168.0, "dy_mm": 0.0}])
+            loaded2 = assembly.load(sess.working_path, plate_num=2)
+            self.assertAlmostEqual(loaded2["parts"][0]["center"][0], -40.0, places=2)
+
+            # Rotate on Plate 2 while off-plate: must stay at (-40, 128)
+            sess.transform_parts(2, [{"part_id": p2["id"], "rot_z_deg": 45.0}])
+            loaded2_rot = assembly.load(sess.working_path, plate_num=2)
+            self.assertAlmostEqual(loaded2_rot["parts"][0]["center"][0], -40.0, places=2)
+            self.assertAlmostEqual(loaded2_rot["parts"][0]["center"][1], 128.0, places=2)
+
+    def test_pin_preserves_plate_view_and_camera_and_transforms_with_part(self):
+        hub = server.WorkspaceHub()
+        hub._schedule_save_session = lambda immediate=False: None
+        hub.broadcast = lambda *a, **kw: None
+        hub.plates = [{
+            "id": "pl_test",
+            "file": "/tmp/fake.3mf",
+            "plate_num": 1,
+            "name": "Base",
+        }]
+        hub.state["active_plate_id"] = "pl_test"
+        hub.state["plate_view"] = "3d_model"
+        hub.state["layer"] = 46  # stale layer from prior sliced view!
+
+        # 1. Model-view pin must record plate_view='3d_model', layer=None, seg_in_layer=None, and camera
+        p_model = hub.add_pin({
+            "mode": "print",
+            "plate_id": "pl_test",
+            "plate_view": "3d_model",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 7.0,
+            "part_id": "p1_5_1",
+            "camera": {"pos": [100.123, 80.5, 110.9], "target": [0.0, 3.5, 0.0], "fov": 38},
+            "title": "Model pin",
+        })
+        self.assertEqual(p_model["plate_view"], "3d_model")
+        self.assertIsNone(p_model["layer"])
+        self.assertIsNone(p_model["seg_in_layer"])
+        self.assertEqual(p_model["camera"], {"pos": [100.12, 80.5, 110.9], "target": [0.0, 3.5, 0.0], "fov": 38.0})
+
+        # 2. Sliced-view pin must record plate_view='3d_sliced', layer, seg_in_layer, and camera
+        p_sliced = hub.add_pin({
+            "mode": "print",
+            "plate_id": "pl_test",
+            "plate_view": "3d_sliced",
+            "layer": 46,
+            "seg_in_layer": 210,
+            "x": 12.0,
+            "y": -5.0,
+            "z": 9.2,
+            "camera": {"pos": [50.0, 40.0, 60.0], "target": [12.0, 9.2, 5.0], "fov": 35},
+            "title": "Sliced pin",
+        })
+        self.assertEqual(p_sliced["plate_view"], "3d_sliced")
+        self.assertEqual(p_sliced["layer"], 46)
+        self.assertEqual(p_sliced["seg_in_layer"], 210)
+        self.assertEqual(p_sliced["camera"]["fov"], 35.0)
+
+        # 3. Moving the part shifts BOTH pin coords AND saved camera.pos / camera.target by the same offset
+        hub._transform_pins_for_moved_objects_locked(
+            [{
+                "object_id": "5",
+                "part_ids": ["p1_5_1"],
+                "old_bbox": [100, 100, 0, 156, 156, 7],
+                "old_cx": 128.0,
+                "old_cy": 128.0,
+                "new_cx": 148.0,
+                "new_cy": 138.0,
+                "rot_z_deg": 0.0,
+                "old_plate_num": 1,
+                "new_plate_num": 1,
+            }],
+            "/tmp/fake.3mf",
+            {1: "pl_test"},
+            {1: "pl_test"},
+        )
+        moved = next(p for p in hub.state["pins"] if p["id"] == p_model["id"])
+        self.assertAlmostEqual(moved["x"], 20.0, places=2)
+        self.assertAlmostEqual(moved["y"], 10.0, places=2)
+        self.assertAlmostEqual(moved["camera"]["target"][0], 20.0, places=2)
+        self.assertAlmostEqual(moved["camera"]["target"][2], -10.0, places=2)
+        self.assertAlmostEqual(moved["camera"]["pos"][0], 120.12, places=2)
+        self.assertAlmostEqual(moved["camera"]["pos"][2], 100.9, places=2)
+
+    def test_server_transform_in_memory_fast_path_and_lazy_buffer_reload(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            mesh0 = assembly.load(sess.working_path, plate_num=1)
+            hub.plate_sessions[src] = sess
+            hub.plate_source_map[sess.working_path] = src
+            hub.plates = [{
+                "id": "pl_fast",
+                "file": sess.working_path,
+                "plate_num": 1,
+                "name": "Base",
+                "has_gcode": False,
+                "has_mesh": True,
+                "thumb_file": None,
+                "prediction_s": None,
+                "weight_g": None,
+                "object_count": 1,
+                "_loaded_mesh": mesh0,
+                "_parsed_slice": None,
+                "_lint_report": None,
+                "_layer_cache": {},
+                "_slice_3d_cache": None,
+            }]
+            hub.state["active_plate_id"] = "pl_fast"
+            hub.print_loaded_mesh = mesh0
+
+            res = hub.plate_edit("transform", {
+                "plate_id": "pl_fast",
+                "transforms": [{"part_id": mesh0["parts"][0]["id"], "dx_mm": -160.0, "dy_mm": 20.0, "rot_z_deg": 45.0}],
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["updated"], 1)
+            # In-memory fast path immediately updated bbox/center/hull_2d with _buffers_stale=True
+            self.assertTrue(hub.print_loaded_mesh.get("_buffers_stale"))
+            meta = hub.print_meta("pl_fast")
+            self.assertAlmostEqual(meta["parts"][0]["center"][0], -32.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["center"][1], 148.0, places=2)
+
+            # Requesting a binary mesh buffer lazily reloads fresh baked vertices from working.3mf
+            buf = hub.print_buffer(mesh0["parts"][0]["id"], plate_id="pl_fast")
+            self.assertIsNotNone(buf)
+            self.assertGreater(len(buf), 8)
+            self.assertFalse(hub.print_loaded_mesh.get("_buffers_stale", False))
+
+
+if __name__ == "__main__":
+    unittest.main()

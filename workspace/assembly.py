@@ -363,6 +363,12 @@ def _parse_model_settings_plates(xml_bytes):
             oid = imd.get("object_id")
             if oid and oid not in obj_ids:
                 obj_ids.append(oid)
+        def _opt_float(val):
+            try:
+                return float(val) if val is not None and str(val).strip() != "" else None
+            except ValueError:
+                return None
+
         plates.append({
             "plate_num": pnum,
             "name": (md.get("plater_name") or "").strip() or ("Plate %d" % pnum),
@@ -370,6 +376,8 @@ def _parse_model_settings_plates(xml_bytes):
             "gcode_file": (md.get("gcode_file") or "").lstrip("/") or None,
             "thumb_file": (md.get("thumbnail_file") or "").lstrip("/") or None,
             "keep_empty": md.get("bam_keep_empty") == "true",
+            "origin_x": _opt_float(md.get("bam_origin_x")),
+            "origin_y": _opt_float(md.get("bam_origin_y")),
         })
     return plates
 
@@ -554,21 +562,26 @@ def _load_3mf(path, plate_num=None):
                 filtered = [it for it in build_items if it["objectid"] in allowed_oids]
                 if filtered:
                     build_items = filtered
-                    # Exclude off-bed parked objects when inferring the Bambu multi-plate grid cell
-                    # so parked overflow copies never skew the plate offset and shift legal originals off-bed!
-                    active_items = [
-                        it for it in build_items
-                        if not (ms_meta.get(it["objectid"]) or {}).get("parked")
-                    ] or build_items
-                    xs = [it["transform"][3] for it in active_items]
-                    ys = [it["transform"][7] for it in active_items]
-                    mx = sum(xs) / len(xs)
-                    my = sum(ys) / len(ys)
-                    step = 307.2  # 256 mm P1S/X1C bed * 1.2 Bambu Studio plate spacing
-                    col = round((mx - 128.0) / step)
-                    row = round((my - 128.0) / step)
-                    if col != 0 or row != 0:
-                        plate_offset = (col * step, row * step)
+                    po_x, po_y = (0.0, 0.0)
+                    if target_pl.get("origin_x") is not None and target_pl.get("origin_y") is not None:
+                        po_x, po_y = (float(target_pl["origin_x"]), float(target_pl["origin_y"]))
+                    elif int(plate_num) != 1:
+                        # Exclude off-bed parked objects when inferring the Bambu multi-plate grid cell
+                        # so parked overflow copies never skew the plate offset and shift legal originals off-bed!
+                        active_items = [
+                            it for it in build_items
+                            if not (ms_meta.get(it["objectid"]) or {}).get("parked")
+                        ] or build_items
+                        xs = [it["transform"][3] for it in active_items]
+                        ys = [it["transform"][7] for it in active_items]
+                        mx = sum(xs) / len(xs)
+                        my = sum(ys) / len(ys)
+                        step = 307.2  # 256 mm P1S/X1C bed * 1.2 Bambu Studio plate spacing
+                        col = round((mx - 128.0) / step)
+                        row = round((my - 128.0) / step)
+                        po_x, po_y = (col * step, row * step)
+                    if po_x != 0.0 or po_y != 0.0:
+                        plate_offset = (po_x, po_y)
                         shifted = []
                         for it in build_items:
                             m = list(it["transform"])

@@ -721,7 +721,7 @@ const asmView = new AssemblyView($('assembly-host'), {
     renderPartList();
     pushState({ palette: pal });
   },
-  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly', _animateDropDelayMs: 175 }),
+  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'assembly', camera: asmView.getCameraState(), _animateDropDelayMs: 175 }),
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
@@ -759,7 +759,20 @@ const printView = new AssemblyView($('print-host'), {
   onPartContextMenu: (pid, x, y) => platesUI?.openContextMenu(pid, x, y),
   onHoldTapMultiSelect: (pid) => platesUI?.handleHoldTapMultiSelect(pid),
   onPartsDiscovered: () => {},
-  onDropPin: (pin) => openPinPopover({ ...pin, mode: 'print', _animateDropDelayMs: 175 }),
+  onDropPin: (pin) => {
+    const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
+    const curLay = pv === '3d_sliced' ? getLayerList()[activeLayerIdx]?.layer ?? null : null;
+    const curSeg = pv === '3d_sliced' ? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null) : null;
+    openPinPopover({
+      ...pin,
+      mode: 'print',
+      plate_view: pv,
+      layer: pv === '3d_sliced' ? (pin.layer ?? curLay) : null,
+      seg_in_layer: pv === '3d_sliced' ? (pin.seg_in_layer ?? curSeg) : null,
+      camera: printView.getCameraState(),
+      _animateDropDelayMs: 175,
+    });
+  },
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onDoubleClickPin: (pin) => zoomIntoPin(pin),
   onToggleHud: () => toggleHud(),
@@ -867,6 +880,43 @@ function abortPlateSwitchTransition() {
   hideLoading();
 }
 
+let pendingPlateEditPromise = null;
+let inPlaceTransformPending = false;
+
+function pinPlateView(pin) {
+  if (pin?.plate_view === '3d_model' || pin?.plate_view === '3d_sliced') return pin.plate_view;
+  if (pin?.mode === 'slice' || pin?.layer != null) return '3d_sliced';
+  return '3d_model';
+}
+
+function trackPlateEdit(editPromise, { inPlaceTransform = false } = {}) {
+  // Optimistically invalidate the stale pre-edit 3D slice immediately so tapping Sliced right after
+  // dragging or rotating never reveals the old pre-move slice while /api/plates/transform is saving!
+  sliceMeta = null;
+  loadedSliceCacheKey = null;
+  activeGcodeLineLn = null;
+  gcodeCurrentData = null;
+  printView.setNozzlePose?.(null);
+  printView.clearSlice3D?.({ keepViewMode: false });
+  if (state) {
+    state.has_slice = false;
+    state.slice_cache_key = '';
+    const actPl = (state.plates || []).find((p) => p.id === state.active_plate_id);
+    if (actPl) actPl.has_gcode = false;
+  }
+  renderFindingList();
+  updatePlateViewControls();
+  if (inPlaceTransform) inPlaceTransformPending = true;
+  const tracked = Promise.resolve(editPromise).finally(() => {
+    if (pendingPlateEditPromise === tracked) {
+      pendingPlateEditPromise = null;
+      inPlaceTransformPending = false;
+    }
+  });
+  pendingPlateEditPromise = tracked;
+  return tracked;
+}
+
 async function ensurePrintPlateActive(plateId, { preferredView = null } = {}) {
   if (plateId) {
     const exists = (state?.plates || []).some((p) => p.id === plateId);
@@ -886,15 +936,18 @@ async function ensurePrintPlateActive(plateId, { preferredView = null } = {}) {
       }
       const d = await r.json();
       if (d?.state) {
-        const nextSt = (preferredView === '3d_sliced' && d.state.has_slice && d.state.plate_view !== '3d_sliced')
-          ? { ...d.state, plate_view: '3d_sliced' }
+        const wantModel = preferredView === '3d_model' && d.state.has_mesh !== false;
+        const wantSliced = preferredView === '3d_sliced' && d.state.has_slice;
+        const overridePv = wantModel ? '3d_model' : (wantSliced ? '3d_sliced' : null);
+        const nextSt = (overridePv && d.state.plate_view !== overridePv)
+          ? { ...d.state, plate_view: overridePv }
           : d.state;
         await handleLoaded(nextSt);
-        if (preferredView === '3d_sliced' && d.state.has_slice && d.state.plate_view !== '3d_sliced') {
+        if (overridePv && d.state.plate_view !== overridePv) {
           fetch('/api/state', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ plate_view: '3d_sliced', for_plate_id: plateId, source: 'browser' }),
+            body: JSON.stringify({ plate_view: overridePv, for_plate_id: plateId, source: 'browser' }),
           }).catch(() => {});
         }
       } else {
@@ -919,14 +972,18 @@ async function zoomIntoPin(pin) {
   closePinPopover();
   if (isMobileViewport()) setMobDrawer(null);
   if (pin.mode === 'print' || pin.mode === 'slice') {
+    const targetPv = pinPlateView(pin);
     const ok = await ensurePrintPlateActive(pin.plate_id, {
-      preferredView: pin.layer != null ? '3d_sliced' : null,
+      preferredView: targetPv,
     });
     if (!ok) {
       toast('That pin’s plate is no longer open', 2400);
       return;
     }
-    if (printView.slice3d && pin.layer != null) {
+    if (targetPv === '3d_model') {
+      if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
+      printView.zoomToPin(pin, 22, true);
+    } else if (printView.slice3d && pin.layer != null) {
       if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
       const layers = getLayerList();
       const idx = layers.findIndex((l) => l.layer === pin.layer);
@@ -939,6 +996,7 @@ async function zoomIntoPin(pin) {
       const mvTxt = pin.seg_in_layer != null ? ` · move ${pin.seg_in_layer}` : '';
       toast(`Zoomed to ${pin.id || 'pin'} (L${pin.layer}${mvTxt})`, 1600);
     } else if (state?.has_print_world) {
+      if (state?.plate_view !== targetPv) await setPlateView(targetPv, true);
       printView.zoomToPin(pin, 22, true);
     }
   } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
@@ -977,7 +1035,8 @@ function openPinPopover(pin) {
   $('pin-pop-save').textContent = isExisting ? 'Save' : 'Save Pin';
   $('pin-title-input').value = pin.title || pin.part_name || '';
   $('pin-note-input').value = pin.note || '';
-  $('pin-coords').textContent = pin.mode === 'slice'
+  const isSlicedPin = pin.mode === 'slice' || (pin.plate_view === '3d_sliced' && pin.layer != null);
+  $('pin-coords').textContent = isSlicedPin
     ? `L${pin.layer} · (${pin.x}, ${pin.y})`
     : `(${pin.x}, ${pin.y}, ${pin.z})`;
 
@@ -1052,17 +1111,25 @@ async function savePendingPin() {
     if (r.ok) toast(`Updated ${editId}`, 1500);
     return;
   }
+  const isPrintPin = pendingPin.mode === 'print' || pendingPin.mode === 'slice';
+  const pinPv = isPrintPin
+    ? (pendingPin.plate_view || (state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model'))
+    : null;
   const payload = {
     mode: pendingPin.mode,
     plate_id: pendingPin.plate_id || state?.active_plate_id || null,
-    layer: pendingPin.layer,
-    seg_in_layer: pendingPin.seg_in_layer ?? (pendingPin.mode === 'print' && activeLayerProg < activeLayerSegMax ? activeLayerProg : null),
+    plate_view: pinPv,
+    layer: pinPv === '3d_sliced' ? (pendingPin.layer ?? null) : null,
+    seg_in_layer: pinPv === '3d_sliced'
+      ? (pendingPin.seg_in_layer ?? (activeLayerProg < activeLayerSegMax ? activeLayerProg : null))
+      : null,
     x: pendingPin.x,
     y: pendingPin.y,
     z: pendingPin.z,
     nx: pendingPin.nx ?? null,
     ny: pendingPin.ny ?? null,
     nz: pendingPin.nz ?? null,
+    camera: pendingPin.camera || null,
     part_id: pendingPin.part_id || null,
     part_name: pendingPin.part_name || '',
     side: pendingPin.side || '',
@@ -2037,9 +2104,10 @@ function renderPins() {
     !plateSwitchPending && !inFlightPrintLoad && loadedPlateKey &&
     (!state?.active_plate_id || loadedPlateKey.split('|')[0] === state.active_plate_id)
   );
+  const curPv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
   printView.setPins(
     printCanvasReady
-      ? pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id))
+      ? pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id) && pinPlateView(p) === curPv)
       : []
   );
   renderVLayerPinTicks();
@@ -2053,7 +2121,10 @@ function renderPins() {
       ? (pinPlate.name && !pinPlate.name.toLowerCase().startsWith('plate ') ? pinPlate.name : `P${pinPlate.plate_num}`)
       : (pin.plate_name || (pin.mode === 'assembly' ? 'Asm' : ''));
     const plateTag = plLabel ? `${plLabel} · ` : '';
-    const loc = pin.layer != null ? `L${pin.layer} (${pin.x}, ${pin.y})` : `(${pin.x}, ${pin.y}, ${pin.z})`;
+    const isPrintPin = pin.mode === 'print' || pin.mode === 'slice';
+    const targetPv = isPrintPin ? pinPlateView(pin) : null;
+    const viewTag = isPrintPin ? (targetPv === '3d_sliced' ? (pin.layer != null ? `L${pin.layer} ` : 'Sliced ') : 'Model ') : '';
+    const loc = `${viewTag}(${pin.x}, ${pin.y}${targetPv === '3d_sliced' ? '' : `, ${pin.z}`})`;
     const heading = pin.title || pin.part_name || pin.part_id || loc;
     el.innerHTML = `
       <div class="pin-body">
@@ -2069,31 +2140,49 @@ function renderPins() {
       if (pendingPin?.id === pin.id) { closePinPopover(); return; }
       if ((pin.mode === 'print' || pin.mode === 'slice') && state?.has_print_world) {
         const ok = await ensurePrintPlateActive(pin.plate_id, {
-          preferredView: pin.layer != null ? '3d_sliced' : null,
+          preferredView: targetPv,
         });
         if (!ok) {
           toast('That pin’s plate is no longer open', 2400);
           return;
         }
-        if (printView.slice3d && pin.layer != null) {
+        if (targetPv === '3d_model') {
+          if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
+        } else {
           if (state?.plate_view !== '3d_sliced') await setPlateView('3d_sliced', true);
-          const layers = getLayerList();
-          const idx = layers.findIndex((l) => l.layer === pin.layer);
-          if (idx >= 0) {
-            await setActiveLayerIndex(idx, {
-              prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
-            });
+          if (printView.slice3d && pin.layer != null) {
+            const layers = getLayerList();
+            const idx = layers.findIndex((l) => l.layer === pin.layer);
+            if (idx >= 0) {
+              await setActiveLayerIndex(idx, {
+                prog: pin.seg_in_layer != null ? pin.seg_in_layer : undefined,
+              });
+            }
           }
         }
-        printView.focusPin(pin, (proj) => {
-          openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-        });
+        if (pin.camera?.pos && pin.camera?.target) {
+          printView.animateToCameraState(pin.camera, 280, () => {
+            const proj = printView.projectPinToClient(pin);
+            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+          });
+        } else {
+          printView.focusPin(pin, (proj) => {
+            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+          });
+        }
       } else if (pin.mode === 'assembly' && state?.has_assembly_world) {
         if (state?.world !== 'assembly') await switchWorld('assembly', true);
         if (pin.part_id) { asmView.selectPart(pin.part_id); renderColorGroups(); renderPartList(); renderSelectedPartControls(); }
-        asmView.focusPin(pin, (proj) => {
-          openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
-        });
+        if (pin.camera?.pos && pin.camera?.target) {
+          asmView.animateToCameraState(pin.camera, 280, () => {
+            const proj = asmView.projectPinToClient(pin);
+            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+          });
+        } else {
+          asmView.focusPin(pin, (proj) => {
+            openPinPopover({ ...pin, screenX: proj?.screenX, screenY: proj?.screenY });
+          });
+        }
       }
     };
     el.ondblclick = (e) => {
@@ -3903,6 +3992,10 @@ function updatePlateViewControls() {
 async function setPlateView(pv, sync = true) {
   if (!state) return;
   const nextPv = (pv === '3d_model') ? '3d_model' : '3d_sliced';
+  if (nextPv === '3d_sliced' && pendingPlateEditPromise) {
+    // Wait for any in-flight drag/rotate save to commit before triggering slicing on the new layout
+    try { await pendingPlateEditPromise; } catch (_) {}
+  }
   if (nextPv === '3d_sliced' && !printView.slice3d && printMeta) {
     if (state.has_slice) {
       // Slice already completed on server — load its 3D toolpaths immediately instead of re-slicing!
@@ -3944,6 +4037,7 @@ async function setPlateView(pv, sync = true) {
     printView.resize();
   }
   updatePlateViewControls();
+  renderPins();
   platesUI?.renderSelectionUI();
   renderContextChip();
   if (sync) pushState({ world: state.world, plate_view: nextPv });
@@ -4121,16 +4215,20 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
     const plQuery = st.active_plate_id ? `?plate_id=${encodeURIComponent(st.active_plate_id)}` : '';
 
-    // Always fetch tiny print_meta JSON first (or reuse) so Left Panel part list renders right away,
-    // while ONLY downloading the heavy 3D CAD mesh when on Model tab (or explicitly requested)!
-    let pm = samePlateReload ? printMeta : null;
+    // Always fetch tiny print_meta JSON when plate or print_sig changed so updated part centers/bboxes
+    // are never stale after drags/rotations, while avoiding blanking the canvas on same-plate edits!
+    let pm = (samePlateReload && sig && sig === loadedPrintSig) ? printMeta : null;
     if (!pm) {
-      printMeta = null;
-      loadedPrintSig = null;
-      printHiddenParts.clear();
-      // Immediately clear previous plate's 3D model and pins so an earlier heavy plate never lingers or races with this one
-      printView.clearModel?.();
-      printView.setPins([]);
+      if (!samePlateReload) {
+        printMeta = null;
+        loadedPrintSig = null;
+        printHiddenParts.clear();
+        // Immediately clear previous plate's 3D model and pins so an earlier heavy plate never lingers or races with this one
+        printView.clearModel?.();
+        printView.setPins([]);
+      } else {
+        printHiddenParts.clear();
+      }
       if (showUi && !samePlateReload) showLoading(plTitle, 14, wantSlicedTab ? 'Fetching plate info' : 'Fetching plate geometry');
       const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
       pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, sig, loadSig);
@@ -4159,7 +4257,18 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       printView.setCameraState(targetSavedCam);
     }
 
-    if (wantMeshNow && !reuseMesh && pm) {
+    const canSyncInPlace = Boolean(
+      inPlaceTransformPending && samePlateReload && !forceMesh && pm && printView.partMeshes.size > 0
+      && (pm.parts || []).length === printView.partMeshes.size
+      && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))
+    );
+    if (canSyncInPlace) {
+      // GPU meshes were already moved/rotated smoothly in-place at 60 FPS — just sync fresh 2KB metadata
+      // instead of wiping the model and re-downloading 30+ MB of unchanged triangles over cellular!
+      inPlaceTransformPending = false;
+      printView.syncPartMetadata(pm);
+      loadedPrintSig = sig || null;
+    } else if (wantMeshNow && !reuseMesh && pm) {
       if (showUi) showLoading(plTitle, 20, 'Loading 3D model mesh');
       const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
       const fetchPart = (pid) => {
@@ -5615,18 +5724,26 @@ platesUI = createPlatesUI({
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),
+  onBeforePlateEdit: (p, opts) => trackPlateEdit(p, opts),
   onDropPinFromMenu: (pid) => {
     const p = (printMeta?.parts || []).find((x) => x.id === pid);
     if (!p || !p.bbox) return;
-    const cx = (p.bbox[0] + p.bbox[3]) * 0.5;
-    const cy = (p.bbox[1] + p.bbox[4]) * 0.5;
+    const ox = printView.originOffset?.cx ?? 128.0;
+    const oy = printView.originOffset?.cy ?? 128.0;
+    const cx = (p.bbox[0] + p.bbox[3]) * 0.5 - ox;
+    const cy = (p.bbox[1] + p.bbox[4]) * 0.5 - oy;
     const cz = p.bbox[5];
+    const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
     openPinPopover({
       mode: 'print',
       plate_id: state?.active_plate_id || null,
+      plate_view: pv,
+      layer: pv === '3d_sliced' ? (getLayerList()[activeLayerIdx]?.layer ?? null) : null,
+      seg_in_layer: null,
       x: Math.round(cx * 10) / 10,
       y: Math.round(cy * 10) / 10,
       z: Math.round(cz * 10) / 10,
+      camera: printView.getCameraState(),
       part_id: p.id,
       part_name: p.name,
       title: p.name,

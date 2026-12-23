@@ -129,6 +129,45 @@ def _plate_grid_origin(plate_num):
     return (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
 
 
+def _resolve_plate_origin(plate_num, plate_el, plate_items, ms_objs=None, persist=False):
+    """Return the stable (po_x, po_y) world origin for `plate_num`.
+
+    Plate 1 is ALWAYS anchored at (0.0, 0.0) so dragging a part off the bed never triggers a
+    spurious ±307.2 mm grid-cell jump. Higher plates honor persisted `bam_origin_x`/`bam_origin_y`
+    or infer their Bambu Studio cell once from non-parked items and optionally persist it.
+    """
+    if plate_el is not None:
+        ox_s = _get_meta(plate_el, "bam_origin_x")
+        oy_s = _get_meta(plate_el, "bam_origin_y")
+        if ox_s is not None and oy_s is not None:
+            try:
+                return (float(ox_s), float(oy_s))
+            except ValueError:
+                pass
+    if int(plate_num) == 1:
+        return (0.0, 0.0)
+    if plate_items:
+        active = plate_items
+        if ms_objs:
+            non_parked = [
+                it for it in plate_items
+                if (_get_meta(ms_objs.get(str(it.get("objectid") or "")), "bam_parked") or "").lower() != "true"
+            ]
+            if non_parked:
+                active = non_parked
+        xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in active]
+        ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in active]
+        col = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM)
+        row = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM)
+        ox, oy = (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
+    else:
+        ox, oy = _plate_grid_origin(plate_num)
+    if persist and plate_el is not None:
+        _set_meta(plate_el, "bam_origin_x", "%.3f" % ox)
+        _set_meta(plate_el, "bam_origin_y", "%.3f" % oy)
+    return (ox, oy)
+
+
 def _ensure_model_settings_xml(raw_bytes, build_items):
     """Parse Metadata/model_settings.config or synthesize a valid <config> root."""
     if raw_bytes:
@@ -941,14 +980,15 @@ class PlateWorkingSession:
         rev = self._commit_xml("Change plate to %s" % bed_type, cfg=cfg, invalidate_plates=plate_nums)
         return {"ok": True, "bed_type": bed_type, "revision": rev}
 
-    def transform_parts(self, plate_num, transforms, bed_mm=layout.DEFAULT_BED_MM):
+    def transform_parts(self, plate_num, transforms, bed_mm=layout.DEFAULT_BED_MM,
+                        known_parts=None, refresh_thumbs=None):
         """Apply XY/Z translations, Z rotation, and optional scale to parts on `plate_num`.
 
         Each transform entry supports:
           {part_id|object_id, x_mm?, y_mm?, dx_mm?, dy_mm?, rot_z_deg?, scale?}
         Dragging a parked part back inside [0..bed_w, 0..bed_h] automatically clears `bam_parked`.
         """
-        parts = self.get_plate_parts(plate_num)
+        parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         by_pid = {}
         for p in parts:
             by_pid[p["id"]] = p
@@ -960,35 +1000,35 @@ class PlateWorkingSession:
         if build_el is None:
             raise ValueError("3D/3dmodel.model has no <build> element")
 
-        # Determine current plate grid offset from existing build items on this plate
+        # Determine stable plate grid origin (Plate 1 is always (0, 0); multi-plate origins persist once inferred)
         target_oids = set()
+        target_plate_el = None
         for pl in ms_root.findall("plate"):
             if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
+                target_plate_el = pl
                 for mi in pl.findall("model_instance"):
                     oid = _get_meta(mi, "object_id")
                     if oid:
                         target_oids.add(str(oid))
 
-        plate_items = [it for it in build_el if not target_oids or str(it.get("objectid")) in target_oids]
-        po_x, po_y = (0.0, 0.0)
-        if plate_items:
-            xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in plate_items]
-            ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in plate_items]
-            col = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM)
-            row = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM)
-            po_x, po_y = col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM
-
         ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
+        plate_items = [it for it in build_el if not target_oids or str(it.get("objectid")) in target_oids]
+        po_x, po_y = _resolve_plate_origin(plate_num, target_plate_el, plate_items, ms_objs=ms_objs, persist=True)
+
         updated = 0
         moved_objects = []
+        seen_oids = set()
         for tr in transforms:
             p = by_pid.get(tr.get("part_id")) or by_oid.get(str(tr.get("object_id") or ""))
             if not p:
                 continue
             oid = str(p.get("object_id") or "")
+            if oid in seen_oids:
+                continue
             item = next((it for it in build_el if str(it.get("objectid")) == oid), None)
             if item is None:
                 continue
+            seen_oids.add(oid)
             cur_m = assembly._parse_3mf_transform(item.get("transform"))
             cx, cy = float(p["center"][0]), float(p["center"][1])
             target_x = float(tr["x_mm"]) if tr.get("x_mm") is not None else (cx + float(tr.get("dx_mm") or 0.0))
@@ -1028,7 +1068,7 @@ class PlateWorkingSession:
             updated += 1
 
         rev = self._commit_xml("Transform %d part(s)" % updated, model_root=model_root, ms_root=ms_root,
-                               invalidate_plates=[plate_num])
+                               invalidate_plates=[plate_num], refresh_thumbs=refresh_thumbs)
         return {"ok": True, "updated": updated, "moved_objects": moved_objects, "revision": rev}
 
     def set_parts_visibility(self, plate_num, part_ids, hidden):
@@ -1404,13 +1444,9 @@ class PlateWorkingSession:
             s_ms_by_oid = {str(o.get("id")): o for o in s_ms.findall("object")}
 
             # Source plate grid origin from build items being imported
+            src_pl_el = next((pl for pl in s_ms.findall("plate") if int(_get_meta(pl, "plater_id", 1)) == int(src_plate_num)), None)
             src_items = [s_build_by_oid[o] for o in top_oids if o in s_build_by_oid]
-            src_ox, src_oy = (0.0, 0.0)
-            if src_items:
-                xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in src_items]
-                ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in src_items]
-                src_ox = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
-                src_oy = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
+            src_ox, src_oy = _resolve_plate_origin(src_plate_num, src_pl_el, src_items, ms_objs=s_ms_by_oid, persist=False)
 
             # Collect any external sub-model bytes referenced by imported objects
             needed_submodels = {}
@@ -1482,13 +1518,8 @@ class PlateWorkingSession:
 
         dst_plate_oids = {str(_get_meta(mi, "object_id")) for mi in tpl.findall("model_instance") if _get_meta(mi, "object_id")}
         dst_items = [it for it in build_el if str(it.get("objectid")) in dst_plate_oids]
-        if dst_items:
-            xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in dst_items]
-            ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in dst_items]
-            dst_ox = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
-            dst_oy = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM
-        else:
-            dst_ox, dst_oy = _plate_grid_origin(target_plate_num)
+        dst_ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
+        dst_ox, dst_oy = _resolve_plate_origin(target_plate_num, tpl, dst_items, ms_objs=dst_ms_objs, persist=False)
 
         # Allocate unique sub-model paths AND globally unique inner <object id>s inside each imported sub-model!
         extra_files = {}
@@ -1757,17 +1788,13 @@ class PlateWorkingSession:
 
         # Measure actual pre-consolidation plate grid origin per source plate
         src_origins = {}
+        c_ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
         for pl in ms_root.findall("plate"):
             pn_i = int(_get_meta(pl, "plater_id", 1))
             pl_oids = {str(_get_meta(mi, "object_id")) for mi in pl.findall("model_instance") if _get_meta(mi, "object_id")}
             pl_items = [build_by_oid[o] for o in pl_oids if o in build_by_oid]
             if pl_items:
-                xs = [assembly._parse_3mf_transform(it.get("transform"))[3] for it in pl_items]
-                ys = [assembly._parse_3mf_transform(it.get("transform"))[7] for it in pl_items]
-                src_origins[pn_i] = (
-                    round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM,
-                    round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM) * PLATE_STRIDE_MM,
-                )
+                src_origins[pn_i] = _resolve_plate_origin(pn_i, pl, pl_items, ms_objs=c_ms_objs, persist=False)
 
         # Remove moved objects from their old plates & prune stale empty plates before allocating overflow plates
         for pl in ms_root.findall("plate"):

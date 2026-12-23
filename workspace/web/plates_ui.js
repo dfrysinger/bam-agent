@@ -5,7 +5,7 @@ export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
-    onBeforePlateSwitch, onPlateSwitchFailed,
+    onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit,
   } = ctx;
 
   const packOpts = {
@@ -1314,17 +1314,29 @@ export function createPlatesUI(ctx) {
       if (rings) rings.classList.add('hidden');
       if (hud) hud.classList.add('hidden');
       if (Math.abs(st.deg) > 0.1) {
-        try {
+        const selObjs = getSelectedObjects(st.ids);
+        const transforms = selObjs.length
+          ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: st.deg }))
+          : [{ part_id: st.ids[0], rot_z_deg: st.deg }];
+        const runRot = async () => {
           const res = await apiPost('/api/plates/transform', {
             plate_id: activePlateId(),
-            transforms: st.ids.map((pid) => ({ part_id: pid, rot_z_deg: st.deg })),
+            transforms,
           });
+          printView.commitLivePartRotation();
           if (res.state) await onStateUpdated(res.state);
           showUndoToast(`Rotated ${st.deg}°`);
+        };
+        try {
+          const p = runRot();
+          if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+          await p;
         } catch (err) {
           printView.setLivePartRotation(st.ids, 0);
           toast(`Rotate failed: ${err.message}`, 2600);
         }
+      } else {
+        printView.setLivePartRotation(st.ids, 0);
       }
       renderSelectionUI();
     };
@@ -1386,11 +1398,27 @@ export function createPlatesUI(ctx) {
           } else if (act === 'arrange') {
             await runConsolidate({ plate_ids: [activePlateId()] });
           } else if (act === 'rot90') {
-            const res = await apiPost('/api/plates/transform', {
-              plate_id: activePlateId(),
-              transforms: ids.map((pid) => ({ part_id: pid, rot_z_deg: 90 })),
-            });
-            if (res.state) onStateUpdated(res.state);
+            const rotTransforms = selObjs.length
+              ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: 90 }))
+              : [{ part_id: ids[0], rot_z_deg: 90 }];
+            printView.setLivePartRotation(ids, 90);
+            const runRot90 = async () => {
+              const res = await apiPost('/api/plates/transform', {
+                plate_id: activePlateId(),
+                transforms: rotTransforms,
+              });
+              printView.commitLivePartRotation();
+              if (res.state) await onStateUpdated(res.state);
+              showUndoToast('Rotated +90°');
+            };
+            try {
+              const p = runRot90();
+              if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+              await p;
+            } catch (err) {
+              printView.setLivePartRotation(ids, 0);
+              throw err;
+            }
           } else if (act === 'pin') {
             if (onDropPinFromMenu) onDropPinFromMenu(ids[0]);
           } else if (act === 'hide') {
@@ -1652,25 +1680,30 @@ export function createPlatesUI(ctx) {
     },
     async handlePartTransformCommit(transforms, rollbackFn) {
       const pid = activePlateId();
-      let res;
-      try {
-        res = await apiPost('/api/plates/transform', {
-          plate_id: pid,
-          transforms,
-        });
-      } catch (err) {
-        if (typeof rollbackFn === 'function') rollbackFn();
-        toast(`Move failed: ${err.message}`, 2800);
-        return;
-      }
-      if (res.state) {
+      const runTransform = async () => {
+        let res;
         try {
-          await onStateUpdated(res.state);
+          res = await apiPost('/api/plates/transform', {
+            plate_id: pid,
+            transforms,
+          });
         } catch (err) {
-          toast(`Saved move; refresh failed: ${err.message}`, 2800);
+          if (typeof rollbackFn === 'function') rollbackFn();
+          toast(`Move failed: ${err.message}`, 2800);
+          return;
         }
-      }
-      showUndoToast('Moved part', pid);
+        if (res.state) {
+          try {
+            await onStateUpdated(res.state);
+          } catch (err) {
+            toast(`Saved move; refresh failed: ${err.message}`, 2800);
+          }
+        }
+        showUndoToast('Moved part', pid);
+      };
+      const p = runTransform();
+      if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+      return p;
     },
     selectPlateById(pid) {
       onCloseDrawer?.();

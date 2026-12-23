@@ -1443,22 +1443,57 @@ class WorkspaceHub:
             self._pin_seq += 1
             target_pid = pin_data.get("plate_id") or self.state.get("active_plate_id")
             target_pl = next((x for x in self.plates if x["id"] == target_pid), None) if target_pid else None
+            mode = pin_data.get("mode") or self.state["mode"]
+            pin_pv = pin_data.get("plate_view")
+            if mode in ("print", "slice"):
+                if pin_pv not in ("3d_model", "3d_sliced"):
+                    if mode == "slice" or pin_data.get("layer") is not None:
+                        pin_pv = "3d_sliced"
+                    else:
+                        pin_pv = "3d_sliced" if self.state.get("plate_view") == "3d_sliced" else "3d_model"
+                pin_layer = pin_data.get("layer") if pin_pv == "3d_sliced" else None
+                if pin_pv == "3d_sliced" and pin_layer is None and "layer" not in pin_data:
+                    pin_layer = self.state.get("layer")
+                pin_seg = pin_data.get("seg_in_layer") if pin_pv == "3d_sliced" else None
+            else:
+                pin_pv = None
+                pin_layer = None
+                pin_seg = None
+
+            raw_cam = pin_data.get("camera")
+            pin_cam = None
+            if (
+                isinstance(raw_cam, dict)
+                and isinstance(raw_cam.get("pos"), list) and len(raw_cam["pos"]) == 3
+                and isinstance(raw_cam.get("target"), list) and len(raw_cam["target"]) == 3
+            ):
+                try:
+                    pin_cam = {
+                        "pos": [round(float(v), 2) for v in raw_cam["pos"]],
+                        "target": [round(float(v), 2) for v in raw_cam["target"]],
+                        "fov": round(float(raw_cam.get("fov") or 38), 2),
+                    }
+                except (TypeError, ValueError):
+                    pin_cam = None
+
             pin = {
                 "id": "P%d" % self._pin_seq,
                 "author": pin_data.get("author") or "human",
-                "mode": pin_data.get("mode") or self.state["mode"],
+                "mode": mode,
                 "plate_id": target_pid,
                 "plate_file": target_pl["file"] if target_pl else pin_data.get("plate_file"),
                 "plate_num": target_pl["plate_num"] if target_pl else pin_data.get("plate_num"),
                 "plate_name": (target_pl.get("name") or "") if target_pl else str(pin_data.get("plate_name") or ""),
-                "layer": pin_data.get("layer", self.state["layer"]),
-                "seg_in_layer": pin_data.get("seg_in_layer"),
+                "plate_view": pin_pv,
+                "layer": pin_layer,
+                "seg_in_layer": pin_seg,
                 "x": pin_data.get("x"),
                 "y": pin_data.get("y"),
                 "z": pin_data.get("z"),
                 "nx": pin_data.get("nx"),
                 "ny": pin_data.get("ny"),
                 "nz": pin_data.get("nz"),
+                "camera": pin_cam,
                 "part_id": pin_data.get("part_id"),
                 "part_name": str(pin_data.get("part_name") or ""),
                 "side": str(pin_data.get("side") or ""),
@@ -2833,6 +2868,7 @@ class WorkspaceHub:
             return self._format_mesh_meta(a, extra=extra)
 
     def print_buffer(self, part_id, plate_id=None):
+        reload_info = None
         with self.lock:
             if plate_id:
                 pl = next((x for x in self.plates if x["id"] == plate_id), None)
@@ -2840,10 +2876,26 @@ class WorkspaceHub:
                 if a is None and self.state.get("active_plate_id") == plate_id:
                     a = self.print_loaded_mesh
             else:
+                pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
                 a = self.print_loaded_mesh
-            if not a:
-                return None
-            return a["buffers"].get(part_id)
+            if a and not a.get("_buffers_stale"):
+                return (a.get("buffers") or {}).get(part_id)
+            if pl and pl.get("file") and os.path.isfile(pl["file"]):
+                reload_info = (pl["id"], pl["file"], pl["plate_num"])
+        if not reload_info:
+            return None
+        pid_r, f_r, pn_r = reload_info
+        try:
+            fresh = assembly.load(f_r, plate_num=pn_r)
+        except Exception:
+            return None
+        with self.lock:
+            pl = next((x for x in self.plates if x["id"] == pid_r), None)
+            if pl and pl.get("file") == f_r and pl.get("plate_num") == pn_r:
+                pl["_loaded_mesh"] = fresh
+                if self.state.get("active_plate_id") == pid_r:
+                    self.print_loaded_mesh = fresh
+            return (fresh.get("buffers") or {}).get(part_id)
 
     def submit_snapshot(self, capture_id, png_bytes):
         with self.lock:
@@ -2922,7 +2974,108 @@ class WorkspaceHub:
                     x["file"] = sess.working_path
         return self.plate_sessions[src], pl
 
-    def _sync_plates_after_edit_locked(self, sess, preferred_plate_num=None):
+    @staticmethod
+    def _known_parts_from_mesh(mesh):
+        """Group cached assembly mesh subparts by rigid object_id for fast transform_parts (<1ms)."""
+        if not mesh or not mesh.get("parts"):
+            return None
+        grouped = {}
+        order = []
+        for p in mesh["parts"]:
+            oid = str(p.get("object_id") or "")
+            key = ("oid", oid) if oid else ("id", p["id"])
+            if key not in grouped:
+                rec = dict(p)
+                rec["part_ids"] = [p["id"]]
+                grouped[key] = rec
+                order.append(key)
+            else:
+                rec = grouped[key]
+                rec["part_ids"].append(p["id"])
+                pb, rb = p.get("bbox"), rec.get("bbox")
+                if pb and rb and len(pb) == 6 and len(rb) == 6:
+                    ub = [
+                        min(rb[0], pb[0]), min(rb[1], pb[1]), min(rb[2], pb[2]),
+                        max(rb[3], pb[3]), max(rb[4], pb[4]), max(rb[5], pb[5]),
+                    ]
+                    rec["bbox"] = ub
+                    rec["center"] = [
+                        round((ub[0] + ub[3]) * 0.5, 3),
+                        round((ub[1] + ub[4]) * 0.5, 3),
+                        round((ub[2] + ub[5]) * 0.5, 3),
+                    ]
+        return [grouped[k] for k in order]
+
+    @staticmethod
+    def _transform_loaded_mesh_in_memory(mesh, moved_objects, bed_mm=layout.DEFAULT_BED_MM):
+        """Apply rigid XY move/rotation to cached mesh metadata (bbox/center/hull_2d) in <1ms; mark buffers stale."""
+        if not mesh or not moved_objects:
+            return None
+        import copy as _copy
+        import math as _math
+        mv_by_oid = {str(m.get("object_id") or ""): m for m in moved_objects if m.get("object_id")}
+        if not mv_by_oid:
+            return None
+        out = {k: v for k, v in mesh.items() if k not in ("parts", "buffers")}
+        out["buffers"] = {}
+        out["_buffers_stale"] = True
+        new_parts = []
+        all_bb = None
+        for p in (mesh.get("parts") or ()):
+            np = _copy.deepcopy(p)
+            oid = str(p.get("object_id") or "")
+            mv = mv_by_oid.get(oid)
+            if mv:
+                rad = _math.radians(float(mv.get("rot_z_deg") or 0.0))
+                c, s = _math.cos(rad), _math.sin(rad)
+                ocx, ocy = float(mv["old_cx"]), float(mv["old_cy"])
+                ncx, ncy = float(mv["new_cx"]), float(mv["new_cy"])
+                hull = np.get("hull_2d")
+                if hull and len(hull) >= 3:
+                    nh = []
+                    for pt in hull:
+                        dx, dy = float(pt[0]) - ocx, float(pt[1]) - ocy
+                        nh.append([round(dx * c - dy * s + ncx, 2), round(dx * s + dy * c + ncy, 2)])
+                    np["hull_2d"] = nh
+                    xs = [pt[0] for pt in nh]
+                    ys = [pt[1] for pt in nh]
+                    z0 = float(np["bbox"][2]) if np.get("bbox") else 0.0
+                    z1 = float(np["bbox"][5]) if np.get("bbox") else 0.0
+                    np["bbox"] = [round(min(xs), 3), round(min(ys), 3), z0, round(max(xs), 3), round(max(ys), 3), z1]
+                elif np.get("bbox") and len(np["bbox"]) == 6:
+                    b = np["bbox"]
+                    corners = [(b[0], b[1]), (b[3], b[1]), (b[3], b[4]), (b[0], b[4])]
+                    xs, ys = [], []
+                    for px, py in corners:
+                        dx, dy = px - ocx, py - ocy
+                        xs.append(dx * c - dy * s + ncx)
+                        ys.append(dx * s + dy * c + ncy)
+                    np["bbox"] = [round(min(xs), 3), round(min(ys), 3), b[2], round(max(xs), 3), round(max(ys), 3), b[5]]
+                if np.get("bbox") and len(np["bbox"]) == 6:
+                    b = np["bbox"]
+                    np["center"] = [
+                        round((b[0] + b[3]) * 0.5, 3),
+                        round((b[1] + b[4]) * 0.5, 3),
+                        round((b[2] + b[5]) * 0.5, 3),
+                    ]
+                if 0.0 <= ncx <= bed_mm[0] and 0.0 <= ncy <= bed_mm[1]:
+                    np["parked"] = False
+            bb = np.get("bbox")
+            if bb and len(bb) == 6:
+                if all_bb is None:
+                    all_bb = list(bb)
+                else:
+                    all_bb = [
+                        min(all_bb[0], bb[0]), min(all_bb[1], bb[1]), min(all_bb[2], bb[2]),
+                        max(all_bb[3], bb[3]), max(all_bb[4], bb[4]), max(all_bb[5], bb[5]),
+                    ]
+            new_parts.append(np)
+        out["parts"] = new_parts
+        if all_bb is not None:
+            out["bbox"] = [round(v, 3) for v in all_bb]
+        return out
+
+    def _sync_plates_after_edit_locked(self, sess, preferred_plate_num=None, preloaded_meshes=None):
         """Refresh self.plates entries from sess.working_path and reload active plate mesh."""
         wp = sess.working_path
         inspected = assembly.inspect_3mf_plates(wp)
@@ -2930,6 +3083,7 @@ class WorkspaceHub:
         insert_idx = next((i for i, x in enumerate(self.plates) if x["file"] == wp), None)
         other_plates = [x for x in self.plates if x["file"] != wp]
         used_ids = {x["id"] for x in other_plates}
+        pre_map = preloaded_meshes or {}
         new_for_file = []
         for ps in inspected:
             pn = ps["plate_num"]
@@ -2952,7 +3106,7 @@ class WorkspaceHub:
                 "prediction_s": ps.get("prediction_s"),
                 "weight_g": ps.get("weight_g"),
                 "object_count": ps.get("object_count"),
-                "_loaded_mesh": None,
+                "_loaded_mesh": pre_map.get(pn),
                 "_parsed_slice": None,
                 "_lint_report": None,
                 "_layer_cache": {},
@@ -3039,6 +3193,18 @@ class WorkspaceHub:
                 rny = float(pin["nx"]) * s + float(pin["ny"]) * c
                 pin["nx"] = round(rnx, 4)
                 pin["ny"] = round(rny, 4)
+            cam = pin.get("camera")
+            if isinstance(cam, dict):
+                for ck in ("pos", "target"):
+                    vec = cam.get(ck)
+                    if isinstance(vec, list) and len(vec) == 3:
+                        cx_cad = float(vec[0]) + 128.0
+                        cy_cad = -float(vec[2]) + 128.0
+                        cdx = cx_cad - float(matched["old_cx"])
+                        cdy = cy_cad - float(matched["old_cy"])
+                        ncx = cdx * c - cdy * s + float(matched["new_cx"])
+                        ncy = cdx * s + cdy * c + float(matched["new_cy"])
+                        cam[ck] = [round(ncx - 128.0, 2), round(float(vec[1]), 2), round(-(ncy - 128.0), 2)]
             new_pid = new_plate_id_by_pnum.get(matched["new_plate_num"])
             if new_pid:
                 pin["plate_id"] = new_pid
@@ -3055,8 +3221,19 @@ class WorkspaceHub:
             excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
             old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
 
+            preloaded_meshes = None
             if op == "transform":
-                res = sess.transform_parts(pn, body.get("transforms") or [], bed_mm=bed_mm)
+                prev_mesh = pl.get("_loaded_mesh") or (
+                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+                )
+                known_parts = self._known_parts_from_mesh(prev_mesh)
+                res = sess.transform_parts(
+                    pn, body.get("transforms") or [], bed_mm=bed_mm,
+                    known_parts=known_parts, refresh_thumbs=(),
+                )
+                fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
+                if fast_mesh is not None:
+                    preloaded_meshes = {pn: fast_mesh}
                 pref_pn = pn
             elif op == "duplicate":
                 res = sess.duplicate_parts(
@@ -3313,7 +3490,7 @@ class WorkspaceHub:
 
             # Recompute plate-id map for target sess (may differ from initial sess on cross-file merge/move)
             cur_old_map = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path} or old_plate_id_by_pnum
-            st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn)
+            st = self._sync_plates_after_edit_locked(sess, preferred_plate_num=pref_pn, preloaded_meshes=preloaded_meshes)
             moved_objs = res.get("moved_objects") or []
             if moved_objs and op not in ("undo", "redo"):
                 new_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
@@ -3893,7 +4070,7 @@ class WorkspaceHub:
                     return cached
             if kind == "mesh_meta" and self.print_loaded_mesh:
                 return self._format_mesh_meta(self.print_loaded_mesh)
-            if kind == "mesh_part" and self.print_loaded_mesh and part_id:
+            if kind == "mesh_part" and self.print_loaded_mesh and not self.print_loaded_mesh.get("_buffers_stale") and part_id:
                 return (self.print_loaded_mesh.get("buffers") or {}).get(part_id)
 
         sig = "%s|%s" % (self._file_sig(g_path or ""), self._file_sig(m_path or ""))

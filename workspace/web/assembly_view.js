@@ -2103,6 +2103,8 @@ export class AssemblyView {
             }
           }
           this._refreshSelectionBoxes();
+          if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+          this.markDirty(2);
           if (this.cb.onPartDragLive) this.cb.onPartDragLive(dx, -dz);
         }
         return;
@@ -2188,18 +2190,19 @@ export class AssemblyView {
         this._holdPartId = null;
         if (nav.moved) {
           const transforms = [];
-          const { cx, cy } = this.originOffset;
+          const seenOids = new Set();
           for (const [sid, p0] of nav.startPositions) {
             const rec = this.partMeshes.get(sid);
             if (!rec) continue;
+            const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+            if (seenOids.has(oidKey)) continue;
             const dX = rec.mesh.position.x - p0.x;
             const dZ = rec.mesh.position.z - p0.z;
             if (Math.hypot(dX, dZ) > 0.25) {
+              seenOids.add(oidKey);
               transforms.push({
                 part_id: sid,
                 object_id: rec.meta?.object_id,
-                x_mm: Number((rec.mesh.position.x + cx).toFixed(3)),
-                y_mm: Number((-rec.mesh.position.z + cy).toFixed(3)),
                 dx_mm: Number(dX.toFixed(3)),
                 dy_mm: Number((-dZ).toFixed(3)),
               });
@@ -2221,7 +2224,11 @@ export class AssemblyView {
                   changed = true;
                 }
               }
-              if (changed) this._refreshSelectionBoxes();
+              if (changed) {
+                this._refreshSelectionBoxes();
+                if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+                this.markDirty(2);
+              }
             };
             this.cb.onPartTransformCommit(transforms, rollbackFn);
           }
@@ -2356,6 +2363,10 @@ export class AssemblyView {
       } else {
         this.camera.position.lerpVectors(a.p0, a.p1, ease);
         this.controls.target.lerpVectors(a.c0, a.c1, ease);
+        if (a.fov0 != null && a.fov1 != null && Math.abs(a.fov1 - a.fov0) > 1e-3) {
+          this.camera.fov = THREE.MathUtils.lerp(a.fov0, a.fov1, ease);
+          this.camera.updateProjectionMatrix();
+        }
         this.camera.lookAt(this.controls.target);
         this._syncClipPlanes();
       }
@@ -2856,6 +2867,7 @@ export class AssemblyView {
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
     this._modelBox = null;
+    this._liveRotOrigin = null;
     for (const rec of this.partMeshes.values()) {
       rec.mesh.geometry?.dispose();
       rec.mesh.material?.dispose();
@@ -5410,6 +5422,38 @@ export class AssemblyView {
     this.markDirty(3);
   }
 
+  animateToCameraState(cam, dur = 280, onDone = null) {
+    if (!cam || !Array.isArray(cam.pos) || cam.pos.length !== 3 || !Array.isArray(cam.target) || cam.target.length !== 3) {
+      if (onDone) onDone();
+      return;
+    }
+    const p1 = new THREE.Vector3(Number(cam.pos[0]), Number(cam.pos[1]), Number(cam.pos[2]));
+    const c1 = new THREE.Vector3(Number(cam.target[0]), Number(cam.target[1]), Number(cam.target[2]));
+    const fov1 = Number(cam.fov || this.camera.fov || 38);
+    if (
+      dur <= 0 ||
+      (this.camera.position.distanceToSquared(p1) < 1e-3 &&
+        this.controls.target.distanceToSquared(c1) < 1e-3 &&
+        Math.abs(this.camera.fov - fov1) < 0.05)
+    ) {
+      this.setCameraState(cam);
+      if (onDone) onDone();
+      return;
+    }
+    this._anim = {
+      t0: performance.now(),
+      dur,
+      p0: this.camera.position.clone(),
+      p1,
+      c0: this.controls.target.clone(),
+      c1,
+      fov0: this.camera.fov,
+      fov1,
+      onDone: () => { if (onDone) onDone(); },
+    };
+    this.markDirty(3);
+  }
+
   _refreshSelectionBoxes() {
     this.selectionHelpers.clear();
     for (const id of this.selectedIds) {
@@ -5665,6 +5709,7 @@ export class AssemblyView {
       c0: this.controls.target.clone(), c1: target,
       onDone: () => { if (onDone) onDone(this.projectPinToClient(pin)); },
     };
+    this.markDirty(3);
   }
 
   getSliceMoveInfo(layerIdx, segInLayer) {
@@ -5980,12 +6025,80 @@ export class AssemblyView {
   }
 
   setLivePartRotation(partIds, deg) {
-    const rad = THREE.MathUtils.degToRad(Number(deg || 0));
-    for (const sid of partIds) {
+    const ids = Array.isArray(partIds) ? partIds : [];
+    const angleDeg = Number(deg || 0);
+    const rad = THREE.MathUtils.degToRad(angleDeg);
+    const key = ids.join('|');
+    if (!this._liveRotOrigin || this._liveRotOrigin.key !== key) {
+      // Group sub-parts by rigid object_id so multi-subpart objects pivot cleanly around their shared XY center
+      const entries = new Map();
+      const groupBoxes = new Map();
+      for (const sid of ids) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec) continue;
+        const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+        entries.set(sid, { oidKey, pos: rec.mesh.position.clone(), rotY: rec.mesh.rotation.y });
+        const box = groupBoxes.get(oidKey) || new THREE.Box3();
+        box.expandByObject(rec.mesh);
+        groupBoxes.set(oidKey, box);
+      }
+      const pivots = new Map();
+      for (const [oidKey, box] of groupBoxes) {
+        const ctr = new THREE.Vector3();
+        box.getCenter(ctr);
+        pivots.set(oidKey, { x: ctr.x, z: ctr.z });
+      }
+      this._liveRotOrigin = { key, entries, pivots };
+    }
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    for (const [sid, orig] of this._liveRotOrigin.entries) {
       const rec = this.partMeshes.get(sid);
-      if (rec) rec.mesh.rotation.y = rad;
+      if (!rec) continue;
+      const piv = this._liveRotOrigin.pivots.get(orig.oidKey);
+      if (piv) {
+        const ox = orig.pos.x - piv.x;
+        const oz = orig.pos.z - piv.z;
+        rec.mesh.position.x = piv.x + ox * cos + oz * sin;
+        rec.mesh.position.z = piv.z - ox * sin + oz * cos;
+      }
+      rec.mesh.rotation.y = orig.rotY + rad;
+    }
+    if (Math.abs(angleDeg) < 1e-6) {
+      this._liveRotOrigin = null;
     }
     this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  commitLivePartRotation() {
+    this._liveRotOrigin = null;
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  syncPartMetadata(meta) {
+    if (!meta) return;
+    this.meta = meta;
+    const byId = new Map((meta.parts || []).map((p) => [p.id, p]));
+    for (const [sid, rec] of this.partMeshes) {
+      const p = byId.get(sid);
+      if (!p) continue;
+      rec.meta = p;
+      rec.basePos = rec.mesh.position.clone();
+      if (rec.mesh.material) {
+        const wantParked = Boolean(p.parked);
+        rec.mesh.material.transparent = wantParked;
+        rec.mesh.material.opacity = wantParked ? 0.62 : 1.0;
+        rec.mesh.material.needsUpdate = true;
+      }
+    }
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
 
