@@ -36,6 +36,10 @@ agentctl lint FILE [--plate N] [--expect-plate P] [--keepout x0,y0,x1,y1] [--bas
 agentctl slice-diff OLD NEW [--plate N] [--no-lint]
 agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
 agentctl workspace open FILE | see | point ... | palette ...
+agentctl makerworld info URL_OR_ID                 MakerWorld metadata, print profiles, and plate breakdown
+agentctl makerworld download URL_OR_ID [--instance ID] [--out F | --dir D] [--open]
+agentctl makerworld parts FILE.3mf                 list plates, object IDs, names, extruders, paint, filaments
+agentctl makerworld remix FILE.3mf --out OUT.3mf --pick ID[:EXT[@ROT]] ... [--bed P] [--slice] [--open]
 agentctl print FILE.3mf [--plate N] [--ams A1,A3] [--no-level] [--timelapse] [--skip-objects IDs]
 agentctl selftest                  every action, harmlessly; pass/fail report
 agentctl camera OUT.jpg            one frame from the printer's own camera (LAN live view)
@@ -98,7 +102,8 @@ works in-process.
 
 `bam-agent-mcp` exposes every `agentctl` read, slicer inspection (`printer_lint`, `printer_slice_diff`,
 `printer_layer_view`), shared interactive workspace (`workspace_open`, `workspace_see`, `workspace_point`,
-`workspace_palette`), and printer action as an [MCP](https://modelcontextprotocol.io) stdio server with zero
+`workspace_palette`), MakerWorld lookup/download/remix (`makerworld_info`, `makerworld_download`,
+`makerworld_parts`, `makerworld_remix`), and printer action as an [MCP](https://modelcontextprotocol.io) stdio server with zero
 extra dependencies (Python 3 standard library only). `printer_camera`, `printer_layer_view`, and `workspace_see`
 return inline image blocks so multimodal agents can inspect the build plate, sliced layers, and whatever the user
 is currently zoomed into in the browser.
@@ -133,6 +138,31 @@ To validate automatically twice a day (light + dark theme) and whenever Bambu St
 
 Selftest also dry-runs a print when `~/Library/Application Support/printer-gateway/test/bam_test.gcode.3mf` exists
 (any small sliced single-plate file); otherwise that case is skipped.
+
+## MakerWorld: download, inspect & remix a custom plate
+
+When you have a MakerWorld link and only want specific parts from across its plates (for example, replacement
+parts in chosen filament colours), run the four-step workflow — no browser scraping required, using your own
+Bambu Cloud login token (`cloud/bambu_cloud.py login`):
+
+```bash
+# 1. Inspect profiles & download the .3mf via Bambu Cloud API (saved to ~/.bam-agent/downloads/)
+agentctl makerworld info https://makerworld.com/models/3709942
+agentctl makerworld download https://makerworld.com/models/3709942
+
+# 2. List every plate, object ID, name, extruder, MMU paint_color, and filament slot
+agentctl makerworld parts ~/.bam-agent/downloads/mw_3709942_*.3mf
+
+# 3. Cherry-pick objects across plates (ID[:EXTRUDER[@ROT_DEG]]; repeat an ID to clone),
+#    auto-pack onto Plate 1, preserve MMU paint faces, slice with meshes, and open in bam-studio
+agentctl makerworld remix ~/.bam-agent/downloads/mw_3709942_*.3mf \
+  --out ./custom_plate.3mf \
+  --pick 8:1 --pick 20:1 --pick 34:1@90 --pick 57:7 \
+  --plate-name "Replacement parts" --bed smooth --slice --open
+```
+
+The same four steps are available over MCP as `makerworld_info`, `makerworld_download`, `makerworld_parts`, and
+`makerworld_remix`.
 
 ## Cloud status & camera
 
@@ -172,6 +202,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `gui/evidence.py` — evidence bundles.
 - `gui/server.py` — bsgui.
 - `cloud/bambu_cloud.py` — read-only cloud status listener.
+- `cloud/makerworld.py` — MakerWorld design lookup, authenticated Bambu Cloud `.3mf` download, part inspector, and collision-free plate remixer.
 - `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
 - `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
 - `workspace/` — localhost HTTP+SSE shared workspace bridge (`server.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).

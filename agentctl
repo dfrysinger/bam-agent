@@ -22,6 +22,10 @@ happened.
   agentctl slice-diff OLD NEW [--plate N] [--no-lint]
   agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
   agentctl workspace open FILE | see | point ... | palette ...
+  agentctl makerworld info URL_OR_ID               MakerWorld metadata, print profiles, and plates
+  agentctl makerworld download URL_OR_ID [--instance ID] [--out F | --dir D] [--open]
+  agentctl makerworld parts FILE.3mf               list plates, object IDs, names, extruders, paint, filaments
+  agentctl makerworld remix FILE.3mf --out OUT.3mf --pick ID[:EXT[@ROT]] ... [--bed P] [--slice] [--open]
   agentctl print FILE.3mf [--plate N] [--ams A1,A3,..] [--no-level] [--timelapse] [--skip-objects IDs]
   agentctl camera OUT.jpg                          one frame from the printer's camera
   agentctl hms                                     active HMS messages (empty list = none)
@@ -381,6 +385,33 @@ def main():
     w.add_argument("--export-json", help="write current palette to JSON path")
     w.add_argument("--export-3mf", help="write recolored .3mf copy to path")
     w.add_argument("--port", type=int)
+    mw = sub.add_parser("makerworld", help="MakerWorld lookup, Bambu Cloud .3mf download, inspection, and remixing")
+    mwsub = mw.add_subparsers(dest="mw_cmd", required=True)
+    m = mwsub.add_parser("info", help="show MakerWorld model metadata, print profiles, and plate breakdown")
+    m.add_argument("model", help="MakerWorld URL or numeric model ID")
+    m = mwsub.add_parser("download", help="download a profile .3mf via your Bambu Cloud token")
+    m.add_argument("model", help="MakerWorld URL or numeric model ID")
+    m.add_argument("--instance", help="profile instance ID (defaults to best P1/X1/A1 profile)")
+    m.add_argument("--out", help="destination .3mf file path")
+    m.add_argument("--dir", help="destination directory (default ~/.bam-agent/downloads)")
+    m.add_argument("--open", action="store_true", help="open downloaded .3mf in bam-studio")
+    m.add_argument("--port", type=int)
+    m.add_argument("--no-browser", action="store_true")
+    m = mwsub.add_parser("parts", help="list plates, object IDs, names, extruders, paint colors, and filaments")
+    m.add_argument("file", help="path to .3mf file")
+    m = mwsub.add_parser("remix", help="cherry-pick objects across plates, set extruders, and auto-pack onto Plate 1")
+    m.add_argument("file", help="source .3mf file")
+    m.add_argument("--out", required=True, help="output .3mf file path")
+    m.add_argument("--pick", action="append", required=True,
+                   help="object pick ID[:EXTRUDER[@ROT_DEG]] (repeatable; duplicate IDs clone cleanly)")
+    m.add_argument("--plate-name", default="Custom Plate")
+    m.add_argument("--bed", help="bed type override: smooth, textured, cool, supertack")
+    m.add_argument("--gap", type=float, default=6.0, help="minimum part spacing in mm (default 6)")
+    m.add_argument("--slice", action="store_true",
+                   help="slice Plate 1 via Bambu Studio CLI (keeping meshes) -> <stem>.gcode.3mf")
+    m.add_argument("--open", action="store_true", help="open result in bam-studio (appends a new plate)")
+    m.add_argument("--port", type=int)
+    m.add_argument("--no-browser", action="store_true")
     s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
     s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
@@ -665,6 +696,60 @@ def main():
             code, st = ws_client.req_json("GET", "/api/state", port=port)
             out({"ok": code == 200, "file": (st or {}).get("file"), "palette": (st or {}).get("palette", {}),
                  "selection": (st or {}).get("selection")}, 0 if code == 200 else 4)
+    if a.cmd == "makerworld":
+        import makerworld as mw_mod
+        def _open_in_studio(target_file, port=None, no_browser=False, color_mode=None):
+            from workspace import client as ws_client
+            try:
+                url = ws_client.ensure_running(port=port)
+            except RuntimeError as e:
+                out({"ok": False, "error": str(e), "exit_code": 6})
+            code, oresp = ws_client.req_json(
+                "POST", "/api/open",
+                {"file": os.path.abspath(os.path.expanduser(target_file)), "world": "print", "append_plate": True},
+                port=port, timeout=60,
+            )
+            if code != 200 or not oresp or not oresp.get("ok"):
+                out({"ok": False, "error": (oresp or {}).get("error") or ("HTTP %s" % code), "exit_code": 4})
+            if color_mode:
+                ws_client.req_json("POST", "/api/state", {"color_mode": color_mode, "source": "agent"}, port=port)
+            if not no_browser and (oresp.get("state") or {}).get("clients", 0) == 0:
+                ws_client.open_browser(url)
+            return {"url": url, "plate_id": oresp.get("plate_id"), "file": target_file}
+
+        try:
+            if a.mw_cmd == "info":
+                out(mw_mod.fetch_design(a.model), 0)
+            if a.mw_cmd == "download":
+                res = mw_mod.download_3mf(a.model, instance_id=a.instance, out_path=a.out, out_dir=a.dir)
+                if a.open:
+                    res["workspace"] = _open_in_studio(res["file"], port=a.port, no_browser=a.no_browser)
+                out(res, 0)
+            if a.mw_cmd == "parts":
+                out(mw_mod.inspect_3mf(a.file), 0)
+            if a.mw_cmd == "remix":
+                res = mw_mod.remix_plate(a.file, a.out, a.pick, plate_name=a.plate_name, bed_type=a.bed, gap_mm=a.gap)
+                if a.slice:
+                    import re as _re
+                    import slicer
+                    gcode_out = _re.sub(r"\.3mf$", "", res["file"], flags=_re.I) + ".gcode.3mf"
+                    if res["file"].lower().endswith(".gcode.3mf"):
+                        gcode_out = res["file"]
+                    try:
+                        sl = slicer.slice_file(res["file"], plate=1, out_path=gcode_out, min_save=False)
+                    except slicer.SlicerError as e:
+                        out({"ok": False, "error": str(e), "file": res["file"], "exit_code": e.exit_code})
+                    res["sliced_file"] = sl["file"]
+                    res["slice"] = {
+                        k: sl.get(k) for k in ("layers", "estimated_time", "estimated_seconds", "filaments", "warnings")
+                    }
+                if a.open:
+                    target = res.get("sliced_file") or res["file"]
+                    cm = "filament" if res.get("prime_tower_reserved") else None
+                    res["workspace"] = _open_in_studio(target, port=a.port, no_browser=a.no_browser, color_mode=cm)
+                out(res, 0)
+        except mw_mod.MakerWorldError as e:
+            out({"ok": False, "error": str(e), "exit_code": e.exit_code})
     if a.cmd == "print":
         mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
         skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None

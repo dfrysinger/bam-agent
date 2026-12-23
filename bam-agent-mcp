@@ -27,7 +27,9 @@ SLOTS = ("A1", "A2", "A3", "A4")
 SPEEDS = ("silent", "standard", "sport", "ludicrous")
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+READ_ONLY_CLOUD = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
 ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+ACTION_CLOUD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
 ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
 
 TOOLS = [
@@ -376,6 +378,80 @@ TOOLS = [
         "annotations": ACTION_SAFE,
     },
     {
+        "name": "makerworld_info",
+        "description": "Look up a MakerWorld model (URL or numeric ID) via Bambu Cloud API: title, creator, published print profiles (instance IDs), and per-plate filament/weight breakdown. Next step: makerworld_download.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "MakerWorld URL (e.g. https://makerworld.com/models/3709942) or numeric model ID."},
+            },
+            "required": ["model"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_CLOUD,
+    },
+    {
+        "name": "makerworld_download",
+        "description": "Download a MakerWorld print profile .3mf via the authenticated Bambu Cloud API (uses ~/.config/bambu-printer/cloud-token.json; avoids Cloudflare). Defaults to ~/.bam-agent/downloads/mw_<model>_<instance>.3mf. Next step: makerworld_parts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "MakerWorld URL or numeric model ID."},
+                "instance": {"type": "string", "description": "Optional print profile instance ID (defaults to best P1/X1/A1 profile)."},
+                "out_path": {"type": "string", "description": "Optional explicit destination .3mf path."},
+                "out_dir": {"type": "string", "description": "Optional destination directory (default ~/.bam-agent/downloads)."},
+                "open_studio": {"type": "boolean", "default": False, "description": "Also open the downloaded .3mf in bam-studio."},
+                "open_browser": {"type": "boolean", "default": True, "description": "When open_studio is true, open browser if no tab is connected."},
+            },
+            "required": ["model"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_CLOUD,
+    },
+    {
+        "name": "makerworld_parts",
+        "description": "Inspect a local .3mf file and list all filament slots (1-based extruder index, type, hex colour), plates, and objects (object_id, name, extruder, support_type, paint_colors, size_mm). Use returned object_ids and extruders with makerworld_remix.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path to a local .3mf file."},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "makerworld_remix",
+        "description": "Cherry-pick objects across plates of a .3mf, assign filament extruders and Z rotations (pick format 'ID[:EXTRUDER[@ROT_DEG]]'; repeat an ID to clone), preserve MMU paint_color faces, auto-pack collision-free onto Plate 1, optionally set bed type, slice with full meshes, and open in bam-studio.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Source .3mf file path."},
+                "out_path": {"type": "string", "description": "Destination remixed .3mf path."},
+                "picks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "List of object picks 'ID[:EXTRUDER[@ROT_DEG]]', e.g. ['8:1', '20:1', '34:1@90', '57:7']. Repeat an ID to clone.",
+                },
+                "plate_name": {"type": "string", "default": "Custom Plate", "description": "Name for Plate 1 in the output .3mf."},
+                "bed": {
+                    "type": "string",
+                    "enum": ["smooth", "textured", "cool", "supertack", "engineering"],
+                    "description": "Optional build plate override ('smooth' sets High Temp Plate + 65C PLA).",
+                },
+                "gap_mm": {"type": "number", "minimum": 1, "default": 6, "description": "Minimum XY spacing between parts in mm."},
+                "slice": {"type": "boolean", "default": False, "description": "Also slice Plate 1 via Bambu Studio CLI (preserving 3D meshes -> <stem>.gcode.3mf)."},
+                "open_studio": {"type": "boolean", "default": False, "description": "Append the resulting plate in bam-studio."},
+                "open_browser": {"type": "boolean", "default": True, "description": "When open_studio is true, open browser if no tab is connected."},
+            },
+            "required": ["file", "out_path", "picks"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
         "name": "printer_print",
         "description": "Headlessly CLI-slice (if needed) and send a .3mf, .gcode.3mf, or .stl file to the printer. Always inspect the build plate with printer_camera first to confirm it is clear.",
         "inputSchema": {
@@ -718,6 +794,65 @@ def build_argv(name, args):
             argv += ["--export-json", os.path.abspath(os.path.expanduser(str(args["export_json"])))]
         if args.get("export_3mf"):
             argv += ["--export-3mf", os.path.abspath(os.path.expanduser(str(args["export_3mf"])))]
+        return argv, None
+    if name == "makerworld_info":
+        model = args.get("model")
+        if not model or not isinstance(model, str):
+            raise ValueError("model URL or ID is required")
+        return ["makerworld", "info", model], None
+    if name == "makerworld_download":
+        model = args.get("model")
+        if not model or not isinstance(model, str):
+            raise ValueError("model URL or ID is required")
+        argv = ["makerworld", "download", model]
+        if args.get("instance") is not None:
+            argv += ["--instance", str(args["instance"])]
+        if args.get("out_path"):
+            argv += ["--out", os.path.abspath(os.path.expanduser(str(args["out_path"])))]
+        if args.get("out_dir"):
+            argv += ["--dir", os.path.abspath(os.path.expanduser(str(args["out_dir"])))]
+        if args.get("open_studio") is True:
+            argv.append("--open")
+            if args.get("open_browser") is False:
+                argv.append("--no-browser")
+        return argv, None
+    if name == "makerworld_parts":
+        f = args.get("file")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        return ["makerworld", "parts", os.path.abspath(os.path.expanduser(f))], None
+    if name == "makerworld_remix":
+        f = args.get("file")
+        out_p = args.get("out_path")
+        picks = args.get("picks")
+        if not f or not isinstance(f, str):
+            raise ValueError("file path is required")
+        if not out_p or not isinstance(out_p, str):
+            raise ValueError("out_path is required")
+        if not isinstance(picks, list) or not picks or not all(isinstance(p, str) and p.strip() for p in picks):
+            raise ValueError("picks must be a non-empty list of pick strings (e.g. ['8:1', '34:1@90'])")
+        argv = ["makerworld", "remix", os.path.abspath(os.path.expanduser(f)),
+                "--out", os.path.abspath(os.path.expanduser(out_p))]
+        for pk in picks:
+            argv += ["--pick", pk.strip()]
+        if args.get("plate_name"):
+            argv += ["--plate-name", str(args["plate_name"])]
+        if args.get("bed"):
+            bed = str(args["bed"]).lower()
+            if bed not in ("smooth", "textured", "cool", "supertack", "engineering"):
+                raise ValueError("bed must be smooth, textured, cool, supertack, or engineering")
+            argv += ["--bed", bed]
+        if args.get("gap_mm") is not None:
+            gap = args["gap_mm"]
+            if isinstance(gap, bool) or not isinstance(gap, (int, float)) or gap < 1:
+                raise ValueError("gap_mm must be a number >= 1")
+            argv += ["--gap", str(gap)]
+        if args.get("slice") is True:
+            argv.append("--slice")
+        if args.get("open_studio") is True:
+            argv.append("--open")
+            if args.get("open_browser") is False:
+                argv.append("--no-browser")
         return argv, None
     if name == "printer_print":
         f = args.get("file")

@@ -37,6 +37,7 @@ def test_initialize_ping_and_tools_list():
         "printer_ams_get", "printer_camera", "printer_file_info", "printer_slice",
         "printer_lint", "printer_slice_diff", "printer_layer_view",
         "workspace_open", "workspace_see", "workspace_point", "workspace_palette",
+        "makerworld_info", "makerworld_download", "makerworld_parts", "makerworld_remix",
         "printer_light", "printer_temp", "printer_speed", "printer_pause",
         "printer_resume", "printer_stop", "printer_load", "printer_unload",
         "printer_ams_set", "printer_print",
@@ -95,6 +96,27 @@ def test_build_argv_and_validation():
     assert mcp.build_argv("workspace_palette", {"apply": {"p1": {"hex": "#FF0000"}}}) == (
         ["workspace", "palette", "--apply", '{"p1": {"hex": "#FF0000"}}'], None
     )
+    assert mcp.build_argv("makerworld_info", {"model": "https://makerworld.com/models/3709942"}) == (
+        ["makerworld", "info", "https://makerworld.com/models/3709942"], None
+    )
+    assert mcp.build_argv("makerworld_download", {
+        "model": "3709942", "instance": "4263898", "out_dir": "/tmp/mw", "open_studio": True, "open_browser": False,
+    }) == (
+        ["makerworld", "download", "3709942", "--instance", "4263898",
+         "--dir", os.path.abspath("/tmp/mw"), "--open", "--no-browser"], None
+    )
+    assert mcp.build_argv("makerworld_parts", {"file": "/tmp/a.3mf"}) == (
+        ["makerworld", "parts", os.path.abspath("/tmp/a.3mf")], None
+    )
+    assert mcp.build_argv("makerworld_remix", {
+        "file": "/tmp/src.3mf", "out_path": "/tmp/out.3mf",
+        "picks": ["8:1", "34:1@90", "57:7"], "plate_name": "Custom", "bed": "smooth",
+        "gap_mm": 8, "slice": True, "open_studio": True, "open_browser": False,
+    }) == (
+        ["makerworld", "remix", os.path.abspath("/tmp/src.3mf"), "--out", os.path.abspath("/tmp/out.3mf"),
+         "--pick", "8:1", "--pick", "34:1@90", "--pick", "57:7", "--plate-name", "Custom",
+         "--bed", "smooth", "--gap", "8", "--slice", "--open", "--no-browser"], None
+    )
     argv, cam = mcp.build_argv("printer_print", {
         "file": "/tmp/part.gcode.3mf", "plate": 2, "ams": ["A1", "A3"],
         "bed_leveling": False, "timelapse": True, "skip_objects": [4], "dry_run": True,
@@ -115,6 +137,11 @@ def test_build_argv_and_validation():
         ("printer_lint", {"file": "/tmp/a.gcode.3mf", "keepouts": [[1, 2, 3]]}),
         ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "mode": "bogus"}),
         ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "size": 50}),
+        ("makerworld_info", {}),
+        ("makerworld_download", {}),
+        ("makerworld_parts", {}),
+        ("makerworld_remix", {"file": "/tmp/a.3mf", "out_path": "/tmp/b.3mf", "picks": []}),
+        ("makerworld_remix", {"file": "/tmp/a.3mf", "out_path": "/tmp/b.3mf", "picks": ["1:1"], "bed": "glass"}),
     ]:
         try:
             mcp.build_argv(tool, bad)
