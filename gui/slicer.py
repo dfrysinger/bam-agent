@@ -250,78 +250,184 @@ def _bambu_system_profile_dir():
     return None
 
 
+def _load_bambu_preset_chain(sys_dir, kind, preset_name):
+    """Resolve and merge a BambuStudio system JSON inheritance chain (`machine`, `process`, or `filament`)."""
+    folder = os.path.join(sys_dir, kind)
+    if not os.path.isdir(folder):
+        return {}
+    by_name = {}
+    for fn in os.listdir(folder):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, fn), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and d.get("name"):
+                by_name[d["name"]] = d
+        except Exception:
+            pass
+    chain = []
+    cur = preset_name
+    seen = set()
+    while cur and cur not in seen and cur in by_name:
+        seen.add(cur)
+        d = by_name[cur]
+        chain.append(d)
+        cur = d.get("inherits")
+    merged = {}
+    for d in reversed(chain):
+        merged.update(d)
+    for meta_k in (
+        "type", "name", "from", "instantiation", "inherits",
+        "setting_id", "filament_id", "compatible_printers",
+        "compatible_prints", "compatible_prints_condition",
+        "compatible_printers_condition",
+    ):
+        merged.pop(meta_k, None)
+    return merged
+
+
+def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fil_name):
+    """Build a complete BambuStudio project_settings.config dict from bundled system preset chains."""
+    raw_cols = orig_cfg.get("filament_colour") if isinstance(orig_cfg.get("filament_colour"), list) else []
+    raw_types = orig_cfg.get("filament_type") if isinstance(orig_cfg.get("filament_type"), list) else []
+    n_slots = max(1, len(raw_cols), len(raw_types))
+
+    m = _load_bambu_preset_chain(sys_dir, "machine", mach_name)
+    p = _load_bambu_preset_chain(sys_dir, "process", proc_name)
+    f = _load_bambu_preset_chain(sys_dir, "filament", fil_name)
+    cfg = {}
+    cfg.update(m)
+    cfg.update(p)
+    for k, v in f.items():
+        if isinstance(v, list) and len(v) == 1:
+            cfg[k] = v * n_slots
+        else:
+            cfg[k] = v
+    cfg["printer_settings_id"] = mach_name
+    cfg["print_settings_id"] = proc_name
+    cfg["nozzle_volume_type"] = ["Standard"]
+    cfg["filament_settings_id"] = [fil_name] * n_slots
+    if raw_cols:
+        cfg["filament_colour"] = list(raw_cols)
+    if raw_types:
+        cfg["filament_type"] = list(raw_types)
+    cfg["enable_prime_tower"] = str(orig_cfg.get("enable_prime_tower", "0"))
+    if orig_cfg.get("curr_bed_type"):
+        cfg["curr_bed_type"] = orig_cfg["curr_bed_type"]
+    return cfg, n_slots
+
+
 def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None):
     """When a minimal/synthetic .3mf (or raw .stl) lacks BambuStudio machine/filament presets,
-    supply bundled system defaults so BambuStudio CLI does not segfault (RC=139).
+    promote it into a complete BambuStudio project .3mf (256x256 bed, full presets, Bambu headers)
+    AND supply bundled system defaults so BambuStudio CLI slices with `--arrange 0` at exact
+    Model-view coordinates without clipping outer parts or segfaulting.
 
-    Returns `(settings_paths, filament_paths, orig_colors)` where `orig_colors` is non-empty
-    only when fallback filaments were auto-injected and the input's `filament_colour` should be preserved.
+    Returns `(effective_input_path, settings_paths, filament_paths, orig_colors)`.
     """
     cfg = {}
-    if path.lower().endswith(".3mf") and os.path.isfile(path):
+    model_xml = ""
+    is_3mf = str(path).lower().endswith(".3mf") and os.path.isfile(path)
+    if is_3mf:
         try:
             with zipfile.ZipFile(path, "r") as z:
-                if "Metadata/project_settings.config" in z.namelist():
+                names = set(z.namelist())
+                if "Metadata/project_settings.config" in names:
                     cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+                if "3D/3dmodel.model" in names:
+                    model_xml = z.read("3D/3dmodel.model").decode("utf-8", errors="replace")
         except Exception:
             cfg = {}
+            model_xml = ""
 
     has_machine = bool(cfg.get("printer_settings_id") and cfg.get("nozzle_diameter"))
     has_fil_profiles = bool(cfg.get("filament_settings_id"))
-    if has_machine and has_fil_profiles:
-        return load_settings, load_filaments, []
+    has_bambu_hdr = "BambuStudio:3mfVersion" in model_xml
+    if has_machine and has_fil_profiles and (not is_3mf or has_bambu_hdr):
+        return path, load_settings, load_filaments, []
 
     sys_dir = _bambu_system_profile_dir()
     if not sys_dir:
-        return load_settings, load_filaments, []
+        return path, load_settings, load_filaments, []
 
     settings_out = list(load_settings or [])
     filaments_out = list(load_filaments or [])
     orig_colors = []
 
-    if not settings_out and not has_machine:
-        mach_cands = [
-            os.path.join(sys_dir, "machine", "Bambu Lab P1S 0.4 nozzle.json"),
-            os.path.join(sys_dir, "machine", "Bambu Lab X1 Carbon 0.4 nozzle.json"),
-            os.path.join(sys_dir, "machine", "Bambu Lab A1 0.4 nozzle.json"),
-        ]
-        proc_cands = [
-            os.path.join(sys_dir, "process", "0.20mm Standard @BBL X1C.json"),
-            os.path.join(sys_dir, "process", "0.20mm Standard @BBL A1.json"),
-        ]
-        mach_p = next((p for p in mach_cands if os.path.isfile(p)), None)
-        proc_p = next((p for p in proc_cands if os.path.isfile(p)), None)
-        if mach_p and proc_p:
-            want_bed = cfg.get("curr_bed_type")
-            if want_bed:
-                try:
-                    with open(proc_p, "r", encoding="utf-8") as f:
-                        pdata = json.load(f)
-                    pdata["curr_bed_type"] = want_bed
-                    patched_proc = os.path.join(out_dir, "_default_process.json")
-                    with open(patched_proc, "w", encoding="utf-8") as f:
-                        json.dump(pdata, f)
-                    proc_p = patched_proc
-                except Exception:
-                    pass
-            settings_out = [mach_p, proc_p]
+    mach_cands = [
+        ("Bambu Lab P1S 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab P1S 0.4 nozzle.json")),
+        ("Bambu Lab X1 Carbon 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab X1 Carbon 0.4 nozzle.json")),
+        ("Bambu Lab A1 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab A1 0.4 nozzle.json")),
+    ]
+    proc_cands = [
+        ("0.20mm Standard @BBL X1C", os.path.join(sys_dir, "process", "0.20mm Standard @BBL X1C.json")),
+        ("0.20mm Standard @BBL A1", os.path.join(sys_dir, "process", "0.20mm Standard @BBL A1.json")),
+    ]
+    fil_cands = [
+        ("Bambu PLA Basic @BBL X1C", os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL X1C.json")),
+        ("Generic PLA @BBL X1C", os.path.join(sys_dir, "filament", "Generic PLA @BBL X1C.json")),
+        ("Bambu PLA Basic @BBL A1", os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL A1.json")),
+    ]
+    mach_pair = next(((n, p) for n, p in mach_cands if os.path.isfile(p)), None)
+    proc_pair = next(((n, p) for n, p in proc_cands if os.path.isfile(p)), None)
+    fil_pair = next(((n, p) for n, p in fil_cands if os.path.isfile(p)), None)
 
-    if not filaments_out and not has_fil_profiles:
-        fil_cands = [
-            os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL X1C.json"),
-            os.path.join(sys_dir, "filament", "Generic PLA @BBL X1C.json"),
-            os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL A1.json"),
-        ]
-        fil_p = next((p for p in fil_cands if os.path.isfile(p)), None)
-        if fil_p:
-            raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
-            raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
-            n_slots = max(1, len(raw_cols), len(raw_types))
-            filaments_out = [fil_p] * n_slots
-            if raw_cols:
-                orig_colors = list(raw_cols)
+    promoted_path = path
+    if is_3mf and mach_pair and proc_pair and fil_pair and (not has_machine or not has_bambu_hdr):
+        try:
+            full_cfg, _ = _build_promoted_project_settings(sys_dir, cfg, mach_pair[0], proc_pair[0], fil_pair[0])
+            new_model_xml = model_xml
+            if new_model_xml and not has_bambu_hdr:
+                m_start = new_model_xml.find("<model")
+                m_end = new_model_xml.find(">", m_start) if m_start >= 0 else -1
+                if m_end >= 0:
+                    hdr = '\n  <metadata name="Application">BambuStudio-02.09.02.65</metadata>\n  <metadata name="BambuStudio:3mfVersion">1</metadata>'
+                    new_model_xml = new_model_xml[:m_end + 1] + hdr + new_model_xml[m_end + 1:]
+            tmp_promo = os.path.join(out_dir, "_cli_promoted_input.3mf")
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp_promo, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
+                wrote_cfg = False
+                for info in zin.infolist():
+                    if info.filename == "Metadata/project_settings.config":
+                        zout.writestr(info.filename, json.dumps(full_cfg, indent=2).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                        wrote_cfg = True
+                    elif info.filename == "3D/3dmodel.model" and new_model_xml:
+                        zout.writestr(info.filename, new_model_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                    else:
+                        zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                if not wrote_cfg:
+                    zout.writestr("Metadata/project_settings.config", json.dumps(full_cfg, indent=2).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+            promoted_path = tmp_promo
+        except Exception:
+            promoted_path = path
 
-    return (settings_out or None), (filaments_out or None), orig_colors
+    if not settings_out and not has_machine and mach_pair and proc_pair:
+        mach_p = mach_pair[1]
+        proc_p = proc_pair[1]
+        try:
+            with open(proc_p, "r", encoding="utf-8") as f:
+                pdata = json.load(f)
+            if cfg.get("curr_bed_type"):
+                pdata["curr_bed_type"] = cfg["curr_bed_type"]
+            pdata["enable_prime_tower"] = str(cfg.get("enable_prime_tower", "0"))
+            patched_proc = os.path.join(out_dir, "_default_process.json")
+            with open(patched_proc, "w", encoding="utf-8") as f:
+                json.dump(pdata, f)
+            proc_p = patched_proc
+        except Exception:
+            pass
+        settings_out = [mach_p, proc_p]
+
+    if not filaments_out and not has_fil_profiles and fil_pair:
+        fil_p = fil_pair[1]
+        raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+        raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+        n_slots = max(1, len(raw_cols), len(raw_types))
+        filaments_out = [fil_p] * n_slots
+        if raw_cols:
+            orig_colors = list(raw_cols)
+
+    return promoted_path, (settings_out or None), (filaments_out or None), orig_colors
 
 
 def _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc):
@@ -437,10 +543,14 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
     try:
         with tempfile.TemporaryDirectory(prefix="bam-cli-work-") as work_dir:
             cli_input_path, cli_plate, _is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, work_dir)
-            eff_settings, eff_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
+            cli_input_path, eff_settings, eff_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
                 cli_input_path, work_dir, load_settings=load_settings, load_filaments=load_filaments,
             )
-            cmd = [BINARY, "--slice", str(cli_plate), "--outputdir", work_dir, "--export-3mf", out_name]
+            cmd = [BINARY]
+            # Preserve exact 3MF Model-view coordinates instead of letting BambuStudio CLI auto-repack parts
+            if str(cli_input_path).lower().endswith(".3mf"):
+                cmd += ["--arrange", "0"]
+            cmd += ["--slice", str(cli_plate), "--outputdir", work_dir, "--export-3mf", out_name]
             if min_save:
                 cmd.append("--min-save")
             if timelapse:

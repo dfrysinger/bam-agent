@@ -1122,6 +1122,47 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work_dir
 
+    def test_generic_3mf_promotion_preserves_bed_colors_and_adds_bambu_headers(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "generic_grid.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(222.0, 222.0))
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {n: zin.read(n) for n in zin.namelist()}
+            entries["Metadata/project_settings.config"] = (
+                '{"filament_colour":["#3B82F6","#F97316"],"filament_type":["PLA","PLA"],"curr_bed_type":"Textured PEI Plate"}'
+            ).encode("utf-8")
+            with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            out_dir = os.path.join(td, "work")
+            os.makedirs(out_dir, exist_ok=True)
+            sys_dir = slicer._bambu_system_profile_dir()
+            promo_path, eff_settings, eff_filaments, orig_colors = slicer._default_cli_presets_for_unconfigured_3mf(
+                src, out_dir
+            )
+            if sys_dir:
+                self.assertNotEqual(promo_path, src)
+                self.assertTrue(os.path.isfile(promo_path))
+                self.assertEqual(orig_colors, ["#3B82F6", "#F97316"])
+                self.assertEqual(len(eff_filaments), 2)
+                with zipfile.ZipFile(promo_path, "r") as zp:
+                    m_xml = zp.read("3D/3dmodel.model").decode("utf-8")
+                    self.assertIn('name="BambuStudio:3mfVersion"', m_xml)
+                    self.assertIn('name="Application"', m_xml)
+                    p_cfg = json.loads(zp.read("Metadata/project_settings.config").decode("utf-8"))
+                    self.assertEqual(p_cfg.get("curr_bed_type"), "Textured PEI Plate")
+                    self.assertEqual(p_cfg.get("filament_colour"), ["#3B82F6", "#F97316"])
+                    self.assertIn("256x256", p_cfg.get("printable_area") or [])
+                    self.assertEqual(p_cfg.get("enable_prime_tower"), "0")
+                    self.assertTrue(p_cfg.get("printer_settings_id"))
+                    self.assertTrue(p_cfg.get("nozzle_diameter"))
+                p2, s2, f2, c2 = slicer._default_cli_presets_for_unconfigured_3mf(promo_path, out_dir)
+                self.assertEqual(p2, promo_path)
+                self.assertIsNone(s2)
+                self.assertIsNone(f2)
+                self.assertEqual(c2, [])
+
 
 if __name__ == "__main__":
     unittest.main()
