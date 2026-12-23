@@ -31,6 +31,7 @@ from gcode_inspect.parser import (
     SEG_X1,
     SEG_Y0,
     SEG_Y1,
+    SEG_ZTOP,
     SUPPORT_FEATURES,
     load_settings,
 )
@@ -83,18 +84,7 @@ def _lum(rgb):
     return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 
 
-def _layer_mask(segs, bbox, scale=MASK_PX_PER_MM, pad_mm=2.0, include_support=True, expand_mm=0.34):
-    """Rasterize extruded segments onto a 1-channel Pillow mask; returns (im, x0, y0, scale).
-
-    `expand_mm` accounts for the finite width of the bead printed ON TOP of this layer (default 0.34 mm:
-    a 0.42 mm bead whose centerline is within ~0.38 mm of the previous bead still physically overlaps it,
-    allowing normal 45-deg chamfers and elephant-foot compensation while catching true air-prints).
-    """
-    x0, y0, x1, y1 = bbox[0] - pad_mm, bbox[1] - pad_mm, bbox[2] + pad_mm, bbox[3] + pad_mm
-    w = max(8, int(math.ceil((x1 - x0) * scale)) + 1)
-    h = max(8, int(math.ceil((y1 - y0) * scale)) + 1)
-    im = Image.new("L", (w, h), 0)
-    dr = ImageDraw.Draw(im)
+def _draw_segs_on_mask(dr, segs, x0, y0, scale, include_support=True, expand_mm=0.34):
     for s in segs:
         ft = s[SEG_FEAT]
         if ft in NON_MODEL_FEATURES and not (include_support and ft in SUPPORT_FEATURES):
@@ -114,6 +104,21 @@ def _layer_mask(segs, bbox, scale=MASK_PX_PER_MM, pad_mm=2.0, include_support=Tr
             ], fill=255)
         dr.ellipse([p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r], fill=255)
         dr.ellipse([p1[0] - r, p1[1] - r, p1[0] + r, p1[1] + r], fill=255)
+
+
+def _layer_mask(segs, bbox, scale=MASK_PX_PER_MM, pad_mm=2.0, include_support=True, expand_mm=0.34):
+    """Rasterize extruded segments onto a 1-channel Pillow mask; returns (im, x0, y0, scale).
+
+    `expand_mm` accounts for the finite width of the bead printed ON TOP of this layer (default 0.34 mm:
+    a 0.42 mm bead whose centerline is within ~0.38 mm of the previous bead still physically overlaps it,
+    allowing normal 45-deg chamfers and elephant-foot compensation while catching true air-prints).
+    """
+    x0, y0, x1, y1 = bbox[0] - pad_mm, bbox[1] - pad_mm, bbox[2] + pad_mm, bbox[3] + pad_mm
+    w = max(8, int(math.ceil((x1 - x0) * scale)) + 1)
+    h = max(8, int(math.ceil((y1 - y0) * scale)) + 1)
+    im = Image.new("L", (w, h), 0)
+    dr = ImageDraw.Draw(im)
+    _draw_segs_on_mask(dr, segs, x0, y0, scale, include_support=include_support, expand_mm=expand_mm)
     return im, x0, y0, scale
 
 
@@ -446,7 +451,7 @@ def _filled_interior_mask(under, bbox, scale=2.0, pad_mm=2.0):
     pw = max(2, int(round(0.45 * scale)))
     has_outer = False
     for s in under:
-        if s[SEG_FEAT] == "Outer wall":
+        if s[SEG_FEAT] in ("Outer wall", "Overhang wall"):
             has_outer = True
             p0 = ((s[SEG_X0] - x0) * scale, (s[SEG_Y0] - y0) * scale)
             p1 = ((s[SEG_X1] - x0) * scale, (s[SEG_Y1] - y0) * scale)
@@ -500,14 +505,19 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
         prev_mask, x0, y0, _ = _layer_mask(under, bbox, scale=MASK_PX_PER_MM, include_support=True)
         w_px, h_px = prev_mask.size
         prev_px = prev_mask.load()
-        has_inner = any(s[SEG_FEAT] == "Inner wall" for s in wall_segs)
-        interior_px = None
-        int_w = int_h = 0
-        int_x0 = int_y0 = int_scale = 0.0
-        if has_inner:
-            im_int, int_x0, int_y0, int_scale = _filled_interior_mask(under, bbox, scale=2.0)
-            int_w, int_h = im_int.size
-            interior_px = im_int.load()
+        prev_dr = ImageDraw.Draw(prev_mask)
+        im_int, int_x0, int_y0, int_scale = _filled_interior_mask(under, bbox, scale=2.0)
+        int_w, int_h = im_int.size
+        interior_px = im_int.load()
+
+        # Group by ascending sub-layer Z when a layer contains stacked sub-layer passes (e.g. P3C
+        # color mixing / interlocking walls with Z=5.86 + Z=6.00 inside Layer 30) so upper passes
+        # physically see the lower sub-layer already printed beneath them instead of duplicating errors!
+        z_bands = defaultdict(list)
+        for si, s in enumerate(segs):
+            zt = round(float(s[SEG_ZTOP]), 2) if len(s) > SEG_ZTOP and s[SEG_ZTOP] is not None else round(ld["z"], 2)
+            z_bands[zt].append((si, s))
+        ordered_bands = [z_bands[zt] for zt in sorted(z_bands.keys())] if len(z_bands) > 1 else [list(enumerate(segs))]
 
         runs_by_obj = defaultdict(list)
         vmap = _layer_view_index_map(segs)
@@ -532,33 +542,38 @@ def _check_air_prints(parsed, min_run_mm=1.5, contact_thresh=0.30):
                 })
             run, run_idxs, run_len, run_c_sum, run_spd_sum = [], [], 0.0, 0.0, 0.0
 
-        for si, s in enumerate(segs):
-            if s[SEG_FEAT] not in ("Outer wall", "Inner wall"):
-                flush_run()
-                continue
-            L = _seg_len(s)
-            if L < 0.05:
-                continue
-            c = _seg_support_ratio(s, prev_px, w_px, h_px, x0, y0, MASK_PX_PER_MM)
-            if c < contact_thresh:
-                # Benign internal infill-framing Inner wall: sits inside previous layer's sealed infill cavity
-                if s[SEG_FEAT] == "Inner wall" and interior_px is not None:
+        for b_idx, band in enumerate(ordered_bands):
+            for si, s in band:
+                if s[SEG_FEAT] not in ("Outer wall", "Inner wall"):
+                    flush_run()
+                    continue
+                L = _seg_len(s)
+                if L < 0.05:
+                    continue
+                c = _seg_support_ratio(s, prev_px, w_px, h_px, x0, y0, MASK_PX_PER_MM)
+                if c < contact_thresh:
+                    # Benign internal walls sitting strictly inside the previous layer's sealed infill cavity
+                    # (Inner walls framing Top surfaces, or multi-color Outer walls along internal color seams):
+                    # open holes / exterior air contain no infill so interior_px stays 0 there.
                     inside_ratio = _seg_support_ratio(s, interior_px, int_w, int_h, int_x0, int_y0, int_scale)
                     if inside_ratio >= 0.70:
                         flush_run()
                         continue
-                if run and (run[-1][SEG_OBJ] != s[SEG_OBJ]
-                            or math.hypot(s[SEG_X0] - run[-1][SEG_X1], s[SEG_Y0] - run[-1][SEG_Y1]) > 0.5):
+                    if run and (run[-1][SEG_OBJ] != s[SEG_OBJ]
+                                or math.hypot(s[SEG_X0] - run[-1][SEG_X1], s[SEG_Y0] - run[-1][SEG_Y1]) > 0.5):
+                        flush_run()
+                    run.append(s)
+                    if si in vmap:
+                        run_idxs.append(vmap[si])
+                    run_len += L
+                    run_c_sum += c * L
+                    run_spd_sum += s[SEG_SPEED] * L
+                else:
                     flush_run()
-                run.append(s)
-                if si in vmap:
-                    run_idxs.append(vmap[si])
-                run_len += L
-                run_c_sum += c * L
-                run_spd_sum += s[SEG_SPEED] * L
-            else:
-                flush_run()
-        flush_run()
+            flush_run()
+            if b_idx + 1 < len(ordered_bands):
+                _draw_segs_on_mask(prev_dr, [s for _, s in band], x0, y0, MASK_PX_PER_MM, include_support=True)
+                prev_px = prev_mask.load()
 
         for obj, runs in runs_by_obj.items():
             # Fast unsupported walls (>=50 mm/s) or long upper pure-air runs (>=5 mm at <5% contact) are errors;

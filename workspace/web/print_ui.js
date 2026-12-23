@@ -51,6 +51,8 @@ export function createPrintUI(ctx) {
   let breakdownOpen = false;
   let featureMode = 'time'; // 'time' | 'weight'
   let warningsOpen = false;
+  const openIssueClusters = new Set();
+  const showAllClusters = new Set();
   let openAmsDropdownIdx = null;
   let openOptPop = null; // null | 'video' | 'auto_power' | 'calib' | 'preheat' | 'plate'
   let animateOptPop = null; // tracks freshly opened tile for smooth enter animation without re-animating on inner clicks
@@ -829,7 +831,7 @@ export function createPrintUI(ctx) {
         ${sum ? `<div class="ui-acc ${breakdownOpen ? 'open' : ''}" id="pd-bd-acc"><div class="ui-acc-inner">${renderInlineBreakdownHtml(sum, modPct, fluPct, towPct)}</div></div>` : ''}
       </div>
 
-      <!-- Severity-Stacked Blocking Slice Errors (always expanded) -->
+      <!-- Severity-Stacked Blocking Slice Errors (grouped by error type) -->
       ${blockingErrors.length > 0 ? `
         <div class="pd-issue-group err">
           <div class="pd-issue-head">
@@ -837,19 +839,7 @@ export function createPrintUI(ctx) {
             ${blockingErrors.some((e) => e.autofix_kind === 'move_inside') ? `<button class="pd-strip-btn" id="pd-fix-all">Fix all</button>` : ''}
           </div>
           <div class="pd-issue-body">
-            ${blockingErrors.map((err, i) => `
-              <div class="pd-issue-row">
-                <div class="pd-issue-txt">
-                  <strong>${esc(err.title)}</strong>
-                  <span>${esc(err.detail)}</span>
-                  ${err.hint ? `<span class="pd-issue-hint">${esc(err.hint)}</span>` : ''}
-                </div>
-                <div class="pd-issue-acts">
-                  ${err.clip_bbox || err.bbox ? `<button class="pd-strip-btn" data-show-err="${i}">Show</button>` : ''}
-                  ${err.autofix_kind === 'move_inside' ? `<button class="pd-strip-btn primary" data-fix-err="${i}">Auto-Fix</button>` : ''}
-                </div>
-              </div>
-            `).join('')}
+            ${renderGroupedIssuesHtml(blockingErrors, 'err')}
           </div>
         </div>
       ` : ''}
@@ -863,7 +853,7 @@ export function createPrintUI(ctx) {
         </div>
       ` : ''}
 
-      <!-- Non-Blocking Lint Warnings (smooth animated accordion) -->
+      <!-- Non-Blocking Lint Warnings (grouped by type inside collapsible accordion) -->
       ${lintWarnings.length > 0 ? `
         <div class="pd-issue-group warn ${warningsOpen ? 'open' : ''}" id="pd-warn-group">
           <div class="pd-issue-head" id="pd-warn-toggle">
@@ -873,18 +863,7 @@ export function createPrintUI(ctx) {
           <div class="ui-acc ${warningsOpen ? 'open' : ''}" id="pd-warn-acc">
             <div class="ui-acc-inner">
               <div class="pd-issue-body">
-                ${lintWarnings.map((w, i) => `
-                  <div class="pd-issue-row">
-                    <div class="pd-issue-txt">
-                      <strong>${esc(w.title)}</strong>
-                      <span>${esc(w.detail)}</span>
-                      ${w.hint ? `<span class="pd-issue-hint">${esc(w.hint)}</span>` : ''}
-                    </div>
-                    <div class="pd-issue-acts">
-                      ${w.swapIdx != null ? `<button class="pd-strip-btn" data-swap-warn="${w.swapIdx}">Swap</button>` : (w.bbox ? `<button class="pd-strip-btn" data-show-warn="${i}">Show</button>` : '')}
-                    </div>
-                  </div>
-                `).join('')}
+                ${renderGroupedIssuesHtml(lintWarnings, 'warn')}
               </div>
             </div>
           </div>
@@ -1023,6 +1002,89 @@ export function createPrintUI(ctx) {
     if (isSlicing) {
       progMgr.bind(skey, el.querySelector('#pd-slice-fill'), el.querySelector('#pd-slice-pct'));
     }
+  }
+
+  function renderGroupedIssuesHtml(items, kindPrefix) {
+    const groups = [];
+    const byKey = new Map();
+    items.forEach((item, idx) => {
+      const cat = String(item.category || item.kind || item.title || 'ISSUE');
+      const title = String(item.title || cat);
+      const key = `${kindPrefix}:${cat}:${title}`;
+      let g = byKey.get(key);
+      if (!g) {
+        g = { key, title, hint: item.hint || '', entries: [] };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      g.entries.push({ item, idx });
+    });
+
+    const renderActionBtn = (entry) => {
+      const { item, idx } = entry;
+      if (kindPrefix === 'err') {
+        const show = (item.clip_bbox || item.bbox) ? `<button class="pd-strip-btn" data-show-err="${idx}">Show</button>` : '';
+        const fix = item.autofix_kind === 'move_inside' ? `<button class="pd-strip-btn primary" data-fix-err="${idx}">Auto-Fix</button>` : '';
+        return `${show}${fix}`;
+      }
+      if (item.swapIdx != null) return `<button class="pd-strip-btn" data-swap-warn="${item.swapIdx}">Swap</button>`;
+      if (item.bbox) return `<button class="pd-strip-btn" data-show-warn="${idx}">Show</button>`;
+      return '';
+    };
+
+    return groups.map((g) => {
+      if (g.entries.length === 1) {
+        const e = g.entries[0];
+        return `
+          <div class="pd-issue-row">
+            <div class="pd-issue-txt">
+              <strong>${esc(e.item.title)}</strong>
+              <span>${esc(e.item.detail)}</span>
+              ${e.item.hint ? `<span class="pd-issue-hint">${esc(e.item.hint)}</span>` : ''}
+            </div>
+            <div class="pd-issue-acts">${renderActionBtn(e)}</div>
+          </div>
+        `;
+      }
+      const isOpen = openIssueClusters.has(g.key);
+      const showAll = showAllClusters.has(g.key);
+      const layers = [...new Set(g.entries.map((e) => e.item.layer).filter((l) => l != null))].sort((a, b) => a - b);
+      const layerSpan = layers.length > 1
+        ? `Layers ${layers[0]}–${layers[layers.length - 1]}`
+        : (layers.length === 1 ? `Layer ${layers[0]}` : `${g.entries.length} occurrences`);
+      const firstShowable = g.entries.find((e) => e.item.clip_bbox || e.item.bbox || e.item.swapIdx != null) || g.entries[0];
+      const MAX_PREVIEW = 8;
+      const visibleEntries = showAll ? g.entries : g.entries.slice(0, MAX_PREVIEW);
+      const hiddenCount = g.entries.length - visibleEntries.length;
+      return `
+        <div class="pd-issue-cluster ${isOpen ? 'open' : ''}">
+          <div class="pd-issue-row pd-cluster-head" data-toggle-cluster="${esc(g.key)}">
+            <div class="pd-issue-txt">
+              <strong>${esc(g.title)} <span class="pd-cluster-cnt">${g.entries.length}</span></strong>
+              <span>${esc(layerSpan)} · ${esc(firstShowable.item.detail)}</span>
+              ${g.hint ? `<span class="pd-issue-hint">${esc(g.hint)}</span>` : ''}
+            </div>
+            <div class="pd-issue-acts">
+              ${renderActionBtn(firstShowable)}
+              ${chevronHtml(isOpen)}
+            </div>
+          </div>
+          ${isOpen ? `
+            <div class="pd-cluster-list">
+              ${visibleEntries.map((e) => `
+                <div class="pd-cluster-item">
+                  <span class="pd-cluster-detail">${esc(e.item.detail)}</span>
+                  <div class="pd-issue-acts">${renderActionBtn(e)}</div>
+                </div>
+              `).join('')}
+              ${hiddenCount > 0 ? `
+                <button type="button" class="pd-cluster-more" data-more-cluster="${esc(g.key)}">Show ${hiddenCount} more…</button>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }).join('');
   }
 
   function renderInlineBreakdownHtml(sum, modPct, fluPct, towPct) {
@@ -1238,7 +1300,8 @@ export function createPrintUI(ctx) {
       } catch (e) { toast(`Fix all failed: ${e.message}`, 3000); }
     });
     el.querySelectorAll('[data-show-err]').forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const err = blockingErrors[Number(b.dataset.showErr)];
         closeDrawer();
         if (err?.clip_bbox && onShowViolation3D) onShowViolation3D(err);
@@ -1246,7 +1309,8 @@ export function createPrintUI(ctx) {
       };
     });
     el.querySelectorAll('[data-fix-err]').forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
         try {
           const err = blockingErrors[Number(b.dataset.fixErr)];
           const res = await apiPost('/api/plates/autofix', {
@@ -1277,10 +1341,27 @@ export function createPrintUI(ctx) {
       b.onclick = () => { openAmsDropdownIdx = Number(b.dataset.swapWarn); renderDrawer(); };
     });
     el.querySelectorAll('[data-show-warn]').forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const w = lintWarnings[Number(b.dataset.showWarn)];
         closeDrawer();
         if (w && onShowLintFinding) onShowLintFinding(w);
+      };
+    });
+    el.querySelectorAll('[data-toggle-cluster]').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        const k = row.dataset.toggleCluster;
+        if (openIssueClusters.has(k)) openIssueClusters.delete(k);
+        else openIssueClusters.add(k);
+        renderDrawer();
+      };
+    });
+    el.querySelectorAll('[data-more-cluster]').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        showAllClusters.add(b.dataset.moreCluster);
+        renderDrawer();
       };
     });
 

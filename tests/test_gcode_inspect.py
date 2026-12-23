@@ -152,6 +152,28 @@ def test_air_print_and_support_z_gap(tmp_path):
     rep_ef = lint.lint(p_ef)
     assert not [f for f in rep_ef["findings"] if f["category"] == "AIR_PRINT"]
 
+    # Multi-color internal Outer wall inside sealed sparse-infill silhouette (with Overhang wall segment
+    # on part of the outer perimeter) + stacked P3C sub-layer Z passes must produce ZERO false AIR_PRINTs,
+    # while a genuinely floating stacked sub-layer outside the silhouette is flagged ONCE (not duplicated)!
+    g_mc = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END", "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "G1 X10 Y10 F3000", "G1 X40 Y10 E1.0", "G1 X40 Y40 E1.0", "G1 X10 Y40 E1.0",
+        "; FEATURE:Overhang wall", "G1 X10 Y10 E1.0",
+        "; FEATURE:Sparse infill", "G1 X12 Y12 F12000", "G1 X38 Y38 E1.2 F12000",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "G1 Z0.26", "G1 X15 Y25 F12000", "G1 X25 Y25 E0.4 F12000",
+        "G1 Z0.40", "G1 X15 Y25 F12000", "G1 X25 Y25 E0.4 F12000",
+        # Real floating air-print outside the model printed in 2 stacked Z sub-layers -> exactly 1 finding!
+        "G1 Z0.26", "G1 X80 Y20 F12000", "G1 X90 Y20 E0.4 F12000",
+        "G1 Z0.40", "G1 X80 Y20 F12000", "G1 X90 Y20 E0.4 F12000",
+    ])
+    p_mc = parser.parse(_write_3mf(tmp_path / "multicolor_sublayer.gcode.3mf", g_mc))
+    rep_mc = lint.lint(p_mc)
+    air_mc = [f for f in rep_mc["findings"] if f["category"] == "AIR_PRINT"]
+    assert len(air_mc) == 1
+    assert 79.0 <= air_mc[0]["bbox"][0] <= 81.0
+
 
 def test_config_and_path_lint_rules(tmp_path):
     # Exercises: PLATE_TYPE_MISMATCH, SCARF_NOOP, MATERIAL_SUPPORT_CONFLICT, FLUSH_MATRIX_STALE,
