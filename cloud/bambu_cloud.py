@@ -13,10 +13,35 @@ Never prints the token, the user id or the printer serial.
 """
 import getpass, json, os, socket, ssl, struct, sys, time, urllib.error, urllib.request
 
+try:
+    from . import status_store
+except ImportError:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
+    import status_store  # noqa: E402
+
 HOME = os.path.expanduser("~")
-TOKEN_FILE = os.environ.get("BAMBU_CLOUD_TOKEN") or os.path.join(HOME, ".config/bambu-printer/cloud-token.json")
-STATUS_FILE = os.path.join(HOME, "Library/Application Support/printer-gateway/cloud-status.json")
-PUSHALL_TRIGGER = os.path.join(os.path.dirname(STATUS_FILE), "want-pushall")
+_DEFAULT_TOKEN_FILE = status_store.token_file()
+_DEFAULT_STATUS_FILE = status_store.status_file()
+_DEFAULT_PUSHALL_TRIGGER = status_store.pushall_trigger_file(_DEFAULT_STATUS_FILE)
+TOKEN_FILE = _DEFAULT_TOKEN_FILE
+STATUS_FILE = _DEFAULT_STATUS_FILE
+PUSHALL_TRIGGER = _DEFAULT_PUSHALL_TRIGGER
+
+
+def _token_path():
+    return TOKEN_FILE if TOKEN_FILE != _DEFAULT_TOKEN_FILE else status_store.token_file()
+
+
+def _status_path():
+    return STATUS_FILE if STATUS_FILE != _DEFAULT_STATUS_FILE else status_store.status_file()
+
+
+def _pushall_path():
+    if PUSHALL_TRIGGER != _DEFAULT_PUSHALL_TRIGGER:
+        return PUSHALL_TRIGGER
+    return status_store.pushall_trigger_file(_status_path())
 API = "https://api.bambulab.com"
 MQTT_HOST, MQTT_PORT = "us.mqtt.bambulab.com", 8883
 UA = "bambu-printer-status/1.0 (read-only monitor)"
@@ -49,17 +74,17 @@ def api(method, path, body=None, token=None, base=API):
 
 
 def save_token(d):
-    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
-    tmp = TOKEN_FILE + ".tmp"
+    path = _token_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(d, f)
-    os.replace(tmp, TOKEN_FILE)
+    os.replace(tmp, path)
 
 
 def load_token():
-    with open(TOKEN_FILE) as f:
-        return json.load(f)
+    return status_store.load_token(_token_path())
 
 
 def login():
@@ -93,7 +118,7 @@ def login():
     save_token({"access_token": tok, "refresh_token": r.get("refreshToken"), "expires_at": expires,
                 "uid": pref["uid"], "dev_id": dev["dev_id"], "dev_name": dev.get("name")})
     print("Signed in. Printer '%s' (%s). Token saved to %s, valid until %s."
-          % (dev.get("name"), dev.get("dev_product_name"), TOKEN_FILE, time.strftime("%Y-%m-%d", time.localtime(expires))))
+          % (dev.get("name"), dev.get("dev_product_name"), _token_path(), time.strftime("%Y-%m-%d", time.localtime(expires))))
 
 
 # ------------------------------------------------------------------ minimal MQTT 3.1.1
@@ -182,7 +207,7 @@ def merge(base, delta):
 
 def consume_pushall_trigger(now, last_push, trigger_file=None, min_gap=PUSHALL_MIN_GAP_S):
     """Return True and clear trigger_file when a client asked for an immediate full report."""
-    path = trigger_file or PUSHALL_TRIGGER
+    path = trigger_file or _pushall_path()
     if now - last_push < min_gap or not os.path.exists(path):
         return False
     try:
@@ -193,11 +218,12 @@ def consume_pushall_trigger(now, last_push, trigger_file=None, min_gap=PUSHALL_M
 
 
 def write_status(state):
-    os.makedirs(os.path.dirname(STATUS_FILE), exist_ok=True)
-    tmp = STATUS_FILE + ".tmp"
+    path = _status_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f)
-    os.replace(tmp, STATUS_FILE)
+    os.replace(tmp, path)
 
 
 def watch():
@@ -207,7 +233,7 @@ def watch():
             t = load_token()
         except (OSError, ValueError):
             write_status({"connected": False, "error": "no token: run bambu_cloud.py login", "at": time.time()})
-            log("no token at %s; run: bambu_cloud.py login" % TOKEN_FILE)
+            log("no token at %s; run: bambu_cloud.py login" % _token_path())
             time.sleep(300)
             continue
         state = {"connected": False, "print": {}, "at": time.time(), "token_expires_at": t.get("expires_at")}
@@ -280,7 +306,8 @@ def check():
     except (OSError, ValueError):
         print("token: missing (run bambu_cloud.py login)")
     try:
-        s = json.load(open(STATUS_FILE))
+        with open(_status_path()) as f:
+            s = json.load(f)
         p = s.get("print") or {}
         print("status: connected=%s age=%.0fs state=%s layer=%s/%s error=%s"
               % (s.get("connected"), time.time() - s.get("at", 0), p.get("gcode_state"), p.get("layer_num"),

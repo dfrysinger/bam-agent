@@ -13,8 +13,11 @@ label, unselected tabs sit on the dark bar.
 import re
 import time
 
-import bsapp
-import evidence
+if __package__:
+    from . import bsapp, evidence
+else:
+    import bsapp
+    import evidence
 
 NAMES = ("Prepare", "Preview", "Device", "Project", "Calibration")
 BAR = (0, 28, 900, 75)          # window points; the bar spans the window but the tabs sit at the left

@@ -23,10 +23,14 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-HERE = os.path.dirname(os.path.realpath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-import bambu_cloud  # noqa: E402
+try:
+    from . import bambu_cloud, status_store
+except ImportError:
+    HERE = os.path.dirname(os.path.realpath(__file__))
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import bambu_cloud  # noqa: E402
+    import status_store  # noqa: E402
 
 API_BASE = "https://api.bambulab.com/v1/design-service"
 PUBLIC_DESIGN_API = "https://makerworld.com/api/v1/design-service/design/%s"
@@ -85,7 +89,7 @@ def _load_bearer_token(required=True):
         if required:
             raise MakerWorldError(
                 "Bambu Cloud token not found at %s; run `python3 cloud/bambu_cloud.py login` first"
-                % bambu_cloud.TOKEN_FILE,
+                % status_store.token_file(),
                 exit_code=4,
             )
         return None

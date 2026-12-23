@@ -98,7 +98,10 @@ def process_pid():
 def quit_app(timeout=60):
     """Quit the app and prove it exited. Answers "Bambu Studio - Save" with No (the open project is always a
     scratch copy; see printjob.open_file). Returns the seconds it took; raises if the process outlives timeout."""
-    import screen_status
+    if __package__:
+        from . import screen_status
+    else:
+        import screen_status
     t0 = time.time()
     pid = process_pid()
     if not pid:
@@ -148,7 +151,10 @@ def quit_app(timeout=60):
             if not no:              # still drawing: never click blind
                 continue
             x, y = (no[0][0] + no[0][2]) / 2, (no[0][1] + no[0][3]) / 2
-            import evidence
+            if __package__:
+                from . import evidence
+            else:
+                import evidence
             evidence.step("quit: answering Save with No", attempt=answered + 1, at=(round(f[0] + x), round(f[1] + y)),
                           owner=owner_at(f[0] + x, f[1] + y)[1])
             click(x, y, origin=(f[0], f[1]))
@@ -581,7 +587,10 @@ def click(x, y, origin=None, settle=0.15):
     window under the click point out from under it (positions are window-relative, so moving keeps them valid;
     resizing would reflow the layout), clicks there, and puts the window back. Learned 2026-12-17: persistent
     notifications sat over Print plate and took the selftest's clicks."""
-    import evidence
+    if __package__:
+        from . import evidence
+    else:
+        import evidence
     ox, oy = origin or FRAME[:2]
     sx, sy = ox + x, oy + y
     pid = app_pid()

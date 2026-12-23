@@ -53,15 +53,21 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "gui"))
-sys.path.insert(0, os.path.join(HERE, "cloud"))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+try:
+    from cloud import status_store
+except ImportError:
+    _cloud_dir = os.path.join(HERE, "cloud")
+    if _cloud_dir not in sys.path:
+        sys.path.append(_cloud_dir)
+    import status_store  # noqa: E402
+
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
 GATEWAY = os.environ.get("PRINTER_GATEWAY") or ""
-CLOUD_STATUS = os.environ.get("BAMBU_CLOUD_STATUS") or os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/cloud-status.json"
-)
-CLOUD_FRESH_S = 400
+_DEFAULT_CLOUD_STATUS = status_store.status_file()
+CLOUD_STATUS = _DEFAULT_CLOUD_STATUS
+CLOUD_FRESH_S = status_store.DEFAULT_FRESH_S
 
 UNSUPPORTED = {
     "dry": "the official app shows AMS drying state but has no start control for this P1S + AMS 2 Pro; start a "
@@ -112,7 +118,7 @@ def server(method, path, body=None, timeout=900):
 def action(cmd, args, dry):
     r = server("POST", "/action", {"cmd": cmd, "args": args, "dry_run": dry})
     if r is None:
-        import server as srv
+        from gui import server as srv
         code, r = srv.run_action(cmd, args, dry)
         r["exit_code"] = code
     out(r)
@@ -122,7 +128,7 @@ def call(cmd, args, dry):
     """Like action() but returns the result instead of exiting."""
     r = server("POST", "/action", {"cmd": cmd, "args": args, "dry_run": dry})
     if r is None:
-        import server as srv
+        from gui import server as srv
         code, r = srv.run_action(cmd, args, dry)
         r["exit_code"] = code
     r.setdefault("exit_code", 0 if r.get("ok") else 6)
@@ -210,26 +216,18 @@ def gateway(path, timeout=20):
         return None, b""
 
 
-def _num(v):
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return None
+_num = status_store.num
 
 
 def status_from_cloud_file(now=None):
     """Read cloud-status.json written by cloud/bambu_cloud.py watch. No screen-reading fallback."""
-    try:
-        with open(CLOUD_STATUS) as f:
-            c = json.load(f)
-    except (OSError, ValueError):
-        return {"connected": False, "state": "unknown", "ams": [], "hms_errors": [], "temperatures": {},
-                "source": "none"}
-    p = c.get("print") if isinstance(c, dict) else None
     t = now if now is not None else time.time()
-    if not isinstance(p, dict) or not c.get("connected") or not p.get("gcode_state") or t - (c.get("at") or 0) > CLOUD_FRESH_S:
+    p_path = CLOUD_STATUS if CLOUD_STATUS != _DEFAULT_CLOUD_STATUS else status_store.status_file()
+    c = status_store.read_raw_status(path=p_path, max_age_s=CLOUD_FRESH_S, now=t)
+    if c is None:
         return {"connected": False, "state": "unknown", "ams": [], "hms_errors": [], "temperatures": {},
                 "source": "none"}
+    p = c["print"]
     a = p.get("ams") or {}
     units = []
     for u in a.get("ams") or []:
@@ -301,7 +299,7 @@ def camera(path, wait_s=30):
                         "exit_code": 4 if code == 404 else 6}
             time.sleep(2)
     try:
-        import p1_camera
+        from cloud import p1_camera
         for jpg in p1_camera.frames(timeout=min(wait_s, 15)):
             with open(path, "wb") as f:
                 f.write(jpg)
@@ -476,13 +474,13 @@ def main():
     if a.cmd == "ams-set":
         action("ams-set", {"slot": slot(a.slot), "colour": a.colour, "vendor": a.vendor, "preset": a.preset}, dry)
     if a.cmd == "info":
-        import slicer
+        from gui import slicer
         try:
             out(dict(slicer.info(a.file), ok=True), 0)
         except slicer.SlicerError as e:
             out({"ok": False, "error": str(e), "exit_code": e.exit_code})
     if a.cmd == "slice":
-        import slicer
+        from gui import slicer
         src = os.path.abspath(a.file)
         out_path = a.out or (os.path.splitext(src)[0] + ".sliced.gcode.3mf")
         skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None
@@ -594,10 +592,10 @@ def main():
             if not a.no_browser and (res.get("state") or {}).get("clients", 0) == 0:
                 ws_client.open_browser(url)
             out(dict(res, url=url, exit_code=0), 0)
-        if not ws_client.is_running(port=port):
-            out({"ok": False, "error": "workspace server is not running (call `agentctl workspace open FILE` first)",
-                 "exit_code": 4})
         if a.ws_cmd == "see":
+            if not ws_client.is_running(port=port):
+                out({"ok": False, "error": "workspace server is not running (call `agentctl workspace open FILE` first)",
+                     "exit_code": 4})
             body = {"timeout_s": a.timeout}
             if a.out:
                 body["out_path"] = os.path.abspath(os.path.expanduser(a.out))
@@ -667,21 +665,43 @@ def main():
             if a.camera_pos or a.camera_target:
                 cam = {}
                 if a.camera_pos:
-                    cam["pos"] = [float(x) for x in a.camera_pos.split(",")]
+                    try:
+                        vals = [float(x) for x in a.camera_pos.split(",")]
+                        if len(vals) != 3:
+                            raise ValueError
+                        cam["pos"] = vals
+                    except ValueError:
+                        out({"ok": False, "error": "camera-pos must be x,y,z: %r" % a.camera_pos, "exit_code": 64})
                 if a.camera_target:
-                    cam["target"] = [float(x) for x in a.camera_target.split(",")]
+                    try:
+                        vals = [float(x) for x in a.camera_target.split(",")]
+                        if len(vals) != 3:
+                            raise ValueError
+                        cam["target"] = vals
+                    except ValueError:
+                        out({"ok": False, "error": "camera-target must be x,y,z: %r" % a.camera_target, "exit_code": 64})
                 body["camera_3d"] = cam
+            pin_coords = None
+            if a.pin:
+                try:
+                    pin_coords = [float(x) for x in a.pin.split(",")]
+                    if len(pin_coords) not in (2, 3):
+                        raise ValueError
+                except ValueError:
+                    out({"ok": False, "error": "pin must be x,y or x,y,z: %r" % a.pin, "exit_code": 64})
+            if not ws_client.is_running(port=port):
+                out({"ok": False, "error": "workspace server is not running (call `agentctl workspace open FILE` first)",
+                     "exit_code": 4})
             if a.note is not None:
                 body["note"] = a.note
             endpoint = "/api/focus" if use_focus else "/api/state"
             if not use_focus:
                 body["source"] = "agent"
             code, res = ws_client.req_json("POST", endpoint, body, port=port)
-            if a.pin:
-                coords = [float(x) for x in a.pin.split(",")]
-                pin_body = {"author": "agent", "note": a.note or "", "x": coords[0], "y": coords[1]}
-                if len(coords) >= 3:
-                    pin_body["z"] = coords[2]
+            if pin_coords is not None:
+                pin_body = {"author": "agent", "note": a.note or "", "x": pin_coords[0], "y": pin_coords[1]}
+                if len(pin_coords) >= 3:
+                    pin_body["z"] = pin_coords[2]
                 if a.layer is not None:
                     pin_body["layer"] = a.layer
                 if a.part:
@@ -691,14 +711,26 @@ def main():
                     res["pin"] = pin_res.get("pin")
             out(res or {"ok": False, "error": "workspace %s failed" % endpoint, "exit_code": 6}, 0 if code == 200 else 4)
         if a.ws_cmd == "palette":
+            pal_data = None
             if a.apply:
                 raw_p = a.apply
-                if os.path.isfile(os.path.expanduser(raw_p)):
-                    pal_data = json.loads(open(os.path.expanduser(raw_p), encoding="utf-8").read())
-                else:
-                    pal_data = json.loads(raw_p)
-                if isinstance(pal_data, dict) and "palette" in pal_data and isinstance(pal_data["palette"], dict):
+                try:
+                    exp_p = os.path.expanduser(raw_p)
+                    if os.path.isfile(exp_p):
+                        with open(exp_p, encoding="utf-8") as fh:
+                            pal_data = json.load(fh)
+                    else:
+                        pal_data = json.loads(raw_p)
+                    if not isinstance(pal_data, dict):
+                        raise ValueError("palette JSON must be an object")
+                except (OSError, ValueError) as e:
+                    out({"ok": False, "error": "invalid --apply palette JSON: %s" % e, "exit_code": 64})
+                if "palette" in pal_data and isinstance(pal_data["palette"], dict):
                     pal_data = pal_data["palette"]
+            if not ws_client.is_running(port=port):
+                out({"ok": False, "error": "workspace server is not running (call `agentctl workspace open FILE` first)",
+                     "exit_code": 4})
+            if pal_data is not None:
                 code, res = ws_client.req_json("POST", "/api/state", {"palette": pal_data, "source": "agent"}, port=port)
                 if code != 200:
                     out(res or {"ok": False, "error": "failed to apply palette", "exit_code": 4}, 4)
@@ -714,7 +746,7 @@ def main():
             out({"ok": code == 200, "file": (st or {}).get("file"), "palette": (st or {}).get("palette", {}),
                  "selection": (st or {}).get("selection")}, 0 if code == 200 else 4)
     if a.cmd == "makerworld":
-        import makerworld as mw_mod
+        from cloud import makerworld as mw_mod
         def _open_in_studio(target_file, port=None, no_browser=False, color_mode=None):
             from workspace import client as ws_client
             try:
@@ -748,7 +780,7 @@ def main():
                 res = mw_mod.remix_plate(a.file, a.out, a.pick, plate_name=a.plate_name, bed_type=a.bed, gap_mm=a.gap)
                 if a.slice:
                     import re as _re
-                    import slicer
+                    from gui import slicer
                     gcode_out = _re.sub(r"\.3mf$", "", res["file"], flags=_re.I) + ".gcode.3mf"
                     if res["file"].lower().endswith(".gcode.3mf"):
                         gcode_out = res["file"]

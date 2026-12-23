@@ -13,12 +13,17 @@ import time
 
 from PIL import Image
 
-import bsapp
-import cloud
-import device
-import screen_status
-import slicer
-import evidence
+if __package__:
+    from . import bsapp, cloud, device, evidence, screen_status, slicer
+else:
+    import bsapp
+    import cloud
+    if not hasattr(cloud, "read"):
+        from gui import cloud
+    import device
+    import screen_status
+    import slicer
+    import evidence
 
 SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
         "bed_leveling": {"on": (615, 564), "off": (658, 564)},

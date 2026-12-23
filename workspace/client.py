@@ -44,12 +44,12 @@ def ensure_running(port=None, wait_s=6.0):
         return base_url(p)
     log_dir = os.path.expanduser("~/Library/Application Support/printer-gateway")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = open(os.path.join(log_dir, "workspace.log"), "ab")
-    subprocess.Popen(
-        [sys.executable, SERVER_SCRIPT, "--port", str(p)],
-        stdout=log_file, stderr=log_file, stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    with open(os.path.join(log_dir, "workspace.log"), "ab") as log_file:
+        subprocess.Popen(
+            [sys.executable, SERVER_SCRIPT, "--port", str(p)],
+            stdout=log_file, stderr=log_file, stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     deadline = time.time() + wait_s
     while time.time() < deadline:
         if is_running(p):

@@ -21,11 +21,14 @@ import threading
 import time
 import traceback
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bsapp      # noqa: E402
-import device     # noqa: E402
-import printjob   # noqa: E402
-import evidence   # noqa: E402
+if __package__:
+    from . import bsapp, device, evidence, printjob
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bsapp      # noqa: E402
+    import device     # noqa: E402
+    import printjob   # noqa: E402
+    import evidence   # noqa: E402
 
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap for /action JSON payloads
@@ -35,7 +38,7 @@ state = {"busy": None}
 
 
 def log(*a):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, file=sys.stderr, flush=True)
 
 
 ACTIONS = {

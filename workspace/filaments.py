@@ -15,11 +15,12 @@ import re
 import threading
 import time
 
+from cloud import status_store
+
 DEFAULT_SPOOLS_PATH = os.path.expanduser("~/.config/bam-agent/my-spools.json")
 SHARED_CATALOG_DIR = os.path.expanduser("~/.local/share/filament-catalog")
-CLOUD_STATUS_PATH = os.environ.get("BAMBU_CLOUD_STATUS") or os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/cloud-status.json"
-)
+_DEFAULT_CLOUD_STATUS_PATH = status_store.status_file()
+CLOUD_STATUS_PATH = _DEFAULT_CLOUD_STATUS_PATH
 
 # PBR material presets used by the 3D Assembly Color Studio (tuned for realistic FDM layer roughness)
 FINISH_PRESETS = {
@@ -155,7 +156,8 @@ def load_catalog(extra_dirs=None):
         ov_path = os.path.join(d, "manual_overrides.json")
         if os.path.isfile(ov_path):
             try:
-                recs = json.loads(open(ov_path, encoding="utf-8").read()).get("records") or []
+                with open(ov_path, encoding="utf-8") as fh:
+                    recs = json.load(fh).get("records") or []
                 for r in recs:
                     k = (str(r.get("brand", "")).lower().replace(" 3d", ""),
                          str(r.get("material", "")).lower(),
@@ -197,7 +199,8 @@ def load_catalog(extra_dirs=None):
                 continue
             p = os.path.join(d, fn)
             try:
-                data = json.loads(open(p, encoding="utf-8").read())
+                with open(p, encoding="utf-8") as fh:
+                    data = json.load(fh)
             except (OSError, ValueError):
                 continue
             recs = data.get("records") if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -238,7 +241,8 @@ def spools_path():
 def load_my_spools(path=None):
     p = path or spools_path()
     try:
-        data = json.loads(open(p, encoding="utf-8").read())
+        with open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
         spools = data.get("spools") if isinstance(data, dict) else []
         if not isinstance(spools, list):
             return []
@@ -278,10 +282,11 @@ def save_my_spools(spools, path=None):
 
 def load_ams_spools(status_path=None):
     """Read live AMS slots A1..A4 from cloud-status.json (best effort; returns [] when offline)."""
-    p = status_path or CLOUD_STATUS_PATH
-    try:
-        c = json.loads(open(p, encoding="utf-8").read())
-    except (OSError, ValueError):
+    p = status_path or (
+        CLOUD_STATUS_PATH if CLOUD_STATUS_PATH != _DEFAULT_CLOUD_STATUS_PATH else status_store.status_file()
+    )
+    c = status_store.read_status_json(p)
+    if c is None:
         return []
     pr = c.get("print") if isinstance(c, dict) else None
     if not isinstance(pr, dict):

@@ -330,6 +330,47 @@ def test_arc_linearization_diff_and_views(tmp_path):
     assert html_path.is_file() and "gcode-view" in html_path.read_text()
 
 
+def test_view_skip_features_contract_and_index_seeded_nozzle_temp(tmp_path):
+    from workspace import slice_stream
+
+    assert lint._VIEW_SKIP_FEATS == parser.VIEW_SKIP_FEATURES
+    assert slice_stream.VIEW_SKIP_FEATURES == parser.VIEW_SKIP_FEATURES
+    assert lint._VIEW_SKIP_FEATS is slice_stream.VIEW_SKIP_FEATURES
+
+    g = "\n".join([
+        "; HEADER_BLOCK_START",
+        "; total layer number: 1",
+        "; max_z_height: 0.20",
+        "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER",
+        "; Z_HEIGHT: 0.20",
+        "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Prime tower",
+        "; LINE_WIDTH:0.42",
+        "G1 X200 Y200 F12000",
+        "G1 X210 Y200 E0.4 F3600",
+        "; FEATURE:Outer wall",
+        "G1 X50 Y50 F12000",
+        "G1 X60 Y50 E0.4 F3600",
+        "G1 X60 Y60 E0.4 F3600",
+    ])
+    f3mf = _write_3mf(tmp_path / "seeded_temp.gcode.3mf", g, cfg={"nozzle_temperature": ["245"]})
+    parsed = parser.parse(f3mf)
+    idx = parser.build_layer_gcode_index(f3mf)
+    ex = parser.extract_layer_gcode(idx, 1)
+
+    # Seeded nozzle temp matches parse() even without an explicit M104/M109 before Layer 1
+    assert parsed["layers"][1]["segs"][0][parser.SEG_TEMP] == 245.0
+    extrude_lines = [ln for ln in ex["lines"] if ln["kind"] == "extrude"]
+    assert extrude_lines and all(ln["st"][3] == 245.0 for ln in extrude_lines)
+
+    # Segment count aligns across lint, slice_stream, and extract_layer_gcode (all skip Prime tower)
+    vmap = lint._layer_view_index_map(parsed["layers"][1]["segs"])
+    layer_payload = slice_stream.build_slice_layer_payload(parsed, 1)
+    assert len(vmap) == len(layer_payload["segs"]) == ex["seg_count"] == 2
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -338,6 +379,7 @@ if __name__ == "__main__":
         test_air_print_short_high_speed_severity,
         test_config_and_path_lint_rules,
         test_arc_linearization_diff_and_views,
+        test_view_skip_features_contract_and_index_seeded_nozzle_temp,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

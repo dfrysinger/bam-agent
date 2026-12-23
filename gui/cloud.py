@@ -4,39 +4,42 @@ Actions verify their outcome against this report in addition to what Studio draw
 preconditions (e.g. refusing pause/speed during the start sequence at layer 0).
 Never logs or returns secrets (cloud-status.json holds only printer telemetry).
 """
-import json
 import os
+import sys
 import time
 
-STATUS_FILE = os.environ.get("BAMBU_CLOUD_STATUS") or os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/cloud-status.json"
-)
-FRESH_S = 400           # bambu_cloud.py asks for a full report every 300 s
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+try:
+    from cloud import status_store
+except ImportError:
+    _cloud_dir = os.path.join(_REPO, "cloud")
+    if _cloud_dir not in sys.path:
+        sys.path.append(_cloud_dir)
+    import status_store  # noqa: E402
+
+_DEFAULT_STATUS_FILE = status_store.status_file()
+STATUS_FILE = _DEFAULT_STATUS_FILE
+FRESH_S = status_store.DEFAULT_FRESH_S           # bambu_cloud.py asks for a full report every 300 s
 BUSY_STATES = ("RUNNING", "PAUSE", "PREPARE", "SLICING")
 IDLE_STATES = ("IDLE", "FINISH", "FAILED")
 
+_num = status_store.num
 
-def _num(v):
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return None
+
+def _status_path():
+    return STATUS_FILE if STATUS_FILE != _DEFAULT_STATUS_FILE else status_store.status_file()
 
 
 def read(now=None):
     """Normalized cloud report dict, or None when missing, disconnected or stale."""
-    try:
-        with open(STATUS_FILE) as f:
-            c = json.load(f)
-    except (OSError, ValueError):
-        return None
-    p = c.get("print") if isinstance(c, dict) else None
-    if not isinstance(p, dict) or not c.get("connected") or not p.get("gcode_state"):
-        return None
     t = now if now is not None else time.time()
-    at = c.get("at") or 0
-    if t - at > FRESH_S:
+    c = status_store.read_raw_status(path=_status_path(), max_age_s=FRESH_S, now=t)
+    if c is None:
         return None
+    p = c["print"]
+    at = c.get("at") or 0
     lights = {x.get("node"): x.get("mode") for x in p.get("lights_report") or [] if isinstance(x, dict)}
     ams = p.get("ams") if isinstance(p.get("ams"), dict) else {}
     tn = _num(ams.get("tray_now"))
@@ -79,12 +82,7 @@ def read(now=None):
 
 def request_refresh():
     """Ask bambu_cloud.py watch to send a read-only pushall so changes that don't emit deltas (e.g. lamp) land fast."""
-    trigger = os.path.join(os.path.dirname(STATUS_FILE), "want-pushall")
-    try:
-        with open(trigger, "w") as f:
-            f.write(str(time.time()))
-    except OSError:
-        pass
+    status_store.request_pushall(_status_path())
 
 
 def wait(pred, timeout, every=0.5):

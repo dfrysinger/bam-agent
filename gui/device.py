@@ -10,15 +10,21 @@ Every action reads the state first and verifies the effect from the printer's ow
 temperatures, readouts), never from a label that only reflects the click.
 """
 import re
+import sys
 import time
 
 import Quartz
 
-import bsapp
-import cloud
-import evidence
-import tabs
-import screen_status
+if __package__:
+    from . import bsapp, cloud, evidence, screen_status, tabs
+else:
+    import bsapp
+    import cloud
+    if not hasattr(cloud, "read"):
+        from gui import cloud
+    import evidence
+    import tabs
+    import screen_status
 
 
 class Device:
@@ -33,7 +39,10 @@ class Device:
     def close_strays(self):
         """Close leftover modal dialogs. wx hides some dialogs when the app loses focus, but they stay modal and
         silently swallow every click on the main window (seen 2026-12-17 with the AMS humidity dialog)."""
-        import ax
+        if __package__:
+            from . import ax
+        else:
+            import ax
         from ApplicationServices import AXUIElementCreateApplication
         closed = []
         for w in ax.attr(AXUIElementCreateApplication(self.pid), "AXWindows") or []:
@@ -44,7 +53,7 @@ class Device:
                     closed.append(title)
         if closed:
             evidence.step("closed leftover dialogs with their close button", titles=closed)
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), "closed leftover dialogs:", closed, flush=True)   # bsgui.log
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "closed leftover dialogs:", closed, file=sys.stderr, flush=True)   # bsgui.log
             time.sleep(0.8)
         return closed
 
@@ -94,7 +103,7 @@ class Device:
             self.dismiss_startup_dialogs()
             did = "restarted the app (zombie popover)"
         evidence.step("closed a stuck popover", how=did)
-        print(time.strftime("%Y-%m-%d %H:%M:%S"), "stuck popover:", did, flush=True)   # bsgui.log
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "stuck popover:", did, file=sys.stderr, flush=True)   # bsgui.log
         return did
 
     # ------------------------------------------------------------- capture and anchors
@@ -901,7 +910,10 @@ class Device:
         return r
 
     def _pick_filament(self, w, vendor, preset):
-        import ax
+        if __package__:
+            from . import ax
+        else:
+            import ax
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*self.MAT["arrow"], origin=(w["x"], w["y"]))
@@ -952,7 +964,10 @@ class Device:
 
     def ams_set(self, slot, colour=None, vendor=None, preset=None, dry_run=False):
         """Set an AMS slot's filament preset and/or colour (RRGGBB). Verified by re-opening the slot dialog."""
-        import ax
+        if __package__:
+            from . import ax
+        else:
+            import ax
         if colour:
             colour = colour.lstrip("#").upper()[:6]
             if not re.fullmatch(r"[0-9A-F]{6}", colour):

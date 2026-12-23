@@ -31,6 +31,7 @@ from gcode_inspect.parser import (
     SEG_Y0,
     SEG_Y1,
     SEG_ZTOP,
+    VIEW_SKIP_FEATURES,
 )
 
 FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
@@ -212,7 +213,7 @@ def build_slice_layer_payload(p, layer_num, include_support=False):
 
     segs_out = []
     for s in ld["segs"]:
-        if s[SEG_FEAT] in ("Custom",):
+        if s[SEG_FEAT] in VIEW_SKIP_FEATURES:
             continue
         supp = -1
         if prev_px is not None and s[SEG_FEAT] not in NON_MODEL_FEATURES:
@@ -312,7 +313,7 @@ def pack_slice_3d(
             pass
 
     raw_seg_total = sum(
-        sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in ("Custom",))
+        sum(1 for s in p["layers"][ln]["segs"] if s[SEG_FEAT] not in VIEW_SKIP_FEATURES)
         for ln in p["layer_nums"]
     )
 
@@ -372,7 +373,7 @@ def pack_slice_3d(
     for ln in p["layer_nums"]:
         ld = p["layers"][ln]
         lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-        raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
+        raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in VIEW_SKIP_FEATURES]
         seam_start = len(seams_all)
         if include_seams:
             seg_idx_map = {id(s): (i + 1) for i, s in enumerate(raw_segs)}
@@ -686,7 +687,7 @@ def ensure_region_grid(p):
         segs = ld["segs"]
         for s in segs:
             feat = s[SEG_FEAT]
-            if feat == "Custom":
+            if feat in VIEW_SKIP_FEATURES:
                 continue
             x0_s, y0_s, x1_s, y1_s = s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1]
             mx = (x0_s + x1_s) * 0.5
@@ -755,7 +756,7 @@ def build_slice_layer_3d_payload(p, layer_num, ranges=None):
     else:
         sp_lo, sp_span, fl_lo, fl_span, default_lh = 10.0, 190.0, 1.0, 17.0, 0.2
     lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
-    raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in ("Custom",)]
+    raw_segs = [s for s in ld["segs"] if s[SEG_FEAT] not in VIEW_SKIP_FEATURES]
     scarf_top_ids = _extract_scarf_top_ids(ld["segs"], lh_fallback)
 
     cnt = len(raw_segs)

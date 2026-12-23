@@ -33,6 +33,7 @@ from gcode_inspect.parser import (
     SEG_Y1,
     SEG_ZTOP,
     SUPPORT_FEATURES,
+    VIEW_SKIP_FEATURES,
     load_settings,
 )
 
@@ -51,7 +52,7 @@ BASELINE_SAFETY_KEYS = frozenset({
 })
 
 MASK_PX_PER_MM = 10.0           # 0.1 mm resolution (~4x finer than 0.42 mm nozzle)
-_VIEW_SKIP_FEATS = frozenset({"Prime tower", "Wipe tower", "Custom"})
+_VIEW_SKIP_FEATS = VIEW_SKIP_FEATURES
 
 
 def _layer_view_index_map(segs):

@@ -20,7 +20,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(REPO, "gui"))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
 
 APP_PLIST = os.environ.get("BSGUI_APP_PLIST") or "/Applications/BambuStudio.app/Contents/Info.plist"
 DATA_DIR = os.path.expanduser(os.environ.get("DAILY_SELFTEST_DATA_DIR") or "~/printer-data")
@@ -181,13 +182,15 @@ def notify_clear():
 
 
 def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, no_notify=False):
-    import cloud
+    from cloud import status_store
+    from gui import cloud as gui_cloud
 
     state_path = os.path.join(DATA_DIR, "selftest-state.json")
     latest_path = os.path.join(DATA_DIR, "selftest-latest.json")
     repair_path = os.path.join(DATA_DIR, "repair-prompt.md")
     try:
-        prev = json.load(open(state_path))
+        with open(state_path) as f:
+            prev = json.load(f)
     except (OSError, ValueError):
         prev = {}
 
@@ -222,17 +225,17 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         record("gateway_health", code == 200 and gw.get("agent_up") is True,
                "connected=%s" % gw.get("printer_connected") if code == 200 else str(gw.get("error")))
 
-    c = cloud.read()
+    c = gui_cloud.read()
     token_days = c.get("token_days_left") if c else None
     if c is None:
         # Printer may simply be powered off; check if cloud-status.json exists and has an auth error
-        try:
-            raw_c = json.load(open(cloud.STATUS_FILE))
+        raw_c = status_store.read_status_json(gui_cloud._status_path())
+        if raw_c is not None:
             err = raw_c.get("error") or ""
             exp = raw_c.get("token_expires_at")
             if isinstance(exp, (int, float)):
                 token_days = round((exp - time.time()) / 86400.0, 1)
-        except (OSError, ValueError):
+        else:
             err = "cloud-status.json missing"
         if "expired" in err.lower() or "refused" in err.lower() or "no token" in err.lower():
             record("cloud_auth", False, err)
@@ -250,7 +253,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
     gui_skipped_reason = None
     if skip_gui:
         gui_skipped_reason = "--skip-gui"
-    elif c is not None and c["state"] in cloud.BUSY_STATES:
+    elif c is not None and c["state"] in gui_cloud.BUSY_STATES:
         gui_skipped_reason = "printer busy (%s)" % c["state"]
     else:
         idle_s = hid_idle_seconds()

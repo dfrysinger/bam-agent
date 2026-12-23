@@ -11,7 +11,10 @@ import Quartz
 import Vision
 from Foundation import NSData
 
-import bsapp
+if __package__:
+    from . import bsapp
+else:
+    import bsapp
 
 # regions in window points (x0, y0, x1, y1)
 R_NOZZLE = (880, 140, 995, 172)

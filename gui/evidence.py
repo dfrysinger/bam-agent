@@ -26,12 +26,16 @@ import inspect
 import json
 import os
 import shutil
+import sys
 import time
 import traceback
 
 from PIL import ImageDraw
 
-import bsapp
+if __package__:
+    from . import bsapp
+else:
+    import bsapp
 
 ROOT = os.path.expanduser("~/Library/Application Support/printer-gateway/evidence")
 KEEP_DAYS = 5
@@ -219,7 +223,7 @@ def step(what, **seen):
     if r:
         r.step(what, **seen)
     if os.environ.get("BSGUI_DEBUG"):
-        print("[step]", what, json.dumps(seen, default=str)[:300], flush=True)
+        print("[step]", what, json.dumps(seen, default=str)[:300], file=sys.stderr, flush=True)
 
 
 def shot(name, im, boxes=(), points=(), crop=None):
@@ -241,7 +245,7 @@ def expect(ok, assumption, expected=None, observed=None, im=None, box=None, clic
     if r:
         r.expect(ok, assumption, expected, observed, im, box, click, consts)
     if os.environ.get("BSGUI_DEBUG"):
-        print("[check]", "PASS" if ok else "FAIL", assumption, "expected", expected, "observed", observed, flush=True)
+        print("[check]", "PASS" if ok else "FAIL", assumption, "expected", expected, "observed", observed, file=sys.stderr, flush=True)
     if not ok and not soft:
         shot_path = bsapp.save_shot(im, "fail") if im is not None else None
         raise bsapp.GuiError("%s — expected %r, observed %r" % (assumption, expected, observed),

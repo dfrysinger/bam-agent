@@ -17,11 +17,22 @@ rename) for the gateway's /camera/stream, /camera/snapshot and latest-frame (no 
 """
 import argparse, json, os, socket, ssl, struct, sys, time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bambu_cloud  # noqa: E402
+try:
+    from . import bambu_cloud, status_store
+except ImportError:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
+    import bambu_cloud  # noqa: E402
+    import status_store  # noqa: E402
 
 CONF = os.path.expanduser("~/.config/bam-agent/printer")
-TOKEN_FILE = os.path.expanduser("~/.config/bambu-printer/cloud-token.json")
+_DEFAULT_TOKEN_FILE = status_store.token_file()
+TOKEN_FILE = _DEFAULT_TOKEN_FILE
+
+
+def _token_path():
+    return TOKEN_FILE if TOKEN_FILE != _DEFAULT_TOKEN_FILE else status_store.token_file()
 CAMERA_DIR = os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or os.path.expanduser(
     "~/Library/Application Support/printer-gateway/camera")
 PORT = 6000
@@ -33,13 +44,14 @@ _code = None
 
 
 def printer_ip():
-    return open(CONF).read().splitlines()[1].strip()
+    with open(CONF) as f:
+        return f.read().splitlines()[1].strip()
 
 
 def access_code(refresh=False):
     global _code
     if _code is None or refresh:
-        tok = json.load(open(TOKEN_FILE))
+        tok = status_store.load_token(_token_path())
         _, bind, _ = bambu_cloud.api("GET", "/v1/iot-service/api/user/bind", token=tok["access_token"])
         dev = next(d for d in bind.get("devices", []) if d.get("dev_id") == tok["dev_id"])
         if not dev.get("dev_access_code"):
@@ -197,7 +209,8 @@ def main():
         n += 1
         first = first or j
         if a.cmd == "snap":
-            open(a.out, "wb").write(j)
+            with open(a.out, "wb") as f:
+                f.write(j)
             print("saved %d bytes" % len(j))
             return 0
         if time.time() - t0 > 5:

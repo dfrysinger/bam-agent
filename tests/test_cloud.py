@@ -1,11 +1,21 @@
 """cloud/bambu_cloud.py: MQTT packet encoding and report-delta merging. No network."""
+import io
 import json
 import os
 import socket
+import subprocess
 import sys
+import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cloud"))
-import bambu_cloud as bc  # noqa: E402
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from cloud import bambu_cloud as bc  # noqa: E402
+from cloud import p1_camera  # noqa: E402
+from cloud import status_store  # noqa: E402
+from gui import cloud as gui_cloud  # noqa: E402
+from gui import server as gui_server  # noqa: E402
 
 
 def test_packets_encode_lengths():
@@ -42,3 +52,70 @@ def test_consume_pushall_trigger(tmp_path):
     assert trig.exists()
     assert bc.consume_pushall_trigger(102.0, 99.0, str(trig), min_gap=2.0) is True
     assert not trig.exists()
+
+
+def test_bambu_cloud_status_env_honored_consistently(tmp_path, monkeypatch):
+    status_path = tmp_path / "custom-dir" / "cloud-status.json"
+    monkeypatch.setenv("BAMBU_CLOUD_STATUS", str(status_path))
+
+    assert status_store.status_file() == str(status_path)
+    assert status_store.pushall_trigger_file() == str(tmp_path / "custom-dir" / "want-pushall")
+
+    # bambu_cloud.write_status honors BAMBU_CLOUD_STATUS
+    bc.write_status({
+        "connected": True,
+        "at": time.time(),
+        "print": {"gcode_state": "RUNNING", "layer_num": 5, "total_layer_num": 20},
+    })
+    assert status_path.is_file()
+
+    # gui.cloud.read & request_refresh honor BAMBU_CLOUD_STATUS
+    rep = gui_cloud.read()
+    assert rep is not None and rep["state"] == "RUNNING" and rep["layer_num"] == 5
+    gui_cloud.request_refresh()
+    trig = tmp_path / "custom-dir" / "want-pushall"
+    assert trig.is_file()
+    assert bc.consume_pushall_trigger(time.time() + 10.0, 0.0) is True
+    assert not trig.exists()
+
+
+def test_bambu_cloud_token_env_honored_by_p1_camera(tmp_path, monkeypatch):
+    tok_path = tmp_path / "custom-token.json"
+    tok_path.write_text(json.dumps({"access_token": "tok_test", "dev_id": "DEV123"}))
+    monkeypatch.setenv("BAMBU_CLOUD_TOKEN", str(tok_path))
+    monkeypatch.setattr(p1_camera, "_code", None)
+    seen = []
+
+    def fake_api(method, path, body=None, token=None, base=bc.API):
+        seen.append((method, path, token))
+        return 200, {"devices": [{"dev_id": "DEV123", "dev_access_code": "12345678"}]}, {}
+
+    monkeypatch.setattr(p1_camera.bambu_cloud, "api", fake_api)
+    assert p1_camera.access_code(refresh=True) == "12345678"
+    assert seen == [("GET", "/v1/iot-service/api/user/bind", "tok_test")]
+
+
+def test_gui_server_log_writes_to_stderr_only(monkeypatch):
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    monkeypatch.setattr(sys, "stderr", err_buf)
+    gui_server.log("action", "light", "ok")
+    assert out_buf.getvalue() == ""
+    assert "action light ok" in err_buf.getvalue()
+
+
+def test_agentctl_bad_workspace_args_return_json_exit_64():
+    agentctl = os.path.join(REPO, "agentctl")
+    bad_cases = [
+        ["workspace", "point", "--pin", "not-a-coord"],
+        ["workspace", "point", "--pin", "10"],
+        ["workspace", "point", "--camera-pos", "1,2"],
+        ["workspace", "point", "--camera-target", "a,b,c"],
+        ["workspace", "palette", "--apply", "{bad json"],
+    ]
+    for argv in bad_cases:
+        p = subprocess.run([sys.executable, agentctl] + argv, capture_output=True, text=True)
+        assert p.returncode == 64, "argv=%r rc=%d stdout=%r stderr=%r" % (argv, p.returncode, p.stdout, p.stderr)
+        assert "Traceback" not in p.stderr
+        data = json.loads(p.stdout)
+        assert data["ok"] is False and data["exit_code"] == 64

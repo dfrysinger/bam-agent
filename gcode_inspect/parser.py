@@ -34,8 +34,205 @@ NON_MODEL_FEATURES = frozenset({
     "Prime tower", "Wipe tower", "Skirt", "Brim", "Custom",
     "Support", "Support interface", "Support transition",
 })
+VIEW_SKIP_FEATURES = frozenset({"Prime tower", "Wipe tower", "Custom"})
 SUPPORT_FEATURES = frozenset({"Support", "Support interface", "Support transition"})
 WALL_FEATURES = frozenset({"Outer wall", "Inner wall", "Overhang wall"})
+_M620_S_RE = re.compile(r"S(\d+)[A-Za-z]?")
+
+
+def _seed_nozzle_temp(cfg):
+    try:
+        nt_cfg = cfg.get("nozzle_temperature") if isinstance(cfg, dict) else None
+        return float(nt_cfg[0] if isinstance(nt_cfg, list) and nt_cfg else (nt_cfg or 220.0))
+    except (TypeError, ValueError):
+        return 220.0
+
+
+class GcodeModalState:
+    """Mutable modal G-code state shared by parse(), build_layer_gcode_index(), and extract_layer_gcode()."""
+    __slots__ = (
+        "layer_num", "x", "y", "z_cur", "layer_z", "layer_h", "layer_h_set",
+        "have_xy", "abs_xy", "abs_e", "last_e",
+        "feat", "speed", "line_w", "accel", "max_accel",
+        "nozzle_temp", "bed_temp", "fan_pct", "retracted", "fil",
+    )
+
+    def __init__(self, nozzle_temp=220.0, speed=50.0):
+        self.layer_num = 0
+        self.x = 0.0
+        self.y = 0.0
+        self.z_cur = 0.0
+        self.layer_z = 0.0
+        self.layer_h = 0.2
+        self.layer_h_set = False
+        self.have_xy = False
+        self.abs_xy = True
+        self.abs_e = False          # Bambu defaults to M83 relative extrusion; updated on M82/M83
+        self.last_e = 0.0
+        self.feat = ""
+        self.speed = speed          # mm/s
+        self.line_w = 0.42
+        self.accel = 0.0
+        self.max_accel = 0.0
+        self.nozzle_temp = nozzle_temp
+        self.bed_temp = 0.0
+        self.fan_pct = 0.0          # part cooling fan 0..100%
+        self.retracted = False
+        self.fil = 0
+
+    def snapshot(self):
+        return (
+            self.x, self.y, self.z_cur, self.have_xy, self.abs_xy, self.abs_e, self.last_e,
+            self.feat, self.speed, self.line_w, self.accel,
+            self.nozzle_temp, self.bed_temp, self.fan_pct, self.retracted, self.fil,
+        )
+
+    @classmethod
+    def from_snapshot(cls, snap):
+        st = cls()
+        (
+            st.x, st.y, st.z_cur, st.have_xy, st.abs_xy, st.abs_e, st.last_e,
+            st.feat, st.speed, st.line_w, st.accel,
+            st.nozzle_temp, st.bed_temp, st.fan_pct, st.retracted, st.fil,
+        ) = snap
+        st.layer_z = st.z_cur
+        return st
+
+    def apply_comment(self, raw):
+        """Apply a modal ';' comment directive. Returns directive tag or None."""
+        if raw.startswith("; CHANGE_LAYER"):
+            self.layer_num += 1
+            self.layer_h_set = False
+            return "change_layer"
+        if raw.startswith("; Z_HEIGHT:"):
+            try:
+                v = float(raw.split(":", 1)[1].strip())
+                self.layer_z = v
+                self.z_cur = v
+                return "z_height"
+            except ValueError:
+                return None
+        if raw.startswith("; LAYER_HEIGHT:"):
+            try:
+                lh_val = float(raw.split(":", 1)[1].strip())
+                if not self.layer_h_set:
+                    self.layer_h = lh_val
+                    self.layer_h_set = True
+                    return "layer_height"
+            except ValueError:
+                pass
+            return None
+        if raw.startswith("; FEATURE:"):
+            self.feat = raw.split(":", 1)[1].strip()
+            return "feature"
+        if raw.startswith("; LINE_WIDTH:"):
+            try:
+                self.line_w = float(raw.split(":", 1)[1].strip())
+                return "line_width"
+            except ValueError:
+                return None
+        return None
+
+    def apply_modal_cmd(self, cmd, parts):
+        """Apply a non-motion modal G/M/T command. Returns (handled, info)."""
+        if cmd == "M82":
+            self.abs_e = True
+            return True, None
+        if cmd == "M83":
+            self.abs_e = False
+            return True, None
+        if cmd == "G90":
+            self.abs_xy = True
+            return True, None
+        if cmd == "G91":
+            self.abs_xy = False
+            return True, None
+        if cmd == "G92":
+            for tok in parts[1:]:
+                if tok.startswith("E") and len(tok) > 1:
+                    try:
+                        self.last_e = float(tok[1:])
+                    except ValueError:
+                        pass
+            return True, None
+        if cmd in ("M104", "M109"):
+            tv = None
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                    except ValueError:
+                        pass
+            if tv is not None and tv > 0:
+                self.nozzle_temp = tv
+            return True, tv
+        if cmd in ("M140", "M190"):
+            tv = None
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                    except ValueError:
+                        pass
+            if tv is not None and tv > 0:
+                self.bed_temp = tv
+            return True, tv
+        if cmd == "M106":
+            p_idx = 1
+            s_val = None
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+                elif tok.startswith("S") and len(tok) > 1:
+                    try:
+                        s_val = float(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1 and s_val is not None:
+                self.fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+            return True, (p_idx, s_val)
+        if cmd == "M107":
+            p_idx = 1
+            for tok in parts[1:]:
+                if tok.startswith("P") and len(tok) > 1:
+                    try:
+                        p_idx = int(tok[1:])
+                    except ValueError:
+                        pass
+            if p_idx == 1:
+                self.fan_pct = 0.0
+            return True, p_idx
+        if cmd == "M204":
+            for tok in parts[1:]:
+                if len(tok) > 1 and tok[0] in ("S", "P"):
+                    try:
+                        na = float(tok[1:])
+                        self.accel = na
+                        if na > self.max_accel:
+                            self.max_accel = na
+                    except ValueError:
+                        pass
+            return True, self.accel
+        if cmd == "M620":
+            new_fil = None
+            for tok in parts[1:]:
+                m = _M620_S_RE.fullmatch(tok)
+                if m:
+                    idx = int(m.group(1))
+                    if idx < 254:
+                        self.fil = idx
+                        new_fil = idx
+            return True, new_fil
+        if cmd.startswith("T") and cmd[1:].isdigit():
+            idx = int(cmd[1:])
+            if idx < 254:
+                self.fil = idx
+                return True, idx
+            return True, None
+        return False, None
 
 
 def _read_3mf_or_gcode(path, plate=None):
@@ -231,38 +428,17 @@ def parse(path, plate=None):
     }
     layers = {}                 # 1-based layer_num -> {z, height, segs: [...], travels: [...], filaments: [...]}
     m900_events = []
-    max_accel = 0.0
 
-    layer_num = 0
-    z_cur = 0.0
-    layer_z = 0.0
-    layer_h = 0.2
-    line_w = 0.42
-    feat = ""
+    st = GcodeModalState(nozzle_temp=_seed_nozzle_temp(cfg), speed=50.0)
     obj_label = ""
-    fil = 0
-    speed = 50.0                # mm/s
-    try:
-        nt_cfg = cfg.get("nozzle_temperature")
-        nozzle_temp = float(nt_cfg[0] if isinstance(nt_cfg, list) and nt_cfg else (nt_cfg or 220.0))
-    except (TypeError, ValueError):
-        nozzle_temp = 220.0
-    fan_pct = 0.0               # part cooling fan 0..100%
-    x = y = 0.0
-    have_xy = False
-    abs_xy = True
-    abs_e = False               # Bambu defaults to M83 relative extrusion; updated on M82/M83
-    last_e = 0.0
     in_header = False
 
-    layer_h_set = False
-
     def cur_layer():
-        d = layers.get(layer_num)
+        d = layers.get(st.layer_num)
         if d is None:
-            d = {"layer": layer_num, "z": round(layer_z, 3), "height": layer_h,
+            d = {"layer": st.layer_num, "z": round(st.layer_z, 3), "height": st.layer_h,
                  "segs": [], "travels": [], "filaments": []}
-            layers[layer_num] = d
+            layers[st.layer_num] = d
         return d
 
     for raw in gcode_text.splitlines():
@@ -298,39 +474,20 @@ def parse(path, plate=None):
                     except ValueError:
                         pass
                 continue
-            elif raw.startswith("; CHANGE_LAYER"):
-                layer_num += 1
-                layer_h_set = False
-            elif raw.startswith("; Z_HEIGHT:"):
-                try:
-                    layer_z = float(raw.split(":", 1)[1].strip())
-                    z_cur = layer_z
-                    if layer_num == 0:
-                        layer_num = 1
-                    cur_layer()["z"] = round(layer_z, 3)
-                except ValueError:
-                    pass
-            elif raw.startswith("; LAYER_HEIGHT:"):
-                try:
-                    lh_val = float(raw.split(":", 1)[1].strip())
-                    if not layer_h_set:
-                        layer_h = lh_val
-                        layer_h_set = True
-                        if layer_num > 0:
-                            cur_layer()["height"] = layer_h
-                except ValueError:
-                    pass
-            elif raw.startswith("; FEATURE:"):
-                feat = raw.split(":", 1)[1].strip()
-            elif raw.startswith("; LINE_WIDTH:"):
-                try:
-                    line_w = float(raw.split(":", 1)[1].strip())
-                except ValueError:
-                    pass
-            elif raw.startswith("; start printing object, unique label id:"):
-                obj_label = raw.split(":", 1)[1].strip()
-            elif raw.startswith("; stop printing object"):
-                obj_label = ""
+            else:
+                ev = st.apply_comment(raw)
+                if ev == "z_height":
+                    if st.layer_num == 0:
+                        st.layer_num = 1
+                    cur_layer()["z"] = round(st.layer_z, 3)
+                elif ev == "layer_height":
+                    if st.layer_num > 0:
+                        cur_layer()["height"] = st.layer_h
+                elif ev is None:
+                    if raw.startswith("; start printing object, unique label id:"):
+                        obj_label = raw.split(":", 1)[1].strip()
+                    elif raw.startswith("; stop printing object"):
+                        obj_label = ""
             continue
 
         # Strip inline comment
@@ -345,159 +502,100 @@ def parse(path, plate=None):
         cmd = parts[0]
 
         if cmd == "G1" or cmd == "G0":
-            nx, ny, nz = x, y, z_cur
+            nx, ny, nz = st.x, st.y, st.z_cur
             de = 0.0
             has_e = False
             has_xy_tok = False
+            abs_xy = st.abs_xy
+            abs_e = st.abs_e
             for tok in parts[1:]:
                 t0 = tok[0]
                 if t0 == "X":
                     v = float(tok[1:])
-                    nx = v if abs_xy else x + v
+                    nx = v if abs_xy else st.x + v
                     has_xy_tok = True
                 elif t0 == "Y":
                     v = float(tok[1:])
-                    ny = v if abs_xy else y + v
+                    ny = v if abs_xy else st.y + v
                     has_xy_tok = True
                 elif t0 == "Z":
                     v = float(tok[1:])
-                    nz = v if abs_xy else z_cur + v
+                    nz = v if abs_xy else st.z_cur + v
                 elif t0 == "E":
-                    ev = float(tok[1:])
-                    de = (ev - last_e) if abs_e else ev
-                    last_e = ev if abs_e else (last_e + ev)
+                    ev_val = float(tok[1:])
+                    de = (ev_val - st.last_e) if abs_e else ev_val
+                    st.last_e = ev_val if abs_e else (st.last_e + ev_val)
                     has_e = True
                 elif t0 == "F":
-                    speed = float(tok[1:]) / 60.0
-            if layer_num > 0 and have_xy and has_xy_tok:
-                dx, dy = nx - x, ny - y
+                    st.speed = float(tok[1:]) / 60.0
+            if st.layer_num > 0 and st.have_xy and has_xy_tok:
+                dx, dy = nx - st.x, ny - st.y
                 if dx * dx + dy * dy > 1e-8:
                     ld = cur_layer()
                     if has_e and de > 1e-7:
-                        dz = nz - z_cur
+                        dz = nz - st.z_cur
                         seg_l = math.hypot(dx, dy)
-                        flow = (de * FILAMENT_AREA_MM2 * speed / seg_l) if seg_l > 1e-5 else 0.0
-                        ld["segs"].append((x, y, nx, ny, line_w, speed, feat, obj_label, fil, dz, flow, nozzle_temp, fan_pct, nz))
-                        if feat not in NON_MODEL_FEATURES and (not ld["filaments"] or ld["filaments"][-1] != fil):
-                            if fil not in ld["filaments"]:
-                                ld["filaments"].append(fil)
+                        flow = (de * FILAMENT_AREA_MM2 * st.speed / seg_l) if seg_l > 1e-5 else 0.0
+                        ld["segs"].append((st.x, st.y, nx, ny, st.line_w, st.speed, st.feat, obj_label, st.fil, dz, flow, st.nozzle_temp, st.fan_pct, nz))
+                        if st.feat not in NON_MODEL_FEATURES and (not ld["filaments"] or ld["filaments"][-1] != st.fil):
+                            if st.fil not in ld["filaments"]:
+                                ld["filaments"].append(st.fil)
                     else:
-                        ld["travels"].append((x, y, nx, ny))
+                        ld["travels"].append((st.x, st.y, nx, ny))
             if has_xy_tok:
-                x, y, have_xy = nx, ny, True
-            z_cur = nz
+                st.x, st.y, st.have_xy = nx, ny, True
+            st.z_cur = nz
         elif cmd == "G2" or cmd == "G3":
-            nx, ny, nz = x, y, z_cur
+            nx, ny, nz = st.x, st.y, st.z_cur
             i_off = j_off = 0.0
             de = 0.0
             has_e = False
+            abs_xy = st.abs_xy
+            abs_e = st.abs_e
             for tok in parts[1:]:
                 t0 = tok[0]
                 if t0 == "X":
                     v = float(tok[1:])
-                    nx = v if abs_xy else x + v
+                    nx = v if abs_xy else st.x + v
                 elif t0 == "Y":
                     v = float(tok[1:])
-                    ny = v if abs_xy else y + v
+                    ny = v if abs_xy else st.y + v
                 elif t0 == "Z":
                     v = float(tok[1:])
-                    nz = v if abs_xy else z_cur + v
+                    nz = v if abs_xy else st.z_cur + v
                 elif t0 == "I":
                     i_off = float(tok[1:])
                 elif t0 == "J":
                     j_off = float(tok[1:])
                 elif t0 == "E":
-                    ev = float(tok[1:])
-                    de = (ev - last_e) if abs_e else ev
-                    last_e = ev if abs_e else (last_e + ev)
+                    ev_val = float(tok[1:])
+                    de = (ev_val - st.last_e) if abs_e else ev_val
+                    st.last_e = ev_val if abs_e else (st.last_e + ev_val)
                     has_e = True
                 elif t0 == "F":
-                    speed = float(tok[1:]) / 60.0
-            if layer_num > 0 and have_xy and has_e and de > 1e-7:
-                pts = _linearize_arc(cmd, x, y, nx, ny, i_off, j_off)
+                    st.speed = float(tok[1:]) / 60.0
+            if st.layer_num > 0 and st.have_xy and has_e and de > 1e-7:
+                pts = _linearize_arc(cmd, st.x, st.y, nx, ny, i_off, j_off)
                 ld = cur_layer()
-                dz_step = (nz - z_cur) / len(pts)
-                px, py = x, y
+                dz_step = (nz - st.z_cur) / len(pts)
+                px, py = st.x, st.y
                 arc_len = 0.0
                 for qx, qy in pts:
                     arc_len += math.hypot(qx - px, qy - py)
                     px, py = qx, qy
-                flow = (de * FILAMENT_AREA_MM2 * speed / arc_len) if arc_len > 1e-5 else 0.0
-                px, py = x, y
+                flow = (de * FILAMENT_AREA_MM2 * st.speed / arc_len) if arc_len > 1e-5 else 0.0
+                px, py = st.x, st.y
                 for k_pt, (qx, qy) in enumerate(pts, 1):
-                    ld["segs"].append((px, py, qx, qy, line_w, speed, feat, obj_label, fil, dz_step, flow, nozzle_temp, fan_pct, z_cur + dz_step * k_pt))
+                    ld["segs"].append((px, py, qx, qy, st.line_w, st.speed, st.feat, obj_label, st.fil, dz_step, flow, st.nozzle_temp, st.fan_pct, st.z_cur + dz_step * k_pt))
                     px, py = qx, qy
-                if feat not in NON_MODEL_FEATURES and fil not in ld["filaments"]:
-                    ld["filaments"].append(fil)
-            x, y, have_xy = nx, ny, True
-            z_cur = nz
-        elif cmd in ("M104", "M109"):
-            for tok in parts[1:]:
-                if tok.startswith("S") and len(tok) > 1:
-                    try:
-                        tv = float(tok[1:])
-                        if tv > 0:
-                            nozzle_temp = tv
-                    except ValueError:
-                        pass
-        elif cmd == "M106":
-            p_idx = 1
-            s_val = None
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-                elif tok.startswith("S") and len(tok) > 1:
-                    try:
-                        s_val = float(tok[1:])
-                    except ValueError:
-                        pass
-            if p_idx == 1 and s_val is not None:
-                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
-        elif cmd == "M107":
-            p_idx = 1
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-            if p_idx == 1:
-                fan_pct = 0.0
-        elif cmd == "M82":
-            abs_e = True
-        elif cmd == "M83":
-            abs_e = False
-        elif cmd == "G90":
-            abs_xy = True
-        elif cmd == "G91":
-            abs_xy = False
-        elif cmd == "G92":
-            for tok in parts[1:]:
-                if tok.startswith("E"):
-                    last_e = float(tok[1:])
-        elif cmd == "M620":
-            for tok in parts[1:]:
-                m = re.fullmatch(r"S(\d+)[A-Za-z]?", tok)
-                if m:
-                    idx = int(m.group(1))
-                    if idx < 254:
-                        fil = idx
-        elif cmd.startswith("T") and cmd[1:].isdigit():
-            idx = int(cmd[1:])
-            if idx < 254:
-                fil = idx
-        elif cmd == "M204":
-            for tok in parts[1:]:
-                if tok.startswith(("S", "P")):
-                    try:
-                        max_accel = max(max_accel, float(tok[1:]))
-                    except ValueError:
-                        pass
+                if st.feat not in NON_MODEL_FEATURES and st.fil not in ld["filaments"]:
+                    ld["filaments"].append(st.fil)
+            st.x, st.y, st.have_xy = nx, ny, True
+            st.z_cur = nz
         elif cmd == "M900":
-            m900_events.append((layer_num, code))
+            m900_events.append((st.layer_num, code))
+        else:
+            st.apply_modal_cmd(cmd, parts)
 
     # Build global bbox over model extrusions
     xs0 = []
@@ -523,65 +621,41 @@ def parse(path, plate=None):
         "layer_nums": sorted(layers),
         "objects": sorted(objects),
         "bbox": bbox,
-        "max_accel": max_accel,
+        "max_accel": st.max_accel,
         "m900_events": m900_events,
     }
 
 
 def build_layer_gcode_index(path, plate=None):
     """Build a lightweight line-span index of raw G-code per layer for fast on-demand G-code stepping."""
-    gcode_text, _, _, _, pid = _read_3mf_or_gcode(path, plate=plate)
+    gcode_text, cfg, _, _, pid = _read_3mf_or_gcode(path, plate=plate)
     all_lines = gcode_text.splitlines()
     spans = {}  # layer_num -> (start_idx, end_idx_excl, init_state)
-    layer_num = 0
     cur_start = None
-    abs_xy = True
-    abs_e = False
-    last_e = 0.0
-    x = y = z_cur = 0.0
-    have_xy = False
-    feat = ""
-    speed = 0.0
-    line_w = 0.42
-    accel = 0.0
-    nozzle_temp = 0.0
-    bed_temp = 0.0
-    fan_pct = 0.0
-    retracted = False
-    fil = 0
+    st = GcodeModalState(nozzle_temp=_seed_nozzle_temp(cfg), speed=0.0)
+    span_init = st.snapshot()
 
     def close_span(end_idx):
-        if layer_num > 0 and cur_start is not None and layer_num not in spans:
-            spans[layer_num] = (cur_start, end_idx, span_init)
+        if st.layer_num > 0 and cur_start is not None and st.layer_num not in spans:
+            spans[st.layer_num] = (cur_start, end_idx, span_init)
 
-    span_init = (0.0, 0.0, 0.0, False, True, False, 0.0, "", 0.0, 0.42, 0.0, 0.0, 0.0, 0.0, False, 0)
     for i, raw in enumerate(all_lines):
-        if raw.startswith("; CHANGE_LAYER"):
-            close_span(i)
-            layer_num += 1
-            cur_start = i
-            span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil)
+        if not raw:
             continue
-        if raw.startswith("; Z_HEIGHT:"):
-            try:
-                z_cur = float(raw.split(":", 1)[1].strip())
-            except ValueError:
-                pass
-            if layer_num == 0:
-                layer_num = 1
+        if raw[0] == ";":
+            if raw.startswith("; CHANGE_LAYER"):
+                close_span(i)
+                st.apply_comment(raw)
                 cur_start = i
-                span_init = (x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat, speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil)
-            continue
-        if raw.startswith("; FEATURE:"):
-            feat = raw.split(":", 1)[1].strip()
-            continue
-        if raw.startswith("; LINE_WIDTH:"):
-            try:
-                line_w = float(raw.split(":", 1)[1].strip())
-            except ValueError:
-                pass
-            continue
-        if not raw or raw[0] == ";":
+                span_init = st.snapshot()
+            elif raw.startswith("; Z_HEIGHT:"):
+                st.apply_comment(raw)
+                if st.layer_num == 0:
+                    st.layer_num = 1
+                    cur_start = i
+                    span_init = st.snapshot()
+            else:
+                st.apply_comment(raw)
             continue
         code = raw.split(";", 1)[0].strip() if ";" in raw else raw.strip()
         if not code:
@@ -589,108 +663,38 @@ def build_layer_gcode_index(path, plate=None):
         parts = code.split()
         cmd = parts[0]
         if cmd in ("G0", "G1", "G2", "G3"):
+            abs_xy = st.abs_xy
+            abs_e = st.abs_e
             for tok in parts[1:]:
                 if len(tok) < 2:
                     continue
                 t0 = tok[0]
                 if t0 == "X":
                     v = float(tok[1:])
-                    x = v if abs_xy else (x + v)
-                    have_xy = True
+                    st.x = v if abs_xy else (st.x + v)
+                    st.have_xy = True
                 elif t0 == "Y":
                     v = float(tok[1:])
-                    y = v if abs_xy else (y + v)
-                    have_xy = True
+                    st.y = v if abs_xy else (st.y + v)
+                    st.have_xy = True
                 elif t0 == "Z":
                     v = float(tok[1:])
-                    z_cur = v if abs_xy else (z_cur + v)
+                    st.z_cur = v if abs_xy else (st.z_cur + v)
                 elif t0 == "E":
-                    ev = float(tok[1:])
-                    de_idx = (ev - last_e) if abs_e else ev
+                    ev_val = float(tok[1:])
+                    de_idx = (ev_val - st.last_e) if abs_e else ev_val
                     if de_idx < -1e-6:
-                        retracted = True
+                        st.retracted = True
                     elif de_idx > 1e-6:
-                        retracted = False
-                    last_e = ev if abs_e else (last_e + ev)
+                        st.retracted = False
+                    st.last_e = ev_val if abs_e else (st.last_e + ev_val)
                 elif t0 == "F":
                     try:
-                        speed = float(tok[1:]) / 60.0
+                        st.speed = float(tok[1:]) / 60.0
                     except ValueError:
                         pass
-        elif cmd == "M204":
-            for tok in parts[1:]:
-                if len(tok) > 1 and tok[0] in ("S", "P"):
-                    try:
-                        accel = float(tok[1:])
-                    except ValueError:
-                        pass
-        elif cmd in ("M104", "M109"):
-            for tok in parts[1:]:
-                if tok.startswith("S") and len(tok) > 1:
-                    try:
-                        tv = float(tok[1:])
-                        if tv > 0:
-                            nozzle_temp = tv
-                    except ValueError:
-                        pass
-        elif cmd in ("M140", "M190"):
-            for tok in parts[1:]:
-                if tok.startswith("S") and len(tok) > 1:
-                    try:
-                        tv = float(tok[1:])
-                        if tv > 0:
-                            bed_temp = tv
-                    except ValueError:
-                        pass
-        elif cmd == "M106":
-            p_idx = 1
-            s_val = None
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-                elif tok.startswith("S") and len(tok) > 1:
-                    try:
-                        s_val = float(tok[1:])
-                    except ValueError:
-                        pass
-            if p_idx == 1 and s_val is not None:
-                fan_pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
-        elif cmd == "M107":
-            p_idx = 1
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-            if p_idx == 1:
-                fan_pct = 0.0
-        elif cmd == "M82":
-            abs_e = True
-        elif cmd == "M83":
-            abs_e = False
-        elif cmd == "G90":
-            abs_xy = True
-        elif cmd == "G91":
-            abs_xy = False
-        elif cmd == "G92":
-            for tok in parts[1:]:
-                if tok.startswith("E"):
-                    last_e = float(tok[1:])
-        elif cmd == "M620":
-            for tok in parts[1:]:
-                m = re.fullmatch(r"S(\d+)[A-Za-z]?", tok)
-                if m:
-                    fidx = int(m.group(1))
-                    if fidx < 254:
-                        fil = fidx
-        elif cmd.startswith("T") and cmd[1:].isdigit():
-            fidx = int(cmd[1:])
-            if fidx < 254:
-                fil = fidx
+        else:
+            st.apply_modal_cmd(cmd, parts)
     close_span(len(all_lines))
     return {"plate": pid, "lines": all_lines, "spans": spans}
 
@@ -711,12 +715,8 @@ def extract_layer_gcode(gcode_index, target_layer):
     if not span:
         return {"layer": target_layer, "seg_count": 0, "lines": []}
     start_i, end_i, init_st = span
-    (
-        x, y, z_cur, have_xy, abs_xy, abs_e, last_e, feat,
-        speed, line_w, accel, nozzle_temp, bed_temp, fan_pct, retracted, fil,
-    ) = init_st
+    st = GcodeModalState.from_snapshot(init_st)
     seg_idx = 0
-    skip_feats = ("Custom",)
     in_wipe = False
     in_ams_swap = False
     last_flow = 0.0
@@ -724,12 +724,12 @@ def extract_layer_gcode(gcode_index, target_layer):
 
     def snap(fl=None):
         return [
-            round(speed, 1),
+            round(st.speed, 1),
             round(last_flow if fl is None else fl, 1),
-            round(line_w, 2),
-            round(nozzle_temp, 0),
-            round(fan_pct, 0),
-            round(accel, 0),
+            round(st.line_w, 2),
+            round(st.nozzle_temp, 0),
+            round(st.fan_pct, 0),
+            round(st.accel, 0),
         ]
 
     for i in range(start_i, end_i):
@@ -742,27 +742,21 @@ def extract_layer_gcode(gcode_index, target_layer):
             plain = ""
             sub = ""
             changed = []
-            if raw.startswith("; FEATURE:"):
-                feat = raw.split(":", 1)[1].strip()
+            old_w = st.line_w
+            ev = st.apply_comment(raw)
+            if ev == "feature":
                 kind = "feature"
                 tag = "feature"
-                plain = "Start %s" % feat
-            elif raw.startswith("; LINE_WIDTH:"):
-                try:
-                    nw = float(raw.split(":", 1)[1].strip())
-                    if abs(nw - line_w) > 1e-3:
-                        changed.append("width")
-                    line_w = nw
-                    tag = "width"
-                    plain = "Line width → %.2f mm" % line_w
-                except ValueError:
-                    pass
-            elif raw.startswith("; Z_HEIGHT:"):
-                try:
-                    z_cur = float(raw.split(":", 1)[1].strip())
-                    plain = "Layer height Z = %.2f mm" % z_cur
-                except ValueError:
-                    pass
+                plain = "Start %s" % st.feat
+            elif ev == "line_width":
+                if abs(st.line_w - old_w) > 1e-3:
+                    changed.append("width")
+                tag = "width"
+                plain = "Line width → %.2f mm" % st.line_w
+            elif ev == "z_height":
+                plain = "Layer height Z = %.2f mm" % st.z_cur
+            elif ev == "change_layer":
+                plain = "Begin Layer %d" % target_layer
             elif raw.startswith("; WIPE_START"):
                 in_wipe = True
                 tag = "wipe"
@@ -772,14 +766,12 @@ def extract_layer_gcode(gcode_index, target_layer):
                 in_wipe = False
                 tag = "wipe"
                 plain = "Finish nozzle wipe"
-            elif raw.startswith("; CHANGE_LAYER"):
-                plain = "Begin Layer %d" % target_layer
             out.append({
-                "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat,
+                "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": st.feat,
                 "tag": tag, "plain": plain, "sub": sub, "len": 0.0, "dz": 0.0,
                 "st": snap(), "changed": changed,
-                "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
-                "ret": 1 if retracted else 0, "fil": fil,
+                "pos": [round(st.x, 3), round(st.y, 3), round(st.z_cur, 3)] if st.have_xy else None,
+                "ret": 1 if st.retracted else 0, "fil": st.fil,
             })
             continue
 
@@ -798,7 +790,7 @@ def extract_layer_gcode(gcode_index, target_layer):
         changed = []
 
         if cmd in ("G0", "G1"):
-            nx, ny, nz = x, y, z_cur
+            nx, ny, nz = st.x, st.y, st.z_cur
             de = 0.0
             has_e = False
             moved = False
@@ -813,53 +805,53 @@ def extract_layer_gcode(gcode_index, target_layer):
                 except ValueError:
                     continue
                 if t0 == "X":
-                    nx = val if abs_xy else (x + val)
+                    nx = val if st.abs_xy else (st.x + val)
                     moved = True
                 elif t0 == "Y":
-                    ny = val if abs_xy else (y + val)
+                    ny = val if st.abs_xy else (st.y + val)
                     moved = True
                 elif t0 == "Z":
-                    nz = val if abs_xy else (z_cur + val)
+                    nz = val if st.abs_xy else (st.z_cur + val)
                     has_z = True
                 elif t0 == "E":
-                    de = (val - last_e) if abs_e else val
-                    last_e = val if abs_e else (last_e + val)
+                    de = (val - st.last_e) if st.abs_e else val
+                    st.last_e = val if st.abs_e else (st.last_e + val)
                     has_e = True
                 elif t0 == "F":
                     new_sp = val / 60.0
-                    if abs(new_sp - speed) >= 1.0:
+                    if abs(new_sp - st.speed) >= 1.0:
                         changed.append("speed")
-                    speed = new_sp
+                    st.speed = new_sp
                     has_f = True
-            dz = nz - z_cur if has_z else 0.0
-            seg_len = math.hypot(nx - x, ny - y) if (have_xy and moved) else 0.0
+            dz = nz - st.z_cur if has_z else 0.0
+            seg_len = math.hypot(nx - st.x, ny - st.y) if (st.have_xy and moved) else 0.0
 
-            if have_xy and moved and seg_len > 1e-4:
+            if st.have_xy and moved and seg_len > 1e-4:
                 if has_e and de > 1e-7:
                     kind = "extrude"
-                    retracted = False
-                    if feat not in skip_feats:
+                    st.retracted = False
+                    if st.feat not in VIEW_SKIP_FEATURES:
                         seg_idx += 1
-                    flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
+                    flow_here = (de * FILAMENT_AREA_MM2 * st.speed / seg_len) if seg_len > 1e-5 else 0.0
                     last_flow = flow_here
                     if abs(dz) > 1e-4:
                         tag = "scarf"
                         plain = "Scarf ramp %s · %.2f mm" % ("up" if dz > 0 else "down", seg_len)
-                        sub = "%+.3f mm Z · %.1f mm³/s · %.0f mm/s" % (dz, flow_here, speed)
+                        sub = "%+.3f mm Z · %.1f mm³/s · %.0f mm/s" % (dz, flow_here, st.speed)
                     else:
                         tag = "extrude"
-                        plain = "Print %s · %.2f mm" % (feat or "bead", seg_len)
-                        sub = "%.0f mm/s · %.1f mm³/s · %.2f mm wide" % (speed, flow_here, line_w)
+                        plain = "Print %s · %.2f mm" % (st.feat or "bead", seg_len)
+                        sub = "%.0f mm/s · %.1f mm³/s · %.2f mm wide" % (st.speed, flow_here, st.line_w)
                 elif has_e and de < -1e-6:
                     kind = "travel"
-                    retracted = True
+                    st.retracted = True
                     tag = "wipe" if in_wipe else "retract"
                     plain = "Wipe & retract %.2f mm" % abs(de) if in_wipe else "Retract %.2f mm while moving" % abs(de)
                     sub = "%.1f mm wipe · prevents stringing" % seg_len
                 else:
                     kind = "travel"
                     if dz > 0.05:
-                        retracted = True
+                        st.retracted = True
                         tag = "zhop"
                         plain = "Z-hop +%.2f mm & travel %.1f mm" % (dz, seg_len)
                         sub = "no extrusion · clears printed walls"
@@ -868,7 +860,7 @@ def extract_layer_gcode(gcode_index, target_layer):
                         plain = "Step over %.2f mm" % seg_len
                         sub = "no extrusion · align next line"
                     else:
-                        retracted = True
+                        st.retracted = True
                         if in_ams_swap or (nx <= 10.0 and ny <= 20.0) or ny >= 245.0:
                             tag = "ams"
                             if nx <= 10.0 and ny <= 20.0:
@@ -879,19 +871,19 @@ def extract_layer_gcode(gcode_index, target_layer):
                                 sub = "purge chute / silicone wiper · %.1f mm" % seg_len
                             else:
                                 plain = "AMS swap move · %.1f mm" % seg_len
-                                sub = "retracted · %.0f mm/s" % speed
+                                sub = "retracted · %.0f mm/s" % st.speed
                         else:
                             tag = "travel"
                             plain = "Travel %.1f mm" % seg_len
-                            sub = "no extrusion · %.0f mm/s" % speed
+                            sub = "no extrusion · %.0f mm/s" % st.speed
             elif has_e and abs(de) > 1e-6:
                 if de < 0:
-                    retracted = True
+                    st.retracted = True
                     tag = "ams" if in_ams_swap else "retract"
                     plain = "Unload / retract %.2f mm" % abs(de) if in_ams_swap else "Retract filament %.2f mm" % abs(de)
                     sub = "pull plastic back before travel"
                 else:
-                    retracted = False
+                    st.retracted = False
                     if in_ams_swap and ny >= 245.0:
                         tag = "ams"
                         plain = "Purge filament +%.1f mm into chute" % de
@@ -903,20 +895,20 @@ def extract_layer_gcode(gcode_index, target_layer):
             elif has_z and abs(dz) > 1e-4:
                 tag = "zhop"
                 if dz > 0:
-                    retracted = True
+                    st.retracted = True
                     plain = "Lift nozzle +%.2f mm (Z-hop)" % dz
                     sub = "to Z %.2f mm" % nz
                 else:
                     plain = "Lower nozzle to Z %.2f mm" % nz
             elif has_f:
                 tag = "speed"
-                plain = "Set speed → %.0f mm/s" % speed
+                plain = "Set speed → %.0f mm/s" % st.speed
                 sub = "applies to following moves"
-            x, y, have_xy = nx, ny, (have_xy or moved)
-            z_cur = nz
+            st.x, st.y, st.have_xy = nx, ny, (st.have_xy or moved)
+            st.z_cur = nz
 
         elif cmd in ("G2", "G3"):
-            nx, ny, nz = x, y, z_cur
+            nx, ny, nz = st.x, st.y, st.z_cur
             i_off = j_off = 0.0
             de = 0.0
             has_e = False
@@ -930,200 +922,133 @@ def extract_layer_gcode(gcode_index, target_layer):
                 except ValueError:
                     continue
                 if t0 == "X":
-                    nx = val if abs_xy else (x + val)
+                    nx = val if st.abs_xy else (st.x + val)
                 elif t0 == "Y":
-                    ny = val if abs_xy else (y + val)
+                    ny = val if st.abs_xy else (st.y + val)
                 elif t0 == "Z":
-                    nz = val if abs_xy else (z_cur + val)
+                    nz = val if st.abs_xy else (st.z_cur + val)
                     has_z = True
                 elif t0 == "I":
                     i_off = val
                 elif t0 == "J":
                     j_off = val
                 elif t0 == "E":
-                    de = (val - last_e) if abs_e else val
-                    last_e = val if abs_e else (last_e + val)
+                    de = (val - st.last_e) if st.abs_e else val
+                    st.last_e = val if st.abs_e else (st.last_e + val)
                     has_e = True
                 elif t0 == "F":
                     new_sp = val / 60.0
-                    if abs(new_sp - speed) >= 1.0:
+                    if abs(new_sp - st.speed) >= 1.0:
                         changed.append("speed")
-                    speed = new_sp
-            dz = nz - z_cur if has_z else 0.0
-            pts = _linearize_arc(cmd, x, y, nx, ny, i_off, j_off)
+                    st.speed = new_sp
+            dz = nz - st.z_cur if has_z else 0.0
+            pts = _linearize_arc(cmd, st.x, st.y, nx, ny, i_off, j_off)
             if pts:
-                px, py = x, y
+                px, py = st.x, st.y
                 for ax, ay in pts:
                     seg_len += math.hypot(ax - px, ay - py)
                     px, py = ax, ay
-            if have_xy and has_e and de > 1e-7:
+            if st.have_xy and has_e and de > 1e-7:
                 kind = "extrude"
-                retracted = False
-                if feat not in skip_feats:
+                st.retracted = False
+                if st.feat not in VIEW_SKIP_FEATURES:
                     seg_idx += len(pts)
-                flow_here = (de * FILAMENT_AREA_MM2 * speed / seg_len) if seg_len > 1e-5 else 0.0
+                flow_here = (de * FILAMENT_AREA_MM2 * st.speed / seg_len) if seg_len > 1e-5 else 0.0
                 last_flow = flow_here
                 tag = "scarf" if abs(dz) > 1e-4 else "extrude"
-                plain = "Print curved %s · %.2f mm" % (feat or "arc", seg_len)
-                sub = "%s arc · %.0f mm/s · %.1f mm³/s" % ("CW" if cmd == "G2" else "CCW", speed, flow_here)
+                plain = "Print curved %s · %.2f mm" % (st.feat or "arc", seg_len)
+                sub = "%s arc · %.0f mm/s · %.1f mm³/s" % ("CW" if cmd == "G2" else "CCW", st.speed, flow_here)
             else:
                 kind = "travel"
-                retracted = True
+                st.retracted = True
                 tag = "travel"
                 plain = "Curved travel · %.1f mm" % seg_len
-            x, y, have_xy = nx, ny, True
-            z_cur = nz
+            st.x, st.y, st.have_xy = nx, ny, True
+            st.z_cur = nz
 
-        elif cmd == "M204":
-            for tok in parts[1:]:
-                if len(tok) > 1 and tok[0] in ("S", "P"):
-                    try:
-                        na = float(tok[1:])
-                        if abs(na - accel) >= 50:
-                            changed.append("accel")
-                        accel = na
-                    except ValueError:
-                        pass
-            tag = "accel"
-            feel = _accel_feel(accel)
-            plain = "Acceleration → %s mm/s²" % ("{:,}".format(int(round(accel))))
-            sub = ("%s cornering" % feel) if feel else ""
-
-        elif cmd in ("M104", "M109"):
-            tv = None
-            for tok in parts[1:]:
-                if tok.startswith("S") and len(tok) > 1:
-                    try:
-                        tv = float(tok[1:])
-                    except ValueError:
-                        pass
-            if tv is not None and tv > 0:
-                if abs(tv - nozzle_temp) >= 0.5:
-                    changed.append("temp")
-                nozzle_temp = tv
-                tag = "temp"
-                plain = ("Wait for nozzle → %.0f °C" if cmd == "M109" else "Nozzle temp → %.0f °C") % tv
-
-        elif cmd in ("M140", "M190"):
-            tv = None
-            for tok in parts[1:]:
-                if tok.startswith("S") and len(tok) > 1:
-                    try:
-                        tv = float(tok[1:])
-                    except ValueError:
-                        pass
-            if tv is not None and tv > 0:
-                bed_temp = tv
-                tag = "temp"
-                plain = ("Wait for bed → %.0f °C" if cmd == "M190" else "Bed temp → %.0f °C") % tv
-
-        elif cmd == "M106":
-            p_idx = 1
-            s_val = None
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-                elif tok.startswith("S") and len(tok) > 1:
-                    try:
-                        s_val = float(tok[1:])
-                    except ValueError:
-                        pass
-            if s_val is not None:
-                pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
-                fan_names = {1: "Part fan", 2: "Aux fan", 3: "Chamber fan"}
-                fname = fan_names.get(p_idx, "Fan P%d" % p_idx)
-                if p_idx == 1:
-                    if abs(pct - fan_pct) >= 1.0:
-                        changed.append("fan")
-                    fan_pct = pct
-                tag = "fan"
-                plain = "%s → %.0f%%" % (fname, pct)
-                sub = "cooling freshly printed plastic" if pct > 0 else "cooling off"
-
-        elif cmd == "M107":
-            p_idx = 1
-            for tok in parts[1:]:
-                if tok.startswith("P") and len(tok) > 1:
-                    try:
-                        p_idx = int(tok[1:])
-                    except ValueError:
-                        pass
-            if p_idx == 1:
-                if fan_pct > 0:
-                    changed.append("fan")
-                fan_pct = 0.0
-            tag = "fan"
-            plain = "Part cooling fan → Off" if p_idx == 1 else "Fan P%d → Off" % p_idx
-
-        elif cmd == "M620":
-            in_ams_swap = True
-            tag = "ams"
-            new_fil = None
-            for tok in parts[1:]:
-                m = re.fullmatch(r"S(\d+)[A-Za-z]?", tok)
-                if m:
-                    fidx = int(m.group(1))
-                    if fidx < 254:
-                        new_fil = fidx
-            if new_fil is not None:
-                if new_fil != fil:
-                    changed.append("fil")
-                fil = new_fil
-                plain = "AMS swap → Filament #%d" % (fil + 1)
-                sub = "cut, unload, load new spool & flush"
-            else:
-                plain = "AMS filament swap"
-        elif cmd == "M621":
-            in_ams_swap = False
-            tag = "ams"
-            plain = "Finish AMS swap → Filament #%d" % (fil + 1)
-            sub = "new color ready for prime tower"
-        elif cmd.startswith("T") and cmd[1:].isdigit():
-            fidx = int(cmd[1:])
-            if fidx < 254:
-                if fidx != fil:
-                    changed.append("fil")
-                fil = fidx
-                tag = "ams"
-                plain = "Select Filament #%d (%s)" % (fil + 1, cmd)
-                sub = "active tool / AMS slot"
-        elif cmd == "M900":
-            tag = "meta"
-            plain = "Pressure advance calibration"
-            sub = "tunes corner flow consistency"
-        elif cmd == "M82":
-            abs_e = True
-            plain = "Extruder absolute mode"
-        elif cmd == "M83":
-            abs_e = False
-            plain = "Extruder relative mode"
-        elif cmd == "G90":
-            abs_xy = True
-            plain = "Absolute positioning"
-        elif cmd == "G91":
-            abs_xy = False
-            plain = "Relative positioning"
-        elif cmd == "G92":
-            for tok in parts[1:]:
-                if tok.startswith("E"):
-                    try:
-                        last_e = float(tok[1:])
-                    except ValueError:
-                        pass
-            plain = "Reset extruder counter"
         else:
-            plain = code
+            old_accel, old_nt, old_fan, old_fil = st.accel, st.nozzle_temp, st.fan_pct, st.fil
+            handled, info = st.apply_modal_cmd(cmd, parts)
+            if cmd == "M204":
+                if abs(st.accel - old_accel) >= 50:
+                    changed.append("accel")
+                tag = "accel"
+                feel = _accel_feel(st.accel)
+                plain = "Acceleration → %s mm/s²" % ("{:,}".format(int(round(st.accel))))
+                sub = ("%s cornering" % feel) if feel else ""
+            elif cmd in ("M104", "M109"):
+                if info is not None and info > 0:
+                    if abs(info - old_nt) >= 0.5:
+                        changed.append("temp")
+                    tag = "temp"
+                    plain = ("Wait for nozzle → %.0f °C" if cmd == "M109" else "Nozzle temp → %.0f °C") % info
+            elif cmd in ("M140", "M190"):
+                if info is not None and info > 0:
+                    tag = "temp"
+                    plain = ("Wait for bed → %.0f °C" if cmd == "M190" else "Bed temp → %.0f °C") % info
+            elif cmd == "M106":
+                p_idx, s_val = info
+                if s_val is not None:
+                    pct = max(0.0, min(100.0, (s_val / 255.0) * 100.0))
+                    fan_names = {1: "Part fan", 2: "Aux fan", 3: "Chamber fan"}
+                    fname = fan_names.get(p_idx, "Fan P%d" % p_idx)
+                    if p_idx == 1 and abs(st.fan_pct - old_fan) >= 1.0:
+                        changed.append("fan")
+                    tag = "fan"
+                    plain = "%s → %.0f%%" % (fname, pct)
+                    sub = "cooling freshly printed plastic" if pct > 0 else "cooling off"
+            elif cmd == "M107":
+                p_idx = info
+                if p_idx == 1 and old_fan > 0:
+                    changed.append("fan")
+                tag = "fan"
+                plain = "Part cooling fan → Off" if p_idx == 1 else "Fan P%d → Off" % p_idx
+            elif cmd == "M620":
+                in_ams_swap = True
+                tag = "ams"
+                if info is not None:
+                    if info != old_fil:
+                        changed.append("fil")
+                    plain = "AMS swap → Filament #%d" % (st.fil + 1)
+                    sub = "cut, unload, load new spool & flush"
+                else:
+                    plain = "AMS filament swap"
+            elif cmd == "M621":
+                in_ams_swap = False
+                tag = "ams"
+                plain = "Finish AMS swap → Filament #%d" % (st.fil + 1)
+                sub = "new color ready for prime tower"
+            elif handled and cmd.startswith("T") and cmd[1:].isdigit():
+                if info is not None:
+                    if info != old_fil:
+                        changed.append("fil")
+                    tag = "ams"
+                    plain = "Select Filament #%d (%s)" % (st.fil + 1, cmd)
+                    sub = "active tool / AMS slot"
+            elif cmd == "M900":
+                tag = "meta"
+                plain = "Pressure advance calibration"
+                sub = "tunes corner flow consistency"
+            elif cmd == "M82":
+                plain = "Extruder absolute mode"
+            elif cmd == "M83":
+                plain = "Extruder relative mode"
+            elif cmd == "G90":
+                plain = "Absolute positioning"
+            elif cmd == "G91":
+                plain = "Relative positioning"
+            elif cmd == "G92":
+                plain = "Reset extruder counter"
+            else:
+                plain = code
 
         out.append({
-            "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": feat,
+            "ln": i + 1, "text": raw, "kind": kind, "seg": seg_idx, "feat": st.feat,
             "tag": tag, "plain": plain, "sub": sub,
             "len": round(seg_len, 2), "dz": round(dz, 4),
             "st": snap(flow_here), "changed": changed,
-            "pos": [round(x, 3), round(y, 3), round(z_cur, 3)] if have_xy else None,
-            "ret": 1 if retracted else 0, "fil": fil,
+            "pos": [round(st.x, 3), round(st.y, 3), round(st.z_cur, 3)] if st.have_xy else None,
+            "ret": 1 if st.retracted else 0, "fil": st.fil,
         })
 
     return {"layer": target_layer, "seg_count": seg_idx, "lines": out}
