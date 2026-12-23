@@ -958,189 +958,123 @@ class PlateWorkingSession:
             self._save_history_locked()
             return self.revision
 
-    def undo(self, current_meta=None, defer_disk=False):
-        with self._io_lock:
-            if not self.undo_stack:
-                return {"ok": False, "error": "nothing to undo"}
-            entry = self.undo_stack[-1]
-            kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
-            label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
+    def _apply_history_step(self, is_undo, current_meta=None, defer_disk=False):
+        while True:
+            need_pre_flush = False
+            need_post_flush = False
+            result = None
+            with self._io_lock:
+                src_stack = self.undo_stack if is_undo else self.redo_stack
+                dst_stack = self.redo_stack if is_undo else self.undo_stack
+                if not src_stack:
+                    return {"ok": False, "error": "nothing to undo" if is_undo else "nothing to redo"}
+                entry = src_stack[-1]
+                kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
+                label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
 
-            if kind == "xml":
-                cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
-                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
-                next_overrides = dict(self._dirty_overrides)
-                next_overrides["3D/3dmodel.model"] = mb
-                next_overrides["Metadata/model_settings.config"] = msb
-                next_overrides["Metadata/project_settings.config"] = cfgb
-                next_drops = self._dirty_drops | set(entry.get("drops") or ())
-                if defer_disk:
-                    # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
-                    self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
-                self.undo_stack.pop()
-                self.redo_stack.append({
-                    "kind": "xml",
-                    "label": label,
-                    "model_bytes": cur_mb,
-                    "ms_bytes": cur_msb,
-                    "cfg_bytes": cur_cfgb,
-                    "drops": set(self._dirty_drops),
-                    "geometry_rev": self.geometry_rev,
-                    "meta": current_meta,
-                })
-                self._xml_cache = (mb, msb, cfgb)
-                self._dirty_overrides = next_overrides
-                self._dirty_drops = next_drops
-                self.revision += 1
-                self.layout_rev += 1
-                if defer_disk:
-                    self.save_state = "saving"
+                if kind == "xml":
+                    cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                    mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                    next_overrides = dict(self._dirty_overrides)
+                    next_overrides["3D/3dmodel.model"] = mb
+                    next_overrides["Metadata/model_settings.config"] = msb
+                    next_overrides["Metadata/project_settings.config"] = cfgb
+                    next_drops = self._dirty_drops | set(entry.get("drops") or ())
+                    if defer_disk:
+                        # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
+                        self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
+                    src_stack.pop()
+                    dst_stack.append({
+                        "kind": "xml",
+                        "label": label,
+                        "model_bytes": cur_mb,
+                        "ms_bytes": cur_msb,
+                        "cfg_bytes": cur_cfgb,
+                        "drops": set(self._dirty_drops),
+                        "geometry_rev": self.geometry_rev,
+                        "meta": current_meta,
+                    })
+                    self._xml_cache = (mb, msb, cfgb)
+                    self._dirty_overrides = next_overrides
+                    self._dirty_drops = next_drops
+                    self.revision += 1
+                    self.layout_rev += 1
+                    if defer_disk:
+                        self.save_state = "saving"
+                        self.save_error = None
+                        self._flush_retry_count = 0
+                        self._schedule_flush_locked()
+                    else:
+                        need_post_flush = True
+                    result = {
+                        "ok": True,
+                        "kind": "xml",
+                        "label": label,
+                        "revision": self.revision,
+                        "geometry_rev": self.geometry_rev,
+                        "layout_rev": self.layout_rev,
+                        "restored_meta": entry.get("meta"),
+                        "can_undo": bool(self.undo_stack),
+                        "can_redo": bool(self.redo_stack),
+                    }
+                elif self._dirty_overrides or self._dirty_drops:
+                    # Flush pending XML edits outside self._io_lock before snapshotting working.3mf.
+                    need_pre_flush = True
+                else:
+                    # Structural file-snapshot undo/redo (working.3mf is clean on disk)
+                    if self._flush_timer is not None:
+                        try:
+                            self._flush_timer.cancel()
+                        except Exception:
+                            pass
+                        self._flush_timer = None
+                    self._snap_seq += 1
+                    cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
+                    shutil.copy2(self.working_path, cur_snap)
+                    snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
+                    os.replace(snap_path, self.working_path)
+                    src_stack.pop()
+                    dst_stack.append({
+                        "kind": "file",
+                        "label": label,
+                        "snap": cur_snap,
+                        "geometry_rev": self.geometry_rev,
+                        "meta": current_meta,
+                    })
+                    self._xml_cache = None
+                    self._dirty_overrides.clear()
+                    self._dirty_drops.clear()
+                    self._remove_journal_locked()
+                    self._save_history_locked()
+                    self.save_state = "saved"
                     self.save_error = None
                     self._flush_retry_count = 0
-                    self._schedule_flush_locked()
-                else:
-                    self.flush_to_disk(wait=True)
-                return {
-                    "ok": True,
-                    "kind": "xml",
-                    "label": label,
-                    "revision": self.revision,
-                    "geometry_rev": self.geometry_rev,
-                    "layout_rev": self.layout_rev,
-                    "restored_meta": entry.get("meta"),
-                    "can_undo": bool(self.undo_stack),
-                    "can_redo": bool(self.redo_stack),
-                }
+                    self.revision += 1
+                    self.geometry_rev += 1
+                    self.layout_rev += 1
+                    result = {
+                        "ok": True,
+                        "kind": "file",
+                        "label": label,
+                        "revision": self.revision,
+                        "geometry_rev": self.geometry_rev,
+                        "layout_rev": self.layout_rev,
+                        "restored_meta": entry.get("meta") if isinstance(entry, dict) else None,
+                        "can_undo": bool(self.undo_stack),
+                        "can_redo": bool(self.redo_stack),
+                    }
+            if need_pre_flush:
+                self.flush_to_disk(wait=True)
+                continue
+            if need_post_flush:
+                self.flush_to_disk(wait=True)
+            return result
 
-            # Structural file-snapshot undo
-            self.flush_to_disk(wait=True)
-            self._snap_seq += 1
-            cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
-            shutil.copy2(self.working_path, cur_snap)
-            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
-            os.replace(snap_path, self.working_path)
-            self.undo_stack.pop()
-            self.redo_stack.append({
-                "kind": "file",
-                "label": label,
-                "snap": cur_snap,
-                "geometry_rev": self.geometry_rev,
-                "meta": current_meta,
-            })
-            self._xml_cache = None
-            self._dirty_overrides.clear()
-            self._dirty_drops.clear()
-            self._remove_journal_locked()
-            self._save_history_locked()
-            self.save_state = "saved"
-            self.save_error = None
-            self._flush_retry_count = 0
-            self.revision += 1
-            self.geometry_rev += 1
-            self.layout_rev += 1
-            return {
-                "ok": True,
-                "kind": "file",
-                "label": label,
-                "revision": self.revision,
-                "geometry_rev": self.geometry_rev,
-                "layout_rev": self.layout_rev,
-                "restored_meta": entry.get("meta") if isinstance(entry, dict) else None,
-                "can_undo": bool(self.undo_stack),
-                "can_redo": bool(self.redo_stack),
-            }
+    def undo(self, current_meta=None, defer_disk=False):
+        return self._apply_history_step(True, current_meta=current_meta, defer_disk=defer_disk)
 
     def redo(self, current_meta=None, defer_disk=False):
-        with self._io_lock:
-            if not self.redo_stack:
-                return {"ok": False, "error": "nothing to redo"}
-            entry = self.redo_stack[-1]
-            kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
-            label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
-
-            if kind == "xml":
-                cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
-                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
-                next_overrides = dict(self._dirty_overrides)
-                next_overrides["3D/3dmodel.model"] = mb
-                next_overrides["Metadata/model_settings.config"] = msb
-                next_overrides["Metadata/project_settings.config"] = cfgb
-                next_drops = self._dirty_drops | set(entry.get("drops") or ())
-                if defer_disk:
-                    # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
-                    self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
-                self.redo_stack.pop()
-                self.undo_stack.append({
-                    "kind": "xml",
-                    "label": label,
-                    "model_bytes": cur_mb,
-                    "ms_bytes": cur_msb,
-                    "cfg_bytes": cur_cfgb,
-                    "drops": set(self._dirty_drops),
-                    "geometry_rev": self.geometry_rev,
-                    "meta": current_meta,
-                })
-                self._xml_cache = (mb, msb, cfgb)
-                self._dirty_overrides = next_overrides
-                self._dirty_drops = next_drops
-                self.revision += 1
-                self.layout_rev += 1
-                if defer_disk:
-                    self.save_state = "saving"
-                    self.save_error = None
-                    self._flush_retry_count = 0
-                    self._schedule_flush_locked()
-                else:
-                    self.flush_to_disk(wait=True)
-                return {
-                    "ok": True,
-                    "kind": "xml",
-                    "label": label,
-                    "revision": self.revision,
-                    "geometry_rev": self.geometry_rev,
-                    "layout_rev": self.layout_rev,
-                    "restored_meta": entry.get("meta"),
-                    "can_undo": bool(self.undo_stack),
-                    "can_redo": bool(self.redo_stack),
-                }
-
-            # Structural file-snapshot redo
-            self.flush_to_disk(wait=True)
-            self._snap_seq += 1
-            cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
-            shutil.copy2(self.working_path, cur_snap)
-            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
-            os.replace(snap_path, self.working_path)
-            self.redo_stack.pop()
-            self.undo_stack.append({
-                "kind": "file",
-                "label": label,
-                "snap": cur_snap,
-                "geometry_rev": self.geometry_rev,
-                "meta": current_meta,
-            })
-            self._xml_cache = None
-            self._dirty_overrides.clear()
-            self._dirty_drops.clear()
-            self._remove_journal_locked()
-            self._save_history_locked()
-            self.save_state = "saved"
-            self.save_error = None
-            self._flush_retry_count = 0
-            self.revision += 1
-            self.geometry_rev += 1
-            self.layout_rev += 1
-            return {
-                "ok": True,
-                "kind": "file",
-                "label": label,
-                "revision": self.revision,
-                "geometry_rev": self.geometry_rev,
-                "layout_rev": self.layout_rev,
-                "restored_meta": entry.get("meta") if isinstance(entry, dict) else None,
-                "can_undo": bool(self.undo_stack),
-                "can_redo": bool(self.redo_stack),
-            }
+        return self._apply_history_step(False, current_meta=current_meta, defer_disk=defer_disk)
 
     def _read_xml_state(self):
         with self._io_lock:
