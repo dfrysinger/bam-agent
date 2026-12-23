@@ -1,96 +1,112 @@
 // Realistic procedural 3D Bambu Lab 256×256 spring-steel build plates (Textured PEI, Smooth PEI,
-// Cool Plate SuperTack, Engineering Plate) with authentic pull tab, rear nozzle-wiper tab,
-// silkscreen graphics, PBR micro-grain/brushed bump maps, and smooth dissolve when orbiting underneath.
+// Cool Plate SuperTack, Engineering Plate) matching the real Bambu X1/P1 plate silhouette:
+// - Thin 0.55mm flexible spring-steel sheet
+// - Centered rear nozzle-wiper tab with horizontal cutout slot
+// - Iconic front-right stepped silkscreen lip (HOT SURFACE, material bar, alignment notch)
+// - Vertical left plate title + centered Bambu 4-pane window logo
+// - Zero-lag underside dissolve (permanent transparent shader state -> zero WebGL recompile stutter)
 import * as THREE from 'three';
 
-const PLATE_HALF = 128;         // 256x256 printable area -> [-128, +128]
-const SHEET_HALF = 130.5;       // spring steel sheet extends 2.5mm past printable area
-const CORNER_R = 6.0;
-const FRONT_TAB_D = 12.5;       // front grip pull tab (+Z)
-const BACK_TAB_D = 8.5;         // rear nozzle-wiper tab (-Z)
-const PLATE_TOP_Y = -0.14;      // slightly below y=0 so bottom chamfers / first-layer beads never Z-fight
-const PLATE_THICK = 1.65;
+const PLATE_HALF = 128.0;       // 256x256 printable area -> [-128, +128]
+const SHEET_HALF = 129.0;       // real Bambu sheet outer edge (~258x258mm)
+const CORNER_R = 4.5;
+const FRONT_LIP_D = 9.5;        // wide front-right silkscreen lip extension (+Z)
+const BACK_TAB_D = 8.0;         // rear nozzle-wiper tab extension (-Z)
+const PLATE_TOP_Y = -0.10;      // cleanly below y=0 so first-layer beads & bottom chamfers never Z-fight
+const PLATE_THICK = 0.55;       // authentic thin flexible spring-steel sheet
 
-// Texture UV bounding box covering the entire plate including front & back tabs
+// Texture UV bounding box covering the entire plate including front lip & rear wiper tab
 const UV_X0 = -SHEET_HALF - 1.0;
 const UV_X1 = SHEET_HALF + 1.0;
 const UV_Z0 = -(SHEET_HALF + BACK_TAB_D + 1.0);
-const UV_Z1 = SHEET_HALF + FRONT_TAB_D + 1.0;
+const UV_Z1 = SHEET_HALF + FRONT_LIP_D + 1.0;
 
 const PLATE_PRESETS = {
   'Textured PEI Plate': {
     label: 'Bambu Textured PEI Plate',
-    shortTag: 'PEI',
-    baseColor: '#a68243',
-    edgeTint: '#8e6c32',
-    rimColor: 0x9b8967,
-    underColor: 0x3b352c,
-    roughness: 0.58,
-    metalness: 0.30,
-    bumpScale: 0.42,
+    matsLabel: 'PLA / ABS / PETG / TPU',
+    baseColor: '#c7aa6c',       // authentic champagne-gold PEI (not amber/orange)
+    edgeTint: '#b99c5e',
+    rimColor: 0xb6a174,
+    underColor: 0x5c523e,
+    roughness: 0.48,
+    metalness: 0.36,
+    bumpScale: 0.32,
     textureKind: 'pei_pebble',
-    gridColor: 'rgba(34, 24, 9, 0.22)',
-    majorGridColor: 'rgba(34, 24, 9, 0.36)',
-    borderColor: 'rgba(38, 26, 8, 0.72)',
-    inkColor: 'rgba(34, 23, 8, 0.78)',
-    inkSubtle: 'rgba(34, 23, 8, 0.46)',
+    gridColor: 'rgba(255, 250, 236, 0.08)',
+    majorGridColor: 'rgba(255, 250, 236, 0.15)',
+    borderColor: 'rgba(252, 248, 238, 0.34)',
+    logoColor: 'rgba(252, 248, 238, 0.56)',
+    inkColor: 'rgba(252, 248, 238, 0.88)',
+    inkSubtle: 'rgba(252, 248, 238, 0.62)',
+    lipBarBg: 'rgba(252, 248, 238, 0.44)',
+    lipBarInk: 'rgba(132, 108, 60, 0.92)',
     accentBorder: null,
-    ghostColor: 0xd4ad63,
+    ghostColor: 0xd9be82,
   },
   'High Temp Plate': {
     label: 'Bambu Smooth PEI Plate',
-    shortTag: 'SMOOTH',
+    matsLabel: 'PLA / PETG / ABS / ASA',
     baseColor: '#2a2e36',
-    edgeTint: '#20242b',
-    rimColor: 0x7a818d,
-    underColor: 0x22262d,
-    roughness: 0.34,
-    metalness: 0.16,
-    bumpScale: 0.08,
+    edgeTint: '#21252c',
+    rimColor: 0x868e9b,
+    underColor: 0x242830,
+    roughness: 0.32,
+    metalness: 0.18,
+    bumpScale: 0.06,
     textureKind: 'smooth_satin',
-    gridColor: 'rgba(218, 226, 240, 0.09)',
-    majorGridColor: 'rgba(218, 226, 240, 0.18)',
-    borderColor: 'rgba(218, 226, 240, 0.48)',
-    inkColor: 'rgba(226, 232, 242, 0.74)',
-    inkSubtle: 'rgba(200, 210, 225, 0.42)',
+    gridColor: 'rgba(224, 232, 244, 0.08)',
+    majorGridColor: 'rgba(224, 232, 244, 0.16)',
+    borderColor: 'rgba(224, 232, 244, 0.42)',
+    logoColor: 'rgba(228, 234, 244, 0.32)',
+    inkColor: 'rgba(232, 238, 246, 0.84)',
+    inkSubtle: 'rgba(206, 214, 228, 0.54)',
+    lipBarBg: 'rgba(228, 234, 244, 0.22)',
+    lipBarInk: 'rgba(234, 238, 246, 0.88)',
     accentBorder: null,
     ghostColor: 0x8ea0ba,
   },
   'Supertack Plate': {
     label: 'Bambu Cool Plate SuperTack',
-    shortTag: 'TACK',
-    baseColor: '#2a333f',
-    edgeTint: '#222a34',
-    rimColor: 0x6e7885,
-    underColor: 0x1e252e,
+    matsLabel: 'PLA / PETG',
+    baseColor: '#2b3440',
+    edgeTint: '#232b36',
+    rimColor: 0x768291,
+    underColor: 0x202731,
     roughness: 0.78,
     metalness: 0.08,
-    bumpScale: 0.14,
+    bumpScale: 0.12,
     textureKind: 'matte_fine',
-    gridColor: 'rgba(180, 210, 228, 0.075)',
-    majorGridColor: 'rgba(180, 210, 228, 0.15)',
-    borderColor: 'rgba(56, 186, 206, 0.88)',
-    inkColor: 'rgba(210, 234, 242, 0.78)',
-    inkSubtle: 'rgba(120, 202, 218, 0.55)',
-    accentBorder: '#38bace',
+    gridColor: 'rgba(176, 214, 232, 0.065)',
+    majorGridColor: 'rgba(176, 214, 232, 0.13)',
+    borderColor: 'rgba(56, 188, 210, 0.86)',
+    logoColor: 'rgba(140, 212, 228, 0.30)',
+    inkColor: 'rgba(218, 238, 246, 0.86)',
+    inkSubtle: 'rgba(124, 206, 222, 0.65)',
+    lipBarBg: 'rgba(56, 188, 210, 0.24)',
+    lipBarInk: 'rgba(222, 244, 250, 0.90)',
+    accentBorder: '#38bcd2',
     ghostColor: 0x45c0d4,
   },
   'Engineering Plate': {
     label: 'Bambu Engineering Plate',
-    shortTag: 'ENG',
-    baseColor: '#5d636c',
-    edgeTint: '#4b515a',
-    rimColor: 0x8b929d,
-    underColor: 0x353940,
-    roughness: 0.42,
+    matsLabel: 'ABS / ASA / PA / PC / PETG',
+    baseColor: '#666d76',
+    edgeTint: '#555c65',
+    rimColor: 0x969da8,
+    underColor: 0x3b4048,
+    roughness: 0.40,
     metalness: 0.48,
-    bumpScale: 0.24,
+    bumpScale: 0.20,
     textureKind: 'brushed_steel',
-    gridColor: 'rgba(232, 238, 246, 0.11)',
-    majorGridColor: 'rgba(232, 238, 246, 0.22)',
-    borderColor: 'rgba(232, 238, 246, 0.56)',
-    inkColor: 'rgba(236, 240, 246, 0.82)',
-    inkSubtle: 'rgba(218, 226, 236, 0.48)',
+    gridColor: 'rgba(236, 240, 248, 0.09)',
+    majorGridColor: 'rgba(236, 240, 248, 0.18)',
+    borderColor: 'rgba(236, 240, 248, 0.48)',
+    logoColor: 'rgba(240, 244, 250, 0.38)',
+    inkColor: 'rgba(242, 245, 250, 0.88)',
+    inkSubtle: 'rgba(222, 228, 238, 0.58)',
+    lipBarBg: 'rgba(240, 244, 250, 0.26)',
+    lipBarInk: 'rgba(246, 248, 252, 0.92)',
     accentBorder: null,
     ghostColor: 0x9aa4b2,
   },
@@ -108,33 +124,36 @@ function normalizeBedType(bedType) {
   return 'Textured PEI Plate';
 }
 
-// Build 2D outline of the authentic Bambu Lab P1S/X1C spring-steel plate in (x, y)
-// where shape x = Three.X and shape y = -Three.Z (so after rotateX(-PI/2), y=-130 maps to +Z front door!)
+// Build exact 2D silhouette of the real Bambu Lab X1/P1 256×256 build plate in (x, y)
+// where shape x = Three.X and shape y = -Three.Z (after rotateX(-PI/2): y=-h is +Z front, y=+h is -Z back!)
 function buildBambuPlateShape() {
   const s = new THREE.Shape();
   const h = SHEET_HALF;
   const r = CORNER_R;
-  const ftHalf = 35.0;        // front pull tab half-width at base
-  const ftTipHalf = 27.5;     // front pull tab half-width at tip
-  const ftY = -(h + FRONT_TAB_D);
-  const btHalf = 23.0;        // back wiper tab half-width at base
-  const btTipHalf = 18.0;     // back wiper tab half-width at tip
+
+  // Front-right wide stepped lip (-y => +Z front edge):
+  // Left ~29% stays flush at y=-h; steps out diagonally by FRONT_LIP_D across the right ~71% to front-right corner!
+  const stepX0 = -56.0;
+  const stepX1 = -46.5;
+  const flY = -(h + FRONT_LIP_D);
+
+  // Rear centered nozzle-wiper tab (+y => -Z back edge)
+  const btHalf = 34.0;
+  const btTipHalf = 26.5;
   const btY = h + BACK_TAB_D;
 
-  // Start at front-left after corner arc, go counter-clockwise around the plate
+  // Counter-clockwise starting at front-left after rounded corner
   s.moveTo(-h + r, -h);
 
-  // Front edge (-y => +Z front door) with centered trapezoid grip tab
-  s.lineTo(-ftHalf, -h);
-  s.quadraticCurveTo(-ftHalf + 2.5, -h, -ftTipHalf - 2.0, ftY + 2.2);
-  s.quadraticCurveTo(-ftTipHalf, ftY, -ftTipHalf + 3.0, ftY);
-  s.lineTo(ftTipHalf - 3.0, ftY);
-  s.quadraticCurveTo(ftTipHalf, ftY, ftTipHalf + 2.0, ftY + 2.2);
-  s.quadraticCurveTo(ftHalf - 2.5, -h, ftHalf, -h);
-  s.lineTo(h - r, -h);
+  // Front edge: recessed left section -> diagonal step -> wide right info lip
+  s.lineTo(stepX0, -h);
+  s.quadraticCurveTo(stepX0 + 2.5, -h, stepX0 + 4.5, -h - 2.0);
+  s.lineTo(stepX1 - 2.0, flY + 2.0);
+  s.quadraticCurveTo(stepX1, flY, stepX1 + 3.0, flY);
+  s.lineTo(h - r, flY);
 
-  // Front-right rounded corner
-  s.quadraticCurveTo(h, -h, h, -h + r);
+  // Front-right rounded corner (on the extended lip)
+  s.quadraticCurveTo(h, flY, h, flY + r);
 
   // Right edge
   s.lineTo(h, h - r);
@@ -142,12 +161,14 @@ function buildBambuPlateShape() {
   // Back-right rounded corner
   s.quadraticCurveTo(h, h, h - r, h);
 
-  // Back edge (+y => -Z back of printer) with small alignment notches + center nozzle wiper tab
+  // Back edge with centered trapezoidal nozzle-wiper tab
   s.lineTo(btHalf, h);
-  s.quadraticCurveTo(btHalf - 2.0, h, btTipHalf + 1.5, btY - 1.8);
+  s.quadraticCurveTo(btHalf - 2.0, h, btHalf - 3.5, h + 1.8);
+  s.lineTo(btTipHalf + 1.8, btY - 1.8);
   s.quadraticCurveTo(btTipHalf, btY, btTipHalf - 2.5, btY);
   s.lineTo(-btTipHalf + 2.5, btY);
-  s.quadraticCurveTo(-btTipHalf, btY, -btTipHalf - 1.5, btY - 1.8);
+  s.quadraticCurveTo(-btTipHalf, btY, -btTipHalf - 1.8, btY - 1.8);
+  s.lineTo(-btHalf + 3.5, h + 1.8);
   s.quadraticCurveTo(-btHalf + 2.0, h, -btHalf, h);
   s.lineTo(-h + r, h);
 
@@ -157,10 +178,22 @@ function buildBambuPlateShape() {
   // Left edge + front-left rounded corner
   s.lineTo(-h, -h + r);
   s.quadraticCurveTo(-h, -h, -h + r, -h);
+
+  // Iconic horizontal pill cutout slot through the rear nozzle-wiper tab!
+  const slot = new THREE.Path();
+  const slW = 22.0;
+  const slR = 0.9;
+  const slY = h + 1.6;
+  slot.moveTo(-slW + slR, slY - slR);
+  slot.lineTo(slW - slR, slY - slR);
+  slot.absarc(slW - slR, slY, slR, -Math.PI / 2, Math.PI / 2, false);
+  slot.lineTo(-slW + slR, slY + slR);
+  slot.absarc(-slW + slR, slY, slR, Math.PI / 2, (3 * Math.PI) / 2, false);
+  s.holes.push(slot);
+
   return s;
 }
 
-// Fast deterministic PRNG so every plate texture renders cleanly with zero Math.random jitter
 function mulberry32(seed) {
   let a = seed >>> 0;
   return () => {
@@ -169,6 +202,67 @@ function mulberry32(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+function drawBambuWindowLogo(ctx, cx, cy, w, h, strokeStyle, lineWidth) {
+  // Authentic Bambu Lab 4-pane window outline: left & right columns with opposite diagonal cuts
+  const gap = w * 0.085;
+  const colW = (w - gap) * 0.5;
+  const xL = cx - w * 0.5;
+  const xR = xL + colW + gap;
+  const yTop = cy - h * 0.5;
+  const yBot = cy + h * 0.5;
+  const cutDrop = h * 0.095;
+
+  // Left column splits slightly below center (sloping up-right); right column splits slightly above center (sloping down-right)
+  const lSplitL = cy + h * 0.14;
+  const lSplitR = lSplitL - cutDrop;
+  const rSplitL = cy - h * 0.14;
+  const rSplitR = rSplitL + cutDrop;
+  const slashGap = gap * 1.15;
+
+  ctx.save();
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = 'miter';
+
+  // Top-left pane
+  ctx.beginPath();
+  ctx.moveTo(xL, yTop);
+  ctx.lineTo(xL + colW, yTop);
+  ctx.lineTo(xL + colW, lSplitR - slashGap * 0.5);
+  ctx.lineTo(xL, lSplitL - slashGap * 0.5);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Bottom-left pane
+  ctx.beginPath();
+  ctx.moveTo(xL, lSplitL + slashGap * 0.5);
+  ctx.lineTo(xL + colW, lSplitR + slashGap * 0.5);
+  ctx.lineTo(xL + colW, yBot);
+  ctx.lineTo(xL, yBot);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Top-right pane
+  ctx.beginPath();
+  ctx.moveTo(xR, yTop);
+  ctx.lineTo(xR + colW, yTop);
+  ctx.lineTo(xR + colW, rSplitR - slashGap * 0.5);
+  ctx.lineTo(xR, rSplitL - slashGap * 0.5);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Bottom-right pane
+  ctx.beginPath();
+  ctx.moveTo(xR, rSplitL + slashGap * 0.5);
+  ctx.lineTo(xR + colW, rSplitR + slashGap * 0.5);
+  ctx.lineTo(xR + colW, yBot);
+  ctx.lineTo(xR, yBot);
+  ctx.closePath();
+  ctx.stroke();
+
+  ctx.restore();
 }
 
 function getPlateTextures(bedType) {
@@ -191,10 +285,10 @@ function getPlateTextures(bedType) {
   const worldToPxX = (wx) => ((wx - UV_X0) / (UV_X1 - UV_X0)) * size;
   const worldToPxY = (wz) => ((wz - UV_Z0) / (UV_Z1 - UV_Z0)) * size;
 
-  // 1. Base coat with subtle studio radial sheen
+  // 1. Base coat with gentle studio gradient
   const grad = ctx.createRadialGradient(
-    size * 0.44, size * 0.40, size * 0.06,
-    size * 0.50, size * 0.50, size * 0.72
+    size * 0.46, size * 0.42, size * 0.05,
+    size * 0.50, size * 0.50, size * 0.76
   );
   grad.addColorStop(0, preset.baseColor);
   grad.addColorStop(1, preset.edgeTint);
@@ -204,8 +298,8 @@ function getPlateTextures(bedType) {
   bctx.fillStyle = '#808080';
   bctx.fillRect(0, 0, size, size);
 
-  // 2. Procedural physical surface micro-texture (PEI powder grain / brushed steel / fine satin)
-  const tileSz = 256;
+  // 2. High-frequency physical micro-texture (512x512 tile repeated 2x2 for zero visible tiling!)
+  const tileSz = 512;
   const grainCol = document.createElement('canvas');
   grainCol.width = tileSz;
   grainCol.height = tileSz;
@@ -219,54 +313,50 @@ function getPlateTextures(bedType) {
   const bImg = gbctx.createImageData(tileSz, tileSz);
   const gd = gImg.data;
   const bd = bImg.data;
-  const rand = mulberry32(key === 'Textured PEI Plate' ? 1337 : (key === 'Engineering Plate' ? 4242 : 9001));
+  const rand = mulberry32(key === 'Textured PEI Plate' ? 2026 : (key === 'Engineering Plate' ? 4242 : 9001));
 
   if (preset.textureKind === 'pei_pebble') {
-    // Authentic Bambu Gold Textured PEI powder-coat micro-pebble + subtle golden sparkle flecks
-    for (let y = 0; y < tileSz; y++) {
-      for (let x = 0; x < tileSz; x++) {
-        const i = (y * tileSz + x) * 4;
-        const n1 = rand();
-        const n2 = rand();
-        const spark = n1 > 0.965 ? 34 : 0;
-        const delta = Math.round((n1 - 0.5) * 32 + (n2 - 0.5) * 18) + spark;
-        // Tint color noise gently warm gold
-        gd[i]     = Math.max(0, Math.min(255, 134 + delta));
-        gd[i + 1] = Math.max(0, Math.min(255, 128 + Math.round(delta * 0.88)));
-        gd[i + 2] = Math.max(0, Math.min(255, 118 + Math.round(delta * 0.62)));
-        gd[i + 3] = 44;
+    // Authentic fine champagne-gold sandy PEI powder coat with crisp micro-glint highlights & dark pores
+    for (let i = 0; i < tileSz * tileSz * 4; i += 4) {
+      const n1 = rand();
+      const n2 = rand();
+      const pore = n1 < 0.08 ? -42 : 0;
+      const glint = n1 > 0.94 ? 46 : 0;
+      const delta = Math.round((n1 - 0.5) * 44 + (n2 - 0.5) * 20) + pore + glint;
+      // Neutral-warm champagne gold noise (keeps G high relative to R so it reads GOLD, never orange!)
+      gd[i]     = Math.max(0, Math.min(255, 198 + delta));
+      gd[i + 1] = Math.max(0, Math.min(255, 174 + Math.round(delta * 0.94)));
+      gd[i + 2] = Math.max(0, Math.min(255, 118 + Math.round(delta * 0.78)));
+      gd[i + 3] = 86;
 
-        const bv = Math.max(0, Math.min(255, Math.round(128 + (n1 - 0.5) * 150 + (n2 - 0.5) * 60)));
-        bd[i] = bd[i + 1] = bd[i + 2] = bv;
-        bd[i + 3] = 255;
-      }
+      const bv = Math.max(0, Math.min(255, Math.round(128 + (n1 - 0.5) * 185 + (n2 - 0.5) * 65 + pore * 0.8 + glint * 0.8)));
+      bd[i] = bd[i + 1] = bd[i + 2] = bv;
+      bd[i + 3] = 255;
     }
   } else if (preset.textureKind === 'brushed_steel') {
-    // Horizontal brushed spring-steel streaks for Engineering Plate
     const rowBias = new Float32Array(tileSz);
-    for (let y = 0; y < tileSz; y++) rowBias[y] = (rand() - 0.5) * 26;
+    for (let y = 0; y < tileSz; y++) rowBias[y] = (rand() - 0.5) * 22;
     for (let y = 0; y < tileSz; y++) {
       let streak = rowBias[y];
       for (let x = 0; x < tileSz; x++) {
-        streak = streak * 0.90 + (rand() - 0.5) * 12;
+        streak = streak * 0.92 + (rand() - 0.5) * 10;
         const i = (y * tileSz + x) * 4;
         const v = Math.max(0, Math.min(255, Math.round(128 + streak)));
         gd[i] = gd[i + 1] = gd[i + 2] = v;
-        gd[i + 3] = 36;
+        gd[i + 3] = 34;
         const bv = Math.max(0, Math.min(255, Math.round(128 + streak * 3.0)));
         bd[i] = bd[i + 1] = bd[i + 2] = bv;
         bd[i + 3] = 255;
       }
     }
   } else {
-    // Fine matte / satin PEI coating
-    const amp = preset.textureKind === 'matte_fine' ? 18 : 10;
+    const amp = preset.textureKind === 'matte_fine' ? 16 : 9;
     for (let i = 0; i < tileSz * tileSz * 4; i += 4) {
       const n = (rand() - 0.5) * amp;
       const v = Math.max(0, Math.min(255, Math.round(128 + n)));
       gd[i] = gd[i + 1] = gd[i + 2] = v;
-      gd[i + 3] = 24;
-      const bv = Math.max(0, Math.min(255, Math.round(128 + n * 3.5)));
+      gd[i + 3] = 22;
+      const bv = Math.max(0, Math.min(255, Math.round(128 + n * 3.2)));
       bd[i] = bd[i + 1] = bd[i + 2] = bv;
       bd[i + 3] = 255;
     }
@@ -285,7 +375,7 @@ function getPlateTextures(bedType) {
     bctx.fillRect(0, 0, size, size);
   }
 
-  // 3. Printable 256×256 coordinate grid + perimeter border + tick marks
+  // 3. Printable 256×256 subtle coordinate grid & perimeter border
   const px0 = worldToPxX(-PLATE_HALF);
   const px1 = worldToPxX(PLATE_HALF);
   const pz0 = worldToPxY(-PLATE_HALF);
@@ -293,118 +383,85 @@ function getPlateTextures(bedType) {
   const pW = px1 - px0;
   const pH = pz1 - pz0;
 
-  // Subtle 16mm coordinate grid (16 divisions across 256mm, matching BamStudio's 16mm scale)
   ctx.save();
   for (let i = 1; i < 16; i++) {
     const isMajor = (i % 4 === 0);
     const gx = px0 + (pW * i) / 16;
     const gz = pz0 + (pH * i) / 16;
     ctx.strokeStyle = isMajor ? preset.majorGridColor : preset.gridColor;
-    ctx.lineWidth = isMajor ? 1.4 : 0.9;
+    ctx.lineWidth = isMajor ? 1.2 : 0.8;
     ctx.beginPath();
-    ctx.moveTo(gx, pz0);
-    ctx.lineTo(gx, pz1);
-    ctx.moveTo(px0, gz);
-    ctx.lineTo(px1, gz);
+    ctx.moveTo(gx, pz0); ctx.lineTo(gx, pz1);
+    ctx.moveTo(px0, gz); ctx.lineTo(px1, gz);
     ctx.stroke();
   }
 
-  // Crisp 256×256 printable area border (rounded slightly like real Bambu silkscreen)
-  const rad = 10;
+  // Crisp 256×256 printable perimeter (bold teal on SuperTack, delicate hairline on PEI/Smooth/Eng)
   ctx.strokeStyle = preset.borderColor;
-  ctx.lineWidth = preset.accentBorder ? 3.2 : 2.0;
+  ctx.lineWidth = preset.accentBorder ? 3.2 : 1.5;
   ctx.beginPath();
-  ctx.roundRect(px0, pz0, pW, pH, rad);
+  ctx.roundRect(px0, pz0, pW, pH, 8);
   ctx.stroke();
 
-  // Precision millimeter ruler ticks around the perimeter (every 10mm minor, every 50mm major)
-  ctx.strokeStyle = preset.inkSubtle;
-  ctx.lineWidth = 1.2;
-  for (let mm = 10; mm < 256; mm += 10) {
-    const maj = (mm % 50 === 0);
-    const tick = maj ? 8.5 : 4.2;
-    const tx = worldToPxX(-PLATE_HALF + mm);
-    const tz = worldToPxY(-PLATE_HALF + mm);
-    ctx.beginPath();
-    // Top & bottom edges
-    ctx.moveTo(tx, pz0); ctx.lineTo(tx, pz0 + tick);
-    ctx.moveTo(tx, pz1); ctx.lineTo(tx, pz1 - tick);
-    // Left & right edges
-    ctx.moveTo(px0, tz); ctx.lineTo(px0 + tick, tz);
-    ctx.moveTo(px1, tz); ctx.lineTo(px1 - tick, tz);
-    ctx.stroke();
-  }
+  // 4. Centered authentic Bambu Lab 4-pane window logo
+  drawBambuWindowLogo(ctx, worldToPxX(0), worldToPxY(0), pW * 0.255, pH * 0.345, preset.logoColor, 2.6);
 
-  // Center crosshair fiducial (very subtle)
-  const midX = worldToPxX(0);
-  const midZ = worldToPxY(0);
-  ctx.strokeStyle = preset.inkSubtle;
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(midX - 10, midZ); ctx.lineTo(midX + 10, midZ);
-  ctx.moveTo(midX, midZ - 10); ctx.lineTo(midX, midZ + 10);
-  ctx.stroke();
-
-  // 4. Authentic Bambu Lab front-edge silkscreen typography & plate ID marker
+  // 5. Left-edge vertical silkscreen title (matches real Bambu plates: upper-left, reading top-to-bottom)
+  ctx.save();
+  ctx.translate(worldToPxX(-PLATE_HALF + 8.0), worldToPxY(-PLATE_HALF + 16.0));
+  ctx.rotate(Math.PI / 2);
   ctx.fillStyle = preset.inkColor;
-  ctx.font = '600 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.textBaseline = 'bottom';
-  ctx.textAlign = 'left';
-  ctx.fillText(preset.label, px0 + 82, pz1 - 12);
-
-  // Subtle dimension tag on front-right inside perimeter
-  ctx.fillStyle = preset.inkSubtle;
-  ctx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.textAlign = 'right';
-  ctx.fillText('256 × 256 mm', px1 - 46, pz1 - 14);
-
-  // Tiny Bambu-style 5x5 ArUco calibration fiducial near front-right corner
-  const arX = px1 - 36;
-  const arY = pz1 - 36;
-  const cell = 4.4;
-  ctx.fillStyle = preset.inkColor;
-  ctx.fillRect(arX, arY, cell * 5, cell * 5);
-  ctx.fillStyle = preset.baseColor;
-  const bits = key === 'Textured PEI Plate'
-    ? [1, 0, 1, 0, 1, 1, 1, 0, 1]
-    : (key === 'Supertack Plate'
-      ? [0, 1, 1, 1, 0, 1, 0, 1, 0]
-      : [1, 1, 0, 0, 1, 0, 1, 0, 1]);
-  for (let r = 0; r < 3; r++) {
-    for (let c = 0; c < 3; c++) {
-      if (bits[r * 3 + c]) {
-        ctx.fillRect(arX + (c + 1) * cell, arY + (r + 1) * cell, cell, cell);
-      }
-    }
-  }
-
-  // Front pull-tab brushed grip accent
-  const tabY0 = worldToPxY(SHEET_HALF + 2.0);
-  const tabY1 = worldToPxY(SHEET_HALF + FRONT_TAB_D - 2.0);
-  const tabX0 = worldToPxX(-22);
-  const tabX1 = worldToPxX(22);
-  ctx.fillStyle = preset.accentBorder ? 'rgba(56, 186, 206, 0.22)' : 'rgba(255, 255, 255, 0.08)';
-  ctx.beginPath();
-  ctx.roundRect(tabX0, tabY0, tabX1 - tabX0, tabY1 - tabY0, 6);
-  ctx.fill();
-  ctx.fillStyle = preset.inkSubtle;
-  ctx.font = '700 11px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.textAlign = 'center';
+  ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.fillText('FRONT', (tabX0 + tabX1) * 0.5, (tabY0 + tabY1) * 0.5);
+  ctx.textAlign = 'left';
+  ctx.fillText(preset.label, 0, 0);
+  ctx.restore();
 
-  // Rear nozzle-wiper pad marking on back tab (-Z)
-  const wX0 = worldToPxX(-14);
-  const wX1 = worldToPxX(14);
-  const wY0 = worldToPxY(-(SHEET_HALF + BACK_TAB_D - 1.5));
-  const wY1 = worldToPxY(-(SHEET_HALF + 1.2));
-  ctx.fillStyle = 'rgba(18, 22, 28, 0.42)';
+  // 6. Front-right stepped lip authentic Bambu silkscreen strip (materials + HOT SURFACE + alignment bar)
+  const lipY0 = worldToPxY(SHEET_HALF + 1.4);
+  const lipY1 = worldToPxY(SHEET_HALF + FRONT_LIP_D - 1.6);
+  const lipH = Math.max(12, lipY1 - lipY0);
+  const lipMidY = (lipY0 + lipY1) * 0.5;
+  const barX0 = worldToPxX(-41.0);
+  const barX1 = worldToPxX(68.0);
+
+  // Main info bar pill
+  ctx.fillStyle = preset.lipBarBg;
   ctx.beginPath();
-  ctx.roundRect(wX0, wY0, wX1 - wX0, wY1 - wY0, 4);
+  ctx.roundRect(barX0, lipY0, barX1 - barX0, lipH, 4);
   ctx.fill();
-  ctx.strokeStyle = preset.inkSubtle;
-  ctx.lineWidth = 1.1;
-  ctx.stroke();
+
+  // Mini Bambu icon + filament list on left of info bar
+  ctx.fillStyle = preset.lipBarInk;
+  ctx.font = '700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText(preset.matsLabel, barX0 + 14, lipMidY + 0.5);
+
+  // HOT SURFACE warning text on right of info bar
+  ctx.textAlign = 'right';
+  ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText('HOT SURFACE', barX1 - 12, lipMidY + 0.5);
+
+  // Iconic right-side white/silver slanted alignment marker graphic (matches reference photo!)
+  const mkX0 = worldToPxX(90.0);
+  const mkX1 = worldToPxX(118.0);
+  ctx.fillStyle = preset.inkColor;
+  ctx.beginPath();
+  ctx.moveTo(mkX0, lipY0);
+  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.38, lipY0);
+  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.54, lipY1);
+  ctx.lineTo(mkX0, lipY1);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(mkX0 + (mkX1 - mkX0) * 0.48, lipY0);
+  ctx.lineTo(mkX1, lipY0);
+  ctx.lineTo(mkX1, lipY1);
+  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.64, lipY1);
+  ctx.closePath();
+  ctx.fill();
 
   ctx.restore();
 
@@ -432,7 +489,9 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
 
   const shape = buildBambuPlateShape();
 
-  // 1. Planar top PEI/steel surface with exact mm-to-UV mapping & crisp shadow reception
+  // 1. Planar top PEI/steel surface with exact mm-to-UV mapping & crisp shadow reception.
+  // Keep `transparent: true` permanently (toggling only `opacity` & `depthWrite`) so orbiting
+  // underneath NEVER triggers a mid-frame WebGL PBR shader recompilation stutter!
   const topGeo = new THREE.ShapeGeometry(shape, 14);
   topGeo.rotateX(-Math.PI / 2);
   const posAttr = topGeo.attributes.position;
@@ -447,12 +506,16 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
 
   const topMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.58,
-    metalness: 0.30,
-    bumpScale: 0.42,
+    roughness: 0.48,
+    metalness: 0.36,
+    bumpScale: 0.32,
     side: THREE.FrontSide,
-    transparent: false,
+    transparent: true,
     opacity: 1.0,
+    depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
   });
   const topMesh = new THREE.Mesh(topGeo, topMat);
   topMesh.position.y = PLATE_TOP_Y;
@@ -460,43 +523,43 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   topMesh.castShadow = false;
   topMesh.renderOrder = 2;
 
-  // 2. Chamfered spring-steel plate body (side bevel + underside backing)
-  // Uses the exact same rotateX(-PI/2) orientation as topGeo so front & rear tabs match 1:1.
+  // 2. Thin 0.55mm spring-steel sheet body (delicate 0.08mm micro-bevel + steel underside)
   const bodyGeo = new THREE.ExtrudeGeometry(shape, {
     depth: PLATE_THICK,
     bevelEnabled: true,
-    bevelThickness: 0.22,
-    bevelSize: 0.22,
+    bevelThickness: 0.08,
+    bevelSize: 0.08,
     bevelSegments: 2,
     curveSegments: 14,
   });
   bodyGeo.rotateX(-Math.PI / 2);
   bodyGeo.translate(0, -PLATE_THICK, 0);
   const underMat = new THREE.MeshStandardMaterial({
-    color: 0x3b352c,
-    roughness: 0.65,
-    metalness: 0.45,
+    color: 0x5c523e,
+    roughness: 0.62,
+    metalness: 0.48,
     side: THREE.FrontSide,
-    transparent: false,
+    transparent: true,
     opacity: 1.0,
+    depthWrite: true,
   });
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x9b8967,
-    roughness: 0.34,
-    metalness: 0.74,
+    color: 0xb6a174,
+    roughness: 0.32,
+    metalness: 0.76,
     side: THREE.FrontSide,
-    transparent: false,
+    transparent: true,
     opacity: 1.0,
+    depthWrite: true,
   });
   const bodyMesh = new THREE.Mesh(bodyGeo, [underMat, rimMat]);
-  bodyMesh.position.y = PLATE_TOP_Y - 0.26;
+  bodyMesh.position.y = PLATE_TOP_Y - 0.16;
   bodyMesh.receiveShadow = false;
   bodyMesh.castShadow = false;
   bodyMesh.renderOrder = 1;
 
   // 3. Feather-light ghost perimeter silhouette shown ONLY when orbiting underneath (y < 0)
-  // so you can inspect the entire bottom of your print unobstructed while keeping orientation!
-  const pts2d = shape.getSpacedPoints(120);
+  const pts2d = shape.getSpacedPoints(140);
   const ghostVerts = new Float32Array((pts2d.length + 1) * 3);
   for (let i = 0; i <= pts2d.length; i++) {
     const pt = pts2d[i % pts2d.length];
@@ -507,7 +570,7 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   const ghostGeo = new THREE.BufferGeometry();
   ghostGeo.setAttribute('position', new THREE.BufferAttribute(ghostVerts, 3));
   const ghostMat = new THREE.LineBasicMaterial({
-    color: 0xd4ad63,
+    color: 0xd9be82,
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
@@ -516,7 +579,6 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   ghostOutline.visible = false;
   ghostOutline.renderOrder = 5;
 
-  // Subtle printable-area inner ghost box when viewed from underneath
   const innerVerts = new Float32Array([
     -PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,  PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,
      PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,  PLATE_HALF, PLATE_TOP_Y,  PLATE_HALF,
@@ -558,9 +620,7 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   }
 
   function updateForCamera(camY, backdropName = 'studio') {
-    // Above y >= +3mm: 100% solid realistic Bambu build plate.
-    // As camera orbits below horizon (+3mm down to -12mm): smoothly dissolve plate to 0 opacity
-    // and reveal feather-light ghost perimeter + front tab so underside inspection is 100% unobstructed!
+    // Pure opacity + depthWrite update (zero `needsUpdate` -> zero shader recompile lag!)
     const belowT = THREE.MathUtils.smoothstep(-camY, -3, 12);
     const solidOp = 1.0 - belowT;
     const isSolid = solidOp > 0.995;
@@ -570,22 +630,9 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     bodyMesh.visible = !isHidden;
 
     if (!isHidden) {
-      const needTrans = !isSolid;
-      if (topMat.transparent !== needTrans) {
-        topMat.transparent = needTrans;
-        topMat.depthWrite = isSolid;
-        topMat.needsUpdate = true;
-      }
-      if (rimMat.transparent !== needTrans) {
-        rimMat.transparent = needTrans;
-        rimMat.depthWrite = isSolid;
-        rimMat.needsUpdate = true;
-      }
-      if (underMat.transparent !== needTrans) {
-        underMat.transparent = needTrans;
-        underMat.depthWrite = isSolid;
-        underMat.needsUpdate = true;
-      }
+      topMat.depthWrite = isSolid;
+      rimMat.depthWrite = isSolid;
+      underMat.depthWrite = isSolid;
       topMat.opacity = solidOp;
       rimMat.opacity = solidOp;
       underMat.opacity = solidOp;
@@ -596,22 +643,14 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     innerOutline.visible = ghostOp > 0.01;
     ghostMat.opacity = ghostOp;
     innerMat.opacity = ghostOp * 0.55;
-    if (backdropName === 'light') {
-      innerMat.color.setHex(0x4a5568);
-    } else {
-      innerMat.color.setHex(0x8ea0ba);
-    }
+    innerMat.color.setHex(backdropName === 'light' ? 0x4a5568 : 0x8ea0ba);
 
     lastSolidOp = solidOp;
     return { belowT, solidOp };
   }
 
   function setBackdrop(backdropName) {
-    if (backdropName === 'light') {
-      innerMat.color.setHex(0x4a5568);
-    } else {
-      innerMat.color.setHex(0x8ea0ba);
-    }
+    innerMat.color.setHex(backdropName === 'light' ? 0x4a5568 : 0x8ea0ba);
   }
 
   function dispose() {
