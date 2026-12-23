@@ -1570,6 +1570,12 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   #stage.slicer-rails-active .canvas-hud {
     bottom: calc(var(--mob-edge-b) + 50px);
   }
+  #stage:has(#sel-float-chip:not(.hidden), #print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
+    bottom: calc(var(--mob-edge-b) + 60px);
+  }
+  #stage.slicer-rails-active:has(#sel-float-chip:not(.hidden)) .canvas-hud {
+    bottom: calc(var(--mob-edge-b) + 104px);
+  }
 
   /* Minimal Full-Width Bottom Progression Scrubber (individual circular frosted pills + rimmed minimap!) */
   .slice-prog-bar {
