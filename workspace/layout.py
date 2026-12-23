@@ -73,7 +73,13 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
         max_z = float(bb[5]) if (bb and len(bb) >= 6) else 10.0
         max_z = max(0.4, max_z)
         paint_cols = p.get("paint_colors") or p.get("colors")
-        if isinstance(paint_cols, (list, tuple)) and len(paint_cols) >= 2:
+        exts_list = p.get("extruders")
+        if isinstance(exts_list, (list, tuple)) and len(exts_list) >= 2:
+            for ev in exts_list:
+                k = "ext_%s" % str(ev if ev is not None else 1)
+                if max_z > ext_max_z.get(k, 0.0):
+                    ext_max_z[k] = max_z
+        elif isinstance(paint_cols, (list, tuple)) and len(paint_cols) >= 2:
             for ci, col in enumerate(paint_cols):
                 k = "paint_%s_%d" % (str(col).upper(), ci) if not p.get("extruder") else "col_%s" % str(col).upper()
                 if max_z > ext_max_z.get(k, 0.0):
@@ -1073,8 +1079,19 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
     if not target_ids:
         return []
 
+    target_oids = set()
+    for p in parts:
+        oid = str(p.get("object_id") or "")
+        if not oid:
+            continue
+        if p["id"] in target_ids or any(spid in target_ids for spid in (p.get("part_ids") or ())):
+            target_oids.add(oid)
+
     def _matches_target(p):
         if p["id"] in target_ids:
+            return True
+        oid = str(p.get("object_id") or "")
+        if oid and oid in target_oids:
             return True
         for spid in (p.get("part_ids") or ()):
             if spid in target_ids:

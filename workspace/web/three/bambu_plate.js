@@ -191,6 +191,31 @@ function buildBambuPlateShape() {
   slot.absarc(-slW + slR, slY, slR, Math.PI / 2, (3 * Math.PI) / 2, false);
   s.holes.push(slot);
 
+  // Iconic front-right pair of slanted alignment/recognition cutout holes punched through the lip!
+  // (Shape y is -Three.Z, so front lip spans y = -(SHEET_HALF + FRONT_LIP_D) .. -SHEET_HALF)
+  const cutY0 = -(h + FRONT_LIP_D - 1.5); // front-most edge of cutout
+  const cutY1 = -(h + 1.4);               // inner edge of cutout
+  const cutX0 = 90.0;
+  const cutX1 = 119.0;
+  const cutW = cutX1 - cutX0;
+  // Left slanted hole (trapezoid wider at front-bottom, matching Bambu reference photo)
+  const holeL = new THREE.Path();
+  holeL.moveTo(cutX0, cutY0);
+  holeL.lineTo(cutX0 + cutW * 0.50, cutY0);
+  holeL.lineTo(cutX0 + cutW * 0.34, cutY1);
+  holeL.lineTo(cutX0, cutY1);
+  holeL.closePath();
+  s.holes.push(holeL);
+
+  // Right slanted hole (complementary trapezoid separated by a diagonal steel bridge)
+  const holeR = new THREE.Path();
+  holeR.moveTo(cutX0 + cutW * 0.62, cutY0);
+  holeR.lineTo(cutX1, cutY0);
+  holeR.lineTo(cutX1, cutY1);
+  holeR.lineTo(cutX0 + cutW * 0.46, cutY1);
+  holeR.closePath();
+  s.holes.push(holeR);
+
   return s;
 }
 
@@ -442,26 +467,6 @@ function getPlateTextures(bedType) {
   ctx.textAlign = 'right';
   ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.fillText('HOT SURFACE', barX1 - 12, lipMidY + 0.5);
-
-  // Iconic right-side white/silver slanted alignment marker graphic (matches reference photo!)
-  const mkX0 = worldToPxX(90.0);
-  const mkX1 = worldToPxX(118.0);
-  ctx.fillStyle = preset.inkColor;
-  ctx.beginPath();
-  ctx.moveTo(mkX0, lipY0);
-  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.38, lipY0);
-  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.54, lipY1);
-  ctx.lineTo(mkX0, lipY1);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.moveTo(mkX0 + (mkX1 - mkX0) * 0.48, lipY0);
-  ctx.lineTo(mkX1, lipY0);
-  ctx.lineTo(mkX1, lipY1);
-  ctx.lineTo(mkX0 + (mkX1 - mkX0) * 0.64, lipY1);
-  ctx.closePath();
-  ctx.fill();
 
   ctx.restore();
 

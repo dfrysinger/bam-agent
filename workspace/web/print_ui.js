@@ -856,7 +856,7 @@ export function createPrintUI(ctx) {
           <div class="pd-issue-head">
             <span>⛔ ${blockingErrors.length} Blocking Slice Error${blockingErrors.length === 1 ? '' : 's'}</span>
             <div class="pd-issue-acts">
-              ${blockingErrors.some((e) => e.kind === 'prime_tower_collision') ? `<button class="pd-strip-btn" id="pd-disable-tower">Disable Tower</button>` : ''}
+              ${blockingErrors.some((e) => e.kind === 'prime_tower_collision') ? `<button class="pd-link" id="pd-disable-tower" type="button">Disable tower</button>` : ''}
               ${blockingErrors.some((e) => e.autofix_kind === 'move_inside') ? `<button class="pd-strip-btn" id="pd-fix-all">Fix all</button>` : ''}
             </div>
           </div>

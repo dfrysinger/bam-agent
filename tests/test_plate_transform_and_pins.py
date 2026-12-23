@@ -1229,6 +1229,24 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertEqual(r_redo["state"]["geometry_sig"], geo0)
             self.assertFalse(hub.print_meta(pid)["prime_tower"]["enabled"])
 
+        # Regression: single rigid multi-color object (multiple sub-parts sharing object_id) colliding
+        # with prime tower must preserve extruders in _known_parts_from_mesh and Auto-Fix cleanly!
+        mesh_multi_sub = {
+            "parts": [
+                {"id": "p1_5_1", "object_id": "5", "name": "base", "extruder": 1, "color_hex": "#111111", "bbox": [14.5, 14.5, 0.0, 241.2, 241.3, 7.0],
+                 "hull_2d": [(128.0, 14.5), (208.0, 48.0), (241.2, 128.0), (208.0, 208.0), (128.0, 241.3), (48.0, 208.0), (14.5, 128.0), (48.0, 48.0)]},
+                {"id": "p2_5_2", "object_id": "5", "name": "stripe", "extruder": 2, "color_hex": "#38BDF8", "bbox": [14.5, 14.5, 2.8, 241.2, 241.3, 4.2]},
+            ]
+        }
+        grouped = server.WorkspaceHub._known_parts_from_mesh(mesh_multi_sub)
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(sorted(grouped[0]["extruders"]), [1, 2])
+        pt_g = layout.compute_prime_tower(grouped, cfg={"enable_prime_tower": "1", "wipe_tower_x": ["15"], "wipe_tower_y": ["214"]}, plate_num=1)
+        self.assertTrue(pt_g["active"])
+        fixes_g = layout.compute_autofix_transforms(grouped, issue_part_ids=["p1_5_1"], prime_tower=pt_g)
+        self.assertEqual(len(fixes_g), 1)
+        self.assertNotAlmostEqual(fixes_g[0]["dx_mm"], 0.0, places=1)
+
     def test_parse_cli_wipe_tower_conflict(self):
         stderr = (
             "[2026-12-23 14:08:59.632] [error] [Print.cpp:2820 process] "

@@ -2492,11 +2492,20 @@ class WorkspaceHub:
             if key not in grouped:
                 rec = dict(p)
                 rec["part_ids"] = [p["id"]]
+                rec["extruders"] = [p.get("extruder") if p.get("extruder") is not None else 1]
+                col0 = str(p.get("color_hex") or "#60708A")
+                rec["colors"] = list(p.get("paint_colors") or [col0])
                 grouped[key] = rec
                 order.append(key)
             else:
                 rec = grouped[key]
                 rec["part_ids"].append(p["id"])
+                ext_i = p.get("extruder") if p.get("extruder") is not None else 1
+                if ext_i not in rec["extruders"]:
+                    rec["extruders"].append(ext_i)
+                for col_i in (p.get("paint_colors") or [str(p.get("color_hex") or "#60708A")]):
+                    if col_i not in rec["colors"]:
+                        rec["colors"].append(col_i)
                 pb, rb = p.get("bbox"), rec.get("bbox")
                 if pb and rb and len(pb) == 6 and len(rb) == 6:
                     ub = [
@@ -3237,11 +3246,13 @@ class WorkspaceHub:
                     pref_pn = (res.get("plate_nums") or [pn])[0]
             elif op == "autofix":
                 known_parts = self._known_parts_from_mesh(prev_mesh)
+                pt_autofix = self._prime_tower_for_plate_locked(pl, prev_mesh, bed_mm=bed_mm)
                 prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
                 rev_before = sess.revision
                 res = sess.autofix_plate(
                     pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
                     known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
+                    prime_tower=pt_autofix,
                 )
                 if prev_snap is not None and sess.revision != rev_before:
                     sess.attach_top_undo_meta(prev_snap)

@@ -2207,9 +2207,9 @@ class PlateWorkingSession:
 
     def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
                       exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
-                      defer_disk=False):
+                      defer_disk=False, prime_tower=None):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
-        pt_info = layout.compute_prime_tower(
+        pt_info = prime_tower if isinstance(prime_tower, dict) else layout.compute_prime_tower(
             parts, cfg=self.get_prime_tower_cfg(), plate_num=plate_num, bed_mm=bed_mm,
         )
         fixes = layout.compute_autofix_transforms(
