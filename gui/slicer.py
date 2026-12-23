@@ -234,6 +234,155 @@ def _remap_exported_plate_num(out_abs, src_pnum, dst_pnum):
             pass
 
 
+def _bambu_system_profile_dir():
+    """Return BambuStudio's bundled BBL system profile directory on this host, if present."""
+    cands = [
+        os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),
+        os.path.join(os.path.expanduser("~"), ".config", "BambuStudio", "system", "BBL"),
+    ]
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return None
+
+
+def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None):
+    """When a minimal/synthetic .3mf (or raw .stl) lacks BambuStudio machine/filament presets,
+    supply bundled system defaults so BambuStudio CLI does not segfault (RC=139).
+
+    Returns `(settings_paths, filament_paths, orig_colors)` where `orig_colors` is non-empty
+    only when fallback filaments were auto-injected and the input's `filament_colour` should be preserved.
+    """
+    cfg = {}
+    if path.lower().endswith(".3mf") and os.path.isfile(path):
+        try:
+            with zipfile.ZipFile(path, "r") as z:
+                if "Metadata/project_settings.config" in z.namelist():
+                    cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+        except Exception:
+            cfg = {}
+
+    has_machine = bool(cfg.get("printer_settings_id") and cfg.get("nozzle_diameter"))
+    has_fil_profiles = bool(cfg.get("filament_settings_id"))
+    if has_machine and has_fil_profiles:
+        return load_settings, load_filaments, []
+
+    sys_dir = _bambu_system_profile_dir()
+    if not sys_dir:
+        return load_settings, load_filaments, []
+
+    settings_out = list(load_settings or [])
+    filaments_out = list(load_filaments or [])
+    orig_colors = []
+
+    if not settings_out and not has_machine:
+        mach_cands = [
+            os.path.join(sys_dir, "machine", "Bambu Lab P1S 0.4 nozzle.json"),
+            os.path.join(sys_dir, "machine", "Bambu Lab X1 Carbon 0.4 nozzle.json"),
+            os.path.join(sys_dir, "machine", "Bambu Lab A1 0.4 nozzle.json"),
+        ]
+        proc_cands = [
+            os.path.join(sys_dir, "process", "0.20mm Standard @BBL X1C.json"),
+            os.path.join(sys_dir, "process", "0.20mm Standard @BBL A1.json"),
+        ]
+        mach_p = next((p for p in mach_cands if os.path.isfile(p)), None)
+        proc_p = next((p for p in proc_cands if os.path.isfile(p)), None)
+        if mach_p and proc_p:
+            want_bed = cfg.get("curr_bed_type")
+            if want_bed:
+                try:
+                    with open(proc_p, "r", encoding="utf-8") as f:
+                        pdata = json.load(f)
+                    pdata["curr_bed_type"] = want_bed
+                    patched_proc = os.path.join(out_dir, "_default_process.json")
+                    with open(patched_proc, "w", encoding="utf-8") as f:
+                        json.dump(pdata, f)
+                    proc_p = patched_proc
+                except Exception:
+                    pass
+            settings_out = [mach_p, proc_p]
+
+    if not filaments_out and not has_fil_profiles:
+        fil_cands = [
+            os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL X1C.json"),
+            os.path.join(sys_dir, "filament", "Generic PLA @BBL X1C.json"),
+            os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL A1.json"),
+        ]
+        fil_p = next((p for p in fil_cands if os.path.isfile(p)), None)
+        if fil_p:
+            raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+            raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+            n_slots = max(1, len(raw_cols), len(raw_types))
+            filaments_out = [fil_p] * n_slots
+            if raw_cols:
+                orig_colors = list(raw_cols)
+
+    return (settings_out or None), (filaments_out or None), orig_colors
+
+
+def _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc):
+    """Extract a concise, human-readable BambuStudio CLI failure reason (filtering macOS AppKit noise)."""
+    if res and res.get("error_string"):
+        return str(res["error_string"]).strip()[:260]
+    noise_tokens = (
+        "ApplePersistenceIgnoreState",
+        "savedState",
+        "CoreText",
+        "NSApplication",
+        "Class ",
+    )
+    lines = []
+    for blob in (p_stderr, p_stdout):
+        for ln in (blob or "").splitlines():
+            s = ln.strip()
+            if not s or any(tok in s for tok in noise_tokens):
+                continue
+            lines.append(s)
+    err_lines = [ln for ln in lines if "[error]" in ln.lower() or "error" in ln.lower() or "failed" in ln.lower()]
+    if err_lines:
+        msg = err_lines[-1]
+    elif lines:
+        msg = lines[-1]
+    elif res_err:
+        msg = res_err
+    else:
+        msg = ""
+    sig_note = " (crashed/SIGSEGV)" if p_rc in (139, -11) else (f" (exit {p_rc})" if p_rc not in (0, None) else "")
+    if msg:
+        return (msg + sig_note)[:260]
+    return ("exit %d%s" % (p_rc, sig_note)).strip()
+
+
+def _restore_exported_filament_colours(out_abs, orig_colors):
+    """Preserve input .3mf filament_colour palette when fallback system filaments were auto-injected."""
+    if not orig_colors or not os.path.isfile(out_abs):
+        return
+    tmp_out = out_abs + ".col.tmp"
+    try:
+        with zipfile.ZipFile(out_abs, "r") as zin:
+            if "Metadata/project_settings.config" not in zin.namelist():
+                return
+            cfg = json.loads(zin.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+            cur_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+            if len(cur_cols) >= len(orig_colors):
+                return
+            cfg["filament_colour"] = list(orig_colors)
+            new_cfg = json.dumps(cfg, indent=2).encode("utf-8")
+            with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    if info.filename == "Metadata/project_settings.config":
+                        zout.writestr(info.filename, new_cfg)
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+        os.replace(tmp_out, out_abs)
+    except Exception:
+        try:
+            if os.path.isfile(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
+
+
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
                load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
@@ -273,6 +422,9 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         out_abs = os.path.join(out_dir, out_name)
 
     cli_input_path, cli_plate, is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, out_dir)
+    load_settings, load_filaments, orig_colors = _default_cli_presets_for_unconfigured_3mf(
+        cli_input_path, out_dir, load_settings=load_settings, load_filaments=load_filaments,
+    )
     cmd = [BINARY, "--slice", str(cli_plate), "--outputdir", out_dir, "--export-3mf", out_name]
     if min_save:
         cmd.append("--min-save")
@@ -371,9 +523,11 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         except OSError:
             pass
     if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
-        err = res.get("error_string") or (p_stderr or p_stdout or res_err or "exit %d" % p_rc).strip()[-300:]
+        err = _format_cli_failure(res, p_stdout, p_stderr, res_err, p_rc)
         raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
 
+    if orig_colors:
+        _restore_exported_filament_colours(out_abs, orig_colors)
     if cli_plate != target_plate:
         _remap_exported_plate_num(out_abs, cli_plate, target_plate)
 
