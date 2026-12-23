@@ -2,8 +2,9 @@
 // Cool Plate SuperTack, Engineering Plate) matching the real Bambu X1/P1 plate silhouette:
 // - Thin 0.55mm flexible spring-steel sheet
 // - Centered rear nozzle-wiper tab with horizontal cutout slot
-// - Iconic front-right stepped silkscreen lip (HOT SURFACE, material bar, alignment notch)
-// - Vertical left plate title + centered Bambu 4-pane window logo
+// - Iconic front-right stepped silkscreen lip (mini BL mark, glue icon, PLA/ABS/PETG + HOT SURFACE bar,
+//   insertion arrows, and punched-through slanted cutouts)
+// - Vertical left plate title (clean center build area with no center logo)
 // - Zero-lag underside dissolve (permanent transparent shader state -> zero WebGL recompile stutter)
 import * as THREE from 'three';
 
@@ -24,51 +25,51 @@ const UV_Z1 = SHEET_HALF + FRONT_LIP_D + 1.0;
 const PLATE_PRESETS = {
   'Textured PEI Plate': {
     label: 'Bambu Textured PEI Plate',
-    matsLabel: 'PLA / ABS / PETG / TPU',
-    baseColor: '#c7aa6c',       // authentic champagne-gold PEI (not amber/orange)
-    edgeTint: '#b99c5e',
+    matsLabel: 'PLA/ABS/PETG',
+    baseColor: '#c8ac6e',       // authentic champagne-gold PEI (not amber/orange)
+    edgeTint: '#ba9e60',
     rimColor: 0xb6a174,
     underColor: 0x5c523e,
     roughness: 0.48,
-    metalness: 0.36,
-    bumpScale: 0.32,
+    metalness: 0.34,
+    bumpScale: 0.30,
     textureKind: 'pei_pebble',
-    gridColor: 'rgba(255, 250, 236, 0.08)',
-    majorGridColor: 'rgba(255, 250, 236, 0.15)',
-    borderColor: 'rgba(252, 248, 238, 0.34)',
-    logoColor: 'rgba(252, 248, 238, 0.56)',
-    inkColor: 'rgba(252, 248, 238, 0.88)',
-    inkSubtle: 'rgba(252, 248, 238, 0.62)',
-    lipBarBg: 'rgba(252, 248, 238, 0.44)',
-    lipBarInk: 'rgba(132, 108, 60, 0.92)',
+    gridColor: 'rgba(255, 250, 236, 0.035)',
+    majorGridColor: 'rgba(255, 250, 236, 0.065)',
+    borderColor: null,
+    inkColor: 'rgba(248, 245, 236, 0.84)',
+    lipBarBg: 'rgba(246, 243, 234, 0.72)',
+    lipBarInk: 'rgba(154, 128, 72, 0.98)',
+    noGlue: true,
+    heatIcon: 'waves',
     accentBorder: null,
     ghostColor: 0xd9be82,
   },
   'High Temp Plate': {
     label: 'Bambu Smooth PEI Plate',
-    matsLabel: 'PLA / PETG / ABS / ASA',
-    baseColor: '#2a2e36',
-    edgeTint: '#21252c',
-    rimColor: 0x868e9b,
-    underColor: 0x242830,
-    roughness: 0.32,
-    metalness: 0.18,
-    bumpScale: 0.06,
+    matsLabel: 'PLA/ABS/PETG',
+    baseColor: '#25282e',       // authentic matte-satin dark charcoal Smooth PEI
+    edgeTint: '#1e2126',
+    rimColor: 0x68707c,
+    underColor: 0x1e2126,
+    roughness: 0.36,
+    metalness: 0.14,
+    bumpScale: 0.04,
     textureKind: 'smooth_satin',
-    gridColor: 'rgba(224, 232, 244, 0.08)',
-    majorGridColor: 'rgba(224, 232, 244, 0.16)',
-    borderColor: 'rgba(224, 232, 244, 0.42)',
-    logoColor: 'rgba(228, 234, 244, 0.32)',
-    inkColor: 'rgba(232, 238, 246, 0.84)',
-    inkSubtle: 'rgba(206, 214, 228, 0.54)',
-    lipBarBg: 'rgba(228, 234, 244, 0.22)',
-    lipBarInk: 'rgba(234, 238, 246, 0.88)',
+    gridColor: 'rgba(168, 178, 194, 0.028)',
+    majorGridColor: 'rgba(168, 178, 194, 0.050)',
+    borderColor: null,
+    inkColor: 'rgba(76, 81, 90, 0.86)',     // subtle stealthy dark-grey tone-on-tone silkscreen
+    lipBarBg: 'rgba(64, 68, 76, 0.68)',
+    lipBarInk: 'rgba(26, 29, 34, 0.96)',
+    noGlue: false,
+    heatIcon: 'triangle',
     accentBorder: null,
     ghostColor: 0x8ea0ba,
   },
   'Supertack Plate': {
     label: 'Bambu Cool Plate SuperTack',
-    matsLabel: 'PLA / PETG',
+    matsLabel: 'PLA/PETG',
     baseColor: '#2b3440',
     edgeTint: '#232b36',
     rimColor: 0x768291,
@@ -77,20 +78,20 @@ const PLATE_PRESETS = {
     metalness: 0.08,
     bumpScale: 0.12,
     textureKind: 'matte_fine',
-    gridColor: 'rgba(176, 214, 232, 0.065)',
-    majorGridColor: 'rgba(176, 214, 232, 0.13)',
+    gridColor: 'rgba(176, 214, 232, 0.045)',
+    majorGridColor: 'rgba(176, 214, 232, 0.09)',
     borderColor: 'rgba(56, 188, 210, 0.86)',
-    logoColor: 'rgba(140, 212, 228, 0.30)',
-    inkColor: 'rgba(218, 238, 246, 0.86)',
-    inkSubtle: 'rgba(124, 206, 222, 0.65)',
-    lipBarBg: 'rgba(56, 188, 210, 0.24)',
-    lipBarInk: 'rgba(222, 244, 250, 0.90)',
+    inkColor: 'rgba(218, 238, 246, 0.84)',
+    lipBarBg: 'rgba(56, 188, 210, 0.32)',
+    lipBarInk: 'rgba(222, 244, 250, 0.92)',
+    noGlue: true,
+    heatIcon: 'triangle',
     accentBorder: '#38bcd2',
     ghostColor: 0x45c0d4,
   },
   'Engineering Plate': {
     label: 'Bambu Engineering Plate',
-    matsLabel: 'ABS / ASA / PA / PC / PETG',
+    matsLabel: 'ABS/ASA/PA/PC/PETG',
     baseColor: '#666d76',
     edgeTint: '#555c65',
     rimColor: 0x969da8,
@@ -99,14 +100,14 @@ const PLATE_PRESETS = {
     metalness: 0.48,
     bumpScale: 0.20,
     textureKind: 'brushed_steel',
-    gridColor: 'rgba(236, 240, 248, 0.09)',
-    majorGridColor: 'rgba(236, 240, 248, 0.18)',
-    borderColor: 'rgba(236, 240, 248, 0.48)',
-    logoColor: 'rgba(240, 244, 250, 0.38)',
-    inkColor: 'rgba(242, 245, 250, 0.88)',
-    inkSubtle: 'rgba(222, 228, 238, 0.58)',
-    lipBarBg: 'rgba(240, 244, 250, 0.26)',
-    lipBarInk: 'rgba(246, 248, 252, 0.92)',
+    gridColor: 'rgba(236, 240, 248, 0.045)',
+    majorGridColor: 'rgba(236, 240, 248, 0.09)',
+    borderColor: null,
+    inkColor: 'rgba(240, 244, 250, 0.82)',
+    lipBarBg: 'rgba(240, 244, 250, 0.32)',
+    lipBarInk: 'rgba(64, 70, 78, 0.96)',
+    noGlue: false,
+    heatIcon: 'triangle',
     accentBorder: null,
     ghostColor: 0x9aa4b2,
   },
@@ -229,64 +230,194 @@ function mulberry32(seed) {
   };
 }
 
-function drawBambuWindowLogo(ctx, cx, cy, w, h, strokeStyle, lineWidth) {
-  // Authentic Bambu Lab 4-pane window outline: left & right columns with opposite diagonal cuts
-  const gap = w * 0.085;
+function drawMiniBambuMark(ctx, x, y, w, h, fillStyle) {
+  // Authentic filled 4-pane Bambu Lab mark for the front-right lip
+  const gap = w * 0.15;
   const colW = (w - gap) * 0.5;
-  const xL = cx - w * 0.5;
-  const xR = xL + colW + gap;
-  const yTop = cy - h * 0.5;
-  const yBot = cy + h * 0.5;
-  const cutDrop = h * 0.095;
-
-  // Left column splits slightly below center (sloping up-right); right column splits slightly above center (sloping down-right)
-  const lSplitL = cy + h * 0.14;
+  const xL = x;
+  const xR = x + colW + gap;
+  const yTop = y;
+  const yBot = y + h;
+  const cy = y + h * 0.5;
+  const cutDrop = h * 0.12;
+  const lSplitL = cy + h * 0.12;
   const lSplitR = lSplitL - cutDrop;
-  const rSplitL = cy - h * 0.14;
+  const rSplitL = cy - h * 0.12;
   const rSplitR = rSplitL + cutDrop;
   const slashGap = gap * 1.15;
 
   ctx.save();
-  ctx.strokeStyle = strokeStyle;
-  ctx.lineWidth = lineWidth;
-  ctx.lineJoin = 'miter';
+  ctx.fillStyle = fillStyle;
 
-  // Top-left pane
   ctx.beginPath();
   ctx.moveTo(xL, yTop);
   ctx.lineTo(xL + colW, yTop);
   ctx.lineTo(xL + colW, lSplitR - slashGap * 0.5);
   ctx.lineTo(xL, lSplitL - slashGap * 0.5);
   ctx.closePath();
-  ctx.stroke();
+  ctx.fill();
 
-  // Bottom-left pane
   ctx.beginPath();
   ctx.moveTo(xL, lSplitL + slashGap * 0.5);
   ctx.lineTo(xL + colW, lSplitR + slashGap * 0.5);
   ctx.lineTo(xL + colW, yBot);
   ctx.lineTo(xL, yBot);
   ctx.closePath();
-  ctx.stroke();
+  ctx.fill();
 
-  // Top-right pane
   ctx.beginPath();
   ctx.moveTo(xR, yTop);
   ctx.lineTo(xR + colW, yTop);
   ctx.lineTo(xR + colW, rSplitR - slashGap * 0.5);
   ctx.lineTo(xR, rSplitL - slashGap * 0.5);
   ctx.closePath();
-  ctx.stroke();
+  ctx.fill();
 
-  // Bottom-right pane
   ctx.beginPath();
   ctx.moveTo(xR, rSplitL + slashGap * 0.5);
   ctx.lineTo(xR + colW, rSplitR + slashGap * 0.5);
   ctx.lineTo(xR + colW, yBot);
   ctx.lineTo(xR, yBot);
   ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawGluePrepIcon(ctx, x, y, sz, boxFill, cutoutColor, noGlue) {
+  // Small rounded square icon: glue stick/bottle silhouette, with diagonal slash when no glue required
+  ctx.save();
+  ctx.fillStyle = boxFill;
+  ctx.beginPath();
+  ctx.roundRect(x, y, sz, sz, sz * 0.14);
+  ctx.fill();
+
+  // Inner glue-stick silhouette (cap + cylindrical body)
+  const cx = x + sz * 0.5;
+  const bodyW = sz * 0.28;
+  const bodyH = sz * 0.44;
+  const bodyY = y + sz * 0.36;
+  ctx.fillStyle = cutoutColor;
+  ctx.beginPath();
+  ctx.roundRect(cx - bodyW * 0.5, bodyY, bodyW, bodyH, bodyW * 0.18);
+  ctx.fill();
+  // Cap / tip above body
+  const capW = bodyW * 0.56;
+  ctx.beginPath();
+  ctx.roundRect(cx - capW * 0.5, bodyY - sz * 0.16, capW, sz * 0.14, capW * 0.25);
+  ctx.fill();
+
+  if (noGlue) {
+    // Crisp diagonal "no glue" slash across the square (matches Textured PEI photo)
+    ctx.strokeStyle = cutoutColor;
+    ctx.lineWidth = Math.max(2.0, sz * 0.11);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x + sz * 0.16, y + sz * 0.16);
+    ctx.lineTo(x + sz * 0.84, y + sz * 0.84);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHeatWavesIcon(ctx, cx, cy, h, strokeColor) {
+  // Three vertical wavy steam lines (matches Textured PEI HOT SURFACE icon)
+  const w = h * 0.82;
+  const xs = [cx - w * 0.34, cx, cx + w * 0.34];
+  const amp = h * 0.085;
+  const y0 = cy + h * 0.38;
+  const y1 = cy - h * 0.38;
+  const span = y0 - y1;
+
+  ctx.save();
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = Math.max(1.8, h * 0.08);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const x of xs) {
+    ctx.beginPath();
+    ctx.moveTo(x, y0);
+    ctx.bezierCurveTo(x - amp, y0 - span * 0.28, x + amp, y0 - span * 0.52, x, cy);
+    ctx.bezierCurveTo(x - amp, cy - span * 0.22, x + amp, y1 + span * 0.12, x, y1);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHotTriangleIcon(ctx, cx, cy, h, strokeColor) {
+  // Equilateral warning triangle with tiny wavy heat mark inside (matches Smooth PEI HOT SURFACE icon)
+  const triH = h * 0.78;
+  const halfW = triH * 0.58;
+  const yTop = cy - triH * 0.52;
+  const yBot = cy + triH * 0.48;
+
+  ctx.save();
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = Math.max(2.0, h * 0.085);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx, yTop);
+  ctx.lineTo(cx + halfW, yBot);
+  ctx.lineTo(cx - halfW, yBot);
+  ctx.closePath();
   ctx.stroke();
 
+  // Subtle vertical heat mark inside triangle
+  const wy0 = yBot - triH * 0.16;
+  const wy1 = yTop + triH * 0.36;
+  ctx.lineWidth = Math.max(1.5, h * 0.065);
+  for (const dx of [-halfW * 0.22, 0, halfW * 0.22]) {
+    ctx.beginPath();
+    ctx.moveTo(cx + dx, wy0);
+    ctx.lineTo(cx + dx, wy1 + (dx === 0 ? 0 : triH * 0.12));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawUpArrowIcon(ctx, cx, cy, h, color) {
+  // Crisp solid upward insertion arrow (matches front-right alignment arrows on both plates)
+  const shaftW = h * 0.26;
+  const headW = h * 0.62;
+  const yTop = cy - h * 0.42;
+  const yMid = cy - h * 0.04;
+  const yBot = cy + h * 0.42;
+
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(cx, yTop);
+  ctx.lineTo(cx + headW * 0.5, yMid);
+  ctx.lineTo(cx + shaftW * 0.5, yMid);
+  ctx.lineTo(cx + shaftW * 0.5, yBot);
+  ctx.lineTo(cx - shaftW * 0.5, yBot);
+  ctx.lineTo(cx - shaftW * 0.5, yMid);
+  ctx.lineTo(cx - headW * 0.5, yMid);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawMiniPlateOrientationIcon(ctx, cx, cy, h, color) {
+  // Tiny build-plate outline icon flanked by the two upward arrows
+  const w = h * 0.78;
+  const bh = h * 0.78;
+  const x0 = cx - w * 0.5;
+  const y0 = cy - bh * 0.44;
+  const lw = Math.max(1.8, h * 0.08);
+
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = lw;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.roundRect(x0, y0, w, bh, lw * 0.8);
+  ctx.stroke();
+  // Tiny rear nozzle-wiper tab on top edge of mini plate icon
+  const tabW = w * 0.36;
+  ctx.fillRect(cx - tabW * 0.5, y0 - lw * 1.4, tabW, lw * 1.4);
   ctx.restore();
 }
 
@@ -296,7 +427,7 @@ function getPlateTextures(bedType) {
   if (cached) return cached;
 
   const preset = PLATE_PRESETS[key];
-  const size = 1024;
+  const size = 2048;
   const colCanvas = document.createElement('canvas');
   colCanvas.width = size;
   colCanvas.height = size;
@@ -309,6 +440,7 @@ function getPlateTextures(bedType) {
 
   const worldToPxX = (wx) => ((wx - UV_X0) / (UV_X1 - UV_X0)) * size;
   const worldToPxY = (wz) => ((wz - UV_Z0) / (UV_Z1 - UV_Z0)) * size;
+  const pxPerMm = size / (UV_X1 - UV_X0);
 
   // 1. Base coat with gentle studio gradient
   const grad = ctx.createRadialGradient(
@@ -400,7 +532,7 @@ function getPlateTextures(bedType) {
     bctx.fillRect(0, 0, size, size);
   }
 
-  // 3. Printable 256×256 subtle coordinate grid & perimeter border
+  // 3. Ultra-subtle 256×256 coordinate grid & optional accent perimeter (clean surface, no center logo)
   const px0 = worldToPxX(-PLATE_HALF);
   const px1 = worldToPxX(PLATE_HALF);
   const pz0 = worldToPxY(-PLATE_HALF);
@@ -414,59 +546,95 @@ function getPlateTextures(bedType) {
     const gx = px0 + (pW * i) / 16;
     const gz = pz0 + (pH * i) / 16;
     ctx.strokeStyle = isMajor ? preset.majorGridColor : preset.gridColor;
-    ctx.lineWidth = isMajor ? 1.2 : 0.8;
+    ctx.lineWidth = isMajor ? 1.8 : 1.1;
     ctx.beginPath();
     ctx.moveTo(gx, pz0); ctx.lineTo(gx, pz1);
     ctx.moveTo(px0, gz); ctx.lineTo(px1, gz);
     ctx.stroke();
   }
 
-  // Crisp 256×256 printable perimeter (bold teal on SuperTack, delicate hairline on PEI/Smooth/Eng)
-  ctx.strokeStyle = preset.borderColor;
-  ctx.lineWidth = preset.accentBorder ? 3.2 : 1.5;
-  ctx.beginPath();
-  ctx.roundRect(px0, pz0, pW, pH, 8);
-  ctx.stroke();
+  // Only draw printable perimeter border on plates that actually have one (e.g. SuperTack teal border)
+  if (preset.borderColor) {
+    ctx.strokeStyle = preset.borderColor;
+    ctx.lineWidth = preset.accentBorder ? 6.0 : 2.6;
+    ctx.beginPath();
+    ctx.roundRect(px0, pz0, pW, pH, 16);
+    ctx.stroke();
+  }
 
-  // 4. Centered authentic Bambu Lab 4-pane window logo
-  drawBambuWindowLogo(ctx, worldToPxX(0), worldToPxY(0), pW * 0.255, pH * 0.345, preset.logoColor, 2.6);
-
-  // 5. Left-edge vertical silkscreen title (matches real Bambu plates: upper-left, reading top-to-bottom)
+  // 4. Left-edge vertical silkscreen title (matches real Bambu plates: upper-left, wide geometric sans)
   ctx.save();
-  ctx.translate(worldToPxX(-PLATE_HALF + 8.0), worldToPxY(-PLATE_HALF + 16.0));
+  ctx.translate(worldToPxX(-PLATE_HALF + 7.4), worldToPxY(-PLATE_HALF + 14.0));
   ctx.rotate(Math.PI / 2);
+  ctx.scale(1.10, 0.90);
   ctx.fillStyle = preset.inkColor;
-  ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.font = `700 ${Math.round(5.4 * pxPerMm)}px "Eurostile", "Microgramma", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
   ctx.fillText(preset.label, 0, 0);
   ctx.restore();
 
-  // 6. Front-right stepped lip authentic Bambu silkscreen strip (materials + HOT SURFACE + alignment bar)
-  const lipY0 = worldToPxY(SHEET_HALF + 1.4);
+  // 5. Front-right stepped lip authentic Bambu silkscreen strip (left-to-right):
+  //    [mini BL mark] [glue-prep icon] [ PLA/ABS/PETG    (waves|△) HOT / SURFACE ] [ ↑ □ ↑ ] [cutouts]
+  const lipY0 = worldToPxY(SHEET_HALF + 1.5);
   const lipY1 = worldToPxY(SHEET_HALF + FRONT_LIP_D - 1.6);
-  const lipH = Math.max(12, lipY1 - lipY0);
+  const lipH = Math.max(24, lipY1 - lipY0);
   const lipMidY = (lipY0 + lipY1) * 0.5;
-  const barX0 = worldToPxX(-41.0);
-  const barX1 = worldToPxX(68.0);
 
-  // Main info bar pill
+  // 5a. Mini 4-pane Bambu Lab mark
+  const markX = worldToPxX(-44.0);
+  const markW = 5.4 * pxPerMm;
+  drawMiniBambuMark(ctx, markX, lipY0 + lipH * 0.04, markW, lipH * 0.92, preset.inkColor);
+
+  // 5b. Square glue-prep icon (with diagonal slash on no-glue plates)
+  const glueX = worldToPxX(-36.4);
+  const glueSz = lipH * 0.94;
+  drawGluePrepIcon(ctx, glueX, lipMidY - glueSz * 0.5, glueSz, preset.inkColor, preset.lipBarInk, preset.noGlue);
+
+  // 5c. Main horizontal info bar pill
+  const barX0 = worldToPxX(-27.6);
+  const barX1 = worldToPxX(68.2);
+  const barW = barX1 - barX0;
   ctx.fillStyle = preset.lipBarBg;
   ctx.beginPath();
-  ctx.roundRect(barX0, lipY0, barX1 - barX0, lipH, 4);
+  ctx.roundRect(barX0, lipY0, barW, lipH, 6);
   ctx.fill();
 
-  // Mini Bambu icon + filament list on left of info bar
+  // Filament list on left of bar (wide industrial uppercase matching Bambu silkscreen)
+  ctx.save();
+  ctx.translate(barX0 + 3.2 * pxPerMm, lipMidY + 0.5);
+  ctx.scale(1.08, 0.92);
   ctx.fillStyle = preset.lipBarInk;
-  ctx.font = '700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.font = `700 ${Math.round(3.6 * pxPerMm)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-  ctx.fillText(preset.matsLabel, barX0 + 14, lipMidY + 0.5);
+  ctx.fillText(preset.matsLabel, 0, 0);
+  ctx.restore();
 
-  // HOT SURFACE warning text on right of info bar
-  ctx.textAlign = 'right';
-  ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText('HOT SURFACE', barX1 - 12, lipMidY + 0.5);
+  // Stacked two-line HOT / SURFACE + heat icon on right of bar
+  const hotTextX = barX1 - 21.5 * pxPerMm;
+  const heatIconCx = hotTextX - 4.2 * pxPerMm;
+  if (preset.heatIcon === 'waves') {
+    drawHeatWavesIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+  } else {
+    drawHotTriangleIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+  }
+
+  ctx.save();
+  ctx.fillStyle = preset.lipBarInk;
+  const hotFontPx = Math.round(2.35 * pxPerMm);
+  ctx.font = `700 ${hotFontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText('HOT', hotTextX, lipMidY - lipH * 0.19);
+  ctx.fillText('SURFACE', hotTextX, lipMidY + lipH * 0.21);
+  ctx.restore();
+
+  // 5d. Three alignment / insertion symbols (↑ [plate] ↑) between info bar and slanted cutouts
+  const alignH = lipH * 0.86;
+  drawUpArrowIcon(ctx, worldToPxX(73.4), lipMidY, alignH, preset.inkColor);
+  drawMiniPlateOrientationIcon(ctx, worldToPxX(79.0), lipMidY, alignH, preset.inkColor);
+  drawUpArrowIcon(ctx, worldToPxX(84.6), lipMidY, alignH, preset.inkColor);
 
   ctx.restore();
 

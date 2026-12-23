@@ -3390,7 +3390,6 @@ platesUI = createPlatesUI({
     return out;
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
-  onSwitchToSlicedAfterFix: () => setPlateView('3d_sliced', true),
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),

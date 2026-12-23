@@ -7,7 +7,7 @@ import { apiPost } from './shared/api.js';
 export function createPlateCanvasTools(opts) {
   const {
     $, getState, getPrintMeta, printView, toast,
-    onStateUpdated, onRequestSlice, onSwitchToSlicedAfterFix,
+    onStateUpdated, onRequestSlice,
     onDropPinFromMenu, onBeforePlateEdit, renderContextChip,
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
@@ -790,10 +790,9 @@ export function createPlateCanvasTools(opts) {
       const isTowerCol = activeViolation?.kind === 'prime_tower_collision';
       $('btn-viol-disable-tower')?.classList.toggle('hidden', busy || !isTowerCol);
       $('btn-viol-autofix')?.classList.toggle('hidden', busy);
-      $('btn-viol-fixslice')?.classList.toggle('hidden', busy);
       $('viol-bar-status')?.classList.toggle('hidden', !busy);
     };
-    const runAutofix = async ({ thenSlice = false } = {}) => {
+    const runAutofix = async () => {
       if (!activeViolation || autofixAbort) return;
       const pid = activePlateId();
       const targetPartIds = activeViolation.part_id ? [activeViolation.part_id] : undefined;
@@ -823,15 +822,10 @@ export function createPlateCanvasTools(opts) {
         if (onBeforePlateEdit) onBeforePlateEdit(p);
         const res = await p;
         if (!res || ac?.signal?.aborted) return;
-        if (thenSlice) {
-          if (onSwitchToSlicedAfterFix) onSwitchToSlicedAfterFix();
-          else if (onRequestSlice) onRequestSlice();
-        } else {
-          toast(`Auto-fixed ${res.fixed || 1} part`, 1800);
-        }
+        toast(`Auto-fixed ${res.fixed || 1} part`, 1800);
       } catch (err) {
         if (err?.name === 'AbortError' || ac?.signal?.aborted) return;
-        toast(`${thenSlice ? 'Fix & Slice' : 'Auto-Fix'} failed: ${err.message}`, 3000);
+        toast(`Auto-Fix failed: ${err.message}`, 3000);
       } finally {
         if (autofixAbort === ac) autofixAbort = null;
         setAutofixBusy(false);
@@ -856,8 +850,7 @@ export function createPlateCanvasTools(opts) {
         toast(`Disable tower failed: ${err.message}`, 2800);
       }
     });
-    $('btn-viol-autofix')?.addEventListener('click', () => runAutofix({ thenSlice: false }));
-    $('btn-viol-fixslice')?.addEventListener('click', () => runAutofix({ thenSlice: true }));
+    $('btn-viol-autofix')?.addEventListener('click', () => runAutofix());
     $('btn-viol-close')?.addEventListener('click', () => {
       if (autofixAbort) {
         try { autofixAbort.abort(); } catch (_) {}

@@ -7,7 +7,7 @@ import { createPlateCanvasTools } from './plate_canvas_tools.js';
 export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
-    onStateUpdated, onRequestSlice, onSwitchToSlicedAfterFix, onDropPinFromMenu, onCloseDrawer,
+    onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, getActivePinId,
   } = ctx;
@@ -1509,7 +1509,6 @@ export function createPlatesUI(ctx) {
     toast,
     onStateUpdated,
     onRequestSlice,
-    onSwitchToSlicedAfterFix,
     onDropPinFromMenu,
     onBeforePlateEdit,
     renderContextChip: () => ctx.renderContextChip?.(),
