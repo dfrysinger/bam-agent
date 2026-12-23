@@ -21,6 +21,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import struct
 import sys
 import tempfile
@@ -656,6 +657,22 @@ class WorkspaceHub:
                 st["slice_cache_key"] = ""
             st["can_undo"] = bool(sess and sess.undo_stack)
             st["can_redo"] = bool(sess and sess.redo_stack)
+            # Surface any failed background save across ALL sessions (never silently hide an error on another plate!)
+            err_status = None
+            for s_item in self.plate_sessions.values():
+                ss = s_item.get_save_status()
+                if ss.get("state") == "error":
+                    err_status = dict(ss)
+                    match_pl = next((x for x in self.plates if x.get("file") == s_item.working_path), None)
+                    if match_pl:
+                        err_status["plate_id"] = match_pl["id"]
+                    break
+            if err_status is not None:
+                st["save_status"] = err_status
+            elif sess is not None:
+                st["save_status"] = sess.get_save_status()
+            else:
+                st["save_status"] = {"state": "saved", "error": None, "dirty": False, "retry_count": 0}
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
         return st
 
@@ -1246,6 +1263,10 @@ class WorkspaceHub:
         if not os.path.exists(ap):
             raise FileNotFoundError("file not found: %s" % ap)
         if ap.lower().endswith(".3mf"):
+            try:
+                plate_ops.recover_pending_journal(ap)
+            except Exception as exc:
+                sys.stderr.write("[server] journal recovery warning for %s: %s\n" % (ap, exc))
             plate_ops.validate_3mf_zip(ap)
         has_slice, has_asm = _detect_capabilities(ap)
         if not has_slice and not has_asm:
@@ -3017,6 +3038,45 @@ class WorkspaceHub:
                 return pl
         return self.plates[0] if self.plates else None
 
+    def _on_plate_save_state_change(self, sess, status):
+        try:
+            self.broadcast("state", self.snapshot_state())
+        except Exception:
+            pass
+
+    def flush_plate(self, plate_id=None):
+        """Synchronously flush deferred XML writes for one plate (or all dirty/errored sessions) to disk."""
+        with self.lock:
+            targets = []
+            if plate_id:
+                pl = self._active_plate_record_locked(plate_id, strict_id=False)
+                if pl:
+                    s = self._session_for_file_locked(pl.get("file"))
+                    if s is not None:
+                        targets.append(s)
+            for s in self.plate_sessions.values():
+                if s not in targets and (s.is_dirty() or s.get_save_status().get("state") == "error"):
+                    targets.append(s)
+        for s in targets:
+            s.flush_to_disk(wait=True)
+        st = self.snapshot_state()
+        self.broadcast("state", st)
+        return {"ok": True, "flushed": len(targets), "save_status": st.get("save_status"), "state": st}
+
+    def flush_all_sessions(self):
+        """Best-effort synchronous flush of all dirty plate sessions & workspace_session.json on shutdown."""
+        with self.lock:
+            sessions = list(self.plate_sessions.values())
+        for s in sessions:
+            try:
+                s.flush_to_disk(wait=True)
+            except Exception as exc:
+                sys.stderr.write("[server] shutdown flush failed for %s: %s\n" % (s.working_path, exc))
+        try:
+            self._save_session_now(strict=False)
+        except Exception:
+            pass
+
     def _ensure_plate_session_locked(self, plate_id=None):
         pl = self._active_plate_record_locked(plate_id, strict_id=bool(plate_id))
         if not pl:
@@ -3026,7 +3086,7 @@ class WorkspaceHub:
         if src not in self.plate_sessions:
             if not src.lower().endswith(".3mf"):
                 raise ValueError("plate layout editing requires a .3mf file")
-            sess = plate_ops.PlateWorkingSession(src)
+            sess = plate_ops.PlateWorkingSession(src, on_save_state_change=self._on_plate_save_state_change)
             self.plate_sessions[src] = sess
             self.plate_source_map[sess.working_path] = src
             # Re-point all plates belonging to `src` to the non-destructive working copy
@@ -5327,6 +5387,14 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/plates/redo":
                 self._send_json(200, HUB.plate_edit("redo", self._read_json()))
                 return
+            if p == "/api/plates/flush":
+                body = self._read_json()
+                try:
+                    self._send_json(200, HUB.flush_plate(body.get("plate_id")))
+                except Exception as exc:
+                    st = HUB.snapshot_state()
+                    self._send_json(500, {"ok": False, "error": str(exc), "save_status": st.get("save_status"), "state": st})
+                return
             if p == "/api/slice/run":
                 self._send_json(200, HUB.start_background_slice(self._read_json()))
                 return
@@ -5584,12 +5652,23 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
         threading.Thread(target=_bg_restore, daemon=True).start()
     HUB.video_mgr.start()
     HUB.auto_power.start()
+
+    # Graceful SIGTERM/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly
+    if threading.current_thread() is threading.main_thread():
+        def _handle_term(signum, _frame):
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+        try:
+            signal.signal(signal.SIGTERM, _handle_term)
+        except Exception:
+            pass
+
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        HUB.flush_all_sessions()
         HUB.auto_power.stop()
         HUB.video_mgr.stop()
         srv.server_close()

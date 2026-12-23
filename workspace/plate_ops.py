@@ -6,6 +6,7 @@ Every mutation operates on an atomic working copy (`working.3mf.tmp` -> `os.repl
 undo/redo snapshot history.
 """
 import atexit
+import base64
 import copy
 import hashlib
 import json
@@ -13,8 +14,11 @@ import math
 import os
 import re
 import shutil
+import sys
 import threading
+import time
 import uuid
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -824,45 +828,158 @@ def _read_3mf_parts_for_layout(path, plate_num):
     return out
 
 
+JOURNAL_FILENAME = "pending_journal.json"
+
+
+def recover_pending_journal(working_path):
+    """Replay any uncommitted write-ahead XML journal into `working.3mf` after a crash or forced kill.
+
+    Returns True if a pending journal was replayed into `working_path`, False if none existed.
+    Only operates on BamStudio working copies (`working.3mf`) so source .3mf files are never touched (I1).
+    """
+    if not working_path:
+        return False
+    ap = os.path.abspath(os.path.expanduser(working_path))
+    if os.path.basename(ap) != "working.3mf" or not os.path.isfile(ap):
+        return False
+    jpath = os.path.join(os.path.dirname(ap), JOURNAL_FILENAME)
+    if not os.path.isfile(jpath):
+        return False
+    try:
+        with open(jpath, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("[plate_ops] corrupt pending journal %s (%s); ignoring\n" % (jpath, exc))
+        try:
+            os.remove(jpath)
+        except OSError:
+            pass
+        return False
+    raw_ov = payload.get("overrides_b64") or {}
+    overrides = {}
+    for fn, b64 in raw_ov.items():
+        if isinstance(fn, str) and isinstance(b64, str):
+            overrides[fn] = base64.b64decode(b64.encode("ascii"))
+    drops = set(payload.get("drops") or ())
+    if overrides or drops:
+        _atomic_rewrite_3mf(ap, ap, overrides, drop_names=drops)
+    try:
+        os.remove(jpath)
+    except OSError:
+        pass
+    return True
+
+
 class PlateWorkingSession:
     """Manages a non-destructive working copy of a .3mf file with atomic writes and undo/redo.
 
     Supports two undo entry kinds:
       - kind="xml": lightweight (~5 KB) in-memory snapshot of 3dmodel.model, model_settings.config,
         and project_settings.config for zero-copy <1 ms pose/visibility/bed-type edits & undo/redo,
-        backed by debounced write-behind flushing to working.3mf.
+        backed by an fsynced 5 KB write-ahead journal (`pending_journal.json`) + debounced
+        write-behind flushing to `working.3mf`.
       - kind="file": full .3mf snapshot for structural edits that add/remove sub-model files or objects.
     """
 
     FLUSH_DELAY_S = 1.5
+    FLUSH_RETRY_DELAYS_S = (3.0, 10.0, 30.0)
 
-    def __init__(self, source_path, work_root=None):
-        validate_3mf_zip(source_path)
+    def __init__(self, source_path, work_root=None, on_save_state_change=None):
         self.source_path = os.path.abspath(os.path.expanduser(source_path))
+        recover_pending_journal(self.source_path)
+        validate_3mf_zip(self.source_path)
         root = os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work")
         key = hashlib.sha256(self.source_path.encode("utf-8")).hexdigest()[:12]
         self.work_dir = os.path.join(root, key)
         os.makedirs(self.work_dir, exist_ok=True)
         self.working_path = os.path.join(self.work_dir, "working.3mf")
-        shutil.copy2(self.source_path, self.working_path)
+        self.journal_path = os.path.join(self.work_dir, JOURNAL_FILENAME)
+        if self.source_path != self.working_path:
+            shutil.copy2(self.source_path, self.working_path)
+            if os.path.isfile(self.journal_path):
+                try:
+                    os.remove(self.journal_path)
+                except OSError:
+                    pass
+        else:
+            recover_pending_journal(self.working_path)
         self._io_lock = threading.RLock()
         self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes)
         self._dirty_overrides = {}  # filename -> bytes pending write-behind flush
         self._dirty_drops = set()   # filenames to strip on flush
         self._flush_timer = None
+        self.save_state = "saved"   # "saved" | "saving" | "error"
+        self.save_error = None
+        self._flush_retry_count = 0
+        self._on_save_state_change = on_save_state_change
         self.undo_stack = []        # list of entry dicts ({kind, label, ...})
         self.redo_stack = []        # list of entry dicts ({kind, label, ...})
         self._snap_seq = 0
         self.revision = 1
         self.geometry_rev = 1       # increments ONLY on structural mesh/object/plate changes
         self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
-        atexit.register(self._atexit_flush)
+        self_ref = weakref.ref(self)
+        atexit.register(PlateWorkingSession._atexit_flush_ref, self_ref)
 
-    def _atexit_flush(self):
+    @staticmethod
+    def _atexit_flush_ref(sess_ref):
+        sess = sess_ref()
+        if sess is None or not os.path.isfile(sess.working_path):
+            return
         try:
-            self.flush_to_disk()
-        except Exception:
-            pass
+            sess.flush_to_disk()
+        except Exception as exc:
+            sys.stderr.write("[plate_ops] atexit flush failed for %s: %s\n" % (sess.working_path, exc))
+
+    def _notify_save_state(self, status):
+        cb = self._on_save_state_change
+        if cb is not None:
+            try:
+                cb(self, status)
+            except Exception:
+                pass
+
+    def get_save_status(self):
+        with self._io_lock:
+            return {
+                "state": self.save_state,
+                "error": self.save_error,
+                "dirty": bool(self._dirty_overrides or self._dirty_drops),
+                "retry_count": int(self._flush_retry_count),
+            }
+
+    def _write_journal_locked(self, overrides, drops, revision):
+        """Atomically fsync a ~5 KB write-ahead journal so SIGKILL/power-loss never loses deferred edits."""
+        payload = {
+            "v": 1,
+            "revision": int(revision),
+            "ts": round(time.time(), 3),
+            "overrides_b64": {
+                fn: base64.b64encode(data).decode("ascii")
+                for fn, data in (overrides or {}).items()
+            },
+            "drops": sorted(str(d) for d in (drops or ())),
+        }
+        tmp_path = "%s.%d.%s.tmp" % (self.journal_path, os.getpid(), uuid.uuid4().hex[:6])
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.journal_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _remove_journal_locked(self):
+        if os.path.isfile(self.journal_path):
+            try:
+                os.remove(self.journal_path)
+            except OSError:
+                pass
 
     @staticmethod
     def _cleanup_entry(entry):
@@ -895,13 +1012,14 @@ class PlateWorkingSession:
         self._xml_cache = (model_bytes, ms_bytes, cfg_bytes)
         return self._xml_cache
 
-    def _schedule_flush_locked(self):
+    def _schedule_flush_locked(self, delay_s=None):
         if self._flush_timer is not None:
             try:
                 self._flush_timer.cancel()
             except Exception:
                 pass
-        t = threading.Timer(self.FLUSH_DELAY_S, self._bg_flush_once)
+        wait_s = self.FLUSH_DELAY_S if delay_s is None else float(delay_s)
+        t = threading.Timer(wait_s, self._bg_flush_once)
         t.daemon = True
         self._flush_timer = t
         t.start()
@@ -910,7 +1028,11 @@ class PlateWorkingSession:
         try:
             self.flush_to_disk(wait=False)
         except Exception:
-            pass
+            with self._io_lock:
+                if self._flush_retry_count < len(self.FLUSH_RETRY_DELAYS_S):
+                    delay = self.FLUSH_RETRY_DELAYS_S[self._flush_retry_count]
+                    self._flush_retry_count += 1
+                    self._schedule_flush_locked(delay_s=delay)
 
     def is_dirty(self):
         with self._io_lock:
@@ -921,6 +1043,7 @@ class PlateWorkingSession:
 
         Uses optimistic snapshot-and-replace so fast in-memory drags/rotates/undos never block on
         the 20 MB ZIP rewrite; when `wait=True`, loops until working.3mf matches the latest revision.
+        Never corrupts working.3mf on error, records save_state='error', and leaves journal intact.
         """
         flushed_any = False
         while True:
@@ -932,37 +1055,89 @@ class PlateWorkingSession:
                         pass
                     self._flush_timer = None
                 if not self._dirty_overrides and not self._dirty_drops:
-                    return flushed_any
-                overrides = dict(self._dirty_overrides)
-                drops = set(self._dirty_drops)
-                snap_rev = self.revision
-                base_path = self.working_path
+                    changed = (self.save_state != "saved" or self.save_error is not None)
+                    self.save_state = "saved"
+                    self.save_error = None
+                    self._flush_retry_count = 0
+                    self._remove_journal_locked()
+                    status = self.get_save_status() if changed else None
+                    if status is not None:
+                        notify = status
+                    else:
+                        notify = None
+                    break_now = True
+                else:
+                    overrides = dict(self._dirty_overrides)
+                    drops = set(self._dirty_drops)
+                    snap_rev = self.revision
+                    base_path = self.working_path
+                    notify = None
+                    break_now = False
+            if break_now:
+                if notify is not None:
+                    self._notify_save_state(notify)
+                return flushed_any
+
             tmp_dst = "%s.flush.%s.tmp" % (base_path, uuid.uuid4().hex[:8])
             try:
                 _atomic_rewrite_3mf(base_path, tmp_dst, overrides, drop_names=drops)
-            except Exception:
+            except Exception as exc:
                 try:
                     if os.path.isfile(tmp_dst):
                         os.remove(tmp_dst)
                 except OSError:
                     pass
+                sys.stderr.write("[plate_ops] background flush failed for %s: %s\n" % (base_path, exc))
+                with self._io_lock:
+                    self.save_state = "error"
+                    self.save_error = str(exc)
+                    err_status = self.get_save_status()
+                self._notify_save_state(err_status)
                 raise
+
+            notify_after = None
             with self._io_lock:
                 if self.revision == snap_rev:
-                    os.replace(tmp_dst, self.working_path)
+                    try:
+                        os.replace(tmp_dst, self.working_path)
+                    except Exception as exc:
+                        try:
+                            if os.path.isfile(tmp_dst):
+                                os.remove(tmp_dst)
+                        except OSError:
+                            pass
+                        sys.stderr.write("[plate_ops] atomic replace failed for %s: %s\n" % (base_path, exc))
+                        self.save_state = "error"
+                        self.save_error = str(exc)
+                        err_status = self.get_save_status()
+                        self._notify_save_state(err_status)
+                        raise
                     self._dirty_overrides.clear()
                     self._dirty_drops.clear()
-                    return True
-                # Another edit arrived while writing: discard stale tmp and retry (or reschedule if async)
-                try:
-                    if os.path.isfile(tmp_dst):
-                        os.remove(tmp_dst)
-                except OSError:
-                    pass
-                flushed_any = True
-                if not wait:
-                    self._schedule_flush_locked()
-                    return False
+                    self._remove_journal_locked()
+                    was_not_saved = (self.save_state != "saved" or self.save_error is not None)
+                    self.save_state = "saved"
+                    self.save_error = None
+                    self._flush_retry_count = 0
+                    if was_not_saved:
+                        notify_after = self.get_save_status()
+                    done_now = True
+                else:
+                    # Another edit arrived while writing: discard stale tmp and retry (or reschedule if async)
+                    try:
+                        if os.path.isfile(tmp_dst):
+                            os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                    flushed_any = True
+                    done_now = False
+                    if not wait:
+                        self._schedule_flush_locked()
+                        return False
+            if done_now:
+                if notify_after is not None:
+                    self._notify_save_state(notify_after)
+                return True
 
     def _clear_redo_locked(self):
         for entry in self.redo_stack:
@@ -1014,12 +1189,22 @@ class PlateWorkingSession:
         with self._io_lock:
             if not self.undo_stack:
                 return {"ok": False, "error": "nothing to undo"}
-            entry = self.undo_stack.pop()
+            entry = self.undo_stack[-1]
             kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
             label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
 
             if kind == "xml":
                 cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                next_overrides = dict(self._dirty_overrides)
+                next_overrides["3D/3dmodel.model"] = mb
+                next_overrides["Metadata/model_settings.config"] = msb
+                next_overrides["Metadata/project_settings.config"] = cfgb
+                next_drops = self._dirty_drops | set(entry.get("drops") or ())
+                if defer_disk:
+                    # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
+                    self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
+                self.undo_stack.pop()
                 self.redo_stack.append({
                     "kind": "xml",
                     "label": label,
@@ -1030,15 +1215,15 @@ class PlateWorkingSession:
                     "geometry_rev": self.geometry_rev,
                     "meta": current_meta,
                 })
-                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
                 self._xml_cache = (mb, msb, cfgb)
-                self._dirty_overrides["3D/3dmodel.model"] = mb
-                self._dirty_overrides["Metadata/model_settings.config"] = msb
-                self._dirty_overrides["Metadata/project_settings.config"] = cfgb
-                self._dirty_drops |= set(entry.get("drops") or ())
+                self._dirty_overrides = next_overrides
+                self._dirty_drops = next_drops
                 self.revision += 1
                 self.layout_rev += 1
                 if defer_disk:
+                    self.save_state = "saving"
+                    self.save_error = None
+                    self._flush_retry_count = 0
                     self._schedule_flush_locked()
                 else:
                     self.flush_to_disk(wait=True)
@@ -1059,6 +1244,9 @@ class PlateWorkingSession:
             self._snap_seq += 1
             cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
             shutil.copy2(self.working_path, cur_snap)
+            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
+            os.replace(snap_path, self.working_path)
+            self.undo_stack.pop()
             self.redo_stack.append({
                 "kind": "file",
                 "label": label,
@@ -1066,11 +1254,13 @@ class PlateWorkingSession:
                 "geometry_rev": self.geometry_rev,
                 "meta": current_meta,
             })
-            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
-            os.replace(snap_path, self.working_path)
             self._xml_cache = None
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
+            self._remove_journal_locked()
+            self.save_state = "saved"
+            self.save_error = None
+            self._flush_retry_count = 0
             self.revision += 1
             self.geometry_rev += 1
             self.layout_rev += 1
@@ -1090,12 +1280,22 @@ class PlateWorkingSession:
         with self._io_lock:
             if not self.redo_stack:
                 return {"ok": False, "error": "nothing to redo"}
-            entry = self.redo_stack.pop()
+            entry = self.redo_stack[-1]
             kind = entry.get("kind", "file") if isinstance(entry, dict) else "file"
             label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
 
             if kind == "xml":
                 cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                next_overrides = dict(self._dirty_overrides)
+                next_overrides["3D/3dmodel.model"] = mb
+                next_overrides["Metadata/model_settings.config"] = msb
+                next_overrides["Metadata/project_settings.config"] = cfgb
+                next_drops = self._dirty_drops | set(entry.get("drops") or ())
+                if defer_disk:
+                    # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
+                    self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
+                self.redo_stack.pop()
                 self.undo_stack.append({
                     "kind": "xml",
                     "label": label,
@@ -1106,15 +1306,15 @@ class PlateWorkingSession:
                     "geometry_rev": self.geometry_rev,
                     "meta": current_meta,
                 })
-                mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
                 self._xml_cache = (mb, msb, cfgb)
-                self._dirty_overrides["3D/3dmodel.model"] = mb
-                self._dirty_overrides["Metadata/model_settings.config"] = msb
-                self._dirty_overrides["Metadata/project_settings.config"] = cfgb
-                self._dirty_drops |= set(entry.get("drops") or ())
+                self._dirty_overrides = next_overrides
+                self._dirty_drops = next_drops
                 self.revision += 1
                 self.layout_rev += 1
                 if defer_disk:
+                    self.save_state = "saving"
+                    self.save_error = None
+                    self._flush_retry_count = 0
                     self._schedule_flush_locked()
                 else:
                     self.flush_to_disk(wait=True)
@@ -1135,6 +1335,9 @@ class PlateWorkingSession:
             self._snap_seq += 1
             cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
             shutil.copy2(self.working_path, cur_snap)
+            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
+            os.replace(snap_path, self.working_path)
+            self.redo_stack.pop()
             self.undo_stack.append({
                 "kind": "file",
                 "label": label,
@@ -1142,11 +1345,13 @@ class PlateWorkingSession:
                 "geometry_rev": self.geometry_rev,
                 "meta": current_meta,
             })
-            snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
-            os.replace(snap_path, self.working_path)
             self._xml_cache = None
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
+            self._remove_journal_locked()
+            self.save_state = "saved"
+            self.save_error = None
+            self._flush_retry_count = 0
             self.revision += 1
             self.geometry_rev += 1
             self.layout_rev += 1
@@ -1188,34 +1393,46 @@ class PlateWorkingSession:
                     defer_disk=False, structural=True):
         with self._io_lock:
             is_xml_only = (not structural) and (not extra_files) and (not pre_rendered_thumbs)
-            if push_undo:
-                if is_xml_only:
-                    self._push_undo_xml(label)
-                else:
-                    self._push_undo(label)
-
             cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
             new_mb = ET.tostring(model_root, encoding="utf-8", xml_declaration=True) if model_root is not None else cur_mb
             new_msb = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True) if ms_root is not None else cur_msb
             new_cfgb = json.dumps(cfg, indent=4).encode("utf-8") if cfg is not None else cur_cfgb
-            self._xml_cache = (new_mb, new_msb, new_cfgb)
 
             drop = set()
             if invalidate_plates:
                 _strip_plate_gcode(drop, invalidate_plates)
 
             if defer_disk and is_xml_only:
+                next_overrides = dict(self._dirty_overrides)
                 if model_root is not None:
-                    self._dirty_overrides["3D/3dmodel.model"] = new_mb
+                    next_overrides["3D/3dmodel.model"] = new_mb
                 if ms_root is not None:
-                    self._dirty_overrides["Metadata/model_settings.config"] = new_msb
+                    next_overrides["Metadata/model_settings.config"] = new_msb
                 if cfg is not None:
-                    self._dirty_overrides["Metadata/project_settings.config"] = new_cfgb
-                self._dirty_drops |= drop
+                    next_overrides["Metadata/project_settings.config"] = new_cfgb
+                next_drops = self._dirty_drops | drop
+                # Fsync 5 KB write-ahead journal BEFORE mutating RAM state so disk-full fails loudly!
+                self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
+                if push_undo:
+                    self._push_undo_xml(label)
+                self._xml_cache = (new_mb, new_msb, new_cfgb)
+                self._dirty_overrides = next_overrides
+                self._dirty_drops = next_drops
                 self.revision += 1
                 self.layout_rev += 1
+                self.save_state = "saving"
+                self.save_error = None
+                self._flush_retry_count = 0
                 self._schedule_flush_locked()
                 return self.revision
+
+            if push_undo:
+                if is_xml_only:
+                    self._push_undo_xml(label)
+                else:
+                    self._push_undo(label)
+
+            self._xml_cache = (new_mb, new_msb, new_cfgb)
 
             # Immediate disk commit (also merges any earlier pending deferred overrides)
             overrides = dict(self._dirty_overrides)
@@ -1240,6 +1457,10 @@ class PlateWorkingSession:
             _atomic_rewrite_3mf(self.working_path, self.working_path, overrides, drop_names=drop)
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
+            self._remove_journal_locked()
+            self.save_state = "saved"
+            self.save_error = None
+            self._flush_retry_count = 0
 
             # Regenerate top-down thumbnails only for modified plates that weren't pre-rendered in memory
             thumb_pnums = set(int(x) for x in (refresh_thumbs if refresh_thumbs is not None else (invalidate_plates or ()))) - set(int(k) for k in pre_thumbs.keys())

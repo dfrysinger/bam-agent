@@ -364,6 +364,16 @@
             <button id="btn-viol-close" class="chip-close-btn" aria-label="Dismiss">×</button>
           </div>
         </div>
+        <div id="save-error-bar" class="violation-bar save-error-bar hidden" role="alert">
+          <div class="viol-info">
+            <strong>Save failed</strong>
+            <span id="save-error-sub">Edits are kept safely in memory — check disk space and retry.</span>
+          </div>
+          <div class="viol-acts">
+            <span id="save-error-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Retrying…</span></span>
+            <button id="btn-save-retry" class="viol-btn primary" type="button">Retry Save</button>
+          </div>
+        </div>
         <div id="autoslice-pill" class="autoslice-pill hidden">
           <button id="as-jump" class="as-lbl-btn" type="button" title="Jump to slicing plate">Slicing…</button>
           <div class="as-track"><div class="as-fill" data-scale-fill="1"></div></div>

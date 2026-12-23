@@ -592,6 +592,24 @@ function activeFilamentGroups() {
 
 let optimisticPlateCanUndo = false;
 
+let saveRetryInFlight = false;
+
+function renderSaveStatusBar() {
+  const bar = $('save-error-bar');
+  if (!bar) return;
+  const ss = state?.save_status;
+  const isErr = Boolean(ss && ss.state === 'error');
+  bar.classList.toggle('hidden', !isErr);
+  if (!isErr) return;
+  const sub = $('save-error-sub');
+  if (sub) {
+    const detail = ss.error ? String(ss.error) : 'Disk write failed';
+    sub.textContent = `${detail} — edits are kept safely in memory & journal.`;
+  }
+  $('btn-save-retry')?.classList.toggle('hidden', saveRetryInFlight);
+  $('save-error-status')?.classList.toggle('hidden', !saveRetryInFlight);
+}
+
 function updateUndoRedoBtns() {
   const pill = $('canvas-top-right-hud');
   const u = $('btn-undo');
@@ -4592,6 +4610,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   state = st;
   optimisticPlateCanUndo = false;
   updateUndoRedoBtns();
+  renderSaveStatusBar();
   closePinPopover();
   // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
   renderPlateList();
@@ -4791,6 +4810,7 @@ async function applyRemoteState(st) {
   const prevWorld = state.world;
   const prevPv = state.plate_view;
   state = st;
+  renderSaveStatusBar();
   renderPlateList();
   if (st.world !== prevWorld) {
     await switchWorld(st.world, false);
@@ -4976,6 +4996,32 @@ $('btn-redo').onclick = () => {
     doRedo();
   }
 };
+$('btn-save-retry')?.addEventListener('click', async () => {
+  if (saveRetryInFlight) return;
+  saveRetryInFlight = true;
+  renderSaveStatusBar();
+  try {
+    const r = await fetch('/api/plates/flush', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plate_id: state?.save_status?.plate_id || state?.active_plate_id || null }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (d.state) {
+      state = d.state;
+    }
+    if (!r.ok || d.ok === false) {
+      toast(`Save still failing: ${d.error || `HTTP ${r.status}`}`, 3200);
+    } else {
+      toast('Saved', 1600);
+    }
+  } catch (err) {
+    toast(`Retry failed: ${err.message}`, 3000);
+  } finally {
+    saveRetryInFlight = false;
+    renderSaveStatusBar();
+  }
+});
 
 // Top Bar Model/Sliced toggle + Floating 2D/3D Toggle + Color/Seams Menu + Vertical Layer Precision Scrubber
 document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {

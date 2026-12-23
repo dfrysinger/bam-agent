@@ -517,6 +517,142 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work_dir
 
+    def test_failed_background_save_surfaces_error_and_retry_recovers(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            orig_rewrite = plate_ops._atomic_rewrite_3mf
+            try:
+                events = []
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda ev, payload: events.append((ev, payload))
+                hub.orchestrator.cancel_slice = lambda **kw: None
+                hub.open_file(src, world="print")
+                pid = hub.plates[0]["id"]
+                part_id = hub.print_meta(pid)["parts"][0]["id"]
+
+                # 1. Deferred move succeeds in RAM + writes fsynced 5 KB journal
+                res_mv = hub.plate_edit("transform", {
+                    "plate_id": pid,
+                    "transforms": [{"part_id": part_id, "dx_mm": 22.0, "dy_mm": -12.0}],
+                })
+                self.assertTrue(res_mv["ok"])
+                sess = hub.plate_sessions[src]
+                # Cancel timer so we control exact flush timing deterministically
+                if sess._flush_timer is not None:
+                    sess._flush_timer.cancel()
+                self.assertTrue(os.path.isfile(sess.journal_path))
+                self.assertEqual(sess.get_save_status()["state"], "saving")
+
+                # 2. Inject disk-full OSError into background flush -> must NOT be silent, must NOT corrupt working.3mf
+                def _boom(*args, **kwargs):
+                    raise OSError(28, "No space left on device")
+
+                plate_ops._atomic_rewrite_3mf = _boom
+                events.clear()
+                sess._bg_flush_once()
+                if sess._flush_timer is not None:
+                    sess._flush_timer.cancel()
+
+                st_err = hub.snapshot_state()
+                self.assertEqual(st_err["save_status"]["state"], "error")
+                self.assertIn("No space left on device", st_err["save_status"]["error"])
+                self.assertTrue(any(ev == "state" and p.get("save_status", {}).get("state") == "error" for ev, p in events))
+                # working.3mf stays valid & uncorrupted, journal stays intact, no leaked .flush.*.tmp files
+                self.assertTrue(plate_ops.validate_3mf_zip(sess.working_path))
+                self.assertTrue(os.path.isfile(sess.journal_path))
+                self.assertEqual([f for f in os.listdir(sess.work_dir) if ".flush." in f], [])
+
+                # 3. Retry Save after disk space returns -> recovers cleanly to 'saved', removes journal, writes exact coords
+                plate_ops._atomic_rewrite_3mf = orig_rewrite
+                res_fl = hub.flush_plate(pid)
+                self.assertTrue(res_fl["ok"])
+                self.assertEqual(res_fl["save_status"]["state"], "saved")
+                self.assertIsNone(res_fl["save_status"]["error"])
+                self.assertFalse(sess.is_dirty())
+                self.assertFalse(os.path.isfile(sess.journal_path))
+                loaded = assembly.load(sess.working_path, plate_num=1)
+                self.assertAlmostEqual(loaded["parts"][0]["center"][0], 150.0, places=2)
+                self.assertAlmostEqual(loaded["parts"][0]["center"][1], 116.0, places=2)
+
+                # 4. Journal write failure fails loudly WITHOUT mutating RAM or popping undo_stack
+                rev_before = sess.revision
+                undo_len_before = len(sess.undo_stack)
+                redo_len_before = len(sess.redo_stack)
+                orig_jwrite = sess._write_journal_locked
+                def _jboom(*a, **kw):
+                    raise OSError(28, "Disk full during journal write")
+                sess._write_journal_locked = _jboom
+                try:
+                    with self.assertRaises(OSError):
+                        sess.transform_parts(1, [{"part_id": part_id, "dx_mm": 5.0}], known_parts=hub._known_parts_from_mesh(hub.print_loaded_mesh), defer_disk=True)
+                    self.assertEqual(sess.revision, rev_before)
+                    self.assertEqual(len(sess.undo_stack), undo_len_before)
+                    with self.assertRaises(OSError):
+                        sess.undo(defer_disk=True)
+                    self.assertEqual(sess.revision, rev_before)
+                    self.assertEqual(len(sess.undo_stack), undo_len_before)
+                    self.assertEqual(len(sess.redo_stack), redo_len_before)
+                finally:
+                    sess._write_journal_locked = orig_jwrite
+            finally:
+                plate_ops._atomic_rewrite_3mf = orig_rewrite
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
+    def test_hard_crash_before_flush_recovers_from_write_ahead_journal(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "crash_base.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub1 = server.WorkspaceHub()
+                hub1._schedule_save_session = lambda immediate=False: None
+                hub1.broadcast = lambda *a, **kw: None
+                hub1.orchestrator.cancel_slice = lambda **kw: None
+                hub1.open_file(src, world="print")
+                pid = hub1.plates[0]["id"]
+                part_id = hub1.print_meta(pid)["parts"][0]["id"]
+
+                hub1.plate_edit("transform", {
+                    "plate_id": pid,
+                    "transforms": [{"part_id": part_id, "dx_mm": 35.0, "dy_mm": -20.0, "rot_z_deg": 45.0}],
+                })
+                sess1 = hub1.plate_sessions[src]
+                # Simulate SIGKILL before 1.5s background ZIP flush runs!
+                if sess1._flush_timer is not None:
+                    sess1._flush_timer.cancel()
+                wp = sess1.working_path
+                jpath = sess1.journal_path
+                self.assertTrue(os.path.isfile(jpath))
+                # Confirm working.3mf on disk is STILL at pre-move (128, 128) right before crash recovery
+                pre_crash_disk = assembly.load(wp, plate_num=1)
+                self.assertAlmostEqual(pre_crash_disk["parts"][0]["center"][0], 128.0, places=2)
+
+                # Fresh WorkspaceHub restarts and opens the persisted working.3mf -> auto-replays journal!
+                hub2 = server.WorkspaceHub()
+                hub2._schedule_save_session = lambda immediate=False: None
+                hub2.broadcast = lambda *a, **kw: None
+                hub2.open_file(wp, world="print")
+                self.assertFalse(os.path.isfile(jpath))
+                recovered_meta = hub2.print_meta(hub2.plates[0]["id"])
+                self.assertAlmostEqual(recovered_meta["parts"][0]["center"][0], 163.0, places=2)
+                self.assertAlmostEqual(recovered_meta["parts"][0]["center"][1], 108.0, places=2)
+                # Confirm 45 deg rotation was also preserved (40x40 square -> ~56.57mm width)
+                bb = recovered_meta["parts"][0]["bbox"]
+                self.assertAlmostEqual(bb[3] - bb[0], 40.0 * (2 ** 0.5), delta=0.2)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
 
 if __name__ == "__main__":
     unittest.main()
