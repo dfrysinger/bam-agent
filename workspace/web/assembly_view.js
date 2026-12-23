@@ -6080,6 +6080,40 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  applyServerMovedObjects(movedObjects) {
+    if (!Array.isArray(movedObjects) || !movedObjects.length) return false;
+    const { cx, cy } = this.originOffset;
+    let movedAny = false;
+    for (const mv of movedObjects) {
+      const ids = Array.isArray(mv.part_ids) ? mv.part_ids : [];
+      const ocx = Number(mv.old_cx) - cx;
+      const ocz = -(Number(mv.old_cy) - cy);
+      const ncx = Number(mv.new_cx) - cx;
+      const ncz = -(Number(mv.new_cy) - cy);
+      const rad = THREE.MathUtils.degToRad(Number(mv.rot_z_deg || 0));
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      for (const sid of ids) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec) continue;
+        const ox = rec.mesh.position.x - ocx;
+        const oz = rec.mesh.position.z - ocz;
+        rec.mesh.position.x = ncx + ox * cos + oz * sin;
+        rec.mesh.position.z = ncz - ox * sin + oz * cos;
+        rec.mesh.rotation.y += rad;
+        movedAny = true;
+      }
+    }
+    if (movedAny) {
+      this._liveRotOrigin = null;
+      this._updateModelBounds();
+      this._refreshSelectionBoxes();
+      if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+      this.markDirty(2);
+    }
+    return movedAny;
+  }
+
   syncPartMetadata(meta) {
     if (!meta) return;
     this.meta = meta;
@@ -6100,6 +6134,40 @@ export class AssemblyView {
     this._refreshSelectionBoxes();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
+  }
+
+  applyServerMovedObjects(movedObjects) {
+    if (!Array.isArray(movedObjects) || !movedObjects.length) return false;
+    const { cx, cy } = this.originOffset;
+    let movedAny = false;
+    for (const mv of movedObjects) {
+      const ids = Array.isArray(mv.part_ids) ? mv.part_ids : [];
+      const ocx = Number(mv.old_cx) - cx;
+      const ocz = -(Number(mv.old_cy) - cy);
+      const ncx = Number(mv.new_cx) - cx;
+      const ncz = -(Number(mv.new_cy) - cy);
+      const rad = THREE.MathUtils.degToRad(Number(mv.rot_z_deg || 0));
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      for (const sid of ids) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec) continue;
+        const ox = rec.mesh.position.x - ocx;
+        const oz = rec.mesh.position.z - ocz;
+        rec.mesh.position.x = ncx + ox * cos + oz * sin;
+        rec.mesh.position.z = ncz - ox * sin + oz * cos;
+        rec.mesh.rotation.y += rad;
+        movedAny = true;
+      }
+    }
+    if (movedAny) {
+      this._liveRotOrigin = null;
+      this._updateModelBounds();
+      this._refreshSelectionBoxes();
+      if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+      this.markDirty(2);
+    }
+    return movedAny;
   }
 
   getSelectedScreenAnchor() {

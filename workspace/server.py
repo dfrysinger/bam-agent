@@ -3449,7 +3449,17 @@ class WorkspaceHub:
                         )
                         pref_pn = (res.get("plate_nums") or [pn])[0]
             elif op == "autofix":
-                res = sess.autofix_plate(pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm)
+                prev_mesh = pl.get("_loaded_mesh") or (
+                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+                )
+                known_parts = self._known_parts_from_mesh(prev_mesh)
+                res = sess.autofix_plate(
+                    pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
+                    known_parts=known_parts, refresh_thumbs=(),
+                )
+                fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
+                if fast_mesh is not None:
+                    preloaded_meshes = {pn: fast_mesh}
                 pref_pn = pn
             elif op == "bed_type":
                 res = sess.set_bed_type(body["bed_type"])
@@ -3508,6 +3518,7 @@ class WorkspaceHub:
             self.orchestrator.cancel_slice(plate_id=pid)
         st = self.snapshot_state()
         res["state"] = st
+        res["violations"] = self.get_plate_violations(st.get("active_plate_id"))
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
         return res

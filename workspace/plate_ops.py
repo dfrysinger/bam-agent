@@ -1893,13 +1893,16 @@ class PlateWorkingSession:
         }
 
     def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
-                      exclude_mm=layout.DEFAULT_EXCLUDE_MM):
-        parts = self.get_plate_parts(plate_num)
+                      exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None):
+        parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         fixes = layout.compute_autofix_transforms(
             parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
         )
         if not fixes:
             return {"ok": True, "fixed": 0, "revision": self.revision}
-        res = self.transform_parts(plate_num, fixes, bed_mm=bed_mm)
+        res = self.transform_parts(
+            plate_num, fixes, bed_mm=bed_mm,
+            known_parts=parts, refresh_thumbs=refresh_thumbs,
+        )
         res["fixed"] = len(fixes)
         return res

@@ -580,6 +580,18 @@ export function createPrintUI(ctx) {
     const plRec = (st?.plates || []).find((p) => p.id === pid);
     if (!force && (st?.has_slice || plRec?.has_gcode)) return;
     const skey = sliceTrackKey(pid);
+    // Show the centered slicing progress bar immediately on frame 1 (zero empty-plate pause during HTTP round-trip!)
+    const optimisticSeed = !sliceQueue.running;
+    if (optimisticSeed) {
+      const pnum = plRec?.plate_num ?? st?.plate ?? 1;
+      const rawNm = String(plRec?.name || '').trim();
+      const pLabel = rawNm && !/^plate\s+\d+$/i.test(rawNm) ? `Plate ${pnum} · ${rawNm}` : `Plate ${pnum}`;
+      const optJob = { plate_id: pid, plate_num: pnum, plate_label: pLabel, state: 'running', pct: 4, stage: 'Preparing slicer…' };
+      sliceQueue.running = optJob;
+      sliceQueue.by_plate = { ...(sliceQueue.by_plate || {}), [pid]: optJob };
+      progMgr.ensure(skey, { steps: sliceSteps(optJob) });
+      updateAutoSlicePill();
+    }
     try {
       const res = await apiPost('/api/slice/run', {
         plate_id: pid,
@@ -604,6 +616,10 @@ export function createPrintUI(ctx) {
         toast(`Queued behind ${sliceQueue.running?.plate_label || 'current slice'}`, 2000);
       }
     } catch (e) {
+      if (optimisticSeed && sliceQueue.running?.plate_id === pid) {
+        sliceQueue.running = null;
+        if (sliceQueue.by_plate?.[pid]) delete sliceQueue.by_plate[pid];
+      }
       progMgr.fail(skey);
       progMgr.clear(skey);
       toast(`Slice failed: ${e.message}`, 3000);

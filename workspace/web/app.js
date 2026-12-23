@@ -2100,11 +2100,12 @@ function renderPins() {
   const pins = state?.pins || [];
   $('pin-badge').textContent = String(pins.length);
   asmView.setPins(pins.filter((p) => p.mode === 'assembly'));
+  const curPv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
+  const viewHasGeometry = curPv === '3d_sliced' ? Boolean(printView.slice3d) : (printView.partMeshes.size > 0);
   const printCanvasReady = Boolean(
-    !plateSwitchPending && !inFlightPrintLoad && loadedPlateKey &&
+    viewHasGeometry && !plateSwitchPending && !inFlightPrintLoad && loadedPlateKey &&
     (!state?.active_plate_id || loadedPlateKey.split('|')[0] === state.active_plate_id)
   );
-  const curPv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';
   printView.setPins(
     printCanvasReady
       ? pins.filter((p) => (p.mode === 'print' || p.mode === 'slice') && (!p.plate_id || p.plate_id === state?.active_plate_id) && pinPlateView(p) === curPv)
@@ -3993,7 +3994,7 @@ async function setPlateView(pv, sync = true) {
   if (!state) return;
   const nextPv = (pv === '3d_model') ? '3d_model' : '3d_sliced';
   if (nextPv === '3d_sliced' && pendingPlateEditPromise) {
-    // Wait for any in-flight drag/rotate save to commit before triggering slicing on the new layout
+    // Wait for any in-flight drag/rotate save to commit before checking layout / triggering slicing
     try { await pendingPlateEditPromise; } catch (_) {}
   }
   if (nextPv === '3d_sliced' && !printView.slice3d && printMeta) {
@@ -4003,7 +4004,31 @@ async function setPlateView(pv, sync = true) {
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
       hideLoading();
     } else {
-      // Switch right into Sliced view (empty build plate + prominent centered progress bar) while slicing runs!
+      // Pre-flight physical layout check: if a part is off the build plate or in the cutter zone,
+      // stay in Model view and illuminate the exact violation + Fix / Fix & Slice controls instead of failing CLI slicing!
+      try {
+        const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
+        const vr = await fetch(`/api/plates/violations${q}`);
+        if (vr.ok) {
+          const vd = await vr.json();
+          const blocking = (vd.violations || []).filter((v) => v && v.blocking !== false);
+          if (blocking.length > 0) {
+            if (state.plate_view !== '3d_model') {
+              state.plate_view = '3d_model';
+              printView.setView3DMode('model');
+              updatePlateViewControls();
+              renderPins();
+            }
+            platesUI?.showViolationOn3D(blocking[0]);
+            toast(`Can’t slice: ${blocking[0].title || blocking[0].part_name} (${blocking[0].detail || 'layout error'})`, 3600);
+            return;
+          }
+        }
+      } catch (_) {}
+      // Switch right into Sliced view (empty build plate + instant centered progress bar) while slicing runs!
+      state.plate_view = '3d_sliced';
+      printView.setView3DMode('sliced');
+      renderPins();
       printUI?.autoSliceForSlicedTab();
     }
   } else if (nextPv === '3d_model' && printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0) {
@@ -5721,6 +5746,7 @@ platesUI = createPlatesUI({
     return handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
+  onSwitchToSlicedAfterFix: () => setPlateView('3d_sliced', true),
   onCloseDrawer: () => { if (isMobileViewport()) setMobDrawer(null); },
   onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),

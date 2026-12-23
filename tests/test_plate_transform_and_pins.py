@@ -1,10 +1,13 @@
 """Regression tests for plate transforms (off-plate rotation, multi-subpart dedup) and pin view/camera persistence."""
+import math
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 
-from workspace import assembly, plate_ops, server
+from gui import slicer
+from workspace import assembly, layout, plate_ops, server
 
 
 def _make_multi_subpart_3mf(path, plate1_xy=(128.0, 128.0), plate2_xy=None):
@@ -299,6 +302,63 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertIsNotNone(buf)
             self.assertGreater(len(buf), 8)
             self.assertFalse(hub.print_loaded_mesh.get("_buffers_stale", False))
+
+    def test_cli_3mf_sanitizer_strips_empty_plates_and_gaps(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "gapped.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0), plate2_xy=(307.2 + 128.0, 128.0))
+            # Inject empty plates 2, 3, and a gap jumping to plate 7 (with objects) & empty plate 9
+            with zipfile.ZipFile(src, "r") as zin:
+                ms = ET.fromstring(zin.read("Metadata/model_settings.config"))
+                for pl in ms.findall("plate"):
+                    pid_el = next((m for m in pl.findall("metadata") if m.get("key") == "plater_id"), None)
+                    if pid_el is not None and pid_el.get("value") == "2":
+                        pid_el.set("value", "7")
+                for empty_id in (2, 3, 9):
+                    ep = ET.SubElement(ms, "plate")
+                    ET.SubElement(ep, "metadata", {"key": "plater_id", "value": str(empty_id)})
+                    ET.SubElement(ep, "metadata", {"key": "plater_name", "value": "Plate %d" % empty_id})
+                new_ms = ET.tostring(ms, encoding="utf-8", xml_declaration=True)
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            entries["Metadata/model_settings.config"] = new_ms
+            with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            cli_in, cli_p, is_tmp = slicer._sanitize_3mf_for_cli(src, 7, out_dir)
+            self.assertTrue(is_tmp)
+            self.assertEqual(cli_p, 2)  # Plate 1 -> 1, Plate 7 -> 2 (empty 2,3,9 stripped!)
+            with zipfile.ZipFile(cli_in, "r") as z:
+                r = ET.fromstring(z.read("Metadata/model_settings.config"))
+                ids = [int(next(m.get("value") for m in pl.findall("metadata") if m.get("key") == "plater_id")) for pl in r.findall("plate")]
+                self.assertEqual(ids, [1, 2])
+
+    def test_violations_dedup_per_object_and_hull2d_autofix(self):
+        # Round 220mm disc shifted 4mm past left edge, split into 2 subparts sharing object_id="5"
+        cx, cy, rad = 106.0, 128.0, 110.0
+        hull = [[round(cx + rad * math.cos(2 * math.pi * i / 32), 2),
+                 round(cy + rad * math.sin(2 * math.pi * i / 32), 2)] for i in range(32)]
+        bb = [cx - rad, cy - rad, 0.0, cx + rad, cy + rad, 7.0]
+        parts = [
+            {"id": "p1_5_1", "object_id": "5", "name": "base", "bbox": bb, "hull_2d": hull, "center": [cx, cy, 3.5]},
+            {"id": "p2_5_2", "object_id": "5", "name": "stripe", "bbox": bb, "hull_2d": hull, "center": [cx, cy, 3.5]},
+        ]
+        viols = layout.detect_plate_violations(parts)
+        self.assertEqual(len(viols), 1)
+        self.assertEqual(viols[0]["kind"], "out_of_bounds")
+        self.assertAlmostEqual(viols[0]["overlap_mm"], 4.0, places=1)
+
+        # Autofix using hull_2d only (no triangles_2d) & matching subpart ID moves the disc legally inside bed
+        grouped = [{
+            "id": "p1_5_1", "part_ids": ["p1_5_1", "p2_5_2"], "object_id": "5",
+            "name": "base", "bbox": bb, "hull_2d": hull, "center": [cx, cy, 3.5],
+        }]
+        fixes = layout.compute_autofix_transforms(grouped, issue_part_ids=["p2_5_2"])
+        self.assertEqual(len(fixes), 1)
+        self.assertGreaterEqual(fixes[0]["x_mm"] - rad, 0.0)
+        self.assertLessEqual(fixes[0]["x_mm"] + rad, 256.0)
 
 
 if __name__ == "__main__":

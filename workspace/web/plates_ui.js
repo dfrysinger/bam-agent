@@ -4,7 +4,7 @@ import { openAccordion, closeAccordion, cancelPendingClose } from '/ui_motion.js
 export function createPlatesUI(ctx) {
   const {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
-    onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
+    onStateUpdated, onRequestSlice, onSwitchToSlicedAfterFix, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit,
   } = ctx;
 
@@ -1325,6 +1325,7 @@ export function createPlatesUI(ctx) {
           });
           printView.commitLivePartRotation();
           if (res.state) await onStateUpdated(res.state);
+          syncViolations(res.violations);
           showUndoToast(`Rotated ${st.deg}°`);
         };
         try {
@@ -1409,6 +1410,7 @@ export function createPlatesUI(ctx) {
               });
               printView.commitLivePartRotation();
               if (res.state) await onStateUpdated(res.state);
+              syncViolations(res.violations);
               showUndoToast('Rotated +90°');
             };
             try {
@@ -1602,30 +1604,39 @@ export function createPlatesUI(ctx) {
       if (ctx.renderContextChip) ctx.renderContextChip();
     });
 
-    $('btn-viol-autofix')?.addEventListener('click', async () => {
+    const runAutofix = async ({ thenSlice = false } = {}) => {
       if (!activeViolation) return;
-      try {
+      const pid = activePlateId();
+      const targetPartIds = activeViolation.part_id ? [activeViolation.part_id] : undefined;
+      const work = async () => {
         const res = await apiPost('/api/plates/autofix', {
-          plate_id: activePlateId(),
-          part_ids: activeViolation.part_id ? [activeViolation.part_id] : undefined,
+          plate_id: pid,
+          part_ids: targetPartIds,
         });
+        if (res.moved_objects?.length) {
+          printView.applyServerMovedObjects(res.moved_objects);
+        }
         clearViolation();
         if (res.state) await onStateUpdated(res.state);
-        showUndoToast(`Auto-fixed ${res.fixed || 1} part`);
-      } catch (err) { toast(`Auto-Fix failed: ${err.message}`, 3000); }
-    });
-    $('btn-viol-fixslice')?.addEventListener('click', async () => {
-      if (!activeViolation) return;
+        syncViolations(res.violations);
+        return res;
+      };
       try {
-        const res = await apiPost('/api/plates/autofix', {
-          plate_id: activePlateId(),
-          part_ids: activeViolation.part_id ? [activeViolation.part_id] : undefined,
-        });
-        clearViolation();
-        if (res.state) await onStateUpdated(res.state);
-        if (onRequestSlice) onRequestSlice();
-      } catch (err) { toast(`Fix & Slice failed: ${err.message}`, 3000); }
-    });
+        const p = work();
+        if (onBeforePlateEdit) onBeforePlateEdit(p, { inPlaceTransform: true });
+        const res = await p;
+        if (thenSlice) {
+          if (onSwitchToSlicedAfterFix) onSwitchToSlicedAfterFix();
+          else if (onRequestSlice) onRequestSlice();
+        } else {
+          showUndoToast(`Auto-fixed ${res.fixed || 1} part`, pid);
+        }
+      } catch (err) {
+        toast(`${thenSlice ? 'Fix & Slice' : 'Auto-Fix'} failed: ${err.message}`, 3000);
+      }
+    };
+    $('btn-viol-autofix')?.addEventListener('click', () => runAutofix({ thenSlice: false }));
+    $('btn-viol-fixslice')?.addEventListener('click', () => runAutofix({ thenSlice: true }));
     $('btn-viol-close')?.addEventListener('click', () => clearViolation());
   }
 
@@ -1643,6 +1654,15 @@ export function createPlatesUI(ctx) {
     printView.clearViolationHighlight();
     renderSelectionUI();
     if (ctx.renderContextChip) ctx.renderContextChip();
+  }
+
+  function syncViolations(violations) {
+    const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+    if (blocking.length > 0) {
+      showViolationOn3D(blocking[0]);
+    } else if (activeViolation) {
+      clearViolation();
+    }
   }
 
   initPlatesToolbar();
@@ -1663,6 +1683,7 @@ export function createPlatesUI(ctx) {
     runConsolidate,
     showViolationOn3D,
     clearViolation,
+    syncViolations,
     doPlateUndo,
     doPlateRedo,
     handleHoldTapMultiSelect(partId) {
@@ -1699,6 +1720,7 @@ export function createPlatesUI(ctx) {
             toast(`Saved move; refresh failed: ${err.message}`, 2800);
           }
         }
+        syncViolations(res.violations);
         showUndoToast('Moved part', pid);
       };
       const p = runTransform();

@@ -53,6 +53,16 @@ def _part_2d_triangles(part):
             cy = (min(ys) + max(ys)) * 0.5
             return [[(p[0] - cx, p[1] - cy) for p in tri] for tri in tris_2d], (cx, cy)
 
+    hull_2d = part.get("hull_2d")
+    if hull_2d and len(hull_2d) >= 3:
+        xs = [float(pt[0]) for pt in hull_2d]
+        ys = [float(pt[1]) for pt in hull_2d]
+        cx = (min(xs) + max(xs)) * 0.5
+        cy = (min(ys) + max(ys)) * 0.5
+        pts = [(float(pt[0]) - cx, float(pt[1]) - cy) for pt in hull_2d]
+        p0 = pts[0]
+        return [[p0, pts[i], pts[i + 1]] for i in range(1, len(pts) - 1)], (cx, cy)
+
     # Fallback: build 2 triangles from bbox [minx, miny, minz, maxx, maxy, maxz]
     bb = part.get("bbox") or [0, 0, 0, 20, 20, 10]
     w = max(1.0, float(bb[3]) - float(bb[0]))
@@ -848,7 +858,32 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
                 "clip_bbox": [round(v, 2) for v in cb],
                 "part_bbox": [round(v, 2) for v in bb[:6]],
             })
-    return violations
+
+    # Deduplicate violations belonging to sub-parts of the same rigid object_id
+    deduped = []
+    by_obj_kind = {}
+    for v in violations:
+        oid = v.get("object_id")
+        if not oid:
+            deduped.append(v)
+            continue
+        key = (v.get("kind"), str(oid))
+        prev = by_obj_kind.get(key)
+        if prev is None:
+            by_obj_kind[key] = v
+            deduped.append(v)
+        else:
+            if float(v.get("overlap_mm") or 0.0) > float(prev.get("overlap_mm") or 0.0):
+                prev["overlap_mm"] = v["overlap_mm"]
+                prev["detail"] = v["detail"]
+            for bk in ("clip_bbox", "part_bbox"):
+                a, b = prev.get(bk), v.get(bk)
+                if a and b and len(a) == 6 and len(b) == 6:
+                    prev[bk] = [
+                        min(a[0], b[0]), min(a[1], b[1]), min(a[2], b[2]),
+                        max(a[3], b[3]), max(a[4], b[4]), max(a[5], b[5]),
+                    ]
+    return deduped
 
 
 def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM,
@@ -860,12 +895,20 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
     if not target_ids:
         return []
 
+    def _matches_target(p):
+        if p["id"] in target_ids:
+            return True
+        for spid in (p.get("part_ids") or ()):
+            if spid in target_ids:
+                return True
+        return False
+
     occ, gw, gh, bnds = _build_blocked_grid(
         bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm, res_mm=res_mm,
     )
     pad_mm = spacing_mm * 0.5
-    stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and p["id"] not in target_ids]
-    moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and p["id"] in target_ids]
+    stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and not _matches_target(p)]
+    moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and _matches_target(p)]
 
     for sp in stationary:
         sm = rasterize_part(sp, 0.0, pad_mm=pad_mm, res_mm=res_mm)

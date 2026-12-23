@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
@@ -121,6 +122,118 @@ def info(path, timeout=60):
     return out
 
 
+def _sanitize_3mf_for_cli(src_path, target_plate, out_dir):
+    """Strip empty other plates and ensure contiguous 1..K plater_ids for BambuStudio CLI.
+
+    BambuStudio CLI's bbs_3mf.cpp rejects .3mf archives whose <plate> plater_ids have gaps
+    (e.g. 1,2,3,7..13 after deleting middle plates) with 'invalid plate index', and rejects
+    archives with empty plates. Returns (cli_input_path, cli_plate_num, is_temp_copy).
+    """
+    if not str(src_path).lower().endswith(".3mf"):
+        return src_path, int(target_plate), False
+    try:
+        with zipfile.ZipFile(src_path, "r") as zin:
+            if "Metadata/model_settings.config" not in zin.namelist():
+                return src_path, int(target_plate), False
+            ms_raw = zin.read("Metadata/model_settings.config")
+            root = ET.fromstring(ms_raw)
+            plates = root.findall("plate")
+            if not plates:
+                return src_path, int(target_plate), False
+
+            parsed = []
+            for idx, pl in enumerate(plates, 1):
+                pid_el = next((m for m in pl.findall("metadata") if m.get("key") == "plater_id"), None)
+                try:
+                    pnum = int(pid_el.get("value")) if pid_el is not None and pid_el.get("value") else idx
+                except ValueError:
+                    pnum = idx
+                has_items = len(pl.findall("model_instance")) > 0
+                parsed.append((pnum, has_items, pl, pid_el))
+
+            orig_nums = [p[0] for p in parsed]
+            has_gaps = orig_nums != list(range(1, len(parsed) + 1))
+            has_other_empty = any((not p[1]) and p[0] != int(target_plate) for p in parsed)
+            if not has_gaps and not has_other_empty:
+                return src_path, int(target_plate), False
+
+            kept = [p for p in parsed if p[1] or p[0] == int(target_plate)]
+            if not kept:
+                return src_path, int(target_plate), False
+
+            for pl in list(plates):
+                root.remove(pl)
+            cli_plate = int(target_plate)
+            for new_idx, (old_num, _, pl, pid_el) in enumerate(kept, 1):
+                if pid_el is None:
+                    pid_el = ET.SubElement(pl, "metadata", {"key": "plater_id", "value": str(new_idx)})
+                else:
+                    pid_el.set("value", str(new_idx))
+                if old_num == int(target_plate):
+                    cli_plate = new_idx
+                root.append(pl)
+
+            new_ms = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            tmp_in = os.path.join(out_dir, "_cli_sanitized_input.3mf")
+            with zipfile.ZipFile(tmp_in, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    if info.filename == "Metadata/model_settings.config":
+                        zout.writestr(info, new_ms)
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+            return tmp_in, cli_plate, True
+    except Exception:
+        return src_path, int(target_plate), False
+
+
+def _remap_exported_plate_num(out_abs, src_pnum, dst_pnum):
+    """If CLI sliced under a contiguous temp plate index != target_plate, remap plate_N entries back."""
+    if int(src_pnum) == int(dst_pnum) or not os.path.isfile(out_abs):
+        return
+    src_prefix = "Metadata/plate_%d." % int(src_pnum)
+    dst_prefix = "Metadata/plate_%d." % int(dst_pnum)
+    tmp_out = out_abs + ".remap.tmp"
+    try:
+        with zipfile.ZipFile(out_abs, "r") as zin, zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                fn = info.filename
+                data = zin.read(fn)
+                if fn.startswith(src_prefix):
+                    fn = dst_prefix + fn[len(src_prefix):]
+                elif fn == "Metadata/model_settings.config":
+                    try:
+                        root = ET.fromstring(data)
+                        for pl in root.findall("plate"):
+                            pid_el = next((m for m in pl.findall("metadata") if m.get("key") == "plater_id"), None)
+                            if pid_el is not None and pid_el.get("value") == str(int(src_pnum)):
+                                pid_el.set("value", str(int(dst_pnum)))
+                                for m in pl.findall("metadata"):
+                                    v = m.get("value") or ""
+                                    if src_prefix in v:
+                                        m.set("value", v.replace(src_prefix, dst_prefix))
+                        data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                    except ET.ParseError:
+                        pass
+                elif fn == "Metadata/slice_info.config":
+                    try:
+                        root = ET.fromstring(data)
+                        for pl in root.findall("plate"):
+                            idx_el = next((m for m in pl.findall("metadata") if m.get("key") == "index"), None)
+                            if idx_el is not None and idx_el.get("value") == str(int(src_pnum)):
+                                idx_el.set("value", str(int(dst_pnum)))
+                        data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                    except ET.ParseError:
+                        pass
+                zout.writestr(fn, data)
+        os.replace(tmp_out, out_abs)
+    except Exception:
+        try:
+            if os.path.isfile(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
+
+
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
                load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
@@ -159,7 +272,8 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         out_name = "%s.gcode.3mf" % stem
         out_abs = os.path.join(out_dir, out_name)
 
-    cmd = [BINARY, "--slice", str(target_plate), "--outputdir", out_dir, "--export-3mf", out_name]
+    cli_input_path, cli_plate, is_sanitized_copy = _sanitize_3mf_for_cli(path, target_plate, out_dir)
+    cmd = [BINARY, "--slice", str(cli_plate), "--outputdir", out_dir, "--export-3mf", out_name]
     if min_save:
         cmd.append("--min-save")
     if timelapse:
@@ -176,7 +290,7 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         f_paths = [os.path.abspath(x) for x in load_filaments if x and os.path.isfile(x)]
         if f_paths:
             cmd += ["--load-filaments", ";".join(f_paths)]
-    cmd.append(path)
+    cmd.append(cli_input_path)
 
     if cancel_event is not None and cancel_event.is_set():
         raise SliceCancelledError("Slice cancelled before start")
@@ -251,11 +365,19 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
     except (OSError, ValueError) as e:
         res_err = str(e)
 
+    if is_sanitized_copy:
+        try:
+            os.remove(cli_input_path)
+        except OSError:
+            pass
     if p_rc != 0 or (res and res.get("return_code", 0) != 0) or not os.path.isfile(out_abs):
         err = res.get("error_string") or (p_stderr or p_stdout or res_err or "exit %d" % p_rc).strip()[-300:]
         raise SlicerError("CLI slice failed: %s" % err, exit_code=6)
 
-    sp = next((x for x in res.get("sliced_plates") or [] if x.get("id") == target_plate), None)
+    if cli_plate != target_plate:
+        _remap_exported_plate_num(out_abs, cli_plate, target_plate)
+
+    sp = next((x for x in res.get("sliced_plates") or [] if x.get("id") in (cli_plate, target_plate)), None)
     if sp is None and res.get("sliced_plates"):
         sp = res["sliced_plates"][0]
     sp = sp or {}
