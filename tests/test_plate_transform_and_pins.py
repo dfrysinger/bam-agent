@@ -1347,6 +1347,41 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertAlmostEqual(pt_snap["height_mm"], 30.0, places=2)
         self.assertEqual(len(pt_snap["tiers"]), 2)
 
+    def test_autofix_two_pass_360_tight_fit(self):
+        # Asymmetric large polygon (230mm x 248mm with a deep chamfer ONLY at bottom-right):
+        # starts oriented colliding with the back-left prime tower; only rotating ~180° (placing
+        # the chamfer around the prime tower while shifting x clear of cutter zone) fits!
+        pts = [
+            (10.0, 4.0), (110.0, 4.0), (240.0, 134.0),
+            (240.0, 252.0), (10.0, 252.0),
+        ]
+        part = {
+            "id": "p1_big_asym",
+            "object_id": "99",
+            "name": "AsymHelmet",
+            "hull_2d": [[x, y] for x, y in pts],
+            "bbox": [10.0, 4.0, 0.0, 240.0, 252.0, 120.0],
+            "center": [125.0, 128.0, 60.0],
+            "hidden": False,
+            "parked": False,
+        }
+        pt_info = {
+            "active": True,
+            "rect_mm": [10.0, 196.0, 60.0, 246.0],
+            "brim_rect_mm": [2.0, 188.0, 68.0, 254.0],
+            "height_mm": 120.0,
+        }
+        self.assertGreater(len(layout.detect_plate_violations([part], prime_tower=pt_info)), 0)
+        fixes = layout.compute_autofix_transforms([part], prime_tower=pt_info)
+        self.assertEqual(len(fixes), 1)
+        fx = fixes[0]
+        self.assertTrue(
+            layout._verify_autofix_candidate_clear(
+                part, fx["x_mm"], fx["y_mm"], fx["rot_z_deg"],
+                layout.DEFAULT_BED_MM, layout.DEFAULT_EXCLUDE_MM, pt_info,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1393,11 +1393,63 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
     return deduped
 
 
+def _ordered_angles_by_step(step_deg):
+    """Return [0..360) angles at `step_deg` intervals ordered by smallest rotation from 0°."""
+    step = int(step_deg)
+    angs = [0.0]
+    for d in range(step, 180, step):
+        angs.append(float(d))
+        angs.append(float(360 - d))
+    if 180 % step == 0:
+        angs.append(180.0)
+    return angs
+
+
+def _verify_autofix_candidate_clear(part, x_mm, y_mm, rot_z_deg, bed_mm, exclude_mm, prime_tower):
+    """Verify via exact 2D convex-hull polygon clipping that a candidate placement has zero violations."""
+    _, (ocx, ocy) = _part_2d_triangles(part)
+    rad = math.radians(float(rot_z_deg or 0.0))
+    c, s = math.cos(rad), math.sin(rad)
+    sp = dict(part)
+    hull = part.get("hull_2d")
+    bb = part.get("bbox") or [0.0, 0.0, 0.0, 0.0, 0.0, 10.0]
+    if hull and len(hull) >= 3:
+        nh = [
+            [(float(pt[0]) - ocx) * c - (float(pt[1]) - ocy) * s + x_mm,
+             (float(pt[0]) - ocx) * s + (float(pt[1]) - ocy) * c + y_mm]
+            for pt in hull
+        ]
+        sp["hull_2d"] = nh
+        xs = [pt[0] for pt in nh]
+        ys = [pt[1] for pt in nh]
+        sp["bbox"] = [min(xs), min(ys), bb[2], max(xs), max(ys), bb[5]]
+    elif len(bb) >= 6:
+        corners = [(bb[0], bb[1]), (bb[3], bb[1]), (bb[3], bb[4]), (bb[0], bb[4])]
+        nh = [
+            [(px - ocx) * c - (py - ocy) * s + x_mm,
+             (px - ocx) * s + (py - ocy) * c + y_mm]
+            for px, py in corners
+        ]
+        sp["hull_2d"] = nh
+        xs = [pt[0] for pt in nh]
+        ys = [pt[1] for pt in nh]
+        sp["bbox"] = [min(xs), min(ys), bb[2], max(xs), max(ys), bb[5]]
+    return len(detect_plate_violations(
+        [sp], bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=prime_tower,
+    )) == 0
+
+
 def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM,
                                exclude_mm=DEFAULT_EXCLUDE_MM, spacing_mm=4.0,
                                margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM,
                                prime_tower=None):
-    """Compute minimal legal XY shifts/rotations to bring offending parts inside legal bounds."""
+    """Compute minimal legal XY shifts/rotations to bring offending parts inside legal bounds.
+
+    Runs a two-pass search:
+      1. Fast comfortable pass (normal margin & spacing across 8 angles 0°..315° in minimal-turn order)
+      2. Tight-fit fallback (0.5mm bed margin, 1mm scan step, 360° sweep in 15° then 5° steps) with
+         exact 2D polygon violation verification when a large/asymmetric part can't fit comfortably.
+    """
     violations = detect_plate_violations(
         parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=prime_tower,
     )
@@ -1430,50 +1482,98 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
         if r and len(r) >= 4:
             extra_excl.append(tuple(float(v) for v in r[:4]))
 
-    occ, gw, gh, bnds = _build_blocked_grid(
-        bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=margin_mm,
-        res_mm=res_mm, extra_excludes=extra_excl,
-    )
-    pad_mm = spacing_mm * 0.5
     stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and not _matches_target(p)]
     moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and _matches_target(p)]
 
-    for sp in stationary:
-        sm = rasterize_part(sp, 0.0, pad_mm=pad_mm, res_mm=res_mm)
-        _, (scx, scy) = _part_2d_triangles(sp)
-        ox, oy = sm["origin_offset_mm"]
-        sx = int(round((scx - ox) / res_mm))
-        sy = int(round((scy - oy) / res_mm))
-        for r, bits in enumerate(sm["rows"]):
-            yy = sy + r
-            if 0 <= yy < gh:
-                if sx >= 0:
-                    occ[yy] |= (bits << sx) & ((1 << gw) - 1)
-                else:
-                    occ[yy] |= (bits >> (-sx)) & ((1 << gw) - 1)
-    dil = _dilate_occ_1(occ, gw)
+    def _build_occ_with_stationary(m_mm, p_mm):
+        g_occ, g_w, g_h, g_bnds = _build_blocked_grid(
+            bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=m_mm,
+            res_mm=res_mm, extra_excludes=extra_excl,
+        )
+        for sp in stationary:
+            sm = rasterize_part(sp, 0.0, pad_mm=p_mm, res_mm=res_mm)
+            _, (scx, scy) = _part_2d_triangles(sp)
+            ox, oy = sm["origin_offset_mm"]
+            sx = int(round((scx - ox) / res_mm))
+            sy = int(round((scy - oy) / res_mm))
+            for r, bits in enumerate(sm["rows"]):
+                yy = sy + r
+                if 0 <= yy < g_h:
+                    if sx >= 0:
+                        g_occ[yy] |= (bits << sx) & ((1 << g_w) - 1)
+                    else:
+                        g_occ[yy] |= (bits >> (-sx)) & ((1 << g_w) - 1)
+        return g_occ, _dilate_occ_1(g_occ, g_w), g_w, g_h, g_bnds
 
-    transforms = []
-    for mp in moving:
+    def _try_place_on_grid(mp, g_occ, g_dil, g_w, g_h, g_bnds, angles, p_mm, scan_step, verify_exact=False):
         _, (mcx, mcy) = _part_2d_triangles(mp)
-        placed = None
-        for ang in (0.0, 90.0, 45.0, 135.0):
-            mm = rasterize_part(mp, ang, pad_mm=pad_mm, res_mm=res_mm)
-            spot = _find_best_spot(occ, dil, mm, bnds, gw, gh, scan_step=2, prefer_center=True)
-            if spot is not None:
-                sx, sy, _ = spot
-                _stamp(occ, mm["rows"], sx, sy)
-                dil = _dilate_occ_1(occ, gw)
-                ox, oy = mm["origin_offset_mm"]
-                placed = {
-                    "part_id": mp["id"],
-                    "x_mm": round(sx * res_mm + ox, 3),
-                    "y_mm": round(sy * res_mm + oy, 3),
-                    "rot_z_deg": ang,
-                    "dx_mm": round((sx * res_mm + ox) - mcx, 3),
-                    "dy_mm": round((sy * res_mm + oy) - mcy, 3),
-                }
-                break
+        for ang in angles:
+            mm = rasterize_part(mp, ang, pad_mm=p_mm, res_mm=res_mm)
+            spot = _find_best_spot(g_occ, g_dil, mm, g_bnds, g_w, g_h, scan_step=scan_step, prefer_center=True)
+            if spot is None:
+                continue
+            sx, sy, _ = spot
+            ox, oy = mm["origin_offset_mm"]
+            nx = round(sx * res_mm + ox, 3)
+            ny = round(sy * res_mm + oy, 3)
+            if verify_exact and not _verify_autofix_candidate_clear(mp, nx, ny, ang, bed_mm, exclude_mm, prime_tower):
+                continue
+            _stamp(g_occ, mm["rows"], sx, sy)
+            return {
+                "part_id": mp["id"],
+                "x_mm": nx,
+                "y_mm": ny,
+                "rot_z_deg": ang,
+                "dx_mm": round(nx - mcx, 3),
+                "dy_mm": round(ny - mcy, 3),
+            }, _dilate_occ_1(g_occ, g_w)
+        return None, g_dil
+
+    # Pass 1: Fast comfortable search across all 8 cardinal + diagonal directions
+    pad_mm = spacing_mm * 0.5
+    occ, dil, gw, gh, bnds = _build_occ_with_stationary(margin_mm, pad_mm)
+    pass1_angles = (0.0, 90.0, 270.0, 180.0, 45.0, 315.0, 135.0, 225.0)
+    transforms = []
+    unplaced = []
+    for mp in moving:
+        placed, dil = _try_place_on_grid(mp, occ, dil, gw, gh, bnds, pass1_angles, pad_mm, scan_step=2, verify_exact=True)
         if placed is not None:
             transforms.append(placed)
+        else:
+            unplaced.append(mp)
+
+    # Pass 2: Tight-fit 360° sweep (15° then 5° increments, 0.5mm margin, 1mm step) for remaining parts
+    if unplaced:
+        tight_margin = min(margin_mm, 0.5)
+        tight_pad = 0.5 if (stationary or len(moving) > 1) else 0.0
+        t_occ, t_dil, t_gw, t_gh, t_bnds = _build_occ_with_stationary(tight_margin, tight_pad)
+        # Stamp any parts already placed in Pass 1 onto the tight grid
+        placed_by_id = {tr["part_id"]: tr for tr in transforms}
+        for mp in moving:
+            tr = placed_by_id.get(mp["id"])
+            if not tr:
+                continue
+            mm = rasterize_part(mp, tr["rot_z_deg"], pad_mm=tight_pad, res_mm=res_mm)
+            ox, oy = mm["origin_offset_mm"]
+            sx = int(round((tr["x_mm"] - ox) / res_mm))
+            sy = int(round((tr["y_mm"] - oy) / res_mm))
+            _stamp(t_occ, mm["rows"], sx, sy)
+        if transforms:
+            t_dil = _dilate_occ_1(t_occ, t_gw)
+
+        angles_15 = _ordered_angles_by_step(15)
+        seen_15 = set(angles_15)
+        angles_5_extra = [a for a in _ordered_angles_by_step(5) if a not in seen_15]
+
+        for mp in unplaced:
+            placed, t_dil = _try_place_on_grid(
+                mp, t_occ, t_dil, t_gw, t_gh, t_bnds, angles_15, tight_pad, scan_step=1, verify_exact=True,
+            )
+            if placed is None:
+                placed, t_dil = _try_place_on_grid(
+                    mp, t_occ, t_dil, t_gw, t_gh, t_bnds, angles_5_extra, tight_pad, scan_step=1, verify_exact=True,
+                )
+            if placed is not None:
+                transforms.append(placed)
+
     return transforms
