@@ -2285,22 +2285,26 @@ export class AssemblyView {
   _applyPrimeTowerStyle() {
     const alert = Boolean(this._primeTowerAlert);
     const fillCol = alert ? 0xff4444 : 0x6ea8f0;
-    const edgeCol = alert ? 0xffb8b8 : 0xa9ceff;
+    const edgeCol = alert ? 0xffb8b8 : 0xb8d7ff;
     if (this._ptFillMat) {
       this._ptFillMat.color.setHex(fillCol);
-      this._ptFillMat.opacity = alert ? 0.34 : 0.22;
+      this._ptFillMat.opacity = alert ? 0.34 : 0.18;
     }
     if (this._ptEdgeMat) {
       this._ptEdgeMat.color.setHex(edgeCol);
-      this._ptEdgeMat.opacity = alert ? 0.96 : 0.84;
+      this._ptEdgeMat.opacity = alert ? 0.98 : 0.88;
+    }
+    if (this._ptHatchMat) {
+      this._ptHatchMat.color.setHex(edgeCol);
+      this._ptHatchMat.opacity = alert ? 0.56 : 0.30;
     }
     if (this._ptBrimFillMat) {
       this._ptBrimFillMat.color.setHex(fillCol);
-      this._ptBrimFillMat.opacity = alert ? 0.26 : 0.11;
+      this._ptBrimFillMat.opacity = alert ? 0.20 : 0.08;
     }
     if (this._ptBrimEdgeMat) {
       this._ptBrimEdgeMat.color.setHex(edgeCol);
-      this._ptBrimEdgeMat.opacity = alert ? 0.92 : 0.56;
+      this._ptBrimEdgeMat.opacity = alert ? 0.85 : 0.48;
     }
   }
 
@@ -2320,6 +2324,7 @@ export class AssemblyView {
     }
     this._ptFillMat = null;
     this._ptEdgeMat = null;
+    this._ptHatchMat = null;
     this._ptBrimFillMat = null;
     this._ptBrimEdgeMat = null;
     this._primeTowerData = ptInfo || null;
@@ -2333,117 +2338,103 @@ export class AssemblyView {
     const [x0, y0, x1, y1] = ptInfo.rect_mm.map(Number);
     const w = Math.max(4.0, x1 - x0);
     const d = Math.max(4.0, y1 - y0);
-    const h = Math.max(2.0, Number(ptInfo.height_mm || 10.0));
     const tx = (x0 + x1) * 0.5 - cx;
     const tz = -((y0 + y1) * 0.5 - cy);
     const rotRad = THREE.MathUtils.degToRad(Number(ptInfo.rotation_deg || 0));
 
-    // Shared translucent materials across all tiers (supports stepped/tapered sliced towers!)
-    const fillMat = new THREE.MeshStandardMaterial({
-      color: 0x6ea8f0,
-      transparent: true,
-      opacity: 0.22,
-      roughness: 0.5,
-      metalness: 0.05,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const edgeMat = new THREE.LineBasicMaterial({
-      color: 0xa9ceff,
-      transparent: true,
-      opacity: 0.84,
-    });
-    const bandMat = new THREE.LineBasicMaterial({
-      color: 0xa9ceff, transparent: true, opacity: 0.34,
-    });
-
-    const tiers = (Array.isArray(ptInfo.tiers) && ptInfo.tiers.length > 0)
-      ? ptInfo.tiers
-      : [{ z0: 0, z1: h, rect_mm: [x0, y0, x1, y1] }];
     const towerContainer = new THREE.Group();
     towerContainer.position.set(tx, 0, tz);
     if (Math.abs(rotRad) > 1e-4) towerContainer.rotation.y = rotRad;
 
-    const bandVerts = [];
-    const bandCount = Math.min(8, Math.max(1, Math.floor(h / 4.0)));
-    for (const tier of tiers) {
-      const tr = Array.isArray(tier.rect_mm) && tier.rect_mm.length >= 4 ? tier.rect_mm.map(Number) : [x0, y0, x1, y1];
-      const tw = Math.max(2.0, tr[2] - tr[0]);
-      const td = Math.max(2.0, tr[3] - tr[1]);
-      const tz0 = Math.max(0.0, Number(tier.z0 || 0));
-      const tz1 = Math.max(tz0 + 0.4, Number(tier.z1 || h));
-      const th = tz1 - tz0;
-      const lx = ((tr[0] + tr[2]) * 0.5 - cx) - tx;
-      const lz = (-((tr[1] + tr[3]) * 0.5 - cy)) - tz;
+    // 1. Clean 2D core footprint pad + crisp outline + subtle 45° diagonal hatch on the build plate
+    const fillMat = new THREE.MeshBasicMaterial({
+      color: 0x6ea8f0, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false,
+    });
+    const coreFill = new THREE.Mesh(new THREE.PlaneGeometry(w, d), fillMat);
+    coreFill.rotation.x = -Math.PI / 2;
+    coreFill.position.set(0, 0.02, 0);
+    coreFill.renderOrder = 212;
 
-      const bodyGeo = new THREE.BoxGeometry(tw, th, td);
-      const bodyMesh = new THREE.Mesh(bodyGeo, fillMat);
-      bodyMesh.position.set(lx, tz0 + th * 0.5 + 0.02, lz);
-      bodyMesh.renderOrder = 220;
-      const bodyEdges = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), edgeMat);
-      bodyEdges.position.copy(bodyMesh.position);
-      bodyEdges.renderOrder = 221;
-      towerContainer.add(bodyMesh, bodyEdges);
+    const hw = w * 0.5;
+    const hd = d * 0.5;
+    const coreVerts = new Float32Array([
+      -hw, 0.05, -hd,   hw, 0.05, -hd,
+       hw, 0.05, -hd,   hw, 0.05,  hd,
+       hw, 0.05,  hd,  -hw, 0.05,  hd,
+      -hw, 0.05,  hd,  -hw, 0.05, -hd,
+    ]);
+    const coreGeo = new THREE.BufferGeometry();
+    coreGeo.setAttribute('position', new THREE.BufferAttribute(coreVerts, 3));
+    const edgeMat = new THREE.LineBasicMaterial({
+      color: 0xb8d7ff, transparent: true, opacity: 0.88,
+    });
+    const coreEdge = new THREE.LineSegments(coreGeo, edgeMat);
+    coreEdge.renderOrder = 214;
 
-      // Horizontal layer-band rings falling inside this tier
-      const hw = tw * 0.5;
-      const hd = td * 0.5;
-      for (let bi = 1; bi <= bandCount; bi++) {
-        const y = (h * bi) / (bandCount + 1) + 0.02;
-        if (y <= tz0 + 0.25 || y >= tz1 - 0.25) continue;
-        const bx0 = lx - hw, bx1 = lx + hw, bz0 = lz - hd, bz1 = lz + hd;
-        bandVerts.push(
-          bx0, y, bz0,  bx1, y, bz0,
-          bx1, y, bz0,  bx1, y, bz1,
-          bx1, y, bz1,  bx0, y, bz1,
-          bx0, y, bz1,  bx0, y, bz0,
-        );
+    // Subtle diagonal hatch lines clipped cleanly to [-hw, hw] x [-hd, hd]
+    const hatchStep = Math.max(4.5, Math.min(7.5, Math.min(w, d) / 6.0));
+    const hatchVerts = [];
+    for (let c = -(hw + hd) + hatchStep; c < (hw + hd); c += hatchStep) {
+      // Line z = x - c intersected with x in [-hw, hw], z in [-hd, hd]
+      const xMin = Math.max(-hw, c - hd);
+      const xMax = Math.min(hw, c + hd);
+      if (xMax - xMin > 0.6) {
+        hatchVerts.push(xMin, 0.045, xMin - c, xMax, 0.045, xMax - c);
       }
     }
-    if (bandVerts.length > 0) {
-      const bGeo = new THREE.BufferGeometry();
-      bGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bandVerts), 3));
-      const bLines = new THREE.LineSegments(bGeo, bandMat);
-      bLines.renderOrder = 221;
-      towerContainer.add(bLines);
+    const hatchMat = new THREE.LineBasicMaterial({
+      color: 0xb8d7ff, transparent: true, opacity: 0.30,
+    });
+    if (hatchVerts.length > 0) {
+      const hGeo = new THREE.BufferGeometry();
+      hGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(hatchVerts), 3));
+      const hatchLines = new THREE.LineSegments(hGeo, hatchMat);
+      hatchLines.renderOrder = 213;
+      towerContainer.add(hatchLines);
     }
+    towerContainer.add(coreFill, coreEdge);
 
-    // Brim footprint pad & perimeter on the build plate
+    // 2. Outer brim footprint pad & perimeter on the build plate (when brim extends past core)
     const br = Array.isArray(ptInfo.brim_rect_mm) && ptInfo.brim_rect_mm.length >= 4
       ? ptInfo.brim_rect_mm.map(Number)
       : [x0, y0, x1, y1];
     const bw = Math.max(w, br[2] - br[0]);
     const bd = Math.max(d, br[3] - br[1]);
-    const blx = ((br[0] + br[2]) * 0.5 - cx) - tx;
-    const blz = (-((br[1] + br[3]) * 0.5 - cy)) - tz;
-    const brimFillMat = new THREE.MeshBasicMaterial({
-      color: 0x6ea8f0, transparent: true, opacity: 0.11, side: THREE.DoubleSide, depthWrite: false,
-    });
-    const brimFill = new THREE.Mesh(new THREE.PlaneGeometry(bw, bd), brimFillMat);
-    brimFill.rotation.x = -Math.PI / 2;
-    brimFill.position.set(blx, -0.01, blz);
-    brimFill.renderOrder = 210;
+    let brimFillMat = null;
+    let brimEdgeMat = null;
+    if (bw > w + 0.4 || bd > d + 0.4) {
+      const blx = ((br[0] + br[2]) * 0.5 - cx) - tx;
+      const blz = (-((br[1] + br[3]) * 0.5 - cy)) - tz;
+      brimFillMat = new THREE.MeshBasicMaterial({
+        color: 0x6ea8f0, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false,
+      });
+      const brimFill = new THREE.Mesh(new THREE.PlaneGeometry(bw, bd), brimFillMat);
+      brimFill.rotation.x = -Math.PI / 2;
+      brimFill.position.set(blx, 0.01, blz);
+      brimFill.renderOrder = 210;
 
-    const bhW = bw * 0.5;
-    const bhD = bd * 0.5;
-    const brVerts = new Float32Array([
-      blx - bhW, 0.03, blz - bhD,  blx + bhW, 0.03, blz - bhD,
-      blx + bhW, 0.03, blz - bhD,  blx + bhW, 0.03, blz + bhD,
-      blx + bhW, 0.03, blz + bhD,  blx - bhW, 0.03, blz + bhD,
-      blx - bhW, 0.03, blz + bhD,  blx - bhW, 0.03, blz - bhD,
-    ]);
-    const brGeo = new THREE.BufferGeometry();
-    brGeo.setAttribute('position', new THREE.BufferAttribute(brVerts, 3));
-    const brimEdgeMat = new THREE.LineBasicMaterial({
-      color: 0xa9ceff, transparent: true, opacity: 0.56,
-    });
-    const brimEdge = new THREE.LineSegments(brGeo, brimEdgeMat);
-    brimEdge.renderOrder = 211;
-    towerContainer.add(brimFill, brimEdge);
+      const bhW = bw * 0.5;
+      const bhD = bd * 0.5;
+      const brVerts = new Float32Array([
+        blx - bhW, 0.04, blz - bhD,  blx + bhW, 0.04, blz - bhD,
+        blx + bhW, 0.04, blz - bhD,  blx + bhW, 0.04, blz + bhD,
+        blx + bhW, 0.04, blz + bhD,  blx - bhW, 0.04, blz + bhD,
+        blx - bhW, 0.04, blz + bhD,  blx - bhW, 0.04, blz - bhD,
+      ]);
+      const brGeo = new THREE.BufferGeometry();
+      brGeo.setAttribute('position', new THREE.BufferAttribute(brVerts, 3));
+      brimEdgeMat = new THREE.LineBasicMaterial({
+        color: 0xb8d7ff, transparent: true, opacity: 0.48,
+      });
+      const brimEdge = new THREE.LineSegments(brGeo, brimEdgeMat);
+      brimEdge.renderOrder = 211;
+      towerContainer.add(brimFill, brimEdge);
+    }
     this.primeTowerGroup.add(towerContainer);
 
     this._ptFillMat = fillMat;
     this._ptEdgeMat = edgeMat;
+    this._ptHatchMat = hatchMat;
     this._ptBrimFillMat = brimFillMat;
     this._ptBrimEdgeMat = brimEdgeMat;
     this._applyPrimeTowerStyle();
