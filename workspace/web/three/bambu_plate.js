@@ -1,10 +1,10 @@
-// Realistic procedural 3D Bambu Lab 256×256 spring-steel build plates (Textured PEI, Smooth PEI,
-// Cool Plate SuperTack, Engineering Plate) matching the real Bambu X1/P1 plate silhouette:
+// Realistic procedural 3D 256×256 spring-steel build plates (Textured PEI, Smooth PEI,
+// Cool Plate SuperTack, Engineering Plate) matching the X1/P1 plate silhouette and ink footprint:
 // - Thin 0.55mm flexible spring-steel sheet
 // - Centered rear nozzle-wiper tab with horizontal cutout slot
-// - Iconic front-right stepped silkscreen lip (mini BL mark, glue icon, PLA/ABS/PETG + HOT SURFACE bar,
+// - Iconic front-right stepped silkscreen lip (3-layer stack mark, glue icon, PLA/ABS/PETG + HOT SURFACE bar,
 //   insertion arrows, and punched-through slanted cutouts)
-// - Vertical left plate title (clean center build area with no center logo)
+// - Vertical left plate title calibrated to match the real physical silkscreen footprint
 // - Zero-lag underside dissolve (permanent transparent shader state -> zero WebGL recompile stutter)
 import * as THREE from 'three';
 
@@ -24,7 +24,8 @@ const UV_Z1 = SHEET_HALF + FRONT_LIP_D + 1.0;
 
 const PLATE_PRESETS = {
   'Textured PEI Plate': {
-    label: 'Bambu Textured PEI Plate',
+    label: 'Build Textured PEI Plate',
+    refLabel: 'Bambu Textured PEI Plate',
     matsLabel: 'PLA/ABS/PETG',
     baseColor: '#c8ac6e',       // authentic champagne-gold PEI (not amber/orange)
     edgeTint: '#ba9e60',
@@ -46,7 +47,8 @@ const PLATE_PRESETS = {
     ghostColor: 0xd9be82,
   },
   'High Temp Plate': {
-    label: 'Bambu Smooth PEI Plate',
+    label: 'Build Smooth PEI Plate',
+    refLabel: 'Bambu Smooth PEI Plate',
     matsLabel: 'PLA/ABS/PETG',
     baseColor: '#25282e',       // authentic matte-satin dark charcoal Smooth PEI
     edgeTint: '#1e2126',
@@ -68,7 +70,8 @@ const PLATE_PRESETS = {
     ghostColor: 0x8ea0ba,
   },
   'Supertack Plate': {
-    label: 'Bambu Cool Plate SuperTack',
+    label: 'Build Cool Plate SuperTack',
+    refLabel: 'Bambu Cool Plate SuperTack',
     matsLabel: 'PLA/PETG',
     baseColor: '#2b3440',
     edgeTint: '#232b36',
@@ -90,7 +93,8 @@ const PLATE_PRESETS = {
     ghostColor: 0x45c0d4,
   },
   'Engineering Plate': {
-    label: 'Bambu Engineering Plate',
+    label: 'Build Engineering Plate',
+    refLabel: 'Bambu Engineering Plate',
     matsLabel: 'ABS/ASA/PA/PC/PETG',
     baseColor: '#666d76',
     edgeTint: '#555c65',
@@ -230,57 +234,22 @@ function mulberry32(seed) {
   };
 }
 
-function drawMiniBambuMark(ctx, x, y, w, h, fillStyle) {
-  // Authentic filled 4-pane Bambu Lab mark for the front-right lip
-  const gap = w * 0.15;
-  const colW = (w - gap) * 0.5;
-  const xL = x;
-  const xR = x + colW + gap;
-  const yTop = y;
-  const yBot = y + h;
-  const cy = y + h * 0.5;
-  const cutDrop = h * 0.12;
-  const lSplitL = cy + h * 0.12;
-  const lSplitR = lSplitL - cutDrop;
-  const rSplitL = cy - h * 0.12;
-  const rSplitR = rSplitL + cutDrop;
-  const slashGap = gap * 1.15;
+function drawMiniLayerStackMark(ctx, x, y, w, h, fillStyle) {
+  // Clean 3-layer stack mark (3 bold rounded horizontal bars) occupying the exact front-lip badge slot
+  const gap = h * 0.14;
+  const barH = (h - gap * 2) / 3;
+  const r = barH * 0.38;
 
   ctx.save();
   ctx.fillStyle = fillStyle;
-
-  ctx.beginPath();
-  ctx.moveTo(xL, yTop);
-  ctx.lineTo(xL + colW, yTop);
-  ctx.lineTo(xL + colW, lSplitR - slashGap * 0.5);
-  ctx.lineTo(xL, lSplitL - slashGap * 0.5);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.moveTo(xL, lSplitL + slashGap * 0.5);
-  ctx.lineTo(xL + colW, lSplitR + slashGap * 0.5);
-  ctx.lineTo(xL + colW, yBot);
-  ctx.lineTo(xL, yBot);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.moveTo(xR, yTop);
-  ctx.lineTo(xR + colW, yTop);
-  ctx.lineTo(xR + colW, rSplitR - slashGap * 0.5);
-  ctx.lineTo(xR, rSplitL - slashGap * 0.5);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.moveTo(xR, rSplitL + slashGap * 0.5);
-  ctx.lineTo(xR + colW, rSplitR + slashGap * 0.5);
-  ctx.lineTo(xR + colW, yBot);
-  ctx.lineTo(xR, yBot);
-  ctx.closePath();
-  ctx.fill();
-
+  // Top bar slightly inset on right (freshly extruding top layer), middle & bottom full-width
+  const widths = [w * 0.78, w, w];
+  for (let i = 0; i < 3; i++) {
+    const by = y + i * (barH + gap);
+    ctx.beginPath();
+    ctx.roundRect(x, by, widths[i], barH, r);
+    ctx.fill();
+  }
   ctx.restore();
 }
 
@@ -562,29 +531,32 @@ function getPlateTextures(bedType) {
     ctx.stroke();
   }
 
-  // 4. Left-edge vertical silkscreen title (matches real Bambu plates: upper-left, wide geometric sans)
+  // 4. Left-edge vertical silkscreen title calibrated to the exact millimeter span of the physical plate lettering
   ctx.save();
   ctx.translate(worldToPxX(-PLATE_HALF + 7.4), worldToPxY(-PLATE_HALF + 14.0));
   ctx.rotate(Math.PI / 2);
-  ctx.scale(1.10, 0.90);
   ctx.fillStyle = preset.inkColor;
   ctx.font = `700 ${Math.round(5.4 * pxPerMm)}px "Eurostile", "Microgramma", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  const curTextW = Math.max(1, ctx.measureText(preset.label).width);
+  const refTextW = preset.refLabel ? ctx.measureText(preset.refLabel).width : curTextW;
+  const spanRatio = Math.max(0.95, Math.min(1.16, refTextW / curTextW));
+  ctx.scale(1.10 * spanRatio, 0.90);
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
   ctx.fillText(preset.label, 0, 0);
   ctx.restore();
 
-  // 5. Front-right stepped lip authentic Bambu silkscreen strip (left-to-right):
-  //    [mini BL mark] [glue-prep icon] [ PLA/ABS/PETG    (waves|△) HOT / SURFACE ] [ ↑ □ ↑ ] [cutouts]
+  // 5. Front-right stepped lip silkscreen strip (left-to-right):
+  //    [3-layer stack mark] [glue-prep icon] [ PLA/ABS/PETG    (waves|△) HOT / SURFACE ] [ ↑ □ ↑ ] [cutouts]
   const lipY0 = worldToPxY(SHEET_HALF + 1.5);
   const lipY1 = worldToPxY(SHEET_HALF + FRONT_LIP_D - 1.6);
   const lipH = Math.max(24, lipY1 - lipY0);
   const lipMidY = (lipY0 + lipY1) * 0.5;
 
-  // 5a. Mini 4-pane Bambu Lab mark
+  // 5a. Mini 3-layer stack mark
   const markX = worldToPxX(-44.0);
   const markW = 5.4 * pxPerMm;
-  drawMiniBambuMark(ctx, markX, lipY0 + lipH * 0.04, markW, lipH * 0.92, preset.inkColor);
+  drawMiniLayerStackMark(ctx, markX, lipY0 + lipH * 0.06, markW, lipH * 0.88, preset.inkColor);
 
   // 5b. Square glue-prep icon (with diagonal slash on no-glue plates)
   const glueX = worldToPxX(-36.4);
