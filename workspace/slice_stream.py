@@ -1094,10 +1094,16 @@ def build_slice_region_3d_payload(
                 cam_inside_box = (tmin <= near_start + 8.0)
                 opaque_stop = 4.2 if cam_inside_box else 2.0
                 deep_stop = 5.5
+                xy_cell_min = max(1.0, min(bw, bh))
                 opaque_depth = 0.0
                 t_brick = t_cur
                 for step_i in range(gn * 3 + 4):
                     bid = (bz << 8) | (by << 4) | bx
+                    t_next = tmx if tmx <= tmy else tmy
+                    if tmz < t_next:
+                        t_next = tmz
+                    if tmax < t_next:
+                        t_next = tmax
                     cnt_b, len_b, _ = _brick_stats(bid, bz)
                     if cnt_b > 0:
                         bucket = hit_bricks if opaque_depth < opaque_stop else deep_bricks
@@ -1115,7 +1121,15 @@ def build_slice_region_3d_payload(
                             brick_op = mm_per_layer / solid_ref_mm
                             if brick_op > 1.0:
                                 brick_op = 1.0
-                            opaque_depth += brick_op
+                            # Scale opacity by actual physical path length inside this brick relative to XY brick width
+                            # so thin Z-wafers on flat models don't prematurely kill rays before reaching lower hole walls!
+                            step_dist = max(0.0, t_next - t_brick)
+                            step_frac = step_dist / xy_cell_min
+                            if step_frac < 0.08:
+                                step_frac = 0.08
+                            elif step_frac > 1.0:
+                                step_frac = 1.0
+                            opaque_depth += brick_op * step_frac
                             if opaque_depth >= deep_stop:
                                 break
 
