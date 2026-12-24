@@ -13,7 +13,7 @@ const SHEET_HALF = 129.0;       // real Bambu sheet outer edge (~258x258mm)
 const CORNER_R = 4.5;
 const FRONT_LIP_D = 9.5;        // wide front-right silkscreen lip extension (+Z)
 const BACK_TAB_D = 8.0;         // rear nozzle-wiper tab extension (-Z)
-const PLATE_TOP_Y = -0.10;      // cleanly below y=0 so first-layer beads & bottom chamfers never Z-fight
+const PLATE_TOP_Y = -0.16;      // cleanly below y=0 so first-layer beads never compete with plate depth
 const PLATE_THICK = 0.55;       // authentic thin flexible spring-steel sheet
 
 // Texture UV bounding box covering the entire plate including front lip & rear wiper tab
@@ -687,14 +687,16 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     opacity: 1.0,
     depthWrite: true,
     polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
+    // POSITIVE polygonOffset pushes the build plate AWAY from the camera in depth so Layer 1/2 beads
+    // at y >= 0 ALWAYS win depth tests even at grazing angles & 1.0x mobile drag DPR!
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
   });
   const topMesh = new THREE.Mesh(topGeo, topMat);
   topMesh.position.y = PLATE_TOP_Y;
   topMesh.receiveShadow = true;
   topMesh.castShadow = false;
-  topMesh.renderOrder = 2;
+  topMesh.renderOrder = -1;
 
   // 2. Thin 0.55mm spring-steel sheet body (delicate 0.08mm micro-bevel + steel underside)
   const bodyGeo = new THREE.ExtrudeGeometry(shape, {
@@ -715,6 +717,9 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     transparent: true,
     opacity: 1.0,
     depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 3,
+    polygonOffsetUnits: 3,
   });
   const rimMat = new THREE.MeshStandardMaterial({
     color: 0xb6a174,
@@ -724,12 +729,15 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     transparent: true,
     opacity: 1.0,
     depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 3,
+    polygonOffsetUnits: 3,
   });
   const bodyMesh = new THREE.Mesh(bodyGeo, [underMat, rimMat]);
-  bodyMesh.position.y = PLATE_TOP_Y - 0.16;
+  bodyMesh.position.y = PLATE_TOP_Y - 0.18;
   bodyMesh.receiveShadow = false;
   bodyMesh.castShadow = false;
-  bodyMesh.renderOrder = 1;
+  bodyMesh.renderOrder = -2;
 
   // 3. Feather-light ghost perimeter silhouette shown ONLY when orbiting underneath (y < 0)
   const pts2d = shape.getSpacedPoints(140);
