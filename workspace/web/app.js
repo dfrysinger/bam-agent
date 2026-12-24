@@ -2299,7 +2299,11 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   }
   clearTimeout(restorePollTimer);
   restorePollTimer = null;
-  if (st?.version != null && st.version === lastHandledLoadedVersion) {
+  const needMissingSlice3d = Boolean(
+    st?.has_slice && !printView.slice3d
+    && (st?.plate_view === '3d_sliced' || state?.plate_view === '3d_sliced' || slicedIntentPlateId === st?.active_plate_id)
+  );
+  if (st?.version != null && st.version === lastHandledLoadedVersion && !needMissingSlice3d) {
     if (inFlightPrintLoad?.promise) {
       try { await inFlightPrintLoad.promise; } catch (_) {}
     }
@@ -2355,7 +2359,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
 
     const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
     const plateKey = buildPlateKey(st);
-    const needPrint = st.has_print_world && plateKey !== loadedPlateKey;
+    const needSliceHydrate = Boolean(st.has_slice && st.plate_view === '3d_sliced' && !printView.slice3d);
+    const needPrint = st.has_print_world && (plateKey !== loadedPlateKey || needSliceHydrate);
     const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
 
     // Seed instant portal thumbnails from localStorage so both world squares look crisp on frame 1!
@@ -2721,29 +2726,35 @@ function connectSSE() {
         scheduleReconnect();
       }
     };
+    const safeParseSse = (raw) => {
+      try { return JSON.parse(raw); } catch (_) { return null; }
+    };
     curEs.addEventListener('loaded', (e) => {
       if (es !== curEs) return;
       setSyncState('online');
-      const payload = JSON.parse(e.data);
-      enqueueSseEvent(() => handleLoaded(payload));
+      const payload = safeParseSse(e.data);
+      if (payload) enqueueSseEvent(() => handleLoaded(payload));
     });
     curEs.addEventListener('state', (e) => {
       if (es !== curEs) return;
       setSyncState('online');
-      const payload = JSON.parse(e.data);
-      enqueueSseEvent(() => applyRemoteState(payload));
+      const payload = safeParseSse(e.data);
+      if (payload) enqueueSseEvent(() => applyRemoteState(payload));
     });
     curEs.addEventListener('capture_request', (e) => {
       if (es !== curEs) return;
-      handleCaptureRequest(JSON.parse(e.data));
+      const payload = safeParseSse(e.data);
+      if (payload) handleCaptureRequest(payload);
     });
     curEs.addEventListener('slice_progress', (e) => {
       if (es !== curEs) return;
-      printUI?.onSliceProgressEvent(JSON.parse(e.data));
+      const payload = safeParseSse(e.data);
+      if (payload) printUI?.onSliceProgressEvent(payload);
     });
     curEs.addEventListener('slice_queue', (e) => {
       if (es !== curEs) return;
-      const sq = JSON.parse(e.data);
+      const sq = safeParseSse(e.data);
+      if (!sq) return;
       const accepted = printUI ? printUI.onSliceQueueEvent(sq) !== false : true;
       if (!accepted) return;
       if (state) state.slice_queue = sq;
@@ -3638,7 +3649,7 @@ printUI = createPrintUI({
         } else {
           await handleLoaded(st, { silent: Boolean(silent || printUI.isDrawerOpen() || wasWaitingSliced) });
         }
-        if (st.has_slice && st.active_plate_id === state?.active_plate_id && st.world === 'print' && !printUI.isDrawerOpen() && state?.plate_view !== '3d_sliced') {
+        if (st.has_slice && st.active_plate_id === state?.active_plate_id && st.world === 'print' && !printUI.isDrawerOpen() && (state?.plate_view !== '3d_sliced' || !printView.slice3d)) {
           await setPlateView('3d_sliced', false);
         }
       }

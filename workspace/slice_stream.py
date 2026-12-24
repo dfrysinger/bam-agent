@@ -38,7 +38,7 @@ FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
 FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
 FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
 
-S3D_SCHEMA_VERSION = "s3d_v5_i16_v3"
+S3D_SCHEMA_VERSION = "s3d_v5_i16_v4"
 
 INTERIOR_FEATURES = frozenset((
     "Inner wall",
@@ -49,6 +49,8 @@ _INTERIOR_FEATS = INTERIOR_FEATURES
 _OUTER_FEATS = frozenset((
     "Outer wall",
     "Overhang wall",
+))
+_SUPPORT_FEATS = frozenset((
     "Support",
     "Support interface",
 ))
@@ -324,18 +326,21 @@ def pack_slice_3d(
 
     feat_tol_map = None
     if include_seams:
-        if raw_seg_total > 4_000_000:
-            outer_tol, surf_tol, inner_tol = 0.09, 0.14, 0.36
-            outer_max, inner_max = 5.5, 12.0
+        if raw_seg_total > 6_000_000:
+            outer_tol, surf_tol, support_tol, inner_tol = 0.13, 0.18, 0.36, 0.45
+            outer_max, support_max, inner_max = 6.5, 12.0, 14.0
+        elif raw_seg_total > 4_000_000:
+            outer_tol, surf_tol, support_tol, inner_tol = 0.10, 0.15, 0.28, 0.36
+            outer_max, support_max, inner_max = 5.5, 10.0, 12.0
         elif raw_seg_total > 1_500_000:
-            outer_tol, surf_tol, inner_tol = 0.07, 0.11, 0.28
-            outer_max, inner_max = 5.0, 10.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.07, 0.11, 0.22, 0.28
+            outer_max, support_max, inner_max = 5.0, 9.0, 10.0
         elif raw_seg_total > 350_000:
-            outer_tol, surf_tol, inner_tol = 0.05, 0.08, 0.20
-            outer_max, inner_max = 4.5, 8.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.05, 0.08, 0.15, 0.20
+            outer_max, support_max, inner_max = 4.5, 7.5, 8.0
         else:
-            outer_tol, surf_tol, inner_tol = 0.0, 0.0, 0.0
-            outer_max, inner_max = 5.0, 8.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.0, 0.0, 0.0, 0.0
+            outer_max, support_max, inner_max = 5.0, 7.0, 8.0
         simp_tol_mm = outer_tol
         simplified = inner_tol > 0.0
         if simplified:
@@ -344,6 +349,8 @@ def pack_slice_3d(
                 feat_tol_map[fn] = (outer_tol * outer_tol, outer_max * outer_max)
             for fn in _SURFACE_FEATS:
                 feat_tol_map[fn] = (surf_tol * surf_tol, outer_max * outer_max)
+            for fn in _SUPPORT_FEATS:
+                feat_tol_map[fn] = (support_tol * support_tol, support_max * support_max)
             # Keep Inner wall & Floating vertical shell in tight chord tolerance so
             # peeking inside concave wall cavities never shows 12mm chords cutting across curved walls!
             feat_tol_map["Inner wall"] = (surf_tol * surf_tol, outer_max * outer_max)
