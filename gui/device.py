@@ -419,10 +419,24 @@ class Device:
                 body = " ".join(t for t, _ in screen_status.ocr(crop))
             label = body.split(" ")[0] if body else ""
             col = self.im.getpixel((int(sx), int(sy - 22)))     # spool colour above the label
+            # Non-OCR existence signal: loaded spools draw a bottom edit-pencil or RFID icon inside
+            # the lower strip (sy+12..sy+24) contrasting against the spool fill, whereas empty slots
+            # have 0 contrasting icon pixels. Keeps `exists` accurate even when a mid-tone filament
+            # colour obscures the material label from Vision OCR.
+            top_px = [self.im.getpixel((int(sx) + ox, int(sy) - 22))[:3] for ox in range(-18, 19, 3)]
+            avg_top = tuple(sum(p[c] for p in top_px) / len(top_px) for c in range(3))
+            icon_px = sum(
+                1
+                for ox in range(-10, 11, 2)
+                for oy in range(12, 24, 2)
+                if max(abs(self.im.getpixel((int(sx) + ox, int(sy) + oy))[c] - avg_top[c]) for c in range(3)) > 25
+            )
             # the feeding slot has a green outline: ~30 green px on its left edge (x = centre-27), others 0
             edge = [self.im.getpixel((int(sx) - 27, y))[:3] for y in range(int(sy) - 30, int(sy) + 30, 2)]
             active = sum(1 for p in edge if p[1] > 140 and p[1] > p[0] + 50 and p[1] > p[2] + 40) >= 10
-            slots.append({"id": i, "label": label, "exists": label not in ("Empty", "", "?"),
+            is_empty_ocr = label.lower() == "empty"
+            exists = (not is_empty_ocr) and (label not in ("", "?") or icon_px >= 6)
+            slots.append({"id": i, "label": label, "exists": exists,
                           "colour": "%02X%02X%02X" % col[:3], "xy": (sx, sy), "active": active})
         hum = re.search(r"(\d+)\s*%", self.text((ar["x"] + 20, ar["y"] - 205, ar["x"] + 150, ar["y"] - 170)))
         return {"humidity_pct": int(hum.group(1)) if hum else None, "slots": slots}
@@ -810,8 +824,91 @@ class Device:
 
     # ------------------------------------------------------------- AMS slot settings
     # "Materials Setting" dialog (437x484, opened by the slot's pencil). Positions are dialog-relative.
+    # Note: the custom-colour "+" button shifts right as more AMS quick-swatches appear on row 1,
+    # so we locate it dynamically inside `swatch_box` instead of relying on fixed coordinates.
     MAT = {"filament_field": (20, 70, 390, 102), "arrow": (403, 86), "hex_label": (100, 155, 300, 185),
-           "plus": (261, 277), "k_field": (100, 380, 416, 410), "confirm": (261, 456), "close": (371, 456)}
+           "swatch_box": (25, 193, 412, 302), "plus": (292, 276),
+           "k_field": (100, 380, 416, 410), "confirm": (261, 456), "close": (371, 456)}
+
+    @classmethod
+    def _find_plus_button(cls, im):
+        """Locate the custom-colour '+' button dynamically in the Materials Setting swatch grid.
+
+        Bambu Studio prepends one 'AMS' quick-swatch circle per loaded spool, shifting the '+' button
+        across columns (and potentially rows) whenever spool count changes. Swatches are filled ~25x25
+        circles (~500 px); the '+' button is a thin ~13x13 crosshair (~30-70 px, fill ratio <= 0.45)
+        rendered against the swatch card background, so this works identically in light and dark mode.
+        """
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        x0, y0, x1, y1 = cls.MAT["swatch_box"]
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        if x1 <= x0 + 20 or y1 <= y0 + 20:
+            return None
+        # Sample swatch card interior background as the modal colour (4-unit bins) across the box:
+        # the uniform card fill dominates the area regardless of spool count or light/dark theme.
+        bins = {}
+        for y in range(y0 + 2, y1 - 2, 4):
+            for x in range(x0 + 2, x1 - 2, 4):
+                p = rgb.getpixel((x, y))
+                key = (p[0] >> 2, p[1] >> 2, p[2] >> 2)
+                bins.setdefault(key, []).append(p)
+        dom = max(bins.values(), key=len)
+        bg = tuple(sorted(p[c] for p in dom)[len(dom) // 2] for c in range(3))
+
+        def _fg(x, y):
+            p = rgb.getpixel((x, y))
+            return max(abs(p[0] - bg[0]), abs(p[1] - bg[1]), abs(p[2] - bg[2])) > 18
+
+        seen = set()
+        candidates = []
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if (x, y) in seen or not _fg(x, y):
+                    continue
+                stack = [(x, y)]
+                seen.add((x, y))
+                bx0 = bx1 = x
+                by0 = by1 = y
+                px = 0
+                while stack:
+                    cx, cy = stack.pop()
+                    px += 1
+                    if cx < bx0:
+                        bx0 = cx
+                    if cx > bx1:
+                        bx1 = cx
+                    if cy < by0:
+                        by0 = cy
+                    if cy > by1:
+                        by1 = cy
+                    for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                        if x0 <= nx < x1 and y0 <= ny < y1 and (nx, ny) not in seen and _fg(nx, ny):
+                            seen.add((nx, ny))
+                            stack.append((nx, ny))
+                bw = bx1 - bx0 + 1
+                bh = by1 - by0 + 1
+                if not (8 <= bw <= 20 and 8 <= bh <= 20 and abs(bw - bh) <= 3):
+                    continue
+                if not (16 <= px <= 115 and (px / float(bw * bh)) <= 0.45):
+                    continue
+                mx = (bx0 + bx1) // 2
+                my = (by0 + by1) // 2
+                # Verify crosshair shape: center + arms are foreground, outer corners are background
+                if not _fg(mx, my):
+                    continue
+                corners_bg = sum(
+                    1 for cx, cy in ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)) if not _fg(cx, cy)
+                )
+                if corners_bg < 3:
+                    continue
+                candidates.append((round((by0 + by1) / 2.0, 1), round((bx0 + bx1) / 2.0, 1)))
+        if not candidates:
+            return None
+        candidates.sort()
+        cy, cx = candidates[-1]
+        return (cx, cy)
 
     def _open_slot_dialog(self, slot):
         self.show_device_tab()
@@ -956,13 +1053,23 @@ class Device:
             raise bsapp.GuiError("give both --vendor and --preset", exit_code=64)
         w = self._open_slot_dialog(slot)
         before = self._read_slot_dialog(w)
+        dlg_open = bsapp.capture(w["id"])
+        plus_xy = self._find_plus_button(dlg_open) if colour else None
+        evidence.shot("Materials Setting opened", dlg_open,
+                      boxes=[self.MAT["filament_field"], self.MAT["hex_label"], self.MAT["k_field"],
+                             self.MAT["swatch_box"]],
+                      points=[plus_xy] if plus_xy else ())
+        evidence.step("Materials Setting geom", geom=w, before=before, plus_xy=plus_xy)
         try:
             if preset:
                 self._pick_filament(w, vendor, preset)
             if colour:
+                if not plus_xy:
+                    raise bsapp.GuiError("could not locate custom colour '+' button in Materials Setting",
+                                         exit_code=3, shot=bsapp.save_shot(dlg_open, "mat-plus"))
                 with bsapp.Foreground(self.pid):
                     time.sleep(0.2)
-                    bsapp.click(*self.MAT["plus"], origin=(w["x"], w["y"]))
+                    bsapp.click(*plus_xy, origin=(w["x"], w["y"]))
                     ax.set_colour_panel_hex(self.pid, colour)
             staged = self._read_slot_dialog(w)
             dlg = bsapp.capture(w["id"])
