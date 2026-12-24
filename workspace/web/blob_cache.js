@@ -1,7 +1,7 @@
 // Persistent IndexedDB binary cache with LRU byte-budget eviction (auto-invalidated by content signature!)
 // Falls back cleanly to network-only if IndexedDB is unavailable (e.g. strict private mode).
 
-export const CACHE_SCHEMA_VER = 'v13';
+export const CACHE_SCHEMA_VER = 'v14';
 
 export const blobCache = (() => {
   let dbPromise = null;

@@ -38,7 +38,7 @@ FEAT_LIST = list(gc_view.FEATURE_COLORS.keys())
 FEAT_INDEX = {k: i for i, k in enumerate(FEAT_LIST)}
 FEAT_HEX = ["#%02X%02X%02X" % gc_view.FEATURE_COLORS[k] for k in FEAT_LIST]
 
-S3D_SCHEMA_VERSION = "s3d_v5_i16_v4"
+S3D_SCHEMA_VERSION = "s3d_v5_i16_v5"
 
 INTERIOR_FEATURES = frozenset((
     "Inner wall",
@@ -327,20 +327,22 @@ def pack_slice_3d(
     feat_tol_map = None
     if include_seams:
         if raw_seg_total > 6_000_000:
-            outer_tol, surf_tol, support_tol, inner_tol = 0.13, 0.18, 0.36, 0.45
-            outer_max, support_max, inner_max = 6.5, 12.0, 14.0
+            # Keep curved outer walls AND narrow circular tree-support tubes visually smooth even when zoomed out;
+            # concentrate aggressive simplification on hidden interior infill.
+            outer_tol, surf_tol, support_tol, inner_tol = 0.09, 0.14, 0.14, 0.42
+            outer_max, support_max, inner_max = 5.5, 5.5, 14.0
         elif raw_seg_total > 4_000_000:
-            outer_tol, surf_tol, support_tol, inner_tol = 0.10, 0.15, 0.28, 0.36
-            outer_max, support_max, inner_max = 5.5, 10.0, 12.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.08, 0.13, 0.13, 0.36
+            outer_max, support_max, inner_max = 5.0, 5.0, 12.0
         elif raw_seg_total > 1_500_000:
-            outer_tol, surf_tol, support_tol, inner_tol = 0.07, 0.11, 0.22, 0.28
-            outer_max, support_max, inner_max = 5.0, 9.0, 10.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.07, 0.11, 0.12, 0.28
+            outer_max, support_max, inner_max = 5.0, 5.0, 10.0
         elif raw_seg_total > 350_000:
-            outer_tol, surf_tol, support_tol, inner_tol = 0.05, 0.08, 0.15, 0.20
-            outer_max, support_max, inner_max = 4.5, 7.5, 8.0
+            outer_tol, surf_tol, support_tol, inner_tol = 0.05, 0.08, 0.09, 0.20
+            outer_max, support_max, inner_max = 4.5, 4.5, 8.0
         else:
             outer_tol, surf_tol, support_tol, inner_tol = 0.0, 0.0, 0.0, 0.0
-            outer_max, support_max, inner_max = 5.0, 7.0, 8.0
+            outer_max, support_max, inner_max = 5.0, 5.0, 8.0
         simp_tol_mm = outer_tol
         simplified = inner_tol > 0.0
         if simplified:
@@ -1216,11 +1218,18 @@ def build_slice_region_3d_payload(
     total_raw_segs = primary_raw_segs + sum(_brick_stats(bid, bid >> 8)[0] for bid, _, _ in ordered_deep)
     all_fits_raw = total_raw_segs <= cap
     fovea_raw = sum(_brick_stats(bid, bid >> 8)[0] for bid, fsc, _ in ordered_primary if fsc < 0.65)
+    heavy_scene = (not all_fits_raw) and (primary_raw_segs > int(cap * 2.0))
     tight_fovea = (not all_fits_raw) and (fovea_raw > int(cap * 0.85))
 
     def _tol_for(fsc):
         if all_fits_raw:
             return 0.0
+        if heavy_scene:
+            if fsc < 0.65:
+                return 0.025
+            if fsc < 1.15:
+                return 0.048
+            return 0.075
         if fsc < 0.65:
             return 0.012 if tight_fovea else 0.0
         if fsc < 1.15:
@@ -1267,7 +1276,18 @@ def build_slice_region_3d_payload(
             continue
         lim = deep_cap if is_deep else cap
         if accepted_shell and (used_segs + btot > lim):
-            break
+            # Escalate tolerance once on oversized bricks so neighboring visible chunks don't stay rough!
+            if tol < 0.075:
+                tol = 0.075
+                sm, scnt = _extract_brick_segs(shell_bricks[bid], li0, li1, tol)
+                if use_int:
+                    li_hi_i = li1 if include_interior else min(li1, 2)
+                    im, icnt = _extract_brick_segs(int_bricks[bid], li0, li_hi_i, tol) if li_hi_i >= li0 else ({}, 0)
+                else:
+                    im, icnt = {}, 0
+                btot = scnt + icnt
+            if btot <= 0 or (used_segs + btot > lim):
+                continue
         accepted_shell += 1
         if icnt > 0:
             accepted_int += 1

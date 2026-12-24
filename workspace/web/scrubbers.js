@@ -438,7 +438,7 @@ export function createScrubbers(ctx) {
       }
       if (printView.isRegionPatchCovering?.(q)) return;
       const isMob = typeof window !== 'undefined' && window.innerWidth <= 900;
-      const maxSegs = isMob ? 150000 : 320000;
+      const maxSegs = isMob ? 210000 : 360000;
       const camQs = (q.camPos && q.camDir)
         ? `&cx=${q.camPos[0]}&cy=${q.camPos[1]}&cz=${q.camPos[2]}&dx=${q.camDir[0]}&dy=${q.camDir[1]}&dz=${q.camDir[2]}`
           + ((q.camRight && q.camUp) ? `&rx=${q.camRight[0]}&ry=${q.camRight[1]}&rz=${q.camRight[2]}&ux=${q.camUp[0]}&uy=${q.camUp[1]}&uz=${q.camUp[2]}&fov=${q.fov}&asp=${q.aspect}` : '')
