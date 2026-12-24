@@ -76,8 +76,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None, cache_control="no-store"):
-        use_gz = self._accepts_gzip() and (pre_gzip is not None or len(data) > 16384)
+    def _send_bytes(self, code, data, ctype="application/octet-stream", pre_gzip=None, cache_control="no-store", etag=None):
+        already_compressed = ctype.startswith(("image/png", "image/jpeg", "image/webp", "video/"))
+        use_gz = (not already_compressed) and self._accepts_gzip() and (pre_gzip is not None or len(data) > 16384)
         body = pre_gzip if (use_gz and pre_gzip is not None) else (gzip.compress(data, compresslevel=4) if use_gz else data)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -86,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         self.wfile.write(body)
 
@@ -276,9 +279,25 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/html; charset=utf-8"
         elif target.endswith(".webmanifest"):
             ctype = "application/manifest+json; charset=utf-8"
+        cacheable_asset = (
+            rel.startswith(("assets/", "vendor/"))
+            or target.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico"))
+        )
+        etag = None
+        cache_control = "no-store"
+        if cacheable_asset:
+            st = os.stat(target)
+            etag = '"%x-%x"' % (int(st.st_mtime), st.st_size)
+            cache_control = "public, max-age=86400"
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
         with open(target, "rb") as fh:
             data = fh.read()
-        self._send_bytes(200, data, ctype or "application/octet-stream")
+        self._send_bytes(200, data, ctype or "application/octet-stream", cache_control=cache_control, etag=etag)
 
     def do_GET(self):
         hub = self._hub()

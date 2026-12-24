@@ -456,16 +456,31 @@ export function createPrintUI(ctx) {
     openAmsDropdownKey = null;
     openOptPop = null;
     closeSheet($('print-drawer'), $('print-drawer-scrim'));
+    const el = $('print-drawer');
+    if (el) { el._renderedView = null; el._renderedHtml = null; }
     stopPolling();
     updateAutoSlicePill();
   }
 
+  let pollTicks = 0;
   function startPolling() {
     stopPolling();
+    pollTicks = 0;
     pollTimer = setInterval(() => {
       if (!drawerOpen) return;
-      if (!printCtx?.status?.connected || (activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state))) {
+      pollTicks += 1;
+      const jobActive = Boolean(activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state));
+      const st = printCtx?.status;
+      if (jobActive) {
         refreshContext().catch(() => {});
+        return;
+      }
+      if (!st?.connected) {
+        // When printer is cleanly powered off & idle, check every 12s instead of 3s to avoid unnecessary chatter
+        const cleanlyOff = st?.plug_state === 'OFF' && !wakingManual && !printCtx?.owned_wake;
+        if (!cleanlyOff || (pollTicks % 4) === 0) {
+          refreshContext().catch(() => {});
+        }
       }
     }, 3000);
   }
@@ -683,12 +698,21 @@ export function createPrintUI(ctx) {
     `;
   }
 
+  function commitDrawerHtml(el, viewKey, html) {
+    if (el._renderedView === viewKey && el._renderedHtml === html) return false;
+    el._renderedView = viewKey;
+    el._renderedHtml = html;
+    el.innerHTML = html;
+    return true;
+  }
+
   function renderDrawer() {
     const el = $('print-drawer');
     if (!el) return;
     if (!printCtx) {
-      el.innerHTML = renderDrawerSkeletonHtml();
-      el.querySelector('#pd-close').onclick = closeDrawer;
+      if (commitDrawerHtml(el, 'skeleton', renderDrawerSkeletonHtml())) {
+        el.querySelector('#pd-close').onclick = closeDrawer;
+      }
       return;
     }
 
@@ -819,7 +843,7 @@ export function createPrintUI(ctx) {
               ? `<span class="pd-mini-spin"></span> Checking AMS…`
               : `<i class="pd-dot ok"></i>${esc(st.state || 'Idle')} · ${Math.round(st.temperatures?.bed || 24)}°C`))));
 
-    el.innerHTML = `
+    const nextHtml = `
       <div class="pd-head">
         <h3>${esc(plateTitle)}</h3>
         <button class="pd-x" id="pd-close" aria-label="Close">×</button>
@@ -918,7 +942,7 @@ export function createPrintUI(ctx) {
         </div>
       </div>
 
-      ${openOptPop === 'plate' ? `<div class="ui-acc" data-acc-enter="plate"><div class="ui-acc-inner">${renderPlateTypePopoverHtml()}</div></div>` : ''}
+      ${openOptPop === 'plate' ? `<div class="ui-acc ${animateOptPop === 'plate' ? '' : 'open'}" ${animateOptPop === 'plate' ? 'data-acc-enter="plate"' : ''}><div class="ui-acc-inner">${renderPlateTypePopoverHtml()}</div></div>` : ''}
 
       <!-- Inline Hardware Recovery Strips -->
       ${amsOffline ? `
@@ -1026,8 +1050,11 @@ export function createPrintUI(ctx) {
       </div>
     `;
 
-    bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
-    animateAccordionsIn(el);
+    const changed = commitDrawerHtml(el, 'main', nextHtml);
+    if (changed) {
+      bindMainPrintEvents(el, blockingErrors, lintWarnings, multiPrinter);
+      animateAccordionsIn(el);
+    }
     animateOptPop = null;
     if (showBootBar) {
       progMgr.bind(bKey, el.querySelector('#pd-boot-fill'));
@@ -1622,6 +1649,8 @@ export function createPrintUI(ctx) {
   // ==================== AMS TRAYS & MATERIAL-FILTERED PROFILE EDITOR ====================
 
   function renderAmsListView(el) {
+    el._renderedView = 'ams_list';
+    el._renderedHtml = null;
     const trays = printCtx?.status?.trays || [];
     el.innerHTML = `
       <div class="pd-head">
@@ -1672,6 +1701,8 @@ export function createPrintUI(ctx) {
   }
 
   function renderAmsEditView(el) {
+    el._renderedView = 'ams_edit';
+    el._renderedHtml = null;
     const q = (editState.search || '').trim().toLowerCase();
     const filtered = profilesCache.filter((p) => !q || p.name.toLowerCase().includes(q) || (p.vendor || '').toLowerCase().includes(q));
     const selProf = profilesCache.find((p) => p.id === editState.profile_id) || filtered[0];
@@ -1801,7 +1832,7 @@ export function createPrintUI(ctx) {
   function renderPrintersView(el) {
     const list = printCtx?.printers || [];
     const curId = printCtx?.printer?.id;
-    el.innerHTML = `
+    const html = `
       <div class="pd-head">
         <button class="pd-back-title" id="pr-back">‹ Select Printer</button>
         <button class="pd-x" id="pr-close">×</button>
@@ -1822,6 +1853,7 @@ export function createPrintUI(ctx) {
         `).join('')}
       </div>
     `;
+    if (!commitDrawerHtml(el, 'printers', html)) return;
     el.querySelector('#pr-back').onclick = () => { subView = 'main'; renderDrawer(); };
     el.querySelector('#pr-close').onclick = closeDrawer;
     el.querySelectorAll('[data-sel-pr]').forEach((b) => {
@@ -1844,6 +1876,8 @@ export function createPrintUI(ctx) {
   // ==================== ACTIVE HOST-OWNED PRINT PIPELINE VIEW ====================
 
   function renderActivePipeline(el) {
+    el._renderedView = 'pipeline';
+    el._renderedHtml = null;
     const j = activeJob;
     const stepIdx = { booting: 0, slicing: 1, verifying_ams: 1, preheating: 2, sending: 3 }[j.state] ?? 0;
     const ico = (i) => (i < stepIdx ? '<span class="pd-step-ico done">✓</span>' : (i === stepIdx ? '<span class="pd-step-ico run"><span class="pd-mini-spin"></span></span>' : `<span class="pd-step-ico wait">${i + 1}</span>`));
