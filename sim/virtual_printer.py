@@ -150,8 +150,8 @@ def build_ams_topology(preset):
         return [
             {"id": "0", "humidity": "4", "humidity_raw": "16", "temp": "26.0", "info": "3",
              "dry_time": 0, "tray": _make_trays(4, offset=0)},
-            {"id": "128", "humidity": "5", "humidity_raw": "12", "temp": "55.0", "info": "4",
-             "dry_time": 120, "tray": _make_trays(1, offset=7)},
+            {"id": "128", "humidity": "5", "humidity_raw": "12", "temp": "27.0", "info": "4",
+             "dry_time": 0, "tray": _make_trays(1, offset=7)},
             {"id": "129", "humidity": "5", "humidity_raw": "14", "temp": "25.0", "info": "4",
              "dry_time": 0, "tray": _make_trays(1, offset=8)},
         ], []
@@ -256,6 +256,8 @@ class VirtualPrinterState:
         self.commands = []
         self.uploaded_files = []
         self._seq = 1
+        self._queue_items = {}
+        self._queue_next_id = 1
         self.apply_preset(model=model, ams_preset=ams_preset, serial=serial, name=name)
 
     def apply_preset(self, model="P1S", ams_preset=None, serial=None, name=None):
@@ -1103,11 +1105,14 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
             p = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             if p == "/health":
-                self._send(200, {"ok": True, "agent_up": True, "printer_connected": not state.offline})
+                self._send(200, {"ok": True, "agent_up": True, "printer_connected": not state.offline,
+                                 "pid": os.getpid(), "sim": True})
             elif p == "/state":
                 self._send(200, {"ok": True, "ports": vp.actual_ports, **state.snapshot()})
             elif p in ("/cloud-status", "/api/v1/printers/1/status"):
                 self._send(200, state.build_cloud_status())
+            elif p == "/api/v1/queue":
+                self._send(200, list(state._queue_items.values()))
             elif p == "/api/v1/smart-plugs/1/status":
                 self._send(200, {"state": state.plug_state, "power_w": state.plug_power_w, "reachable": True})
             elif p in ("/camera/snapshot", "/api/v1/printers/1/camera/snapshot"):
@@ -1208,6 +1213,122 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
                 state.stop_print_simulation()
                 state.plug_state = "OFF"
                 state.offline = True
+            elif p == "/api/v1/printers/1/light":
+                state.chamber_light = bool(body.get("on"))
+            elif p == "/api/v1/printers/1/temperature/nozzle":
+                t = float(body.get("target") or 0)
+                state.nozzle_target_temper = t
+                if t > 0:
+                    state.nozzle_temper = round(max(state.nozzle_temper, min(t, state.nozzle_temper + 35.0)), 1)
+            elif p == "/api/v1/printers/1/temperature/bed":
+                t = float(body.get("target") or 0)
+                state.bed_target_temper = t
+                if t > 0:
+                    state.bed_temper = round(max(state.bed_temper, min(t, state.bed_temper + 20.0)), 1)
+            elif p == "/api/v1/printers/1/print/pause":
+                if state.gcode_state in ("RUNNING", "PREPARE"):
+                    state.gcode_state = "PAUSE"
+            elif p == "/api/v1/printers/1/print/resume":
+                if state.gcode_state == "PAUSE":
+                    state.gcode_state = "RUNNING"
+            elif p == "/api/v1/printers/1/print/stop":
+                state.stop_print_simulation()
+                state.gcode_state = "IDLE"
+                state.mc_percent = 0
+                state.layer_num = 0
+                state.nozzle_target_temper = 0.0
+                state.bed_target_temper = 0.0
+                state.chamber_target_temper = 0.0
+            elif p == "/api/v1/queue":
+                qid = state._queue_next_id
+                state._queue_next_id += 1
+                item = dict(body, id=qid)
+                state._queue_items[qid] = item
+                self._send(200, item)
+                return
+            elif p == "/action":
+                cmd = str(body.get("cmd") or "").strip().lower()
+                args = body.get("args") or {}
+                dry = bool(body.get("dry_run"))
+                if cmd == "print":
+                    fpath = str(args.get("file") or "sim_job.gcode.3mf")
+                    subtask = Path(fpath).name
+                    if subtask.lower().endswith(".gcode.3mf"):
+                        subtask = subtask[:-10]
+                    elif subtask.lower().endswith(".3mf"):
+                        subtask = subtask[:-4]
+                    if not dry:
+                        def _on_print_step(_st):
+                            _sync_cloud_file()
+                            if loop is not None and loop.is_running():
+                                asyncio.run_coroutine_threadsafe(vp.broadcast_status(), loop)
+                        state.step_simulated_print(step_idx=0, total_steps=24, subtask=subtask)
+                        state.start_print_simulation(
+                            duration_s=48.0, steps=24, subtask=subtask, on_step=_on_print_step,
+                        )
+                    _sync_cloud_file()
+                    self._send(200, {
+                        "ok": True, "sent": not dry, "dry_run": dry,
+                        "state": "PREPARE" if not dry else state.gcode_state,
+                        "job": subtask, "layers": 48, "cloud_verified": True, "sim": True,
+                    })
+                    return
+                if cmd == "speed":
+                    lvl_map = {"silent": (1, 50), "standard": (2, 100), "sport": (3, 124), "ludicrous": (4, 166)}
+                    lvl, pct = lvl_map.get(str(args.get("level") or "standard").lower(), (2, 100))
+                    if not dry:
+                        state.spd_lvl = lvl
+                        state.spd_mag = pct
+                    self._send(200, {"ok": True, "level": lvl, "pct": pct})
+                    return
+                if cmd == "ams-set":
+                    raw_slot = str(args.get("slot") or "A1").strip().upper()
+                    col = str(args.get("colour") or args.get("color") or "").lstrip("#").upper()[:6]
+                    preset_nm = args.get("preset")
+                    if not dry:
+                        for u in state.ams_units:
+                            uid = int(u.get("id") or 0)
+                            for tr in u.get("tray") or []:
+                                tid = int(tr.get("id") or 0)
+                                lbl = ("HT%d" % (uid - 127)) if uid >= 128 else (
+                                    ("A%d" % (tid + 1)) if uid in (32, 33) else ("%s%d" % (chr(ord("A") + uid), tid + 1))
+                                )
+                                if lbl == raw_slot:
+                                    if col and len(col) == 6:
+                                        tr["tray_color"] = col + "FF"
+                                    if preset_nm:
+                                        tr["tray_sub_brands"] = str(preset_nm)
+                    _sync_cloud_file()
+                    self._send(200, {"ok": True, "slot": raw_slot, "dry_run": dry})
+                    return
+                if cmd == "light":
+                    if not dry:
+                        state.chamber_light = bool(args.get("on"))
+                    self._send(200, {"ok": True, "on": state.chamber_light})
+                    return
+                if cmd == "temp":
+                    if not dry:
+                        if args.get("which") == "bed":
+                            state.bed_target_temper = float(args.get("c") or 0)
+                        else:
+                            state.nozzle_target_temper = float(args.get("c") or 0)
+                    self._send(200, {"ok": True})
+                    return
+                if cmd in ("pause", "resume", "stop"):
+                    if not dry:
+                        if cmd == "pause" and state.gcode_state in ("RUNNING", "PREPARE"):
+                            state.gcode_state = "PAUSE"
+                        elif cmd == "resume" and state.gcode_state == "PAUSE":
+                            state.gcode_state = "RUNNING"
+                        elif cmd == "stop":
+                            state.stop_print_simulation()
+                            state.gcode_state = "IDLE"
+                            state.mc_percent = 0
+                            state.layer_num = 0
+                    self._send(200, {"ok": True, "state": state.gcode_state})
+                    return
+                self._send(200, {"ok": True, "cmd": cmd, "dry_run": dry})
+                return
             elif p == "/reset":
                 state.stop_print_simulation()
                 state.commands.clear()
@@ -1220,6 +1341,20 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
             if loop is not None and loop.is_running():
                 asyncio.run_coroutine_threadsafe(vp.broadcast_status(), loop)
             self._send(200, {"ok": True, **state.snapshot()})
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            p = parsed.path
+            if p.startswith("/api/v1/queue/"):
+                raw_id = p[len("/api/v1/queue/"):]
+                try:
+                    qid = int(raw_id)
+                except ValueError:
+                    qid = None
+                state._queue_items.pop(qid, None)
+                self._send(200, {"ok": True, "deleted": qid})
+                return
+            self._send(404, {"ok": False, "error": "not found"})
 
     _sync_cloud_file()
     srv = ThreadingHTTPServer((host, port), Handler)

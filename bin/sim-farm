@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Launch a multi-printer simulated Bambu farm with fake Gateway + live multi-camera feeds for BamBuilder.
+"""Launch a multi-printer simulated Bambu farm with full fake Gateway + bsgui + multi-camera feeds for BamBuilder.
 
-Spins up virtual printers (default: P1S, H3C 9-slot, P3C 7-slot, H2D dual-nozzle, A1 mini) on sequential
-loopback ports and writes a ready-to-use BAM_PRINTERS_CONFIG JSON so BamBuilder can test every printer's
-Print Dialog capabilities, multi-camera dashboard switcher, and Video Telemetry Replay without hardware.
+Spins up 5 virtual printers (H3C 9-slot, P3C 7-slot, H2D dual-nozzle + AMS-HT, X1C 4x AMS, A1 mini)
+on sequential loopback ports with full end-to-end Print / Pause / Resume / Stop / Light / Temp / Speed /
+Edit AMS / Multi-Camera / Smart-Plug emulation.
+
+Usage:
+  bin/sim-farm                         # run the 5 simulated printers on ports 8910..8914
+  bin/sim-farm --enable-in-bambuilder  # add the 5 [Sim] printers to ~/.bam-agent/printers.json (keeps real printers)
+  bin/sim-farm --disable-in-bambuilder # remove [Sim] printers from ~/.bam-agent/printers.json
 """
 import argparse
 import asyncio
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -26,37 +32,111 @@ from sim.virtual_printer import (  # noqa: E402
 )
 
 DEFAULT_FARM = [
-    ("sim-p1s", "Sim P1S (AMS)", "P1S", "ams_1"),
-    ("sim-h3c", "Sim H3C (9-Slot AMS 3H)", "H3C", "ams_3h"),
-    ("sim-p3c", "Sim P3C (7-Slot AMS 3P)", "P3C", "ams_3p"),
-    ("sim-h2d", "Sim H2D (Dual + AMS-HT)", "H2D", "ams_2pro_ht"),
-    ("sim-a1m", "Sim A1 mini", "A1_MINI", "ams_lite"),
+    ("sim-h3c", "[Sim] H3C (9-Slot)", "H3C", "ams_3h"),
+    ("sim-p3c", "[Sim] P3C (7-Slot)", "P3C", "ams_3p"),
+    ("sim-h2d", "[Sim] H2D (Dual + HT)", "H2D", "ams_2pro_ht"),
+    ("sim-x1c", "[Sim] X1C (4x AMS)", "X1C", "ams_4"),
+    ("sim-a1m", "[Sim] A1 mini", "A1_MINI", "ams_lite"),
 ]
+DEFAULT_LIVE_CONFIG = Path(os.path.expanduser("~/.bam-agent/printers.json"))
+
+
+def build_farm_entries(base_port=8910):
+    out = []
+    for idx, (pid, pname, model, ams) in enumerate(DEFAULT_FARM):
+        url = f"http://127.0.0.1:{base_port + idx}"
+        out.append({
+            "id": pid,
+            "name": pname,
+            "model": model,
+            "asset": "printer-p1s.png",
+            "printer_num": 1,
+            "gateway_url": url,
+            "bsgui_url": url,
+            "smart_plug_id": 1,
+            "shared_fs": False,
+            "sim": True,
+        })
+    return out
 
 
 def build_farm_config(entries):
     """Build a BamBuilder printers.json payload for a list of running farm entries."""
     out = []
-    for idx, e in enumerate(entries, 1):
+    for e in entries:
         out.append({
             "id": e["id"],
             "name": e["name"],
             "model": e["model"],
-            "printer_num": idx,
+            "asset": "printer-p1s.png",
+            "printer_num": 1,
             "gateway_url": e["ctl_url"],
-            "bsgui_url": "",
+            "bsgui_url": e["ctl_url"],
             "smart_plug_id": 1,
+            "shared_fs": False,
+            "sim": True,
         })
     return {"printers": out}
 
 
+def enable_in_bambuilder(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
+    """Idempotently append the simulated farm printers after any real printers in printers.json."""
+    config_path = Path(config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_path = config_path.with_suffix(".json.real-only")
+    existing = []
+    if config_path.is_file():
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        existing = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        real_only = [p for p in existing if not (str(p.get("id", "")).startswith("sim-") or p.get("sim"))]
+        if not backup_path.is_file():
+            shutil.copy2(config_path, backup_path)
+    else:
+        real_only = []
+    sim_entries = build_farm_entries(base_port=base_port)
+    merged = {"printers": real_only + sim_entries}
+    tmp = config_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, config_path)
+    return {"ok": True, "config_path": str(config_path), "backup": str(backup_path),
+            "printers": [p["id"] for p in merged["printers"]]}
+
+
+def disable_in_bambuilder(config_path=DEFAULT_LIVE_CONFIG):
+    """Remove simulated printers from printers.json, preserving all real printers."""
+    config_path = Path(config_path)
+    if not config_path.is_file():
+        return {"ok": True, "config_path": str(config_path), "removed": 0}
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    existing = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    real_only = [p for p in existing if not (str(p.get("id", "")).startswith("sim-") or p.get("sim"))]
+    removed = len(existing) - len(real_only)
+    tmp = config_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"printers": real_only}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, config_path)
+    return {"ok": True, "config_path": str(config_path), "removed": removed,
+            "printers": [p["id"] for p in real_only]}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base-port", type=int, default=8910, help="Starting loopback HTTP gateway/control port")
+    ap.add_argument("--base-port", type=int, default=8910, help="Starting loopback HTTP gateway/bsgui port")
     ap.add_argument("--config-out", default=os.path.expanduser("~/.bam-agent/sim-farm-printers.json"))
+    ap.add_argument("--live-config", default=str(DEFAULT_LIVE_CONFIG))
     ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
     ap.add_argument("--auto-print", action="store_true", help="Start an accelerated simulated print on H3C and H2D")
+    ap.add_argument("--enable-in-bambuilder", action="store_true",
+                    help="Add simulated printers to live ~/.bam-agent/printers.json and exit")
+    ap.add_argument("--disable-in-bambuilder", action="store_true",
+                    help="Remove simulated printers from live ~/.bam-agent/printers.json and exit")
     a = ap.parse_args()
+
+    if a.enable_in_bambuilder:
+        print(json.dumps(enable_in_bambuilder(a.live_config, base_port=a.base_port), indent=2))
+        return
+    if a.disable_in_bambuilder:
+        print(json.dumps(disable_in_bambuilder(a.live_config), indent=2))
+        return
 
     async def _run():
         loop = asyncio.get_running_loop()
@@ -91,7 +171,6 @@ def main():
         print(json.dumps({
             "ok": True,
             "config_path": str(cfg_path),
-            "launch_hint": f"BAM_PRINTERS_CONFIG={cfg_path} python3 workspace/server.py",
             "printers": running,
         }, indent=2), flush=True)
         try:

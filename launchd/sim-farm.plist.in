@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Simulated 5-printer Bambu farm (H3C, P3C, H2D, X1C 4xAMS, A1 mini) on loopback 8910..8914.
+     Enable in BamBuilder: bin/sim-farm --enable-in-bambuilder
+     Disable in BamBuilder: bin/sim-farm --disable-in-bambuilder -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bam-agent.sim-farm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@PYTHON@@</string>
+    <string>@@REPO@@/bin/sim-farm</string>
+    <string>--base-port</string>
+    <string>8910</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key>
+    <string>@@REPO@@</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/Library/Logs/bam-sim-farm.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/Library/Logs/bam-sim-farm.err</string>
+</dict>
+</plist>

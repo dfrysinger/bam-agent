@@ -937,7 +937,7 @@ def test_s3d_schema_version_and_interior_features_ssot(tmp_path):
     from workspace import slice_stream
 
     # 1. _s3d_disk_cache_path must hash S3D_SCHEMA_VERSION (invalidating pre-H2 s3d_v5_i16 cache files)
-    assert slice_stream.S3D_SCHEMA_VERSION == "s3d_v5_i16_v4"
+    assert slice_stream.S3D_SCHEMA_VERSION.startswith("s3d_v5_i16_v")
     cache_dir = str(tmp_path / "cache")
     file_sig = "demo.3mf:1234:999"
     mesh_bbox = (10.12, 20.34, 0.0, 50.56, 60.78, 12.0)

@@ -332,7 +332,30 @@ def test_virtual_printer_fake_gateway_multicam_and_print_sim(tmp_path):
             )
             assert code == 200 and "multipart/x-mixed-replace" in ctype
             assert raw.count(b"--frame\r\n") == 2 and raw.count(b"\xff\xd8") >= 2
+
+            # 4. Full end-to-end PrinterManager controls + send_print + preheat hold + ams_set
+            pr_full = dict(pr_cfg, bsgui_url=base)
+            await asyncio.to_thread(pm.set_light, pr_full, False)
+            assert (await asyncio.to_thread(pm.get_status, pr_full, True))["chamber_light"] is False
+            await asyncio.to_thread(pm.set_bed_temp, pr_full, 65)
+            await asyncio.to_thread(pm.set_nozzle_temp, pr_full, 220)
+            await asyncio.to_thread(pm.set_speed, pr_full, 3)
+            ams_r = await asyncio.to_thread(pm.ams_set_best_effort, pr_full, "HT1", "112233", "Bambu", "PETG")
+            assert ams_r["ok"] is True
+            hold_id = await asyncio.to_thread(pm.create_preheat_hold, pr_full, str(tmp_path / "p.gcode.3mf"), ["A1"])
+            await asyncio.to_thread(pm.delete_preheat_hold, pr_full, hold_id)
+            sent = await asyncio.to_thread(
+                pm.send_print, pr_full, str(tmp_path / "test_plate.gcode.3mf"), 1, ["A1", "HT1"], True, False
+            )
+            assert sent["ok"] is True and sent["sent"] is True
+            await asyncio.to_thread(pm.control_print, pr_full, "pause")
+            assert (await asyncio.to_thread(pm.get_status, pr_full, True))["state"] == "PAUSE"
+            await asyncio.to_thread(pm.control_print, pr_full, "resume")
+            assert (await asyncio.to_thread(pm.get_status, pr_full, True))["state"] == "RUNNING"
+            await asyncio.to_thread(pm.control_print, pr_full, "stop")
+            assert (await asyncio.to_thread(pm.get_status, pr_full, True))["state"] == "IDLE"
         finally:
+            state.stop_print_simulation()
             ctl.shutdown()
             await printer.stop()
 
