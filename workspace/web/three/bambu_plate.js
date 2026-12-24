@@ -27,20 +27,20 @@ const PLATE_PRESETS = {
     label: 'Build Textured PEI Plate',
     refLabel: 'Bambu Textured PEI Plate',
     matsLabel: 'PLA/ABS/PETG',
-    baseColor: '#c8ac6e',       // authentic champagne-gold PEI (not amber/orange)
-    edgeTint: '#ba9e60',
-    rimColor: 0xb6a174,
-    underColor: 0x5c523e,
-    roughness: 0.48,
+    baseColor: '#b7935d',       // rich warm bronze-gold matching darker Textured PEI corners (#b9955f / #bf9a61)
+    edgeTint: '#a6824d',
+    rimColor: 0xa48554,
+    underColor: 0x524530,
+    roughness: 0.50,
     metalness: 0.34,
-    bumpScale: 0.30,
+    bumpScale: 0.56,
     textureKind: 'pei_pebble',
-    gridColor: 'rgba(255, 250, 236, 0.035)',
-    majorGridColor: 'rgba(255, 250, 236, 0.065)',
+    gridColor: 'rgba(255, 250, 236, 0.032)',
+    majorGridColor: 'rgba(255, 250, 236, 0.058)',
     borderColor: null,
     inkColor: 'rgba(248, 245, 236, 0.84)',
     lipBarBg: 'rgba(246, 243, 234, 0.72)',
-    lipBarInk: 'rgba(154, 128, 72, 0.98)',
+    lipBarInk: 'rgba(136, 108, 62, 0.98)',
     noGlue: true,
     heatIcon: 'waves',
     accentBorder: null,
@@ -442,22 +442,49 @@ function getPlateTextures(bedType) {
   const rand = mulberry32(key === 'Textured PEI Plate' ? 2026 : (key === 'Engineering Plate' ? 4242 : 9001));
 
   if (preset.textureKind === 'pei_pebble') {
-    // Authentic fine champagne-gold sandy PEI powder coat with crisp micro-glint highlights & dark pores
-    for (let i = 0; i < tileSz * tileSz * 4; i += 4) {
-      const n1 = rand();
-      const n2 = rand();
-      const pore = n1 < 0.08 ? -42 : 0;
-      const glint = n1 > 0.94 ? 46 : 0;
-      const delta = Math.round((n1 - 0.5) * 44 + (n2 - 0.5) * 20) + pore + glint;
-      // Neutral-warm champagne gold noise (keeps G high relative to R so it reads GOLD, never orange!)
-      gd[i]     = Math.max(0, Math.min(255, 198 + delta));
-      gd[i + 1] = Math.max(0, Math.min(255, 174 + Math.round(delta * 0.94)));
-      gd[i + 2] = Math.max(0, Math.min(255, 118 + Math.round(delta * 0.78)));
-      gd[i + 3] = 86;
+    // Organic tactile bronze-gold PEI powder-coat pebbles (~0.35mm smooth rounded bumps at full 2048px crispness)
+    // Uses smoothstep-interpolated multi-octave value noise (cell = 3px + 2px + 1px micro-glint) -> zero blocky squares up close!
+    const gA = 170; // ~3.0px smooth pebble cells on 512px tile (4x4 -> ~0.38mm physical pebbles)
+    const gB = 256; // ~2.0px secondary grain
+    const fldA = new Float32Array(gA * gA);
+    const fldB = new Float32Array(gB * gB);
+    for (let i = 0; i < gA * gA; i++) fldA[i] = rand();
+    for (let i = 0; i < gB * gB; i++) fldB[i] = rand();
+    const sampleSmooth = (fld, g, x, y) => {
+      const gx = (x * g) / tileSz;
+      const gy = (y * g) / tileSz;
+      const x0 = Math.floor(gx) % g;
+      const y0 = Math.floor(gy) % g;
+      const x1 = (x0 + 1) % g;
+      const y1 = (y0 + 1) % g;
+      let fx = gx - Math.floor(gx);
+      let fy = gy - Math.floor(gy);
+      fx = fx * fx * (3 - 2 * fx);
+      fy = fy * fy * (3 - 2 * fy);
+      const n00 = fld[y0 * g + x0], n10 = fld[y0 * g + x1];
+      const n01 = fld[y1 * g + x0], n11 = fld[y1 * g + x1];
+      return (n00 * (1 - fx) + n10 * fx) * (1 - fy) + (n01 * (1 - fx) + n11 * fx) * fy;
+    };
+    for (let y = 0; y < tileSz; y++) {
+      for (let x = 0; x < tileSz; x++) {
+        const pA = sampleSmooth(fldA, gA, x, y);
+        const pB = sampleSmooth(fldB, gB, x, y);
+        const micro = rand();
+        const pebble = pA * 0.62 + pB * 0.28 + micro * 0.10;
+        const pore = pebble < 0.30 ? -48 : 0;
+        const glint = pebble > 0.72 ? 52 : (micro > 0.96 ? 34 : 0);
+        const delta = Math.round((pebble - 0.5) * 76) + pore + glint;
+        const i = (y * tileSz + x) * 4;
+        // Rich warm bronze-gold pebble tone matching darker TL/BR PEI reference (#b9955f)
+        gd[i]     = Math.max(0, Math.min(255, 184 + delta));
+        gd[i + 1] = Math.max(0, Math.min(255, 148 + Math.round(delta * 0.86)));
+        gd[i + 2] = Math.max(0, Math.min(255,  94 + Math.round(delta * 0.68)));
+        gd[i + 3] = 132;
 
-      const bv = Math.max(0, Math.min(255, Math.round(128 + (n1 - 0.5) * 185 + (n2 - 0.5) * 65 + pore * 0.8 + glint * 0.8)));
-      bd[i] = bd[i + 1] = bd[i + 2] = bv;
-      bd[i + 3] = 255;
+        const bv = Math.max(0, Math.min(255, Math.round(128 + (pebble - 0.5) * 240 + pore * 0.85 + glint * 0.85)));
+        bd[i] = bd[i + 1] = bd[i + 2] = bv;
+        bd[i + 3] = 255;
+      }
     }
   } else if (preset.textureKind === 'brushed_steel') {
     const rowBias = new Float32Array(tileSz);

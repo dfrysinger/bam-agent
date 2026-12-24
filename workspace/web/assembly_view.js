@@ -213,26 +213,43 @@ export class AssemblyView {
       this.grid.visible = false; // silkscreen grid lives on the physical plate above; reference grid fades in underneath
 
       // P1S front-left 18x28 mm filament-cutter exclusion zone (CAD x:[0,18], y:[0,28] -> Three X:[-128,-110], Z:[100,128])
+      // Styled identically to the 2D Prime Tower keep-out footprint (translucent pad + crisp border + 45° diagonal hatch)
       this.cutterZoneGroup = new THREE.Group();
       this._cutterAlert = false;
       const czFill = new THREE.Mesh(
         new THREE.PlaneGeometry(18, 28),
-        new THREE.MeshBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
+        new THREE.MeshBasicMaterial({ color: 0x6ea8f0, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
       );
       czFill.rotation.x = -Math.PI / 2;
-      czFill.position.set(-119, -0.05, 114);
+      czFill.position.set(-119, 0.02, 114);
+      czFill.renderOrder = 212;
       const czEdgeVerts = new Float32Array([
-        -128, -0.02, 100, -110, -0.02, 100,
-        -110, -0.02, 100, -110, -0.02, 128,
-        -110, -0.02, 128, -128, -0.02, 128,
-        -128, -0.02, 128, -128, -0.02, 100,
+        -128, 0.05, 100, -110, 0.05, 100,
+        -110, 0.05, 100, -110, 0.05, 128,
+        -110, 0.05, 128, -128, 0.05, 128,
+        -128, 0.05, 128, -128, 0.05, 100,
       ]);
       const czEdgeGeo = new THREE.BufferGeometry();
       czEdgeGeo.setAttribute('position', new THREE.BufferAttribute(czEdgeVerts, 3));
-      const czEdge = new THREE.LineSegments(czEdgeGeo, new THREE.LineBasicMaterial({ color: 0xf4c244, transparent: true, opacity: 0.72 }));
+      const czEdge = new THREE.LineSegments(czEdgeGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.88 }));
+      czEdge.renderOrder = 214;
+      const czHatchVerts = [];
+      const czHw = 9.0, czHd = 14.0, czStep = 4.6;
+      for (let c = -(czHw + czHd) + czStep; c < (czHw + czHd); c += czStep) {
+        const xMin = Math.max(-czHw, c - czHd);
+        const xMax = Math.min(czHw, c + czHd);
+        if (xMax - xMin > 0.6) {
+          czHatchVerts.push(-119 + xMin, 0.045, 114 + (xMin - c), -119 + xMax, 0.045, 114 + (xMax - c));
+        }
+      }
+      const czHatchGeo = new THREE.BufferGeometry();
+      czHatchGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(czHatchVerts), 3));
+      const czHatch = new THREE.LineSegments(czHatchGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.30 }));
+      czHatch.renderOrder = 213;
       this._cutterFillMat = czFill.material;
       this._cutterEdgeMat = czEdge.material;
-      this.cutterZoneGroup.add(czFill, czEdge);
+      this._cutterHatchMat = czHatch.material;
+      this.cutterZoneGroup.add(czFill, czHatch, czEdge);
       this.scene.add(this.cutterZoneGroup);
 
       // 3D Prime Tower preview group (shown in Model view on multi-color plates when enabled)
@@ -1084,8 +1101,9 @@ export class AssemblyView {
       }
       if (this.cutterZoneGroup && !this._cutterAlert) {
         const czScale = Math.max(0.18, solidOp);
-        if (this._cutterFillMat) this._cutterFillMat.opacity = 0.16 * solidOp;
-        if (this._cutterEdgeMat) this._cutterEdgeMat.opacity = 0.72 * czScale;
+        if (this._cutterFillMat) this._cutterFillMat.opacity = 0.18 * solidOp;
+        if (this._cutterEdgeMat) this._cutterEdgeMat.opacity = 0.88 * czScale;
+        if (this._cutterHatchMat) this._cutterHatchMat.opacity = 0.30 * solidOp;
       }
     } else {
       if (this.ground) this.ground.visible = Boolean(this._groundShadowOn) && this.camera.position.y > -0.5;
@@ -2268,11 +2286,16 @@ export class AssemblyView {
   setCutterZoneAlert(alert) {
     this._cutterAlert = Boolean(alert);
     if (!this._cutterFillMat || !this._cutterEdgeMat) return;
-    const col = alert ? 0xff4848 : 0xf4c244;
-    this._cutterFillMat.color.setHex(col);
-    this._cutterFillMat.opacity = alert ? 0.34 : 0.16;
-    this._cutterEdgeMat.color.setHex(col);
-    this._cutterEdgeMat.opacity = alert ? 0.96 : 0.72;
+    const fillCol = alert ? 0xff4444 : 0x6ea8f0;
+    const edgeCol = alert ? 0xffb8b8 : 0xb8d7ff;
+    this._cutterFillMat.color.setHex(fillCol);
+    this._cutterFillMat.opacity = alert ? 0.34 : 0.18;
+    this._cutterEdgeMat.color.setHex(edgeCol);
+    this._cutterEdgeMat.opacity = alert ? 0.98 : 0.88;
+    if (this._cutterHatchMat) {
+      this._cutterHatchMat.color.setHex(edgeCol);
+      this._cutterHatchMat.opacity = alert ? 0.56 : 0.30;
+    }
     this.markDirty(2);
   }
 

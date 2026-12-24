@@ -1,6 +1,6 @@
 {
-  "name": "bam-agent Workspace",
-  "short_name": "BamStudio",
+  "name": "BamBuild",
+  "short_name": "BamBuild",
   "description": "Shared 3D Assembly Color Studio and Slicer Inspection Workspace",
   "start_url": "/",
   "scope": "/",
