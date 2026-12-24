@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Launch a multi-printer simulated Bambu farm with fake Gateway + live multi-camera feeds for BamBuilder.
+
+Spins up virtual printers (default: P1S, H3C 9-slot, P3C 7-slot, H2D dual-nozzle, A1 mini) on sequential
+loopback ports and writes a ready-to-use BAM_PRINTERS_CONFIG JSON so BamBuilder can test every printer's
+Print Dialog capabilities, multi-camera dashboard switcher, and Video Telemetry Replay without hardware.
+"""
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from sim.virtual_printer import (  # noqa: E402
+    MODEL_SPECS,
+    VirtualBambuPrinter,
+    VirtualPrinterState,
+    ensure_sim_certs,
+    start_control_http,
+)
+
+DEFAULT_FARM = [
+    ("sim-p1s", "Sim P1S (AMS)", "P1S", "ams_1"),
+    ("sim-h3c", "Sim H3C (9-Slot AMS 3H)", "H3C", "ams_3h"),
+    ("sim-p3c", "Sim P3C (7-Slot AMS 3P)", "P3C", "ams_3p"),
+    ("sim-h2d", "Sim H2D (Dual + AMS-HT)", "H2D", "ams_2pro_ht"),
+    ("sim-a1m", "Sim A1 mini", "A1_MINI", "ams_lite"),
+]
+
+
+def build_farm_config(entries):
+    """Build a BamBuilder printers.json payload for a list of running farm entries."""
+    out = []
+    for idx, e in enumerate(entries, 1):
+        out.append({
+            "id": e["id"],
+            "name": e["name"],
+            "model": e["model"],
+            "printer_num": idx,
+            "gateway_url": e["ctl_url"],
+            "bsgui_url": "",
+            "smart_plug_id": 1,
+        })
+    return {"printers": out}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base-port", type=int, default=8910, help="Starting loopback HTTP gateway/control port")
+    ap.add_argument("--config-out", default=os.path.expanduser("~/.bam-agent/sim-farm-printers.json"))
+    ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
+    ap.add_argument("--auto-print", action="store_true", help="Start an accelerated simulated print on H3C and H2D")
+    a = ap.parse_args()
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        running = []
+        servers = []
+        for idx, (pid, pname, model, ams) in enumerate(DEFAULT_FARM):
+            spec = MODEL_SPECS[model]
+            serial = f"{spec['serial_prefix']}00F{idx + 1:09d}"
+            state = VirtualPrinterState(model=model, ams_preset=ams, serial=serial, name=pname)
+            _, pr_crt, pr_key = ensure_sim_certs(a.cert_dir, serial)
+            vp = VirtualBambuPrinter(
+                state, pr_crt, pr_key, bind_ip="127.0.0.1",
+                mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None,
+                enable_ssdp=False,
+            )
+            await vp.start()
+            ctl_port = a.base_port + idx
+            ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=ctl_port)
+            if a.auto_print and model in ("H3C", "H2D"):
+                state.start_print_simulation(duration_s=60.0, steps=25, subtask=f"demo_{model.lower()}.gcode.3mf")
+            running.append({
+                "id": pid, "name": pname, "model": model, "ams": ams,
+                "ctl_url": f"http://127.0.0.1:{ctl_port}",
+                "mqtt_port": vp.actual_ports.get("mqtt"),
+                "cameras": spec.get("cameras", ["liveview"]),
+            })
+            servers.append((vp, ctl, state))
+
+        cfg_path = Path(a.config_out)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(build_farm_config(running), indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({
+            "ok": True,
+            "config_path": str(cfg_path),
+            "launch_hint": f"BAM_PRINTERS_CONFIG={cfg_path} python3 workspace/server.py",
+            "printers": running,
+        }, indent=2), flush=True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            for vp, ctl, st in servers:
+                st.stop_print_simulation()
+                ctl.shutdown()
+                await vp.stop()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

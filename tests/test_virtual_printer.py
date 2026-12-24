@@ -256,3 +256,84 @@ def test_sim_studio_cert_install_and_restore(tmp_path):
 
     r3 = sim_studio.restore_cert(cer_path=cer, backup_path=bak)
     assert r3["restored"] is True and cer.read_text() == stock
+
+
+def test_virtual_printer_fake_gateway_multicam_and_print_sim(tmp_path):
+    """Verify drop-in Fake Gateway API, multi-camera JPEG/MJPEG feeds, and accelerated telemetry print sim."""
+    from workspace import printers, video_recorder
+
+    state = vp.VirtualPrinterState(model="H2D", ams_preset="ams_2pro_ht", access_code="12345678")
+    _, pr_crt, pr_key = vp.ensure_sim_certs(tmp_path / "certs", state.serial)
+
+    async def _exercise():
+        printer = vp.VirtualBambuPrinter(
+            state, pr_crt, pr_key, bind_ip="127.0.0.1",
+            mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None,
+            enable_ssdp=False,
+        )
+        await printer.start()
+        ctl = vp.start_control_http(state, printer, asyncio.get_running_loop(), host="127.0.0.1", port=0)
+        base = f"http://127.0.0.1:{ctl.server_address[1]}"
+        try:
+            def _post(path, body):
+                req = urllib.request.Request(
+                    base + path, method="POST",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read())
+
+            def _get_bytes(path):
+                with urllib.request.urlopen(base + path, timeout=5) as resp:
+                    return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+
+            # 1. Step through PREPARE -> RUNNING -> FAILED and feed into PrinterManager + VideoRecorder telemetry
+            await asyncio.to_thread(_post, "/sim/step", {"step": 1, "total_steps": 12})
+            await asyncio.to_thread(_post, "/sim/step", {"step": 5, "total_steps": 12})
+
+            pr_cfg = {
+                "id": "sim-h2d", "name": "Sim H2D", "model": "H2D",
+                "printer_num": 1, "gateway_url": base, "bsgui_url": "", "smart_plug_id": 1,
+            }
+            pm = printers.PrinterManager(printers=[pr_cfg])
+            st1 = await asyncio.to_thread(pm.get_status, pr_cfg, True)
+            assert st1["connected"] is True and st1["state"] == "RUNNING"
+            assert st1["temperatures"]["nozzle_right"] is not None
+            assert st1["temperatures"]["chamber_target"] == 55.0
+            assert st1["cameras"] == ["liveview", "nozzle", "birdseye"]
+            assert len(st1["ams_units"]) == 3  # AMS 2 Pro + 2x AMS-HT
+
+            s1 = video_recorder.VideoRecorderManager._sample_telemetry(st1, 1, 0.0)
+            assert s1["n2"] is not None and s1["ct"] == 55.0
+            assert isinstance(s1.get("ams"), list) and len(s1["ams"]) == 3
+
+            # Advance to swap + failure and verify event markers
+            await asyncio.to_thread(_post, "/sim/step", {"step": 9, "total_steps": 12, "fail_at": 9})
+            st2 = await asyncio.to_thread(pm.get_status, pr_cfg, True)
+            s2 = video_recorder.VideoRecorderManager._sample_telemetry(
+                st2, 2, 0.0, prev_sample=dict(s1, _hms_n=0, _perr=0)
+            )
+            ev_kinds = {e["kind"] for e in (s2.get("ev") or [])}
+            assert "hms" in ev_kinds and "error" in ev_kinds
+
+            # 2. Multi-camera JPEG snapshots return distinct valid JPEGs for all 3 angles
+            snaps = {}
+            for cam in ("liveview", "nozzle", "birdseye"):
+                jpg, stamp = await asyncio.to_thread(pm.fetch_camera_snapshot, pr_cfg, 5.0, cam)
+                assert jpg and jpg.startswith(b"\xff\xd8") and jpg.endswith(b"\xff\xd9")
+                assert stamp is not None
+                snaps[cam] = jpg
+            assert snaps["liveview"] != snaps["nozzle"] and snaps["nozzle"] != snaps["birdseye"]
+
+            # 3. MJPEG stream serves multipart/x-mixed-replace frames
+            code, ctype, raw = await asyncio.to_thread(
+                _get_bytes, "/api/v1/printers/1/camera/stream?cam=birdseye&frames=2&fps=15"
+            )
+            assert code == 200 and "multipart/x-mixed-replace" in ctype
+            assert raw.count(b"--frame\r\n") == 2 and raw.count(b"\xff\xd8") >= 2
+        finally:
+            ctl.shutdown()
+            await printer.stop()
+
+    asyncio.run(_exercise())

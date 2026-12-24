@@ -111,6 +111,36 @@ def test_printer_model_capabilities_in_load_printers(tmp_path):
     assert loaded["h3c"]["capabilities"]["chamber_heater"] is True
 
 
+def test_studio_capability_matrix_and_multicam_urls():
+    """Verify full Bambu Studio capability matrix flags and multi-camera URL generation."""
+    p1s = printers.printer_capabilities_for_model("P1S")
+    x1c = printers.printer_capabilities_for_model("X1C")
+    x1e = printers.printer_capabilities_for_model("X1E")
+    a1m = printers.printer_capabilities_for_model("A1 mini")
+    h2d = printers.printer_capabilities_for_model("H2D")
+    p3c = printers.printer_capabilities_for_model("P3C")
+    h3c = printers.printer_capabilities_for_model("H3C")
+
+    assert p1s["bed_leveling_mode"] == 1 and p1s["flow_calibration"] is False and p1s["cameras"] == ["liveview"]
+    assert x1c["first_layer_inspect"] is True and x1c["ai_monitoring"] is True
+    assert x1e["chamber_heater"] is True and x1e["chamber_temp_max_c"] == 60
+    assert a1m["motor_noise_cali"] is True and a1m["timelapse_slow_down"] is True
+    assert h2d["bed_leveling_mode"] == 2 and h2d["auto_flow_calibration"] is True
+    assert h2d["nozzle_offset_calibration"] is True and h2d["high_tempbed_calibration"] is True
+    assert h2d["cameras"] == ["liveview", "nozzle", "birdseye"]
+    assert p3c["bed_leveling_mode"] == 2 and p3c["nozzle_offset_calibration"] is True
+    assert p3c["chamber_heater"] is False and p3c["cameras"] == ["liveview", "nozzle"]
+    assert h3c["bed_leveling_mode"] == 2 and h3c["multi_diameter_calibration"] is True
+    assert h3c["chamber_heater"] is True and h3c["chamber_temp_max_c"] == 65
+    assert h3c["cameras"] == ["liveview", "nozzle", "birdseye"]
+
+    pm = printers.PrinterManager(printers=[printers.default_printer_config()])
+    pr = {"gateway_url": "http://127.0.0.1:8910", "printer_num": 1}
+    assert pm.camera_stream_url(pr) == "http://127.0.0.1:8910/api/v1/printers/1/camera/stream"
+    assert pm.camera_stream_url(pr, cam="nozzle") == "http://127.0.0.1:8910/api/v1/printers/1/camera/stream?cam=nozzle"
+    assert pm.camera_stream_url(pr, cam="../bad") == "http://127.0.0.1:8910/api/v1/printers/1/camera/stream"
+
+
 def test_agentctl_ams_get_and_redacted_fixture(tmp_path, monkeypatch):
     """agentctl ams_get resolves 9-slot H3C + HT slots, and capture_fixture redacts personal metadata."""
     ctl = _load_agentctl()

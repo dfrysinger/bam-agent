@@ -14,9 +14,12 @@ const CHART_GROUPS = {
     series: [
       { key: 'n', label: 'Nozzle', color: '#fb923c', unit: '°C' },
       { key: 'nt', label: 'Nozzle Tgt', color: 'rgba(251, 146, 60, 0.45)', unit: '°C', dashed: true },
+      { key: 'n2', label: 'Nozzle R', color: '#f43f5e', unit: '°C' },
+      { key: 'nt2', label: 'Nozzle R Tgt', color: 'rgba(244, 63, 94, 0.45)', unit: '°C', dashed: true },
       { key: 'b', label: 'Bed', color: '#38bdf8', unit: '°C' },
       { key: 'bt', label: 'Bed Tgt', color: 'rgba(56, 189, 248, 0.45)', unit: '°C', dashed: true },
       { key: 'c', label: 'Chamber', color: '#a78bfa', unit: '°C' },
+      { key: 'ct', label: 'Chamber Tgt', color: 'rgba(167, 139, 250, 0.45)', unit: '°C', dashed: true },
     ],
   },
   fans: {
@@ -258,17 +261,34 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
       if (s.t != null) chips.push(`<span class="ph-ro-chip"><b>Time</b> ${esc(fmtDuration(s.t))}</span>`);
       if (s.l != null) chips.push(`<span class="ph-ro-chip"><b>Layer</b> ${s.l}${totL ? `/${totL}` : ''}</span>`);
       if (s.p != null) chips.push(`<span class="ph-ro-chip"><b>Prog</b> ${Math.round(s.p)}%</span>`);
-      if (s.n != null) chips.push(`<span class="ph-ro-chip"><b>Nozzle</b> ${Math.round(s.n)}°${s.nt ? `→${Math.round(s.nt)}°` : ''}</span>`);
+      if (s.n != null) chips.push(`<span class="ph-ro-chip"><b>${s.n2 != null ? 'Nozzle L' : 'Nozzle'}</b> ${Math.round(s.n)}°${s.nt ? `→${Math.round(s.nt)}°` : ''}</span>`);
+      if (s.n2 != null) chips.push(`<span class="ph-ro-chip"><b>Nozzle R</b> ${Math.round(s.n2)}°${s.nt2 ? `→${Math.round(s.nt2)}°` : ''}</span>`);
       if (s.b != null) chips.push(`<span class="ph-ro-chip"><b>Bed</b> ${Math.round(s.b)}°${s.bt ? `→${Math.round(s.bt)}°` : ''}</span>`);
-      if (s.c != null) chips.push(`<span class="ph-ro-chip"><b>Chamber</b> ${Math.round(s.c)}°</span>`);
-      if (s.at != null || s.ah != null) {
+      if (s.c != null) chips.push(`<span class="ph-ro-chip"><b>Chamber</b> ${Math.round(s.c)}°${s.ct ? `→${Math.round(s.ct)}°` : ''}</span>`);
+      if (Array.isArray(s.ams) && s.ams.length > 1) {
+        s.ams.forEach((u) => {
+          const lbl = u.id >= 128 ? `HT${u.id - 127}` : (u.id === 32 ? 'AMS 3H' : (u.id === 33 ? 'AMS 3P' : `AMS ${u.id + 1}`));
+          const bits = [];
+          if (u.t != null) bits.push(`${Math.round(u.t)}°`);
+          if (u.h != null) bits.push(`${Math.round(u.h)}%`);
+          if (u.d > 0) bits.push(`Dry ${u.d}m`);
+          if (bits.length) chips.push(`<span class="ph-ro-chip"><b>${esc(lbl)}</b> ${esc(bits.join(' · '))}</span>`);
+        });
+      } else if (s.at != null || s.ah != null) {
         chips.push(`<span class="ph-ro-chip"><b>AMS</b> ${s.at != null ? `${Math.round(s.at)}°` : ''}${s.at != null && s.ah != null ? ' · ' : ''}${s.ah != null ? `${Math.round(s.ah)}%` : ''}</span>`);
       }
       if (s.fp != null) chips.push(`<span class="ph-ro-chip"><b>Part Fan</b> ${Math.round(s.fp)}%</span>`);
       if (s.fa != null) chips.push(`<span class="ph-ro-chip"><b>Aux</b> ${Math.round(s.fa)}%</span>`);
       if (s.fc != null) chips.push(`<span class="ph-ro-chip"><b>Ch Fan</b> ${Math.round(s.fc)}%</span>`);
       if (s.sl) chips.push(`<span class="ph-ro-chip"><b>Slot</b> ${esc(s.sl)}</span>`);
+      if (s.an != null && s.n2 != null) chips.push(`<span class="ph-ro-chip"><b>Active</b> ${s.an === 1 ? 'Right' : 'Left'}</span>`);
       if (s.sp != null) chips.push(`<span class="ph-ro-chip"><b>Speed</b> ${Math.round(s.sp)}%</span>`);
+      if (Array.isArray(s.ev) && s.ev.length) {
+        s.ev.forEach((ev) => {
+          const isAlert = ev.kind === 'hms' || ev.kind === 'error';
+          chips.push(`<span class="ph-ro-chip ${isAlert ? 'alert' : ''}"><b>${isAlert ? '⚠' : '●'}</b> ${esc(ev.label || ev.kind)}</span>`);
+        });
+      }
       strip.innerHTML = chips.join('');
     }
     if (legendEl) {
@@ -388,6 +408,26 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
       ctx.stroke();
       ctx.restore();
     }
+
+    // Timeline event markers (HMS / error alerts in red, filament/tool swaps in teal)
+    ctx.save();
+    for (let i = 0; i < samples.length; i++) {
+      const evs = samples[i]?.ev;
+      if (!Array.isArray(evs) || !evs.length) continue;
+      const ex = xOf(i);
+      const isAlert = evs.some((e) => e.kind === 'hms' || e.kind === 'error');
+      ctx.strokeStyle = isAlert ? 'rgba(248, 113, 113, 0.85)' : 'rgba(45, 212, 191, 0.65)';
+      ctx.lineWidth = isAlert ? 2 : 1.25;
+      ctx.beginPath();
+      ctx.moveTo(ex, padT);
+      ctx.lineTo(ex, padT + plotH);
+      ctx.stroke();
+      ctx.fillStyle = isAlert ? '#f87171' : '#2dd4bf';
+      ctx.beginPath();
+      ctx.arc(ex, padT + 3, isAlert ? 3.5 : 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
 
     // Playhead cursor line + active value dots
     const ci = Math.max(0, Math.min(samples.length - 1, cursorIdx));

@@ -84,33 +84,99 @@ AMS3P_UNIT_ID = 33
 AMS_HT_UNIT_IDS = range(128, 136)
 RACK_SLOT_COUNTS = {6: 9, 7: 7}
 _SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|[A-D][1-9])$")
+_SAFE_CAM_ID_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+CAMERA_LABELS = {
+    "liveview": "Chamber",
+    "nozzle": "Nozzle",
+    "birdseye": "BirdsEye",
+}
 
-# Official Bambu Studio 2026 printer capability defaults (bed_mm, nozzle/bed temp bounds, chamber heater, nozzles).
+# Official Bambu Studio 02.09.x printer capability matrix (derived from BambuStudio Resources/printers/*.json).
 PRINTER_MODEL_CAPABILITIES = {
     "P1S": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
-            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+            "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": False,
+            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": False,
+            "motor_noise_cali": False, "ai_monitoring": False, "timelapse_slow_down": False,
+            "print_without_sd": False, "cameras": ["liveview"]},
     "P1P": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
-            "max_bed_temp_c": 100, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 0},
+            "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+            "default_ams_slots": 0, "bed_leveling_mode": 1, "flow_calibration": False,
+            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": False,
+            "motor_noise_cali": False, "ai_monitoring": False, "timelapse_slow_down": False,
+            "print_without_sd": False, "cameras": ["liveview"]},
     "P2S": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
-            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+            "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+            "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": False, "high_tempbed_calibration": True, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "X1C": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
-            "max_bed_temp_c": 120, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+            "max_bed_temp_c": 120, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
+            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": True, "high_tempbed_calibration": False, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview"]},
     "X1E": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 320,
-            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 1, "default_ams_slots": 4},
+            "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 60, "nozzle_count": 1,
+            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
+            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": True, "high_tempbed_calibration": False, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview"]},
     "A1": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
-           "max_bed_temp_c": 100, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+           "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+           "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
+           "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+           "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": False,
+           "motor_noise_cali": True, "ai_monitoring": False, "timelapse_slow_down": True,
+           "print_without_sd": False, "cameras": ["liveview"]},
     "A1_MINI": {"bed_mm": [180.0, 180.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
-                "max_bed_temp_c": 80, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+                "max_bed_temp_c": 80, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
+                "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
+                "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+                "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": False,
+                "motor_noise_cali": True, "ai_monitoring": False, "timelapse_slow_down": True,
+                "print_without_sd": False, "cameras": ["liveview"]},
     "H2S": {"bed_mm": [340.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
-            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 1, "default_ams_slots": 4},
+            "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 1,
+            "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
+            "first_layer_inspect": False, "high_tempbed_calibration": True, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H2D": {"bed_mm": [350.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
-            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 2, "default_ams_slots": 4},
+            "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
+            "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
+            "first_layer_inspect": False, "high_tempbed_calibration": True, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2C": {"bed_mm": [350.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
-            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 2, "default_ams_slots": 4},
+            "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
+            "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": False,
+            "first_layer_inspect": False, "high_tempbed_calibration": True, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "P3C": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
-            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 7, "default_ams_slots": 7},
+            "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 7,
+            "default_ams_slots": 7, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
+            "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H3C": {"bed_mm": [330.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
-            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 9, "default_ams_slots": 9},
+            "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 9,
+            "default_ams_slots": 9, "bed_leveling_mode": 2, "flow_calibration": True,
+            "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
+            "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": True,
+            "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
+            "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
 }
 _MODEL_ID_ALIASES = {
     "C12": "P1S", "C11": "P1P", "N7": "P2S", "BL-P001": "X1C", "BL-P002": "X1C", "C13": "X1E",
@@ -120,10 +186,34 @@ _MODEL_ID_ALIASES = {
 
 
 def printer_capabilities_for_model(model):
-    """Return canonical bed/thermal/nozzle defaults for a Bambu model name or internal model_id."""
+    """Return canonical bed/thermal/nozzle/calibration/camera defaults for a Bambu model name or model_id."""
     raw = str(model or "P1S").strip().upper().replace("BAMBU LAB ", "").replace(" ", "_")
     key = _MODEL_ID_ALIASES.get(raw) or _MODEL_ID_ALIASES.get(raw.replace("_", "")) or raw
-    return dict(PRINTER_MODEL_CAPABILITIES.get(key, PRINTER_MODEL_CAPABILITIES["P1S"]))
+    caps = dict(PRINTER_MODEL_CAPABILITIES.get(key, PRINTER_MODEL_CAPABILITIES["P1S"]))
+    caps["cameras"] = list(caps.get("cameras") or ["liveview"])
+    return caps
+
+
+def sanitize_camera_id(cam):
+    if not cam:
+        return None
+    s = str(cam).strip().lower()
+    return s if _SAFE_CAM_ID_RE.fullmatch(s) else None
+
+
+def printer_cameras(printer, status=None):
+    """Return canonical list of available camera angle IDs for a printer."""
+    raw = (status or {}).get("cameras") if isinstance(status, dict) else None
+    if not raw:
+        raw = ((printer or {}).get("capabilities") or {}).get("cameras")
+    if not raw:
+        raw = printer_capabilities_for_model((printer or {}).get("model")).get("cameras")
+    out = []
+    for c in raw or ("liveview",):
+        cid = sanitize_camera_id(c)
+        if cid and cid not in out:
+            out.append(cid)
+    return out or ["liveview"]
 
 
 def parse_ams_type(unit):
@@ -247,11 +337,7 @@ def load_printers(config_path=None):
         base["bed_mm"] = list(model_caps["bed_mm"])
         base["exclude_mm"] = list(model_caps["exclude_mm"])
         base["capabilities"].update({
-            "max_bed_temp_c": model_caps["max_bed_temp_c"],
-            "max_nozzle_temp_c": model_caps["max_nozzle_temp_c"],
-            "chamber_heater": model_caps["chamber_heater"],
-            "nozzle_count": model_caps["nozzle_count"],
-            "default_ams_slots": model_caps["default_ams_slots"],
+            k: v for k, v in model_caps.items() if k not in ("bed_mm", "exclude_mm")
         })
         merged = dict(base)
         merged.update(item or {})
@@ -836,12 +922,18 @@ class PrinterManager:
             "ams_scanning": ams_scanning,
             "ams_units": ams_units,
             "ext_tray": ext_tray,
+            "active_nozzle": (live or {}).get("active_nozzle") if connected else None,
+            "nozzle_rack": ((live or {}).get("nozzle_rack") or []) if connected else [],
+            "cameras": printer_cameras(printer, live if connected else None),
             "temperatures": {
                 "bed": _opt_float(temps.get("bed")) if connected else None,
                 "bed_target": _opt_float(temps.get("bed_target")) if connected else None,
                 "nozzle": _opt_float(temps.get("nozzle")) if connected else None,
                 "nozzle_target": _opt_float(temps.get("nozzle_target")) if connected else None,
+                "nozzle_right": _opt_float(temps.get("nozzle_right")) if connected else None,
+                "nozzle_right_target": _opt_float(temps.get("nozzle_right_target")) if connected else None,
                 "chamber": _opt_float(temps.get("chamber")) if connected else None,
+                "chamber_target": _opt_float(temps.get("chamber_target")) if connected else None,
             },
             "fans": {
                 "part": _opt_float(((live or {}).get("fans") or {}).get("part")) if connected else None,
@@ -1002,24 +1094,31 @@ class PrinterManager:
             raise AdapterError("set_speed(%s) failed (%s): %s" % (name, code, data))
         return {"ok": True, "level": lvl, "name": name, "response": data}
 
-    def camera_stream_url(self, printer):
+    def camera_stream_url(self, printer, cam=None):
         if not printer.get("gateway_url"):
             return None
         pnum = int(printer.get("printer_num") or 1)
-        return "%s/api/v1/printers/%d/camera/stream" % (printer["gateway_url"], pnum)
+        url = "%s/api/v1/printers/%d/camera/stream" % (printer["gateway_url"], pnum)
+        cid = sanitize_camera_id(cam)
+        if cid and cid != "liveview":
+            url += "?cam=" + urllib.parse.quote(cid, safe="")
+        return url
 
-    def fetch_camera_snapshot(self, printer, timeout=5.0):
+    def fetch_camera_snapshot(self, printer, timeout=5.0, cam=None):
         """Return (jpeg_bytes, timestamp_str) from gateway's memory-cached snapshot (single-client safe)."""
         if not printer.get("gateway_url"):
             return None, None
         pnum = int(printer.get("printer_num") or 1)
         url = "%s/api/v1/printers/%d/camera/snapshot" % (printer["gateway_url"], pnum)
+        cid = sanitize_camera_id(cam)
+        if cid and cid != "liveview":
+            url += "?cam=" + urllib.parse.quote(cid, safe="")
         req = urllib.request.Request(url, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.getcode() == 200:
                     jpg = resp.read()
-                    stamp = resp.headers.get("X-Bambuddy-Frame-Timestamp")
+                    stamp = resp.headers.get("X-Bambuddy-Frame-Timestamp") or resp.headers.get("X-Camera-Timestamp")
                     return jpg, stamp
         except Exception:
             pass

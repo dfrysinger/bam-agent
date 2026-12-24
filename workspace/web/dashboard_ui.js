@@ -45,6 +45,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let snapTimer = null;
   let camFrameTimer = null;
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
+  let activeCamId = 'liveview';
   let camFullscreen = false;
   let camFsChromeHidden = false;
   let camLoaded = false;
@@ -396,6 +397,18 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     return drawn;
   }
 
+  function selectedCameraEntry() {
+    const cam = dash?.camera || {};
+    const list = Array.isArray(cam.cameras) && cam.cameras.length ? cam.cameras : null;
+    if (list) {
+      const hit = list.find((c) => c.id === activeCamId);
+      if (hit) return hit;
+      activeCamId = list[0].id || 'liveview';
+      return list[0];
+    }
+    return { id: 'liveview', label: 'Chamber', snapshot_url: cam.snapshot_url, stream_url: cam.stream_url };
+  }
+
   function startCameraStream(forceRestart = false) {
     const cam = dash?.camera;
     const st = dash?.status || {};
@@ -404,7 +417,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       stopCameraStream({ clearCanvas: printerOff });
       return;
     }
-    const baseUrl = cam.snapshot_url;
+    const selCam = selectedCameraEntry();
+    const baseUrl = selCam.snapshot_url || cam.snapshot_url;
     if (!baseUrl) return;
     if (!forceRestart && camAbort && camStreamUrlActive === baseUrl) return;
 
@@ -750,6 +764,13 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
               </div>
             ` : ''}
             <div id="db-cam-fallback" class="db-cam-empty hidden">Waiting for camera frame…</div>
+            ${cam.available && !printerOff && Array.isArray(cam.cameras) && cam.cameras.length > 1 ? `
+              <div class="db-cam-angles" role="tablist" aria-label="Camera angle">
+                ${cam.cameras.map((c) => `
+                  <button type="button" class="db-cam-ang-btn ${selectedCameraEntry().id === c.id ? 'active' : ''}" data-cam-angle="${esc(c.id)}">${esc(c.label || c.id)}</button>
+                `).join('')}
+              </div>
+            ` : ''}
             ${cam.available && !printerOff ? `
               <button class="db-cam-fs-btn" data-act="cam-fullscreen" title="Fullscreen video" aria-label="Fullscreen video">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
@@ -952,15 +973,22 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             <!-- Temperatures -->
             <section class="db-card">
               <div class="db-card-head">
-                <span class="db-sec-title">Temperatures</span>
+                <span class="db-sec-title">Temperatures${(pr.capabilities?.nozzle_count || 1) > 2 ? ` · ${pr.capabilities.nozzle_count}-Tool Rack` : ''}</span>
                 ${st?.connected && (!active || paused) ? '<span class="db-sec-hint">Tap Nozzle or Bed to set</span>' : ''}
               </div>
               <div class="db-temp-grid">
                 <button class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
-                  <span class="db-temp-lbl">Nozzle</span>
+                  <span class="db-temp-lbl">${temps.nozzle_right != null ? 'Nozzle L' : 'Nozzle'}</span>
                   <span class="db-temp-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
                   <span class="db-temp-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
                 </button>
+                ${temps.nozzle_right != null ? `
+                  <div class="db-temp-tile static">
+                    <span class="db-temp-lbl">Nozzle R</span>
+                    <span class="db-temp-now">${Math.round(temps.nozzle_right)}°</span>
+                    <span class="db-temp-tgt">${temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off'}</span>
+                  </div>
+                ` : ''}
                 <button class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
                   <span class="db-temp-lbl">Bed</span>
                   <span class="db-temp-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
@@ -969,7 +997,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
                 <div class="db-temp-tile static">
                   <span class="db-temp-lbl">Chamber</span>
                   <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                  <span class="db-temp-tgt">Ambient</span>
+                  <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : (pr.capabilities?.chamber_heater ? 'Heater Off' : 'Ambient')}</span>
                 </div>
               </div>
               ${tempEditor ? `
@@ -987,9 +1015,10 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             <!-- AMS & Filaments -->
             <section class="db-card">
               <div class="db-card-head">
-                <span class="db-sec-title">AMS &amp; Filaments</span>
+                <span class="db-sec-title">AMS &amp; Filaments${(st?.ams_units?.length || 0) > 1 ? ` (${st.ams_units.length} units)` : ''}</span>
                 <div class="db-ams-meta">
-                  ${st?.drying ? `<span class="db-dry-pill">Drying${ams0?.dry_time ? ` · ${fmtMinutes(ams0.dry_time)}` : ''}</span>` : ''}
+                  ${(st?.ams_units || []).filter((u) => u.dry_time > 0).map((u) => `<span class="db-dry-pill">${u.id >= 128 ? `HT${u.id - 127}` : (u.id === 32 ? '3H' : (u.id === 33 ? '3P' : `AMS ${u.id + 1}`))} Dry · ${fmtMinutes(u.dry_time)}</span>`).join('')}
+                  ${st?.drying && !(st?.ams_units || []).some((u) => u.dry_time > 0) ? '<span class="db-dry-pill">Drying</span>' : ''}
                   ${ams0?.temp != null ? `<span>${Math.round(ams0.temp)}°C</span>` : ''}
                   ${ams0?.humidity_pct != null ? `<span>${Math.round(ams0.humidity_pct)}% RH</span>` : ''}
                   ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
@@ -1200,6 +1229,18 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
         } else {
           ensureActive3DLoaded();
         }
+      });
+    });
+
+    el.querySelectorAll('[data-cam-angle]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const nextCam = btn.dataset.camAngle;
+        if (!nextCam || nextCam === activeCamId) return;
+        activeCamId = nextCam;
+        camLastStamp = null;
+        render();
+        startCameraStream(true);
       });
     });
 

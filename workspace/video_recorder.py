@@ -192,15 +192,50 @@ class VideoRecorderManager:
             sys.stderr.write("[video_recorder] telemetry sample error (%s): %s\n" % (printer_id, exc))
 
     @classmethod
-    def _sample_telemetry(cls, status, frame_idx, started_at):
+    def _sample_telemetry(cls, status, frame_idx, started_at, prev_sample=None):
         st = status if isinstance(status, dict) else {}
         temps = st.get("temperatures") if isinstance(st.get("temperatures"), dict) else {}
         fans = st.get("fans") if isinstance(st.get("fans"), dict) else {}
         ams_units = st.get("ams_units") if isinstance(st.get("ams_units"), list) else []
+        if not ams_units and isinstance(st.get("ams"), list):
+            ams_units = st.get("ams")
         ams0 = ams_units[0] if (ams_units and isinstance(ams_units[0], dict)) else {}
         now_ts = time.time()
         started_f = _to_float(started_at)
         t_rel = max(0.0, now_ts - (started_f if started_f is not None else now_ts))
+        ams_compact = []
+        for u in ams_units:
+            if not isinstance(u, dict):
+                continue
+            uid = _to_int(u.get("id"))
+            ut = _to_float(u.get("temp"), 1)
+            uh = _to_float(u.get("humidity_pct"), 1)
+            ud = _to_int(u.get("dry_time")) or 0
+            if uid is not None and (ut is not None or uh is not None or ud > 0):
+                rec = {"id": uid}
+                if ut is not None:
+                    rec["t"] = ut
+                if uh is not None:
+                    rec["h"] = uh
+                if ud > 0:
+                    rec["d"] = ud
+                ams_compact.append(rec)
+
+        events = []
+        cur_slot = st.get("active_slot")
+        prev_slot = prev_sample.get("sl") if isinstance(prev_sample, dict) else None
+        if cur_slot and prev_slot and str(cur_slot) != str(prev_slot):
+            events.append({"kind": "swap", "label": f"Swap {prev_slot}→{cur_slot}"})
+        hms = st.get("hms_errors") or []
+        prev_hms_n = int(prev_sample.get("_hms_n") or 0) if isinstance(prev_sample, dict) else 0
+        if hms and len(hms) != prev_hms_n:
+            first = hms[0] if isinstance(hms[0], dict) else {}
+            events.append({"kind": "hms", "label": str(first.get("msg") or first.get("code") or "HMS Alert")[:48]})
+        perr = _to_int(st.get("print_error")) or 0
+        prev_perr = int(prev_sample.get("_perr") or 0) if isinstance(prev_sample, dict) else 0
+        if perr and perr != prev_perr:
+            events.append({"kind": "error", "label": f"Error {perr}"})
+
         raw = {
             "f": _to_int(frame_idx),
             "t": _to_float(t_rel, 1),
@@ -208,17 +243,23 @@ class VideoRecorderManager:
             "p": _to_float(st.get("progress"), 1),
             "n": _to_float(temps.get("nozzle"), 1),
             "nt": _to_float(temps.get("nozzle_target"), 1),
+            "n2": _to_float(temps.get("nozzle_right"), 1),
+            "nt2": _to_float(temps.get("nozzle_right_target"), 1),
             "b": _to_float(temps.get("bed"), 1),
             "bt": _to_float(temps.get("bed_target"), 1),
             "c": _to_float(temps.get("chamber"), 1),
+            "ct": _to_float(temps.get("chamber_target"), 1),
             "at": _to_float(ams0.get("temp"), 1),
             "ah": _to_float(ams0.get("humidity_pct"), 1),
+            "ams": ams_compact if (len(ams_compact) > 1 or any(u.get("d", 0) > 0 for u in ams_compact)) else None,
             "fp": _to_float(fans.get("part"), 1),
             "fa": _to_float(fans.get("aux"), 1),
             "fc": _to_float(fans.get("chamber"), 1),
             "sp": _to_float(st.get("speed_pct"), 1),
-            "sl": st.get("active_slot"),
+            "sl": cur_slot,
+            "an": _to_int(st.get("active_nozzle")),
             "st": st.get("stage_label"),
+            "ev": events if events else None,
         }
         return {k: v for k, v in raw.items() if v is not None}
 
@@ -573,7 +614,10 @@ class VideoRecorderManager:
         st["frame_count"] = idx + 1
         st["last_stamp"] = stamp or ("%.3f" % time.time())
         try:
-            self._append_telemetry_line(printer_id, self._sample_telemetry(status, idx, st.get("started_at")))
+            sample = self._sample_telemetry(status, idx, st.get("started_at"), prev_sample=st.get("_last_sample"))
+            self._append_telemetry_line(printer_id, sample)
+            st["_last_sample"] = dict(sample, _hms_n=len(status.get("hms_errors") or []),
+                                      _perr=int(status.get("print_error") or 0))
             st["sample_count"] = int(st.get("sample_count") or 0) + 1
         except Exception as e:
             self._log_telemetry_error(printer_id, e)
@@ -641,7 +685,11 @@ class VideoRecorderManager:
                     # Still record telemetry sample even when video mode is off or frame stamp didn't advance
                     try:
                         f_ref = max(0, int(st.get("frame_count") or 0) - 1) if mode != "off" else None
-                        self._append_telemetry_line(pid, self._sample_telemetry(status, f_ref, st.get("started_at")))
+                        sample = self._sample_telemetry(status, f_ref, st.get("started_at"),
+                                                        prev_sample=st.get("_last_sample"))
+                        self._append_telemetry_line(pid, sample)
+                        st["_last_sample"] = dict(sample, _hms_n=len(status.get("hms_errors") or []),
+                                                  _perr=int(status.get("print_error") or 0))
                         st["sample_count"] = int(st.get("sample_count") or 0) + 1
                     except Exception as e:
                         self._log_telemetry_error(pid, e)

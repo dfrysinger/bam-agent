@@ -4251,6 +4251,19 @@ class WorkspaceHub:
                 "mesh_url": f"/api/printers/{enc_pid}/active-mesh?sig={urllib.parse.quote(sig, safe='')}",
                 "mesh_part_base": f"/api/printers/{enc_pid}/active-mesh-part",
             }
+        enc_pid_cam = urllib.parse.quote(pid, safe="")
+        cam_ids = printers.printer_cameras(pr, status)
+        cam_list = [
+            {
+                "id": cid,
+                "label": printers.CAMERA_LABELS.get(cid, cid.title()),
+                "snapshot_url": (f"/api/printers/{enc_pid_cam}/camera/snapshot"
+                                 + (f"?cam={cid}" if cid != "liveview" else "")),
+                "stream_url": (f"/api/printers/{enc_pid_cam}/camera/stream"
+                               + (f"?cam={cid}" if cid != "liveview" else "")),
+            }
+            for cid in cam_ids
+        ]
         return {
             "ok": True,
             "printer": next((x for x in self.printer_mgr.list_public() if x["id"] == pid), None),
@@ -4259,9 +4272,10 @@ class WorkspaceHub:
             "job": job,
             "active_3d": active_3d,
             "camera": {
-                "snapshot_url": f"/api/printers/{urllib.parse.quote(pid, safe='')}/camera/snapshot",
-                "stream_url": f"/api/printers/{urllib.parse.quote(pid, safe='')}/camera/stream",
+                "snapshot_url": f"/api/printers/{enc_pid_cam}/camera/snapshot",
+                "stream_url": f"/api/printers/{enc_pid_cam}/camera/stream",
                 "available": bool(pr.get("gateway_url")),
+                "cameras": cam_list,
             },
             "auto_power": self.auto_power.get_state(pid),
             "video": self.video_mgr.get_status(pid),

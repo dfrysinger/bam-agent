@@ -3844,3 +3844,19 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .db-thumb-sub { font-size: 11px; color: #64748b; }
+
+/* Multi-camera angle switcher pills inside dashboard camera hero */
+.db-cam-angles {
+  position: absolute; left: 10px; bottom: 10px; z-index: var(--z-local-mid);
+  display: inline-flex; gap: 4px; padding: 3px;
+  background: rgba(11, 15, 22, 0.78); backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 999px;
+}
+.db-cam-ang-btn {
+  border: none; background: transparent; color: #cbd5e1;
+  font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px; cursor: pointer;
+}
+.db-cam-ang-btn.active { background: var(--accent, #3da5ff); color: #0b0f16; }
+.ph-ro-chip.alert {
+  background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.45); color: #fecaca;
+}

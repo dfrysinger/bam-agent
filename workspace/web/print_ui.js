@@ -185,8 +185,19 @@ export function createPrintUI(ctx) {
   const opts = {
     video: { mode: 'off', hifps: false, fail_only: false, timelapse: false },
     auto_power: { enabled: false, delay_min: 60, cool_nozzle_c: 50 },
-    calib: { bed_leveling: true, flow_calibration: false },
-    preheat: { enabled: false, temp_c: 100, duration_min: 30, touched: false },
+    calib: {
+      bed_leveling: true,
+      bed_leveling_mode: 'auto', // 'auto' | 'on' | 'off' for mode-2 printers
+      flow_calibration: false,
+      flow_calibration_mode: 'auto', // 'auto' | 'on' | 'off' for auto_flow_calibration printers
+      nozzle_offset_calibration: true,
+      first_layer_inspect: true,
+      high_tempbed_calibration: false,
+      multi_diameter_calibration: false,
+      build_plate_marker_detect: true,
+      motor_noise_cali: false,
+    },
+    preheat: { enabled: false, temp_c: 100, duration_min: 30, chamber_temp_c: 0, touched: false },
   };
 
   function hydratePrinterAutomationOpts(ctx) {
@@ -227,17 +238,38 @@ export function createPrintUI(ctx) {
   }
 
   function calibClosedLabel() {
-    const flowCap = Boolean(printCtx?.printer?.capabilities?.flow_calibration);
-    const bed = opts.calib.bed_leveling;
-    const fl = flowCap && opts.calib.flow_calibration;
-    if (bed && fl) return 'Bed + Flow';
-    if (bed) return 'Bed Level';
-    if (fl) return 'Flow';
-    return 'Off';
+    const caps = printCtx?.printer?.capabilities || {};
+    const bedMode2 = Number(caps.bed_leveling_mode || 1) >= 2;
+    const bedOn = bedMode2 ? opts.calib.bed_leveling_mode !== 'off' : Boolean(opts.calib.bed_leveling);
+    const flCap = Boolean(caps.flow_calibration);
+    const flAuto = Boolean(caps.auto_flow_calibration);
+    const flOn = flCap && (flAuto ? opts.calib.flow_calibration_mode !== 'off' : Boolean(opts.calib.flow_calibration));
+    const extras = [];
+    if (caps.nozzle_offset_calibration && opts.calib.nozzle_offset_calibration) extras.push('Offset');
+    if (caps.first_layer_inspect && opts.calib.first_layer_inspect) extras.push('LiDAR');
+    if (caps.high_tempbed_calibration && opts.calib.high_tempbed_calibration) extras.push('Hi-Temp');
+    if (caps.multi_diameter_calibration && opts.calib.multi_diameter_calibration) extras.push('Multi-Ø');
+    if (caps.motor_noise_cali && opts.calib.motor_noise_cali) extras.push('Noise');
+    if (!extras.length) {
+      if (bedOn && flOn) return 'Bed + Flow';
+      if (bedOn) return bedMode2 && opts.calib.bed_leveling_mode === 'auto' ? 'Bed Auto' : 'Bed Level';
+      if (flOn) return 'Flow';
+      return 'Off';
+    }
+    const parts = [];
+    if (bedOn) parts.push('Bed');
+    if (flOn) parts.push('Flow');
+    parts.push(...extras);
+    return parts.length <= 2 ? parts.join(' + ') : `${parts[0]} +${parts.length - 1}`;
   }
 
   function preheatClosedLabel() {
-    return opts.preheat.enabled ? `${opts.preheat.temp_c}° · ${opts.preheat.duration_min}m` : 'Off';
+    const caps = printCtx?.printer?.capabilities || {};
+    const chmT = caps.chamber_heater ? Number(opts.preheat.chamber_temp_c || 0) : 0;
+    if (opts.preheat.enabled && chmT > 0) return `${opts.preheat.temp_c}° · C${chmT}°`;
+    if (opts.preheat.enabled) return `${opts.preheat.temp_c}° · ${opts.preheat.duration_min}m`;
+    if (chmT > 0) return `Chamber ${chmT}°C`;
+    return 'Off';
   }
 
   // ==================== TOPBAR PRINT BUTTON & AUTO-SLICE PILL ====================
@@ -1302,18 +1334,53 @@ export function createPrintUI(ctx) {
   }
 
   function renderCalibPopoverHtml() {
-    const flowCap = Boolean(printCtx?.printer?.capabilities?.flow_calibration);
+    const caps = printCtx?.printer?.capabilities || {};
+    const bedMode2 = Number(caps.bed_leveling_mode || 1) >= 2;
+    const flowCap = Boolean(caps.flow_calibration);
+    const flowAuto = Boolean(caps.auto_flow_calibration);
+    const triRow = (key, title, sub, cur) => `
+      <div class="pd-heat-sec">
+        <div class="pd-sec-title">${title} <span style="opacity:.65;font-weight:400">· ${sub}</span></div>
+        <div class="pg-chips">
+          ${['auto', 'on', 'off'].map((v) => `<button type="button" class="pg-chip ${cur === v ? 'on' : ''}" data-copt-mode="${key}" data-cval="${v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}
+        </div>
+      </div>
+    `;
     return `
       <div class="pd-chk-pop">
-        <div class="pd-chk-row" data-copt="bed_leveling"><span class="pl-chk ${opts.calib.bed_leveling ? 'on' : ''}">${opts.calib.bed_leveling ? '✓' : ''}</span><div><strong>Auto Bed Leveling</strong><small>Mesh probe before print</small></div></div>
-        ${flowCap ? `<div class="pd-chk-row" data-copt="flow_calibration"><span class="pl-chk ${opts.calib.flow_calibration ? 'on' : ''}">${opts.calib.flow_calibration ? '✓' : ''}</span><div><strong>Flow Calibration</strong><small>Auto K-factor check</small></div></div>` : ''}
+        ${bedMode2
+          ? triRow('bed_leveling_mode', 'Bed Leveling', 'Auto / On / Off', opts.calib.bed_leveling_mode)
+          : `<div class="pd-chk-row" data-copt="bed_leveling"><span class="pl-chk ${opts.calib.bed_leveling ? 'on' : ''}">${opts.calib.bed_leveling ? '✓' : ''}</span><div><strong>Auto Bed Leveling</strong><small>Mesh probe before print</small></div></div>`}
+        ${flowCap
+          ? (flowAuto
+            ? triRow('flow_calibration_mode', 'Flow Dynamics', 'Auto K-factor', opts.calib.flow_calibration_mode)
+            : `<div class="pd-chk-row" data-copt="flow_calibration"><span class="pl-chk ${opts.calib.flow_calibration ? 'on' : ''}">${opts.calib.flow_calibration ? '✓' : ''}</span><div><strong>Flow Calibration</strong><small>Auto K-factor check</small></div></div>`)
+          : ''}
+        ${caps.nozzle_offset_calibration ? `<div class="pd-chk-row" data-copt="nozzle_offset_calibration"><span class="pl-chk ${opts.calib.nozzle_offset_calibration ? 'on' : ''}">${opts.calib.nozzle_offset_calibration ? '✓' : ''}</span><div><strong>Nozzle Offset Calibration</strong><small>Align multi-nozzle / Swaptek toolheads</small></div></div>` : ''}
+        ${caps.first_layer_inspect ? `<div class="pd-chk-row" data-copt="first_layer_inspect"><span class="pl-chk ${opts.calib.first_layer_inspect ? 'on' : ''}">${opts.calib.first_layer_inspect ? '✓' : ''}</span><div><strong>First Layer Inspection</strong><small>LiDAR scan after layer 1</small></div></div>` : ''}
+        ${caps.high_tempbed_calibration ? `<div class="pd-chk-row" data-copt="high_tempbed_calibration"><span class="pl-chk ${opts.calib.high_tempbed_calibration ? 'on' : ''}">${opts.calib.high_tempbed_calibration ? '✓' : ''}</span><div><strong>High-Temp Bed Calibration</strong><small>Thermal bed mesh for high-temp materials</small></div></div>` : ''}
+        ${caps.multi_diameter_calibration ? `<div class="pd-chk-row" data-copt="multi_diameter_calibration"><span class="pl-chk ${opts.calib.multi_diameter_calibration ? 'on' : ''}">${opts.calib.multi_diameter_calibration ? '✓' : ''}</span><div><strong>Multi-Diameter Calibration</strong><small>Calibrate mixed nozzle diameters</small></div></div>` : ''}
+        ${caps.build_plate_marker_detect ? `<div class="pd-chk-row" data-copt="build_plate_marker_detect"><span class="pl-chk ${opts.calib.build_plate_marker_detect ? 'on' : ''}">${opts.calib.build_plate_marker_detect ? '✓' : ''}</span><div><strong>Build Plate Detection</strong><small>Verify plate type before printing</small></div></div>` : ''}
+        ${caps.motor_noise_cali ? `<div class="pd-chk-row" data-copt="motor_noise_cali"><span class="pl-chk ${opts.calib.motor_noise_cali ? 'on' : ''}">${opts.calib.motor_noise_cali ? '✓' : ''}</span><div><strong>Motor Noise Cancellation</strong><small>Active stepper acoustic calibration</small></div></div>` : ''}
       </div>
     `;
   }
 
   function renderPreheatPopoverHtml() {
+    const caps = printCtx?.printer?.capabilities || {};
+    const chmCap = Boolean(caps.chamber_heater);
+    const chmMax = Number(caps.chamber_temp_max_c || 65);
+    const chmChoices = [0, 45, 55, 60, 65].filter((t) => t <= chmMax);
     return `
       <div class="pd-chk-pop heat">
+        ${chmCap ? `
+          <div class="pd-heat-sec">
+            <div class="pd-sec-title">Active Chamber Heater (max ${chmMax}°C)</div>
+            <div class="pg-chips">
+              ${chmChoices.map((t) => `<button type="button" class="pg-chip ${Number(opts.preheat.chamber_temp_c || 0) === t ? 'on' : ''}" data-chmtemp="${t}">${t === 0 ? 'Off' : `${t}°C`}</button>`).join('')}
+            </div>
+          </div>
+        ` : ''}
         <div class="pg-row">
           <div><strong>Preheat Bed Before Print</strong><small>Auto-on for ASA / ABS / PA / PC</small></div>
           <button class="pg-tog heat ${opts.preheat.enabled ? 'on' : ''}" id="pd-heat-tog"></button>
@@ -1330,7 +1397,7 @@ export function createPrintUI(ctx) {
             ${[15, 30, 45, 60].map((m) => `<button class="pg-chip ${opts.preheat.duration_min === m ? 'on' : ''}" data-hmin="${m}">${m}m</button>`).join('')}
           </div>
         </div>
-        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${opts.preheat.temp_c}°C for ${opts.preheat.duration_min}m</strong> before printing.` : 'Bed preheat soak disabled.'}</div>
+        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${opts.preheat.temp_c}°C for ${opts.preheat.duration_min}m</strong> before printing.` : (chmCap && opts.preheat.chamber_temp_c > 0 ? `Active chamber heater set to <strong>${opts.preheat.chamber_temp_c}°C</strong>.` : 'Bed preheat soak disabled.')}</div>
       </div>
     `;
   }
@@ -1608,6 +1675,19 @@ export function createPrintUI(ctx) {
     el.querySelectorAll('[data-copt]').forEach((row) => {
       row.onclick = () => { opts.calib[row.dataset.copt] = !opts.calib[row.dataset.copt]; renderDrawer(); };
     });
+    el.querySelectorAll('[data-copt-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.dataset.coptMode;
+        const v = btn.dataset.cval;
+        opts.calib[k] = v;
+        if (k === 'bed_leveling_mode') opts.calib.bed_leveling = v !== 'off';
+        if (k === 'flow_calibration_mode') opts.calib.flow_calibration = v !== 'off';
+        renderDrawer();
+      };
+    });
+    el.querySelectorAll('[data-chmtemp]').forEach((b) => {
+      b.onclick = () => { opts.preheat.touched = true; opts.preheat.chamber_temp_c = Number(b.dataset.chmtemp); renderDrawer(); };
+    });
     el.querySelector('#pd-dismiss-err')?.addEventListener('click', async () => {
       const pid = printCtx?.printer?.id;
       activeJob = null;
@@ -1641,7 +1721,12 @@ export function createPrintUI(ctx) {
           options: {
             video: opts.video,
             calib: opts.calib,
-            preheat: { enabled: opts.preheat.enabled, temp_c: opts.preheat.temp_c, duration_min: opts.preheat.duration_min },
+            preheat: {
+              enabled: opts.preheat.enabled,
+              temp_c: opts.preheat.temp_c,
+              duration_min: opts.preheat.duration_min,
+              chamber_temp_c: opts.preheat.chamber_temp_c || 0,
+            },
           },
         });
         activeJob = res.job;

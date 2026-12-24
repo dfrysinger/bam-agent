@@ -228,9 +228,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _proxy_camera_stream(self, pr):
+    def _proxy_camera_stream(self, pr, cam=None):
         hub = self._hub()
-        url = hub.printer_mgr.camera_stream_url(pr)
+        url = hub.printer_mgr.camera_stream_url(pr, cam=cam)
         if not url:
             self._send_json(404, {"ok": False, "error": "camera stream unavailable"})
             return
@@ -550,7 +550,8 @@ class Handler(BaseHTTPRequestHandler):
             except KeyError as e:
                 self._send_json(404, {"ok": False, "error": str(e)})
                 return
-            jpg, stamp = hub.printer_mgr.fetch_camera_snapshot(pr)
+            cam = (qs.get("cam", [""])[0] or None)
+            jpg, stamp = hub.printer_mgr.fetch_camera_snapshot(pr, cam=cam)
             if not jpg:
                 self._send_json(404, {"ok": False, "error": "no camera frame"})
                 return
@@ -570,7 +571,8 @@ class Handler(BaseHTTPRequestHandler):
             except KeyError as e:
                 self._send_json(404, {"ok": False, "error": str(e)})
                 return
-            self._proxy_camera_stream(pr)
+            cam = (qs.get("cam", [""])[0] or None)
+            self._proxy_camera_stream(pr, cam=cam)
             return
         if p.startswith("/api/printers/") and p.endswith("/active-slice3d"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/active-slice3d")])

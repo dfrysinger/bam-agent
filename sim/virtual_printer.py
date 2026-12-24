@@ -29,35 +29,50 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from sim import fake_camera
 
 # Official Bambu Studio model_id -> spec (from BambuStudio.app Resources/printers/*.json)
 MODEL_SPECS = {
     "P1S": {"model_id": "C12", "product_name": "P1S", "serial_prefix": "01P", "default_ams": "ams_1",
-            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 1},
+            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 1,
+            "cameras": ["liveview"]},
     "P1P": {"model_id": "C11", "product_name": "P1P", "serial_prefix": "01S", "default_ams": "none",
-            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 100, "chamber_heater": False, "nozzle_count": 1},
+            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 100, "chamber_heater": False, "nozzle_count": 1,
+            "cameras": ["liveview"]},
     "P2S": {"model_id": "N7", "product_name": "P2S", "serial_prefix": "01P", "default_ams": "ams_2pro",
-            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 1},
+            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 1,
+            "cameras": ["liveview", "nozzle"]},
     "X1C": {"model_id": "BL-P001", "product_name": "X1 Carbon", "serial_prefix": "00M", "default_ams": "ams_1",
-            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 120, "chamber_heater": False, "nozzle_count": 1},
+            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 120, "chamber_heater": False, "nozzle_count": 1,
+            "cameras": ["liveview"]},
     "X1E": {"model_id": "C13", "product_name": "X1E", "serial_prefix": "03W", "default_ams": "ams_1",
-            "bed_mm": [256, 256], "max_nozzle_c": 320, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 1},
+            "bed_mm": [256, 256], "max_nozzle_c": 320, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 1,
+            "cameras": ["liveview"]},
     "A1": {"model_id": "N2S", "product_name": "A1", "serial_prefix": "039", "default_ams": "ams_lite",
-           "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 100, "chamber_heater": False, "nozzle_count": 1},
+           "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 100, "chamber_heater": False, "nozzle_count": 1,
+           "cameras": ["liveview"]},
     "A1_MINI": {"model_id": "N1", "product_name": "A1 mini", "serial_prefix": "030", "default_ams": "ams_lite",
-                "bed_mm": [180, 180], "max_nozzle_c": 300, "max_bed_c": 80, "chamber_heater": False, "nozzle_count": 1},
+                "bed_mm": [180, 180], "max_nozzle_c": 300, "max_bed_c": 80, "chamber_heater": False, "nozzle_count": 1,
+                "cameras": ["liveview"]},
     "H2S": {"model_id": "O1S", "product_name": "H2S", "serial_prefix": "093", "default_ams": "ams_2pro",
-            "bed_mm": [340, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 1},
+            "bed_mm": [340, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 1,
+            "cameras": ["liveview", "nozzle"]},
     "H2D": {"model_id": "O1D", "product_name": "H2D", "serial_prefix": "094", "default_ams": "ams_2pro_ht",
-            "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2},
+            "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2,
+            "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2C": {"model_id": "O1C2", "product_name": "H2C", "serial_prefix": "094", "default_ams": "ams_2pro_ht",
-            "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2},
+            "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2,
+            "cameras": ["liveview", "nozzle", "birdseye"]},
     "P3C": {"model_id": "N11", "product_name": "P3C", "serial_prefix": "331", "default_ams": "ams_3p",
-            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 7},
+            "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 7,
+            "cameras": ["liveview", "nozzle"]},
     "H3C": {"model_id": "N10", "product_name": "H3C", "serial_prefix": "330", "default_ams": "ams_3h",
-            "bed_mm": [330, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 9},
+            "bed_mm": [330, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 9,
+            "cameras": ["liveview", "nozzle", "birdseye"]},
 }
 
 _PALETTE_9 = [
@@ -269,19 +284,170 @@ class VirtualPrinterState:
             self.bed_target_temper = 0.0
             self.nozzle_temper = 24.0
             self.nozzle_target_temper = 0.0
+            self.nozzle_right_temper = 24.0 if spec["nozzle_count"] == 2 else None
+            self.nozzle_right_target_temper = 0.0 if spec["nozzle_count"] == 2 else None
+            self.active_nozzle = 0
             self.chamber_temper = 25.0
             self.chamber_target_temper = 0.0
+            self.fans = {"part": 0.0, "aux": 0.0, "chamber": 0.0}
             self.spd_lvl = 2
             self.spd_mag = 100
-            self.chamber_light = False
+            self.chamber_light = True
+            self.plug_state = "ON"
+            self.plug_power_w = 14.2
             self.print_error = 0
             self.hms = []
             self.offline = False
             self.tray_now = "255"
+            self.active_slot = None
+            self._sim_stop = threading.Event()
+            self._sim_thread = None
+            self._sim_step = 0
             self.vt_tray = {
                 "id": "254", "tray_type": "PLA", "tray_sub_brands": "Generic PLA",
                 "tray_color": "888888FF", "remain": -1, "k": 0.02,
             }
+
+    def _loaded_slot_labels(self):
+        labels = []
+        for u in self.ams_units:
+            uid = int(u.get("id") or 0)
+            for tr in u.get("tray") or []:
+                if tr.get("tray_type") or tr.get("tray_color"):
+                    tid = int(tr.get("id") or 0)
+                    if uid >= 128:
+                        labels.append("HT%d" % (uid - 127))
+                    elif uid in (32, 33):
+                        labels.append("A%d" % (tid + 1))
+                    elif 0 <= uid <= 3:
+                        labels.append("%s%d" % (chr(ord("A") + uid), tid + 1))
+        return labels or ["EXT"]
+
+    def step_simulated_print(self, step_idx=None, total_steps=20, fail_at=None, subtask="sim_multicolor.gcode.3mf"):
+        """Advance a simulated print lifecycle by one deterministic telemetry step."""
+        with self._lock:
+            if step_idx is None:
+                self._sim_step += 1
+                idx = self._sim_step
+            else:
+                idx = int(step_idx)
+                self._sim_step = idx
+            total_steps = max(4, int(total_steps))
+            total_layers = max(10, total_steps * 2)
+            slots = self._loaded_slot_labels()
+            self.subtask_name = subtask
+            self.gcode_file = subtask
+            self.total_layer_num = total_layers
+            self.offline = False
+            self.plug_state = "ON"
+
+            if fail_at is not None and idx >= int(fail_at):
+                self.gcode_state = "FAILED"
+                self.stg_cur = 35
+                self.print_error = 50348044
+                self.hms = [{"attr": 117440512, "code": 65543, "msg": "Spaghetti or nozzle clump detected"}]
+                self.nozzle_target_temper = 0.0
+                self.bed_target_temper = 0.0
+                self.chamber_target_temper = 0.0
+                self.fans = {"part": 100.0, "aux": 0.0, "chamber": 80.0}
+                self.plug_power_w = 28.0
+                return self.build_cloud_status()
+
+            self.print_error = 0
+            self.hms = []
+            if idx <= 2:
+                self.gcode_state = "PREPARE"
+                self.layer_num = 0
+                self.mc_percent = min(5, idx * 2)
+                self.mc_remaining_time = 45
+                self.stg_cur = [2, 1, 19][idx]
+                self.bed_target_temper = 65.0
+                self.bed_temper = round(35.0 + idx * 14.0, 1)
+                self.nozzle_target_temper = 220.0
+                self.nozzle_temper = round(140.0 + idx * 38.0, 1)
+                if self.nozzle_right_temper is not None:
+                    self.nozzle_right_target_temper = 215.0
+                    self.nozzle_right_temper = round(130.0 + idx * 35.0, 1)
+                if self.spec.get("chamber_heater"):
+                    self.chamber_target_temper = 55.0
+                    self.chamber_temper = round(32.0 + idx * 9.0, 1)
+                self.fans = {"part": 0.0, "aux": 0.0, "chamber": 20.0}
+                self.active_slot = slots[0]
+                self.plug_power_w = 480.0
+            elif idx < total_steps:
+                frac = (idx - 2) / float(max(1, total_steps - 2))
+                self.gcode_state = "RUNNING"
+                self.layer_num = max(1, int(round(frac * total_layers)))
+                self.mc_percent = max(5, min(99, int(round(frac * 100))))
+                self.mc_remaining_time = max(1, int(round((1.0 - frac) * 42)))
+                self.stg_cur = 4 if (idx % 4 == 0 and len(slots) > 1) else 0
+                self.bed_target_temper = 65.0
+                self.bed_temper = round(65.0 + ((idx % 3) - 1) * 0.4, 1)
+                self.nozzle_target_temper = 220.0
+                self.nozzle_temper = round(220.0 + ((idx % 5) - 2) * 0.7, 1)
+                if self.nozzle_right_temper is not None:
+                    self.active_nozzle = idx % 2
+                    self.nozzle_right_target_temper = 215.0 if self.active_nozzle == 1 else 150.0
+                    self.nozzle_right_temper = round(self.nozzle_right_target_temper + ((idx % 3) - 1) * 0.6, 1)
+                elif self.spec.get("nozzle_count", 1) > 2:
+                    self.active_nozzle = idx % self.spec["nozzle_count"]
+                if self.spec.get("chamber_heater"):
+                    self.chamber_target_temper = 55.0
+                    self.chamber_temper = round(54.8 + ((idx % 3) - 1) * 0.5, 1)
+                else:
+                    self.chamber_temper = round(34.0 + frac * 6.0, 1)
+                self.fans = {"part": 80.0 if self.layer_num > 2 else 0.0, "aux": 40.0, "chamber": 50.0}
+                self.active_slot = slots[(idx // 2) % len(slots)]
+                self.plug_power_w = 185.0
+            else:
+                self.gcode_state = "FINISH"
+                self.layer_num = total_layers
+                self.mc_percent = 100
+                self.mc_remaining_time = 0
+                self.stg_cur = 255
+                self.nozzle_target_temper = 0.0
+                self.bed_target_temper = 0.0
+                self.chamber_target_temper = 0.0
+                self.nozzle_temper = 68.0
+                self.bed_temper = 42.0
+                if self.nozzle_right_temper is not None:
+                    self.nozzle_right_target_temper = 0.0
+                    self.nozzle_right_temper = 55.0
+                self.fans = {"part": 0.0, "aux": 0.0, "chamber": 30.0}
+                self.plug_power_w = 18.0
+            return self.build_cloud_status()
+
+    def start_print_simulation(self, duration_s=30.0, steps=20, fail_at=None,
+                               subtask="sim_multicolor.gcode.3mf", on_step=None):
+        self.stop_print_simulation()
+        self._sim_stop.clear()
+        self._sim_step = -1
+        interval = max(0.05, float(duration_s) / float(max(1, steps)))
+
+        def _runner():
+            for i in range(int(steps) + 1):
+                if self._sim_stop.is_set():
+                    break
+                st = self.step_simulated_print(step_idx=i, total_steps=steps, fail_at=fail_at, subtask=subtask)
+                if on_step is not None:
+                    try:
+                        on_step(st)
+                    except Exception:
+                        pass
+                if st.get("state") in ("FINISH", "FAILED"):
+                    break
+                if self._sim_stop.wait(interval):
+                    break
+
+        self._sim_thread = threading.Thread(target=_runner, daemon=True)
+        self._sim_thread.start()
+
+    def stop_print_simulation(self):
+        self._sim_stop.set()
+        t = self._sim_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+        self._sim_thread = None
 
     def inject_fault(self, patch):
         """Mutate simulated state for error/edge-case testing (HMS, print_error, drying, progress, offline)."""
@@ -518,13 +684,21 @@ class VirtualPrinterState:
                 "speed_level": self.spd_lvl,
                 "speed_pct": self.spd_mag,
                 "tray_now": self.tray_now,
+                "active_slot": self.active_slot,
+                "active_nozzle": self.active_nozzle,
+                "bed_mm": list(self.spec.get("bed_mm") or [256, 256]),
+                "cameras": list(self.spec.get("cameras") or ["liveview"]),
                 "temperatures": {
                     "bed": self.bed_temper,
                     "bed_target": self.bed_target_temper,
                     "nozzle": self.nozzle_temper,
                     "nozzle_target": self.nozzle_target_temper,
+                    "nozzle_right": self.nozzle_right_temper,
+                    "nozzle_right_target": self.nozzle_right_target_temper,
                     "chamber": self.chamber_temper,
+                    "chamber_target": self.chamber_target_temper if self.spec.get("chamber_heater") else None,
                 },
+                "fans": dict(self.fans),
                 "ams": ams_list,
                 "nozzle_rack": copy.deepcopy(self.nozzle_rack),
                 "vt_tray": copy.deepcopy(self.vt_tray),
@@ -925,25 +1099,76 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
             return json.loads(raw.decode("utf-8") or "{}")
 
         def do_GET(self):
-            if self.path == "/state":
+            parsed = urllib.parse.urlsplit(self.path)
+            p = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if p == "/health":
+                self._send(200, {"ok": True, "agent_up": True, "printer_connected": not state.offline})
+            elif p == "/state":
                 self._send(200, {"ok": True, "ports": vp.actual_ports, **state.snapshot()})
-            elif self.path == "/cloud-status":
+            elif p in ("/cloud-status", "/api/v1/printers/1/status"):
                 self._send(200, state.build_cloud_status())
-            elif self.path == "/commands":
+            elif p == "/api/v1/smart-plugs/1/status":
+                self._send(200, {"state": state.plug_state, "power_w": state.plug_power_w, "reachable": True})
+            elif p in ("/camera/snapshot", "/api/v1/printers/1/camera/snapshot"):
+                if state.offline:
+                    self._send(404, {"ok": False, "error": "printer offline"})
+                    return
+                cam = (qs.get("cam") or ["liveview"])[0]
+                jpg = fake_camera.render_camera_frame(state.build_cloud_status(), cam=cam)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg)))
+                self.send_header("X-Camera-Angle", cam)
+                self.send_header("X-Camera-Timestamp", "%.3f" % time.time())
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(jpg)
+            elif p in ("/camera/stream", "/api/v1/printers/1/camera/stream"):
+                if state.offline:
+                    self._send(404, {"ok": False, "error": "printer offline"})
+                    return
+                cam = (qs.get("cam") or ["liveview"])[0]
+                max_frames = int((qs.get("frames") or ["0"])[0] or 0)
+                fps = max(1.0, min(15.0, float((qs.get("fps") or ["5"])[0] or 5.0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                sent = 0
+                try:
+                    while max_frames <= 0 or sent < max_frames:
+                        if state.offline:
+                            break
+                        jpg = fake_camera.render_camera_frame(state.build_cloud_status(), cam=cam)
+                        self.wfile.write(
+                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n"
+                        )
+                        self.wfile.flush()
+                        sent += 1
+                        if max_frames <= 0 or sent < max_frames:
+                            time.sleep(1.0 / fps)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            elif p == "/commands":
                 self._send(200, {"ok": True, "commands": state.commands})
-            elif self.path == "/models":
+            elif p == "/models":
                 self._send(200, {"ok": True, "models": MODEL_SPECS})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            p = parsed.path
             try:
                 body = self._read_json()
             except ValueError as e:
                 self._send(400, {"ok": False, "error": str(e)})
                 return
-            if self.path == "/preset":
+            if p == "/preset":
                 try:
+                    state.stop_print_simulation()
                     state.apply_preset(
                         model=body.get("model", state.model_key),
                         ams_preset=body.get("ams_preset"),
@@ -953,9 +1178,38 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
                 except ValueError as e:
                     self._send(400, {"ok": False, "error": str(e)})
                     return
-            elif self.path == "/fault":
+            elif p == "/fault":
                 state.inject_fault(body)
-            elif self.path == "/reset":
+            elif p == "/sim/start-print":
+                def _on_step(_st):
+                    _sync_cloud_file()
+                    if loop is not None and loop.is_running():
+                        asyncio.run_coroutine_threadsafe(vp.broadcast_status(), loop)
+                state.start_print_simulation(
+                    duration_s=float(body.get("duration_s", 30.0)),
+                    steps=int(body.get("steps", 20)),
+                    fail_at=body.get("fail_at"),
+                    subtask=str(body.get("subtask") or "sim_multicolor.gcode.3mf"),
+                    on_step=_on_step,
+                )
+            elif p == "/sim/step":
+                state.step_simulated_print(
+                    step_idx=body.get("step"),
+                    total_steps=int(body.get("total_steps", 20)),
+                    fail_at=body.get("fail_at"),
+                    subtask=str(body.get("subtask") or state.subtask_name or "sim_multicolor.gcode.3mf"),
+                )
+            elif p == "/sim/stop-print":
+                state.stop_print_simulation()
+            elif p == "/api/v1/smart-plugs/1/turn-on":
+                state.plug_state = "ON"
+                state.offline = False
+            elif p == "/api/v1/smart-plugs/1/turn-off":
+                state.stop_print_simulation()
+                state.plug_state = "OFF"
+                state.offline = True
+            elif p == "/reset":
+                state.stop_print_simulation()
                 state.commands.clear()
                 state.apply_preset(model=state.model_key, ams_preset=state.ams_preset,
                                    serial=state.serial, name=state.name)
@@ -963,7 +1217,8 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
                 self._send(404, {"ok": False, "error": "not found"})
                 return
             _sync_cloud_file()
-            asyncio.run_coroutine_threadsafe(vp.broadcast_status(), loop)
+            if loop is not None and loop.is_running():
+                asyncio.run_coroutine_threadsafe(vp.broadcast_status(), loop)
             self._send(200, {"ok": True, **state.snapshot()})
 
     _sync_cloud_file()
