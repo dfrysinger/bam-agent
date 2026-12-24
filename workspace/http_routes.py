@@ -98,12 +98,11 @@ class Handler(BaseHTTPRequestHandler):
         if raw_cl is None or str(raw_cl).strip() == "":
             n = 0
         else:
-            try:
-                n = int(str(raw_cl).strip())
-            except ValueError:
+            cl_str = str(raw_cl).strip()
+            if not (cl_str.isascii() and cl_str.isdigit()):
+                self.close_connection = True
                 raise ValueError("invalid Content-Length")
-            if n < 0:
-                raise ValueError("negative Content-Length")
+            n = int(cl_str)
         limit = self.MAX_JSON_BODY_BYTES if max_bytes is None else int(max_bytes)
         if n > limit:
             self.close_connection = True

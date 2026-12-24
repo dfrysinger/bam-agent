@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Install a fast (~3s) pre-commit hook running architecture fitness guards and public hygiene checks.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+HOOK_DIR="$(git -C "$REPO" rev-parse --git-path hooks)"
+HOOK="$HOOK_DIR/pre-commit"
+mkdir -p "$HOOK_DIR"
+
+cat > "$HOOK" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+REPO="$(git rev-parse --show-toplevel)"
+PY="$HOME/venvs/bsgui/bin/python"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
+echo "[pre-commit] Running architecture fitness guards & public hygiene checks..."
+PYTHONPATH="$REPO" "$PY" "$REPO/tests/test_arch_guards.py" >/dev/null
+PYTHONPATH="$REPO" "$PY" "$REPO/tests/check_public_hygiene.py" >/dev/null
+echo "[pre-commit] PASS"
+EOF
+
+chmod +x "$HOOK"
+echo "Installed pre-commit hook at $HOOK"

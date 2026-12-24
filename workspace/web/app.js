@@ -2534,7 +2534,14 @@ async function applyRemoteState(st) {
   try {
     const prevWorld = state.world;
     const prevPv = state.plate_view;
+    const prevSliceQueue = state?.slice_queue;
     state = st;
+    if (st.slice_queue && printUI) {
+      const accepted = printUI.onSliceQueueEvent(st.slice_queue) !== false;
+      if (!accepted && prevSliceQueue) {
+        state = { ...state, slice_queue: prevSliceQueue };
+      }
+    }
     updateUndoRedoBtns();
     renderSaveStatusBar();
     renderPlateList();
@@ -3415,7 +3422,10 @@ platesUI = createPlatesUI({
       lastHandledLoadedVersion = -1;
     }
     const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
-    if (Array.isArray(opts?.violations)) platesUI?.syncViolations?.(opts.violations);
+    const samePlate = !st?.active_plate_id || state?.active_plate_id === st.active_plate_id;
+    if (Array.isArray(opts?.violations) && samePlate && isFreshPartialState(st)) {
+      platesUI?.syncViolations?.(opts.violations);
+    }
     return out;
   },
   onRequestSlice: () => printUI?.triggerSpeculativeSlice(),
@@ -3561,7 +3571,10 @@ printUI = createPrintUI({
       lastHandledLoadedVersion = -1;
     }
     const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
-    if (Array.isArray(opts?.violations)) platesUI?.syncViolations?.(opts.violations);
+    const samePlate = !st?.active_plate_id || state?.active_plate_id === st.active_plate_id;
+    if (Array.isArray(opts?.violations) && samePlate && isFreshPartialState(st)) {
+      platesUI?.syncViolations?.(opts.violations);
+    }
     return out;
   },
   onShowViolation3D: async (err) => {

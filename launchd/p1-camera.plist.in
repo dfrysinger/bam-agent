@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- On-demand P1S/P1P LAN live-view camera watcher on port 6000 (cloud/p1_camera.py).
+     Requires "LAN Only Liveview" enabled on the printer and cloud sign-in (cloud/bambu_cloud.py login).
+     Install: fill @@...@@ placeholders, copy to ~/Library/LaunchAgents/, and run:
+       launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.bam-agent.p1-camera.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bam-agent.p1-camera</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@PYTHON@@</string>
+    <string>@@REPO@@/cloud/p1_camera.py</string>
+    <string>watch</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/Library/Logs/bam-p1-camera.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/Library/Logs/bam-p1-camera.err</string>
+</dict>
+</plist>

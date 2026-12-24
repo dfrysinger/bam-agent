@@ -441,9 +441,15 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
     promoted_path = path
     if is_3mf and mach_pair and proc_pair and fil_pair and (not has_machine or not has_bambu_hdr):
         try:
-            full_cfg, _ = _build_promoted_project_settings(
-                sys_dir, cfg, mach_pair[0], proc_pair[0], fil_pair[0], default_bed_type=default_bed_type,
-            )
+            # If the .3mf already has complete machine + filament profiles and only lacks the
+            # BambuStudio:3mfVersion model XML header, preserve its embedded project_settings.config
+            # verbatim instead of overwriting user/third-party presets with defaults.
+            preserve_embedded_cfg = bool(has_machine and has_fil_profiles and cfg)
+            full_cfg = None
+            if not preserve_embedded_cfg:
+                full_cfg, _ = _build_promoted_project_settings(
+                    sys_dir, cfg, mach_pair[0], proc_pair[0], fil_pair[0], default_bed_type=default_bed_type,
+                )
             new_model_xml = model_xml
             if new_model_xml and not has_bambu_hdr:
                 m_start = new_model_xml.find("<model")
@@ -455,14 +461,16 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
             with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp_promo, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
                 wrote_cfg = False
                 for info in zin.infolist():
-                    if info.filename == "Metadata/project_settings.config":
+                    if info.filename == "Metadata/project_settings.config" and full_cfg is not None:
                         zout.writestr(info.filename, json.dumps(full_cfg, indent=2).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
                         wrote_cfg = True
                     elif info.filename == "3D/3dmodel.model" and new_model_xml:
                         zout.writestr(info.filename, new_model_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
                     else:
+                        if info.filename == "Metadata/project_settings.config":
+                            wrote_cfg = True
                         zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-                if not wrote_cfg:
+                if not wrote_cfg and full_cfg is not None:
                     zout.writestr("Metadata/project_settings.config", json.dumps(full_cfg, indent=2).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
             promoted_path = tmp_promo
         except Exception:
@@ -783,13 +791,35 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
 
     try:
         with tempfile.TemporaryDirectory(prefix="bam-cli-work-") as work_dir:
+            # Stage caller-supplied preset files into our private work_dir so temporary
+            # presets cannot vanish mid-prep (fail closed if any requested preset cannot be copied).
+            staged_settings = None
+            if load_settings:
+                staged_settings = []
+                for idx, sp in enumerate(load_settings):
+                    dst = os.path.join(work_dir, "_staged_setting_%d_%s" % (idx, os.path.basename(sp)))
+                    try:
+                        shutil.copy2(sp, dst)
+                    except OSError as exc:
+                        raise SlicerError("failed to stage settings file %r: %s" % (sp, exc), exit_code=64)
+                    staged_settings.append(dst)
+            staged_filaments = None
+            if load_filaments:
+                staged_filaments = []
+                for idx, fp in enumerate(load_filaments):
+                    dst = os.path.join(work_dir, "_staged_filament_%d_%s" % (idx, os.path.basename(fp)))
+                    try:
+                        shutil.copy2(fp, dst)
+                    except OSError as exc:
+                        raise SlicerError("failed to stage filament file %r: %s" % (fp, exc), exit_code=64)
+                    staged_filaments.append(dst)
             prep = prepare_3mf_for_cli(
                 path,
                 target_plate,
                 work_dir,
                 expected_bed_type=expected_bed_type,
-                load_settings=load_settings,
-                load_filaments=load_filaments,
+                load_settings=staged_settings,
+                load_filaments=staged_filaments,
             )
             cli_input_path = prep["input_path"]
             cli_plate = prep["cli_plate"]
@@ -810,11 +840,17 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
                 if ids:
                     cmd += ["--skip-objects", ids]
             if eff_settings:
-                s_paths = [os.path.abspath(x) for x in eff_settings if x and os.path.isfile(x)]
+                s_paths = [os.path.abspath(x) for x in eff_settings if x]
+                for p_chk in s_paths:
+                    if not os.path.isfile(p_chk):
+                        raise SlicerError("staged settings file missing: %r" % (p_chk,), exit_code=64)
                 if s_paths:
                     cmd += ["--load-settings", ";".join(s_paths)]
             if eff_filaments:
-                f_paths = [os.path.abspath(x) for x in eff_filaments if x and os.path.isfile(x)]
+                f_paths = [os.path.abspath(x) for x in eff_filaments if x]
+                for p_chk in f_paths:
+                    if not os.path.isfile(p_chk):
+                        raise SlicerError("staged filament file missing: %r" % (p_chk,), exit_code=64)
                 if f_paths:
                     cmd += ["--load-filaments", ";".join(f_paths)]
             cmd.append(cli_input_path)

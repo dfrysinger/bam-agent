@@ -262,6 +262,30 @@ def test_slice_file_validates_3mf_zip_before_plate_names(tmp_path, monkeypatch):
     assert not called["plate_names"], "plate_names() must not run before ZIP safety validation"
 
 
+def test_promotion_preserves_complete_embedded_presets_without_bambu_header(tmp_path):
+    """When a .3mf already has complete machine+filament presets and only lacks BambuStudio:3mfVersion,
+    promotion must inject the header without overwriting embedded project_settings.config."""
+    src = tmp_path / "complete_no_hdr.3mf"
+    embedded_cfg = {
+        "printer_settings_id": "Custom P1S Tuned",
+        "nozzle_diameter": ["0.4"],
+        "filament_settings_id": ["My Tuned ASA"],
+        "curr_bed_type": "High Temp Plate",
+        "wall_loops": "4",
+    }
+    _make_3mf(src, {1: "Plate 1"}, project_settings=embedded_cfg)
+    work = tmp_path / "work"
+    work.mkdir()
+    promo_path, _, _, _ = slicer._default_cli_presets_for_unconfigured_3mf(str(src), str(work))
+    with zipfile.ZipFile(promo_path, "r") as z:
+        cfg_after = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+        xml_after = z.read("3D/3dmodel.model").decode("utf-8")
+    assert cfg_after["printer_settings_id"] == "Custom P1S Tuned"
+    assert cfg_after["wall_loops"] == "4"
+    if promo_path != str(src):
+        assert "BambuStudio:3mfVersion" in xml_after
+
+
 def test_bsapp_filter_gui_pids_excludes_cli_slicer_invocations():
     import bsapp
 

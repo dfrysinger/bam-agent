@@ -296,8 +296,8 @@ try {
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(SHOT_DIR, '07_mobile_3d_violation_show.png') });
 
-  // Tap Fix & Slice -> resolves clipping part & runs background slice!
-  await page.click('#btn-viol-fixslice');
+  // Tap Auto-Fix -> resolves clipping part (Fix & Slice removed in 8d8f7ae) & triggers speculative slice!
+  await page.click('#btn-viol-autofix');
   await page.waitForSelector('#violation-bar', { state: 'hidden', timeout: 5000 });
   await page.waitForTimeout(900);
 

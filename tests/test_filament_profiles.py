@@ -135,6 +135,8 @@ class TestFilamentProfiles(unittest.TestCase):
 
     def test_cli_load_filaments_override_smoke(self):
         """CHK-05 CLI smoke check: verify BambuStudio --load-filaments overrides nozzle temp in sliced G-code."""
+        if os.environ.get("BAM_SKIP_LIVE_CLI") == "1":
+            self.skipTest("BAM_SKIP_LIVE_CLI=1 set; skipping host BambuStudio CLI smoke check")
         if not os.path.isfile(slicer.BINARY):
             self.skipTest("BambuStudio CLI binary not installed on this host")
         from workspace import plate_ops
