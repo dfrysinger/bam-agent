@@ -313,6 +313,9 @@ export class AssemblyView {
     this._pinEnvRT = pmrem.fromScene(envScene, 0.035);
     this._pinEnvMap = this._pinEnvRT.texture;
     pmrem.dispose();
+    if (this.bambuPlate?.setEnvMap) {
+      this.bambuPlate.setEnvMap(this._pinEnvMap);
+    }
 
     // Shared geometries for sleek glossy round-ball map pins (gleaming chrome needle + glossy sphere head + surface crosshair!)
     const needlePts = [

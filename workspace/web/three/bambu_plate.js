@@ -31,9 +31,10 @@ const PLATE_PRESETS = {
     edgeTint: '#a6824d',
     rimColor: 0xa48554,
     underColor: 0x524530,
-    roughness: 0.50,
-    metalness: 0.34,
-    bumpScale: 0.56,
+    roughness: 0.46,            // soft satin powder coat so gentle light reflection reveals the rounded grains
+    metalness: 0.36,
+    normalScale: 0.42,
+    envMapIntensity: 0.38,
     textureKind: 'pei_pebble',
     gridColor: 'rgba(255, 250, 236, 0.032)',
     majorGridColor: 'rgba(255, 250, 236, 0.058)',
@@ -56,7 +57,8 @@ const PLATE_PRESETS = {
     underColor: 0x1e2126,
     roughness: 0.36,
     metalness: 0.14,
-    bumpScale: 0.04,
+    normalScale: 0.06,
+    envMapIntensity: 0.28,
     textureKind: 'smooth_satin',
     gridColor: 'rgba(168, 178, 194, 0.028)',
     majorGridColor: 'rgba(168, 178, 194, 0.050)',
@@ -79,7 +81,8 @@ const PLATE_PRESETS = {
     underColor: 0x202731,
     roughness: 0.78,
     metalness: 0.08,
-    bumpScale: 0.12,
+    normalScale: 0.14,
+    envMapIntensity: 0.12,
     textureKind: 'matte_fine',
     gridColor: 'rgba(176, 214, 232, 0.045)',
     majorGridColor: 'rgba(176, 214, 232, 0.09)',
@@ -100,9 +103,10 @@ const PLATE_PRESETS = {
     edgeTint: '#555c65',
     rimColor: 0x969da8,
     underColor: 0x3b4048,
-    roughness: 0.40,
+    roughness: 0.38,
     metalness: 0.48,
-    bumpScale: 0.20,
+    normalScale: 0.24,
+    envMapIntensity: 0.42,
     textureKind: 'brushed_steel',
     gridColor: 'rgba(236, 240, 248, 0.045)',
     majorGridColor: 'rgba(236, 240, 248, 0.09)',
@@ -117,7 +121,7 @@ const PLATE_PRESETS = {
   },
 };
 
-const _texCache = new Map(); // bedType -> { map, bumpMap }
+const _texCache = new Map(); // bedType -> { map, normalMap }
 
 function normalizeBedType(bedType) {
   const s = String(bedType || '').trim();
@@ -402,10 +406,10 @@ function getPlateTextures(bedType) {
   colCanvas.height = size;
   const ctx = colCanvas.getContext('2d');
 
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = size;
-  bumpCanvas.height = size;
-  const bctx = bumpCanvas.getContext('2d');
+  const normCanvas = document.createElement('canvas');
+  normCanvas.width = size;
+  normCanvas.height = size;
+  const nctx = normCanvas.getContext('2d');
 
   const worldToPxX = (wx) => ((wx - UV_X0) / (UV_X1 - UV_X0)) * size;
   const worldToPxY = (wz) => ((wz - UV_Z0) / (UV_Z1 - UV_Z0)) * size;
@@ -421,36 +425,39 @@ function getPlateTextures(bedType) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
 
-  bctx.fillStyle = '#808080';
-  bctx.fillRect(0, 0, size, size);
+  nctx.fillStyle = 'rgb(128, 128, 255)';
+  nctx.fillRect(0, 0, size, size);
 
-  // 2. High-frequency physical micro-texture (512x512 tile repeated 2x2 for zero visible tiling!)
+  // 2. High-frequency physical micro-texture (512x512 seamless tile repeated 4x4 onto 2048x2048)
   const tileSz = 512;
   const grainCol = document.createElement('canvas');
   grainCol.width = tileSz;
   grainCol.height = tileSz;
   const gctx = grainCol.getContext('2d');
-  const grainBump = document.createElement('canvas');
-  grainBump.width = tileSz;
-  grainBump.height = tileSz;
-  const gbctx = grainBump.getContext('2d');
+  const grainNorm = document.createElement('canvas');
+  grainNorm.width = tileSz;
+  grainNorm.height = tileSz;
+  const gnctx = grainNorm.getContext('2d');
 
   const gImg = gctx.createImageData(tileSz, tileSz);
-  const bImg = gbctx.createImageData(tileSz, tileSz);
+  const nImg = gnctx.createImageData(tileSz, tileSz);
   const gd = gImg.data;
-  const bd = bImg.data;
+  const nd = nImg.data;
+  const heightField = new Float32Array(tileSz * tileSz);
   const rand = mulberry32(key === 'Textured PEI Plate' ? 2026 : (key === 'Engineering Plate' ? 4242 : 9001));
+  let slopeGain = 2.6;
 
   if (preset.textureKind === 'pei_pebble') {
-    // Organic tactile bronze-gold PEI powder-coat pebbles (~0.35mm smooth rounded bumps at full 2048px crispness)
-    // Uses smoothstep-interpolated multi-octave value noise (cell = 3px + 2px + 1px micro-glint) -> zero blocky squares up close!
-    const gA = 170; // ~3.0px smooth pebble cells on 512px tile (4x4 -> ~0.38mm physical pebbles)
-    const gB = 256; // ~2.0px secondary grain
+    // Smooth, large-grained powder-coated PEI domes (~0.40mm rounded pebbles, zero sandpaper grit & zero speckles):
+    // Uniform bronze-gold albedo; texture is revealed organically through smooth tangent-space light reflection!
+    const gA = 160; // ~3.2px smooth primary pebble domes (~0.41mm physical grain)
+    const gB = 224; // ~2.3px gentle organic secondary undulation (breaks grid regularity without grit)
     const fldA = new Float32Array(gA * gA);
     const fldB = new Float32Array(gB * gB);
     for (let i = 0; i < gA * gA; i++) fldA[i] = rand();
     for (let i = 0; i < gB * gB; i++) fldB[i] = rand();
-    const sampleSmooth = (fld, g, x, y) => {
+    // Quintic C2 Hermite smoothstep -> buttery smooth rounded domes with zero grid creases
+    const sampleQuintic = (fld, g, x, y) => {
       const gx = (x * g) / tileSz;
       const gy = (y * g) / tileSz;
       const x0 = Math.floor(gx) % g;
@@ -459,73 +466,105 @@ function getPlateTextures(bedType) {
       const y1 = (y0 + 1) % g;
       let fx = gx - Math.floor(gx);
       let fy = gy - Math.floor(gy);
-      fx = fx * fx * (3 - 2 * fx);
-      fy = fy * fy * (3 - 2 * fy);
+      fx = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+      fy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
       const n00 = fld[y0 * g + x0], n10 = fld[y0 * g + x1];
       const n01 = fld[y1 * g + x0], n11 = fld[y1 * g + x1];
       return (n00 * (1 - fx) + n10 * fx) * (1 - fy) + (n01 * (1 - fx) + n11 * fx) * fy;
     };
+    slopeGain = 1.75;
     for (let y = 0; y < tileSz; y++) {
       for (let x = 0; x < tileSz; x++) {
-        const pA = sampleSmooth(fldA, gA, x, y);
-        const pB = sampleSmooth(fldB, gB, x, y);
-        const micro = rand();
-        const pebble = pA * 0.62 + pB * 0.28 + micro * 0.10;
-        const pore = pebble < 0.30 ? -48 : 0;
-        const glint = pebble > 0.72 ? 52 : (micro > 0.96 ? 34 : 0);
-        const delta = Math.round((pebble - 0.5) * 76) + pore + glint;
+        const pA = sampleQuintic(fldA, gA, x, y);
+        const pB = sampleQuintic(fldB, gB, x, y);
+        const raw = pA * 0.78 + pB * 0.22;
+        // Gently round dome peaks like melted/baked PEI powder coat
+        const dome = raw + 0.10 * Math.sin(raw * Math.PI);
+        heightField[y * tileSz + x] = dome;
+        // Pure uniform bronze-gold albedo (no speckles, no noisy grit — soft light reflection shows the grain!)
+        const delta = Math.round((raw - 0.5) * 8);
         const i = (y * tileSz + x) * 4;
-        // Rich warm bronze-gold pebble tone matching darker TL/BR PEI reference (#b9955f)
-        gd[i]     = Math.max(0, Math.min(255, 184 + delta));
-        gd[i + 1] = Math.max(0, Math.min(255, 148 + Math.round(delta * 0.86)));
-        gd[i + 2] = Math.max(0, Math.min(255,  94 + Math.round(delta * 0.68)));
-        gd[i + 3] = 132;
-
-        const bv = Math.max(0, Math.min(255, Math.round(128 + (pebble - 0.5) * 240 + pore * 0.85 + glint * 0.85)));
-        bd[i] = bd[i + 1] = bd[i + 2] = bv;
-        bd[i + 3] = 255;
+        gd[i]     = Math.max(0, Math.min(255, 183 + delta));
+        gd[i + 1] = Math.max(0, Math.min(255, 147 + Math.round(delta * 0.85)));
+        gd[i + 2] = Math.max(0, Math.min(255,  93 + Math.round(delta * 0.65)));
+        gd[i + 3] = 16;
       }
     }
   } else if (preset.textureKind === 'brushed_steel') {
     const rowBias = new Float32Array(tileSz);
     for (let y = 0; y < tileSz; y++) rowBias[y] = (rand() - 0.5) * 22;
+    slopeGain = 1.8;
     for (let y = 0; y < tileSz; y++) {
       let streak = rowBias[y];
       for (let x = 0; x < tileSz; x++) {
         streak = streak * 0.92 + (rand() - 0.5) * 10;
+        heightField[y * tileSz + x] = 0.5 + streak * 0.025;
         const i = (y * tileSz + x) * 4;
         const v = Math.max(0, Math.min(255, Math.round(128 + streak)));
         gd[i] = gd[i + 1] = gd[i + 2] = v;
-        gd[i + 3] = 34;
-        const bv = Math.max(0, Math.min(255, Math.round(128 + streak * 3.0)));
-        bd[i] = bd[i + 1] = bd[i + 2] = bv;
-        bd[i + 3] = 255;
+        gd[i + 3] = 30;
       }
     }
   } else {
-    const amp = preset.textureKind === 'matte_fine' ? 16 : 9;
-    for (let i = 0; i < tileSz * tileSz * 4; i += 4) {
-      const n = (rand() - 0.5) * amp;
-      const v = Math.max(0, Math.min(255, Math.round(128 + n)));
-      gd[i] = gd[i + 1] = gd[i + 2] = v;
-      gd[i + 3] = 22;
-      const bv = Math.max(0, Math.min(255, Math.round(128 + n * 3.2)));
-      bd[i] = bd[i + 1] = bd[i + 2] = bv;
-      bd[i + 3] = 255;
+    const amp = preset.textureKind === 'matte_fine' ? 14 : 7;
+    slopeGain = preset.textureKind === 'matte_fine' ? 1.4 : 0.8;
+    for (let y = 0; y < tileSz; y++) {
+      for (let x = 0; x < tileSz; x++) {
+        const n = (rand() - 0.5) * amp;
+        heightField[y * tileSz + x] = 0.5 + n * 0.015;
+        const i = (y * tileSz + x) * 4;
+        const v = Math.max(0, Math.min(255, Math.round(128 + n)));
+        gd[i] = gd[i + 1] = gd[i + 2] = v;
+        gd[i + 3] = 18;
+      }
     }
   }
+
+  // Convert floating-point heightfield directly into a smooth tangent-space normal map (zero 8-bit bump stair-stepping!)
+  const mask = tileSz - 1;
+  for (let y = 0; y < tileSz; y++) {
+    const ym = ((y - 1) & mask) * tileSz;
+    const y0 = y * tileSz;
+    const yp = ((y + 1) & mask) * tileSz;
+    for (let x = 0; x < tileSz; x++) {
+      const xm = (x - 1) & mask;
+      const xp = (x + 1) & mask;
+      // 3x3 Sobel gradient for ultra-smooth isotropic pebble normals
+      const dx = (
+        (heightField[ym + xp] + 2 * heightField[y0 + xp] + heightField[yp + xp]) -
+        (heightField[ym + xm] + 2 * heightField[y0 + xm] + heightField[yp + xm])
+      ) * 0.25;
+      const dy = (
+        (heightField[yp + xm] + 2 * heightField[yp + x] + heightField[yp + xp]) -
+        (heightField[ym + xm] + 2 * heightField[ym + x] + heightField[ym + xp])
+      ) * 0.25;
+      let nx = -dx * slopeGain;
+      let ny =  dy * slopeGain; // +V in UV corresponds to -y in canvas coordinates
+      let nz = 1.0;
+      const invLen = 1.0 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+      const i = (y0 + x) * 4;
+      nd[i]     = Math.round((nx * 0.5 + 0.5) * 255);
+      nd[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nd[i + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nd[i + 3] = 255;
+    }
+  }
+
   gctx.putImageData(gImg, 0, 0);
-  gbctx.putImageData(bImg, 0, 0);
+  gnctx.putImageData(nImg, 0, 0);
 
   const colPat = ctx.createPattern(grainCol, 'repeat');
   if (colPat) {
     ctx.fillStyle = colPat;
     ctx.fillRect(0, 0, size, size);
   }
-  const bumpPat = bctx.createPattern(grainBump, 'repeat');
-  if (bumpPat) {
-    bctx.fillStyle = bumpPat;
-    bctx.fillRect(0, 0, size, size);
+  const normPat = nctx.createPattern(grainNorm, 'repeat');
+  if (normPat) {
+    nctx.fillStyle = normPat;
+    nctx.fillRect(0, 0, size, size);
   }
 
   // 3. Ultra-subtle 256×256 coordinate grid & optional accent perimeter (clean surface, no center logo)
@@ -644,13 +683,14 @@ function getPlateTextures(bedType) {
   map.wrapT = THREE.ClampToEdgeWrapping;
   map.needsUpdate = true;
 
-  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
-  bumpMap.anisotropy = 4;
-  bumpMap.wrapS = THREE.ClampToEdgeWrapping;
-  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
-  bumpMap.needsUpdate = true;
+  const normalMap = new THREE.CanvasTexture(normCanvas);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.anisotropy = 8;
+  normalMap.wrapS = THREE.ClampToEdgeWrapping;
+  normalMap.wrapT = THREE.ClampToEdgeWrapping;
+  normalMap.needsUpdate = true;
 
-  const entry = { map, bumpMap };
+  const entry = { map, normalMap };
   _texCache.set(key, entry);
   return entry;
 }
@@ -678,9 +718,10 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
 
   const topMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.48,
-    metalness: 0.36,
-    bumpScale: 0.32,
+    roughness: 0.34,
+    metalness: 0.42,
+    normalScale: new THREE.Vector2(0.52, 0.52),
+    envMapIntensity: 0.55,
     side: THREE.FrontSide,
     transparent: true,
     opacity: 1.0,
@@ -789,10 +830,11 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     const preset = PLATE_PRESETS[key];
     const tex = getPlateTextures(key);
     topMat.map = tex.map;
-    topMat.bumpMap = tex.bumpMap;
-    topMat.bumpScale = preset.bumpScale;
+    topMat.normalMap = tex.normalMap;
+    topMat.normalScale.set(preset.normalScale ?? 0.35, preset.normalScale ?? 0.35);
     topMat.roughness = preset.roughness;
     topMat.metalness = preset.metalness;
+    topMat.envMapIntensity = preset.envMapIntensity ?? 0.35;
     topMat.needsUpdate = true;
     rimMat.color.setHex(preset.rimColor);
     underMat.color.setHex(preset.underColor);
@@ -829,6 +871,13 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     return { belowT, solidOp };
   }
 
+  function setEnvMap(envMap) {
+    topMat.envMap = envMap || null;
+    rimMat.envMap = envMap || null;
+    topMat.needsUpdate = true;
+    rimMat.needsUpdate = true;
+  }
+
   function setBackdrop(backdropName) {
     innerMat.color.setHex(backdropName === 'light' ? 0x4a5568 : 0x8ea0ba);
   }
@@ -854,6 +903,7 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     getBedType: () => currentBedType,
     getSolidOpacity: () => lastSolidOp,
     updateForCamera,
+    setEnvMap,
     setBackdrop,
     dispose,
   };
