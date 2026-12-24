@@ -1382,6 +1382,35 @@ class PlateTransformAndPinTests(unittest.TestCase):
             )
         )
 
+    def test_extract_mesh_model_filaments_includes_painted_colors(self):
+        mesh = {
+            "filament_colours": ["#FFFFFF", "#000000"],
+            "filament_types": ["PLA", "PLA"],
+            "filament_settings_id": ["Generic PLA - aux off", "Generic PLA - black"],
+        }
+        # 1. Explicit paint_extruders (from assembly.load)
+        parts_ext = [{
+            "id": "p1_3_1",
+            "extruder": 1,
+            "material": "PLA",
+            "color_hex": "#FFFFFF",
+            "filament": "Generic PLA - aux off",
+            "paint_colors": ["#FFFFFF", "#000000"],
+            "paint_extruders": [1, 2],
+            "hidden": False,
+            "parked": False,
+        }]
+        fils = server.WorkspaceHub._extract_mesh_model_filaments(mesh, parts_ext)
+        self.assertEqual([f["extruder"] for f in fils], [1, 2])
+        self.assertEqual([f["hex"] for f in fils], ["#FFFFFF", "#000000"])
+        self.assertEqual(fils[1]["name"], "Generic PLA - black")
+
+        # 2. Fallback when only paint_colors is present (legacy/cached mesh)
+        parts_col = [{k: v for k, v in parts_ext[0].items() if k != "paint_extruders"}]
+        fils2 = server.WorkspaceHub._extract_mesh_model_filaments(mesh, parts_col)
+        self.assertEqual([f["extruder"] for f in fils2], [1, 2])
+        self.assertEqual([f["hex"] for f in fils2], ["#FFFFFF", "#000000"])
+
 
 if __name__ == "__main__":
     unittest.main()

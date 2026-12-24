@@ -41,6 +41,7 @@ export function createPrintUI(ctx) {
   let editState = { material: 'ALL', profile_id: '', profile_name: '', color_hex: '#5A6578', name: '', is_rfid: false, search: '' };
   let profilesCache = [];
   let printCtx = null;
+  const ctxCacheByPlate = new Map(); // plateId -> last PrintContext (instant 0ms open on revisit!)
   let breakdownOpen = false;
   let featureMode = 'time'; // 'time' | 'weight'
   let warningsOpen = false;
@@ -430,10 +431,10 @@ export function createPrintUI(ctx) {
     subView = 'main';
     openAmsDropdownKey = null;
     openOptPop = null;
-    // Never render a previous plate's retained Print context while fetching the newly active plate!
+    // Reuse cached context for the active plate so Print Dialog renders on frame 1 (0ms) while refreshing quietly!
     const curPlateId = getState()?.active_plate_id || null;
     if (!printCtx || printCtx.plate?.id !== curPlateId) {
-      printCtx = null;
+      printCtx = (curPlateId && ctxCacheByPlate.get(curPlateId)) || null;
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
@@ -496,6 +497,9 @@ export function createPrintUI(ctx) {
   let pendingRetryTimer = null;
   function applyPrintContext(data, printerId = null) {
     printCtx = data;
+    if (data?.plate?.id) {
+      ctxCacheByPlate.set(data.plate.id, data);
+    }
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
     const needsQuickRetry = Boolean(
       data?.status?.status_pending || data?.status?.status_refreshing || data?.summary_pending

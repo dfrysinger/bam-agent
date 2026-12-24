@@ -578,6 +578,7 @@ def _load_3mf(path, plate_num=None):
             pcol_tail = b""
             has_vertex_colors = False
             paint_colors = None
+            paint_extruders = None
             if paint_exts is not None and len(paint_exts) == n_tris and fil_rgb_bytes:
                 def_rgb = _hex_to_rgb_bytes(hx)
                 lut_bytes = [def_rgb] * 256
@@ -589,18 +590,27 @@ def _load_3mf(path, plate_num=None):
                 used_exts = set(paint_exts.tobytes())
                 used_hex = []
                 seen_hex = set()
+                resolved_exts = []
+                seen_ext_nums = set()
                 for ue in sorted(used_exts):
                     uh = lut_hex[ue]
                     if uh not in seen_hex:
                         seen_hex.add(uh)
                         used_hex.append(uh)
+                    ext_num = int(ue) if ue > 0 else int(extruder or 1)
+                    if ext_num not in seen_ext_nums:
+                        seen_ext_nums.add(ext_num)
+                        resolved_exts.append(ext_num)
                 if len(used_hex) > 1:
                     tri_rgb = b"".join(map(lut_bytes.__getitem__, paint_exts))
                     pcol_tail = b"PCOL" + struct.pack("<I", n_tris) + tri_rgb
                     has_vertex_colors = True
                     paint_colors = used_hex
+                    paint_extruders = sorted(resolved_exts)
                 elif len(used_hex) == 1:
                     hx = used_hex[0]
+                    if resolved_exts:
+                        paint_extruders = sorted(resolved_exts)
 
             cx = round((bbox[0] + bbox[3]) / 2.0, 3)
             cy = round((bbox[1] + bbox[4]) / 2.0, 3)
@@ -628,6 +638,8 @@ def _load_3mf(path, plate_num=None):
             if has_vertex_colors:
                 part_rec["has_vertex_colors"] = True
                 part_rec["paint_colors"] = paint_colors
+            if paint_extruders:
+                part_rec["paint_extruders"] = paint_extruders
             parts.append(part_rec)
             # Pack binary payload: [uint32 n_verts][uint32 n_indices][float32...][uint32...][optional PCOL tail]
             header = struct.pack("<II", len(t_verts) // 3, len(idxs))

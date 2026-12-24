@@ -3464,14 +3464,21 @@ class WorkspaceHub:
         return paths if any_custom else []
 
     def _snapshot_source_for_slice_locked(self, src_path, print_sig):
-        """Copy mutable working.3mf to a content-keyed immutable snapshot under self.lock so edits never race CLI slicing."""
+        """Snapshot mutable working.3mf to a content-keyed immutable path so edits never race CLI slicing.
+
+        Uses zero-copy hardlink (`os.link`) when on the same filesystem (~0.05ms vs copying 56 MB under self.lock;
+        safe because working.3mf is always replaced atomically via os.replace), falling back to shutil.copy2.
+        """
         snap_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "src_snaps")
         os.makedirs(snap_dir, exist_ok=True)
         digest = hashlib.sha256(("%s|%s" % (os.path.abspath(src_path), print_sig or "")).encode("utf-8")).hexdigest()[:24]
         snap_path = os.path.join(snap_dir, "snap_%s.3mf" % digest)
         if not os.path.isfile(snap_path):
             tmp_snap = snap_path + "." + uuid.uuid4().hex[:6] + ".tmp"
-            shutil.copy2(src_path, tmp_snap)
+            try:
+                os.link(src_path, tmp_snap)
+            except OSError:
+                shutil.copy2(src_path, tmp_snap)
             os.replace(tmp_snap, snap_path)
         return snap_path
 
@@ -3675,30 +3682,84 @@ class WorkspaceHub:
                         self._capture_active_plate_view_locked()
             return True
 
-    def _derive_canonical_mapping(self, pl, parts, printer_id, status=None):
+    @staticmethod
+    def _extract_mesh_model_filaments(mesh, parts):
+        """Extract all active 1-based model filaments from plate parts, including multi-color vertex-painted extruders."""
+        m = mesh or {}
+        fil_cols = list(m.get("filament_colours") or ())
+        fil_types = list(m.get("filament_types") or ())
+        fil_ids = list(m.get("filament_settings_id") or ())
+
+        def _norm_hex(v):
+            s = str(v or "").strip().upper()
+            if not s:
+                return ""
+            if not s.startswith("#"):
+                s = "#" + s
+            return s[:7] if len(s) >= 7 else s
+
+        norm_fil_cols = [_norm_hex(c) for c in fil_cols]
+        seen_ext = {}
+
+        def _add_ext(ext_num, fallback_part, fallback_hex=None):
+            ext = max(1, int(ext_num or 1))
+            if ext in seen_ext:
+                return
+            idx = ext - 1
+            hx = (norm_fil_cols[idx] if idx < len(norm_fil_cols) and norm_fil_cols[idx] else "") or _norm_hex(fallback_hex) or _norm_hex(fallback_part.get("color_hex")) or "#888888"
+            mat = (str(fil_types[idx]).strip() if idx < len(fil_types) and fil_types[idx] else "") or str(fallback_part.get("material") or "PLA")
+            nm = (str(fil_ids[idx]).strip() if idx < len(fil_ids) and fil_ids[idx] else "") or str(fallback_part.get("filament") or mat or ("Color %d" % ext))
+            seen_ext[ext] = {
+                "slot_key": "fil_%d" % ext,
+                "filament_id": ext,
+                "extruder": ext,
+                "model_idx": idx,
+                "name": nm,
+                "material": mat,
+                "hex": hx,
+                "total_g": 0.0,
+            }
+
+        for p in (parts or ()):
+            if p.get("hidden") or p.get("parked"):
+                continue
+            base_ext = int(p.get("extruder") or 1)
+            paint_exts = p.get("paint_extruders")
+            if isinstance(paint_exts, (list, tuple)) and paint_exts:
+                for pe in paint_exts:
+                    _add_ext(pe, p)
+                continue
+            _add_ext(base_ext, p)
+            paint_cols = p.get("paint_colors")
+            if isinstance(paint_cols, (list, tuple)) and len(paint_cols) > 1:
+                for pc in paint_cols:
+                    nh = _norm_hex(pc)
+                    if not nh:
+                        continue
+                    # Match painted hex to its 1-based project filament slot (skip already-added base slot if same color)
+                    matched_idx = None
+                    for ci, fc in enumerate(norm_fil_cols, 1):
+                        if fc == nh and ci not in seen_ext:
+                            matched_idx = ci
+                            break
+                    if matched_idx is not None:
+                        _add_ext(matched_idx, p, fallback_hex=nh)
+                    elif not any(v["hex"] == nh for v in seen_ext.values()):
+                        next_ext = max(seen_ext.keys(), default=0) + 1
+                        _add_ext(next_ext, p, fallback_hex=nh)
+
+        return [seen_ext[k] for k in sorted(seen_ext.keys())]
+
+    def _derive_canonical_mapping(self, pl, parts, printer_id, status=None, mesh=None):
         """Derive the exact same AMS auto-matched mapping as Print Drawer (non-blocking cached status)."""
         if status is None:
             pr = self.printer_mgr.get(printer_id)
             status = self.printer_mgr.get_status_cached(pr)
         with self.lock:
             picks = dict(self._manual_ams_picks.get(pl["id"] if pl else "") or {})
-        seen_ext = {}
-        for p in parts:
-            if p.get("hidden") or p.get("parked"):
-                continue
-            ext = int(p.get("extruder") or 1)
-            if ext not in seen_ext:
-                seen_ext[ext] = {
-                    "slot_key": "fil_%d" % ext,
-                    "filament_id": ext,
-                    "extruder": ext,
-                    "model_idx": ext - 1,
-                    "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
-                    "material": p.get("material") or "PLA",
-                    "hex": p.get("color_hex") or "#888888",
-                    "total_g": 0.0,
-                }
-        model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
+            if mesh is None and pl is not None:
+                mesh = pl.get("_loaded_mesh") or (self.print_loaded_mesh if self.state.get("active_plate_id") == pl.get("id") else None)
+        model_fils = self._extract_mesh_model_filaments(mesh, parts)
         matched = filaments.auto_match_filaments(model_fils, status.get("trays") or [], manual_picks=picks)
         ams_off = bool(status.get("connected") and not status.get("ams_online"))
         out = []
@@ -3736,8 +3797,6 @@ class WorkspaceHub:
             pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
-            if sess and sess.is_dirty():
-                sess.flush_to_disk(wait=True)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
             bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
             print_sig = self._slice_source_sig_locked(f)
@@ -3747,7 +3806,7 @@ class WorkspaceHub:
             mesh = pl.get("_loaded_mesh") or (self.print_loaded_mesh if self.state.get("active_plate_id") == pl_id else None)
             parts = (mesh or {}).get("parts") or []
             client_mapping = body.get("mapping") or []
-        mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id)
+        mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id, mesh=mesh)
         prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
         skey = print_pipeline.build_slice_key(print_sig, pn, bed_type, timelapse, skip_objs, prof_paths)
         req = {
@@ -3840,14 +3899,16 @@ class WorkspaceHub:
                                 self._summarizing_keys.discard(sk)
                     threading.Thread(target=_bg_summarize, daemon=True).start()
 
+        has_embedded_est = bool(pl and (pl.get("has_gcode") or pl.get("prediction_s") is not None))
         pre_est = (
             {"estimated": False, "time_s": cached_sum.get("time_s"), "total_g": cached_sum.get("total_g"), "swaps": cached_sum.get("swaps")}
             if cached_sum is not None
-            else (slice_summary.pre_slice_estimate(f, pn) if f else {"estimated": True, "time_s": None, "total_g": None, "swaps": None})
+            else (slice_summary.pre_slice_estimate(f, pn) if (f and has_embedded_est) else {"estimated": True, "time_s": None, "total_g": None, "swaps": None})
         )
 
         # Derive model filaments from slice summary, fast G-code header (so large slices never
-        # briefly hide support-interface filaments while _bg_summarize runs), or loaded plate mesh.
+        # briefly hide support-interface filaments while _bg_summarize runs), or loaded plate mesh
+        # (including multi-color vertex-painted extruders!).
         if cached_sum and cached_sum.get("by_filament"):
             model_fils = cached_sum["by_filament"]
         else:
@@ -3857,23 +3918,7 @@ class WorkspaceHub:
             if fast_fils:
                 model_fils = fast_fils
             else:
-                seen_ext = {}
-                for p in parts:
-                    if p.get("hidden") or p.get("parked"):
-                        continue
-                    ext = int(p.get("extruder") or 1)
-                    if ext not in seen_ext:
-                        seen_ext[ext] = {
-                            "slot_key": "fil_%d" % ext,
-                            "filament_id": ext,
-                            "extruder": ext,
-                            "model_idx": ext - 1,
-                            "name": p.get("filament") or p.get("material") or ("Color %d" % ext),
-                            "material": p.get("material") or "PLA",
-                            "hex": p.get("color_hex") or "#888888",
-                            "total_g": 0.0,
-                        }
-                model_fils = [seen_ext[k] for k in sorted(seen_ext.keys())]
+                model_fils = self._extract_mesh_model_filaments(mesh, parts)
 
         mappings = filaments.auto_match_filaments(model_fils, status["trays"], manual_picks=picks)
         mats = [m["model_material"] for m in mappings]
