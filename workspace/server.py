@@ -2072,10 +2072,15 @@ class WorkspaceHub:
                 rep = pl.get("_lint_report")
                 out_pid = pl["id"]
             else:
+                pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
                 p = self.parsed_slice
                 rep = self.lint_report
                 out_pid = self.state.get("active_plate_id")
-        return slice_stream.build_slice_meta(p, rep=rep, plate_id=out_pid)
+            pt_info = self._prime_tower_for_plate_locked(pl) if pl else None
+        meta = slice_stream.build_slice_meta(p, rep=rep, plate_id=out_pid)
+        if meta is not None and pt_info is not None:
+            meta["prime_tower"] = pt_info
+        return meta
 
     def slice_layer_payload(self, layer_num, include_support=False):
         with self.lock:
@@ -2292,7 +2297,16 @@ class WorkspaceHub:
         if bed_mm is None:
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-        return layout.compute_prime_tower(parts, cfg=pt_cfg, plate_num=pn, bed_mm=bed_mm)
+        # Snap to ground-truth sliced Prime Tower geometry whenever a valid parsed slice exists for this plate!
+        sliced_tower = None
+        parsed = (pl.get("_parsed_slice") if pl else None)
+        if parsed is None and pl and pl.get("id") == self.state.get("active_plate_id"):
+            parsed = self.parsed_slice
+        if parsed is not None:
+            sliced_tower = layout.extract_sliced_prime_tower(parsed)
+        return layout.compute_prime_tower(
+            parts, cfg=pt_cfg, plate_num=pn, bed_mm=bed_mm, sliced_tower=sliced_tower,
+        )
 
     def print_meta(self, plate_id=None):
         with self.lock:

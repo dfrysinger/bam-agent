@@ -2336,9 +2336,9 @@ export class AssemblyView {
     const h = Math.max(2.0, Number(ptInfo.height_mm || 10.0));
     const tx = (x0 + x1) * 0.5 - cx;
     const tz = -((y0 + y1) * 0.5 - cy);
+    const rotRad = THREE.MathUtils.degToRad(Number(ptInfo.rotation_deg || 0));
 
-    // Translucent 3D prime tower prism + crisp wireframe edges
-    const bodyGeo = new THREE.BoxGeometry(w, h, d);
+    // Shared translucent materials across all tiers (supports stepped/tapered sliced towers!)
     const fillMat = new THREE.MeshStandardMaterial({
       color: 0x6ea8f0,
       transparent: true,
@@ -2348,29 +2348,50 @@ export class AssemblyView {
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const bodyMesh = new THREE.Mesh(bodyGeo, fillMat);
-    bodyMesh.position.set(tx, h * 0.5 + 0.02, tz);
-    bodyMesh.renderOrder = 220;
-
     const edgeMat = new THREE.LineBasicMaterial({
       color: 0xa9ceff,
       transparent: true,
       opacity: 0.84,
     });
-    const bodyEdges = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), edgeMat);
-    bodyEdges.position.copy(bodyMesh.position);
-    bodyEdges.renderOrder = 221;
-    this.primeTowerGroup.add(bodyMesh, bodyEdges);
+    const bandMat = new THREE.LineBasicMaterial({
+      color: 0xa9ceff, transparent: true, opacity: 0.34,
+    });
 
-    // Subtle horizontal layer-band rings along the prism so it reads instantly as a prime tower
+    const tiers = (Array.isArray(ptInfo.tiers) && ptInfo.tiers.length > 0)
+      ? ptInfo.tiers
+      : [{ z0: 0, z1: h, rect_mm: [x0, y0, x1, y1] }];
+    const towerContainer = new THREE.Group();
+    towerContainer.position.set(tx, 0, tz);
+    if (Math.abs(rotRad) > 1e-4) towerContainer.rotation.y = rotRad;
+
+    const bandVerts = [];
     const bandCount = Math.min(8, Math.max(1, Math.floor(h / 4.0)));
-    if (bandCount >= 1) {
-      const bandVerts = [];
-      const hw = w * 0.5;
-      const hd = d * 0.5;
+    for (const tier of tiers) {
+      const tr = Array.isArray(tier.rect_mm) && tier.rect_mm.length >= 4 ? tier.rect_mm.map(Number) : [x0, y0, x1, y1];
+      const tw = Math.max(2.0, tr[2] - tr[0]);
+      const td = Math.max(2.0, tr[3] - tr[1]);
+      const tz0 = Math.max(0.0, Number(tier.z0 || 0));
+      const tz1 = Math.max(tz0 + 0.4, Number(tier.z1 || h));
+      const th = tz1 - tz0;
+      const lx = ((tr[0] + tr[2]) * 0.5 - cx) - tx;
+      const lz = (-((tr[1] + tr[3]) * 0.5 - cy)) - tz;
+
+      const bodyGeo = new THREE.BoxGeometry(tw, th, td);
+      const bodyMesh = new THREE.Mesh(bodyGeo, fillMat);
+      bodyMesh.position.set(lx, tz0 + th * 0.5 + 0.02, lz);
+      bodyMesh.renderOrder = 220;
+      const bodyEdges = new THREE.LineSegments(new THREE.EdgesGeometry(bodyGeo), edgeMat);
+      bodyEdges.position.copy(bodyMesh.position);
+      bodyEdges.renderOrder = 221;
+      towerContainer.add(bodyMesh, bodyEdges);
+
+      // Horizontal layer-band rings falling inside this tier
+      const hw = tw * 0.5;
+      const hd = td * 0.5;
       for (let bi = 1; bi <= bandCount; bi++) {
         const y = (h * bi) / (bandCount + 1) + 0.02;
-        const bx0 = tx - hw, bx1 = tx + hw, bz0 = tz - hd, bz1 = tz + hd;
+        if (y <= tz0 + 0.25 || y >= tz1 - 0.25) continue;
+        const bx0 = lx - hw, bx1 = lx + hw, bz0 = lz - hd, bz1 = lz + hd;
         bandVerts.push(
           bx0, y, bz0,  bx1, y, bz0,
           bx1, y, bz0,  bx1, y, bz1,
@@ -2378,13 +2399,13 @@ export class AssemblyView {
           bx0, y, bz1,  bx0, y, bz0,
         );
       }
+    }
+    if (bandVerts.length > 0) {
       const bGeo = new THREE.BufferGeometry();
       bGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bandVerts), 3));
-      const bLines = new THREE.LineSegments(bGeo, new THREE.LineBasicMaterial({
-        color: 0xa9ceff, transparent: true, opacity: 0.34,
-      }));
+      const bLines = new THREE.LineSegments(bGeo, bandMat);
       bLines.renderOrder = 221;
-      this.primeTowerGroup.add(bLines);
+      towerContainer.add(bLines);
     }
 
     // Brim footprint pad & perimeter on the build plate
@@ -2393,23 +2414,23 @@ export class AssemblyView {
       : [x0, y0, x1, y1];
     const bw = Math.max(w, br[2] - br[0]);
     const bd = Math.max(d, br[3] - br[1]);
-    const btx = (br[0] + br[2]) * 0.5 - cx;
-    const btz = -((br[1] + br[3]) * 0.5 - cy);
+    const blx = ((br[0] + br[2]) * 0.5 - cx) - tx;
+    const blz = (-((br[1] + br[3]) * 0.5 - cy)) - tz;
     const brimFillMat = new THREE.MeshBasicMaterial({
       color: 0x6ea8f0, transparent: true, opacity: 0.11, side: THREE.DoubleSide, depthWrite: false,
     });
     const brimFill = new THREE.Mesh(new THREE.PlaneGeometry(bw, bd), brimFillMat);
     brimFill.rotation.x = -Math.PI / 2;
-    brimFill.position.set(btx, -0.01, btz);
+    brimFill.position.set(blx, -0.01, blz);
     brimFill.renderOrder = 210;
 
     const bhW = bw * 0.5;
     const bhD = bd * 0.5;
     const brVerts = new Float32Array([
-      btx - bhW, 0.03, btz - bhD,  btx + bhW, 0.03, btz - bhD,
-      btx + bhW, 0.03, btz - bhD,  btx + bhW, 0.03, btz + bhD,
-      btx + bhW, 0.03, btz + bhD,  btx - bhW, 0.03, btz + bhD,
-      btx - bhW, 0.03, btz + bhD,  btx - bhW, 0.03, btz - bhD,
+      blx - bhW, 0.03, blz - bhD,  blx + bhW, 0.03, blz - bhD,
+      blx + bhW, 0.03, blz - bhD,  blx + bhW, 0.03, blz + bhD,
+      blx + bhW, 0.03, blz + bhD,  blx - bhW, 0.03, blz + bhD,
+      blx - bhW, 0.03, blz + bhD,  blx - bhW, 0.03, blz - bhD,
     ]);
     const brGeo = new THREE.BufferGeometry();
     brGeo.setAttribute('position', new THREE.BufferAttribute(brVerts, 3));
@@ -2418,7 +2439,8 @@ export class AssemblyView {
     });
     const brimEdge = new THREE.LineSegments(brGeo, brimEdgeMat);
     brimEdge.renderOrder = 211;
-    this.primeTowerGroup.add(brimFill, brimEdge);
+    towerContainer.add(brimFill, brimEdge);
+    this.primeTowerGroup.add(towerContainer);
 
     this._ptFillMat = fillMat;
     this._ptEdgeMat = edgeMat;

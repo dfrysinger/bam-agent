@@ -1243,14 +1243,7 @@ class PlateWorkingSession:
     def get_prime_tower_cfg(self):
         try:
             _, _, _, _, cfg = self._read_xml_state()
-            return {
-                "enable_prime_tower": cfg.get("enable_prime_tower"),
-                "wipe_tower_x": cfg.get("wipe_tower_x"),
-                "wipe_tower_y": cfg.get("wipe_tower_y"),
-                "prime_tower_width": cfg.get("prime_tower_width"),
-                "prime_tower_brim_width": cfg.get("prime_tower_brim_width"),
-                "prime_volume": cfg.get("prime_volume"),
-            }
+            return layout.extract_prime_tower_cfg(cfg)
         except (OSError, zipfile.BadZipFile, ValueError, KeyError, ET.ParseError):
             return {}
 

@@ -8,6 +8,8 @@ resolution, avoiding the printer's filament-cutter exclusion zone (default P1S
 import math
 from PIL import Image, ImageDraw, ImageFilter
 
+from gcode_inspect.parser import SEG_FEAT, SEG_X0, SEG_X1, SEG_Y0, SEG_Y1
+
 DEFAULT_BED_MM = (256.0, 256.0)
 DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
 DEFAULT_PRIME_TOWER_XY = (15.0, 220.0)       # BambuStudio CLI default P1S/X1C wipe_tower_x/y when unset
@@ -15,9 +17,51 @@ DEFAULT_PRIME_TOWER_WIDTH_MM = 35.0
 DEFAULT_PRIME_TOWER_DEPTH_MM = 26.0
 DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM = 20.0
 DEFAULT_PRIME_TOWER_BRIM_MM = 3.0
+DEFAULT_PRIME_TOWER_RIB_WIDTH_MM = 8.0
+DEFAULT_PRIME_TOWER_INFILL_GAP_PCT = 150.0
+DEFAULT_PRIME_VOLUME_MM3 = 30.0
+SAVING_PRIME_VOLUME_MM3 = 15.0
+WIPE_TOWER_MARGIN_MM = 2.0
+WRAPPING_WIPE_TOWER_DEPTH_MM = 30.0
 GRID_RES_MM = 0.5
 DEFAULT_MARGIN_MM = 2.0
 BRIM_EXTRA_MM = 5.0
+
+PRIME_TOWER_CFG_KEYS = (
+    "enable_prime_tower",
+    "wipe_tower_x",
+    "wipe_tower_y",
+    "default_wipe_tower_pos",
+    "wipe_tower_rotation_angle",
+    "prime_tower_width",
+    "prime_tower_brim_width",
+    "prime_volume",
+    "filament_prime_volume",
+    "prime_volume_mode",
+    "prime_tower_rib_wall",
+    "prime_tower_rib_width",
+    "prime_tower_extra_rib_length",
+    "prime_tower_infill_gap",
+    "layer_height",
+    "timelapse_type",
+    "enable_wrapping_detection",
+    "wipe_tower_no_sparse_layers",
+)
+
+# Exact BambuStudio WipeTower::min_depth_per_height piecewise-linear stability table
+_MIN_DEPTH_PER_HEIGHT = (
+    (5.0, 5.0),
+    (100.0, 20.0),
+    (250.0, 40.0),
+    (350.0, 60.0),
+)
+
+
+def extract_prime_tower_cfg(cfg):
+    """Extract canonical BambuStudio prime-tower configuration keys from a project config dict."""
+    if not isinstance(cfg, dict):
+        return {}
+    return {k: cfg.get(k) for k in PRIME_TOWER_CFG_KEYS if cfg.get(k) is not None}
 
 
 def _parse_bool_cfg(val, default=True):
@@ -35,6 +79,20 @@ def _parse_bool_cfg(val, default=True):
     return bool(default)
 
 
+def _parse_float_val(val, default=None):
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if s.endswith("%"):
+        s = s[:-1].strip()
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return default
+
+
 def _pick_plate_float(val, plate_num, default=None):
     if val is None:
         return default
@@ -44,34 +102,231 @@ def _pick_plate_float(val, plate_num, default=None):
             return default
         idx = max(0, int(plate_num or 1) - 1)
         raw = val[idx] if idx < len(val) else val[0]
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
+    return _parse_float_val(raw, default)
+
+
+def _max_cfg_float(val, default=None):
+    if val is None:
         return default
+    vals = val if isinstance(val, (list, tuple)) else [val]
+    nums = []
+    for item in vals:
+        f = _parse_float_val(item, None)
+        if f is not None and math.isfinite(f):
+            nums.append(f)
+    return max(nums) if nums else default
 
 
-def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
+def _parse_default_tower_pos(val, bw, bh):
+    """Parse BambuStudio `default_wipe_tower_pos` (normalized 0..1 pair like '1,0' or [0.9, 0.9])."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        toks = [t.strip() for t in val.replace("x", ",").split(",") if t.strip()]
+    elif isinstance(val, (list, tuple)):
+        toks = list(val)
+    else:
+        return None
+    if len(toks) < 2:
+        return None
+    nx = _parse_float_val(toks[0], None)
+    ny = _parse_float_val(toks[1], None)
+    if nx is None or ny is None:
+        return None
+    if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+        return (nx * bw, ny * bh)
+    return (nx, ny)
+
+
+def _prime_tower_limit_depth_by_height(max_height):
+    """Port of BambuStudio WipeTower::get_limit_depth_by_height()."""
+    h = max(0.0, float(max_height or 0.0))
+    if h <= _MIN_DEPTH_PER_HEIGHT[0][0]:
+        return _MIN_DEPTH_PER_HEIGHT[0][1]
+    for i in range(len(_MIN_DEPTH_PER_HEIGHT) - 1):
+        h0, d0 = _MIN_DEPTH_PER_HEIGHT[i]
+        h1, d1 = _MIN_DEPTH_PER_HEIGHT[i + 1]
+        if h <= h1:
+            t = (h - h0) / max(1e-6, h1 - h0)
+            return d0 + t * (d1 - d0)
+    return _MIN_DEPTH_PER_HEIGHT[-1][1]
+
+
+def _prime_tower_auto_brim_by_height(max_height):
+    """Port of BambuStudio WipeTower::get_auto_brim_by_height()."""
+    h = max(0.0, float(max_height or 0.0))
+    return min(8.0, (h / 100.0) * 8.0)
+
+
+def extract_sliced_prime_tower(parsed_slice, align_offset=(0.0, 0.0)):
+    """Extract ground-truth Prime Tower footprint, brim, height, and stepped Z-tiers from parsed G-code.
+
+    Returns None if the parsed slice contains no Prime/Wipe tower toolpaths.
+    Caches result on `parsed_slice["_prime_tower_actual"]` keyed by rounded align_offset.
+    """
+    if not isinstance(parsed_slice, dict):
+        return None
+    adx = float(align_offset[0] or 0.0) if align_offset else 0.0
+    ady = float(align_offset[1] or 0.0) if align_offset else 0.0
+    cache_key = (round(adx, 3), round(ady, 3))
+    cached = parsed_slice.get("_prime_tower_actual")
+    if isinstance(cached, dict) and cached.get("_key") == cache_key:
+        return cached.get("value")
+
+    layers = parsed_slice.get("layers") or {}
+    layer_nums = parsed_slice.get("layer_nums") or sorted(layers.keys())
+    per_layer = []  # (z, x0, y0, x1, y1)
+    for ln in layer_nums:
+        ld = layers.get(ln)
+        if not ld:
+            continue
+        lx0 = ly0 = 1e9
+        lx1 = ly1 = -1e9
+        found = False
+        for s in (ld.get("segs") or ()):
+            feat = s[SEG_FEAT]
+            if feat != "Prime tower" and feat != "Wipe tower":
+                continue
+            sx0 = s[SEG_X0] + adx
+            sy0 = s[SEG_Y0] + ady
+            sx1 = s[SEG_X1] + adx
+            sy1 = s[SEG_Y1] + ady
+            if sx0 < lx0:
+                lx0 = sx0
+            if sx1 < lx0:
+                lx0 = sx1
+            if sx0 > lx1:
+                lx1 = sx0
+            if sx1 > lx1:
+                lx1 = sx1
+            if sy0 < ly0:
+                ly0 = sy0
+            if sy1 < ly0:
+                ly0 = sy1
+            if sy0 > ly1:
+                ly1 = sy0
+            if sy1 > ly1:
+                ly1 = sy1
+            found = True
+        if found and lx1 > lx0 and ly1 > ly0:
+            per_layer.append((float(ld.get("z") or 0.2), lx0, ly0, lx1, ly1))
+
+    if not per_layer:
+        parsed_slice["_prime_tower_actual"] = {"_key": cache_key, "value": None}
+        return None
+
+    first_z = per_layer[0][0]
+    max_z = per_layer[-1][0]
+    # Overall plate footprint including Layer 1 brim
+    bx0 = min(r[1] for r in per_layer)
+    by0 = min(r[2] for r in per_layer)
+    bx1 = max(r[3] for r in per_layer)
+    by1 = max(r[4] for r in per_layer)
+
+    # Core body layers sit above Layer 1 brim & Layer 2 skirt/fillet transition
+    body_layers = [r for r in per_layer if r[0] >= first_z + 0.55]
+    if not body_layers:
+        body_layers = per_layer
+
+    # Merge contiguous layers with matching cross-section (within 1.2mm per side) into clean Z-tiers
+    raw_tiers = []
+    cur = {
+        "z0": 0.0,
+        "z1": body_layers[0][0],
+        "ref": list(body_layers[0][1:5]),
+        "rect": list(body_layers[0][1:5]),
+        "count": 1,
+    }
+    for lz, x0, y0, x1, y1 in body_layers[1:]:
+        ref = cur["ref"]
+        if (abs(x0 - ref[0]) <= 1.2 and abs(y0 - ref[1]) <= 1.2
+                and abs(x1 - ref[2]) <= 1.2 and abs(y1 - ref[3]) <= 1.2):
+            cur["z1"] = lz
+            cur["rect"][0] = min(cur["rect"][0], x0)
+            cur["rect"][1] = min(cur["rect"][1], y0)
+            cur["rect"][2] = max(cur["rect"][2], x1)
+            cur["rect"][3] = max(cur["rect"][3], y1)
+            cur["count"] += 1
+        else:
+            raw_tiers.append(cur)
+            cur = {
+                "z0": cur["z1"],
+                "z1": lz,
+                "ref": [x0, y0, x1, y1],
+                "rect": [x0, y0, x1, y1],
+                "count": 1,
+            }
+    raw_tiers.append(cur)
+
+    # Absorb tiny 1-2 layer transition blips into neighbor so stepped towers stay crisp
+    clean_tiers = []
+    for t in raw_tiers:
+        if clean_tiers and t["count"] <= 2 and (t["z1"] - t["z0"]) < 0.65:
+            clean_tiers[-1]["z1"] = t["z1"]
+        else:
+            clean_tiers.append(t)
+    if clean_tiers:
+        clean_tiers[0]["z0"] = 0.0
+        clean_tiers[-1]["z1"] = max_z
+
+    # Representative core rect (widest body tier; usually the base body)
+    core_rect = [
+        min(t["rect"][0] for t in clean_tiers),
+        min(t["rect"][1] for t in clean_tiers),
+        max(t["rect"][2] for t in clean_tiers),
+        max(t["rect"][3] for t in clean_tiers),
+    ]
+    tiers_out = [
+        {
+            "z0": round(t["z0"], 2),
+            "z1": round(t["z1"], 2),
+            "rect_mm": [round(v, 2) for v in t["rect"]],
+        }
+        for t in clean_tiers
+    ]
+    brim_est = max(0.0, max(core_rect[0] - bx0, core_rect[1] - by0, bx1 - core_rect[2], by1 - core_rect[3]))
+    res = {
+        "rect_mm": [round(v, 2) for v in core_rect],
+        "brim_rect_mm": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+        "height_mm": round(max(0.4, max_z), 2),
+        "width_mm": round(max(1.0, core_rect[2] - core_rect[0]), 2),
+        "depth_mm": round(max(1.0, core_rect[3] - core_rect[1]), 2),
+        "brim_mm": round(brim_est, 2),
+        "tiers": tiers_out,
+        "rotation_deg": 0.0,
+        "source": "slice",
+    }
+    parsed_slice["_prime_tower_actual"] = {"_key": cache_key, "value": res}
+    return res
+
+
+def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sliced_tower=None):
     """Compute physical Prime Tower state, exact XY footprint, brim rect, and height for a plate.
 
-    Matches BambuStudio's prime tower behavior:
+    Matches BambuStudio's `PartPlate::estimate_wipe_tower_size()` pre-slice prediction:
     - Enabled by default unless `cfg["enable_prime_tower"]` is explicitly false/"0".
-    - Needed (and physically generated) only when 2+ distinct extruders/colors exist on
-      visible, non-parked parts.
-    - Height equals the highest Z where 2+ colors still coexist (2nd-tallest color's max Z).
-    - Position honors per-plate `wipe_tower_x` / `wipe_tower_y` when present in the .3mf,
-      falling back to BambuStudio CLI's default `(15.0, 220.0)` back-left coordinates.
+    - Needed when 2+ distinct extruders/colors exist on visible non-parked parts (or smooth timelapse).
+    - Rib-wall towers (`prime_tower_rib_wall = 1`, default on BambuStudio 2.x) are square and
+      size from prime volume + height stability floor + `rib_width / sqrt(2)`, ignoring `prime_tower_width`.
+    - Classic towers (`prime_tower_rib_wall = 0`) use `prime_tower_width` and compute depth from
+      volume + height stability floor.
+    - When `sliced_tower` (from `extract_sliced_prime_tower`) is provided, snaps to exact sliced
+      ground-truth footprint, brim, height, and stepped Z-tiers (`source = "slice"`).
     """
     cfg = cfg if isinstance(cfg, dict) else {}
     bw, bh = float(bed_mm[0]), float(bed_mm[1])
     enabled = _parse_bool_cfg(cfg.get("enable_prime_tower"), default=True)
 
     ext_max_z = {}
+    plate_max_z = 0.0
     for p in (parts or ()):
         if p.get("hidden") or p.get("parked"):
             continue
         bb = p.get("bbox")
         max_z = float(bb[5]) if (bb and len(bb) >= 6) else 10.0
         max_z = max(0.4, max_z)
+        if max_z > plate_max_z:
+            plate_max_z = max_z
         paint_cols = p.get("paint_colors") or p.get("colors")
         exts_list = p.get("extruders")
         if isinstance(exts_list, (list, tuple)) and len(exts_list) >= 2:
@@ -91,7 +346,9 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
                 ext_max_z[k] = max_z
 
     color_count = len(ext_max_z)
-    needed = color_count >= 2
+    timelapse_smooth = str(cfg.get("timelapse_type") or "").strip().lower() in ("1", "smooth")
+    wrapping_det = _parse_bool_cfg(cfg.get("enable_wrapping_detection"), default=False)
+    needed = (color_count >= 2) or (color_count >= 1 and timelapse_smooth)
     active = bool(enabled and needed)
 
     if color_count >= 2:
@@ -102,27 +359,94 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
     else:
         height_mm = 10.0
 
-    width = _pick_plate_float(cfg.get("prime_tower_width"), plate_num, DEFAULT_PRIME_TOWER_WIDTH_MM)
-    width = max(12.0, min(bw * 0.4, float(width or DEFAULT_PRIME_TOWER_WIDTH_MM)))
-    brim = _pick_plate_float(cfg.get("prime_tower_brim_width"), plate_num, DEFAULT_PRIME_TOWER_BRIM_MM)
-    brim = max(0.0, min(15.0, float(brim if brim is not None else DEFAULT_PRIME_TOWER_BRIM_MM)))
+    # If exact sliced prime tower geometry is available, snap 1:1 to sliced ground truth!
+    if isinstance(sliced_tower, dict) and sliced_tower.get("rect_mm"):
+        out = {
+            "enabled": enabled,
+            "needed": True,
+            "active": bool(enabled),
+            "rect_mm": list(sliced_tower["rect_mm"]),
+            "brim_rect_mm": list(sliced_tower.get("brim_rect_mm") or sliced_tower["rect_mm"]),
+            "height_mm": float(sliced_tower.get("height_mm") or height_mm),
+            "width_mm": float(sliced_tower.get("width_mm") or (sliced_tower["rect_mm"][2] - sliced_tower["rect_mm"][0])),
+            "depth_mm": float(sliced_tower.get("depth_mm") or (sliced_tower["rect_mm"][3] - sliced_tower["rect_mm"][1])),
+            "brim_mm": float(sliced_tower.get("brim_mm") or 0.0),
+            "tiers": sliced_tower.get("tiers") or None,
+            "rotation_deg": float(sliced_tower.get("rotation_deg") or 0.0),
+            "explicit_pos": True,
+            "color_count": color_count,
+            "source": "slice",
+        }
+        return out
+
+    # Pre-slice estimate matching BambuStudio PartPlate::estimate_wipe_tower_size()
+    use_rib_wall = _parse_bool_cfg(cfg.get("prime_tower_rib_wall"), default=True)
+    prime_mode = str(cfg.get("prime_volume_mode") or "Default").strip().lower()
+    if prime_mode == "saving":
+        wipe_vol = SAVING_PRIME_VOLUME_MM3
+    else:
+        wipe_vol = _max_cfg_float(cfg.get("filament_prime_volume"), None)
+        if wipe_vol is None:
+            wipe_vol = _parse_float_val(cfg.get("prime_volume"), DEFAULT_PRIME_VOLUME_MM3)
+        wipe_vol = max(5.0, float(wipe_vol or DEFAULT_PRIME_VOLUME_MM3))
+
+    infill_gap_pct = _parse_float_val(cfg.get("prime_tower_infill_gap"), DEFAULT_PRIME_TOWER_INFILL_GAP_PCT)
+    extra_spacing = max(0.5, float(infill_gap_pct or DEFAULT_PRIME_TOWER_INFILL_GAP_PCT) / 100.0)
+    layer_h = _parse_float_val(cfg.get("layer_height"), 0.2)
+    layer_h = max(0.06, min(0.6, float(layer_h or 0.2)))
+
+    # Cap pre-slice peak simultaneous swaps to <= 6 so 18-color MakerWorld palettes mapped to 4-slot AMS stay realistic
+    eff_colors = min(max(1, color_count), 6)
+    fil_depth_count = 1 if (eff_colors == 1 and timelapse_smooth) else max(1, eff_colors - 1)
+    volume = wipe_vol * fil_depth_count
+    min_depth = _prime_tower_limit_depth_by_height(height_mm)
+
+    cfg_width = _pick_plate_float(cfg.get("prime_tower_width"), plate_num, DEFAULT_PRIME_TOWER_WIDTH_MM)
+    cfg_width = max(12.0, min(bw * 0.4, float(cfg_width or DEFAULT_PRIME_TOWER_WIDTH_MM)))
+
+    if use_rib_wall:
+        vol_depth = math.sqrt(max(1.0, (volume / layer_h) * extra_spacing))
+        d = max(min_depth, vol_depth)
+        if wrapping_det:
+            d = max(d, WRAPPING_WIPE_TOWER_DEPTH_MM)
+        rib_w = _parse_float_val(cfg.get("prime_tower_rib_width"), DEFAULT_PRIME_TOWER_RIB_WIDTH_MM)
+        rib_w = max(0.0, min(float(rib_w if rib_w is not None else DEFAULT_PRIME_TOWER_RIB_WIDTH_MM), d * 0.5))
+        extra_rib = max(0.0, float(_parse_float_val(cfg.get("prime_tower_extra_rib_length"), 0.0) or 0.0))
+        side = (rib_w / math.sqrt(2.0)) + max(d + extra_rib, vol_depth)
+        side = max(12.0, min(bw * 0.4, side))
+        width = side
+        depth = side
+    else:
+        width = cfg_width
+        d = (volume / max(0.1, layer_h * width)) * extra_spacing
+        d = max(min_depth, d)
+        if wrapping_det:
+            d = max(d, WRAPPING_WIPE_TOWER_DEPTH_MM)
+        depth = max(10.0, min(bh * 0.4, d))
+
+    raw_brim = _pick_plate_float(cfg.get("prime_tower_brim_width"), plate_num, DEFAULT_PRIME_TOWER_BRIM_MM)
+    if raw_brim is None:
+        brim = DEFAULT_PRIME_TOWER_BRIM_MM
+    elif raw_brim < 0:
+        brim = _prime_tower_auto_brim_by_height(height_mm)
+    else:
+        brim = max(0.0, min(15.0, float(raw_brim)))
 
     raw_wx = _pick_plate_float(cfg.get("wipe_tower_x"), plate_num, None)
     raw_wy = _pick_plate_float(cfg.get("wipe_tower_y"), plate_num, None)
     explicit_pos = (raw_wx is not None and raw_wy is not None)
     if explicit_pos:
         wx, wy = float(raw_wx), float(raw_wy)
-        depth = DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM
     else:
-        wx, wy = DEFAULT_PRIME_TOWER_XY
-        depth = DEFAULT_PRIME_TOWER_DEPTH_MM
+        def_pos = _parse_default_tower_pos(cfg.get("default_wipe_tower_pos"), bw, bh)
+        wx, wy = def_pos if def_pos is not None else DEFAULT_PRIME_TOWER_XY
 
-    # Keep body + brim cleanly within bed bounds
-    max_depth = max(14.0, (bh - brim) - wy)
-    depth = min(depth, max_depth)
-    wx = max(brim, min(bw - width - brim, wx))
-    wy = max(brim, min(bh - depth - brim, wy))
+    # Clamp inside build volume margin (matching PartPlate::estimate_wipe_tower_polygon)
+    margin = max(WIPE_TOWER_MARGIN_MM, brim)
+    wx = max(margin, min(bw - width - margin, wx))
+    wy = max(margin, min(bh - depth - margin, wy))
 
+    rot_deg = float(_parse_float_val(cfg.get("wipe_tower_rotation_angle"), 0.0) or 0.0)
     rect_mm = [round(wx, 2), round(wy, 2), round(wx + width, 2), round(wy + depth, 2)]
     brim_rect_mm = [
         round(max(0.0, wx - brim), 2),
@@ -140,8 +464,10 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM):
         "width_mm": round(width, 2),
         "depth_mm": round(depth, 2),
         "brim_mm": round(brim, 2),
+        "rotation_deg": round(rot_deg, 2),
         "explicit_pos": explicit_pos,
         "color_count": color_count,
+        "source": "estimate",
     }
 
 HOT_MATERIALS = frozenset({"ASA", "ABS", "PC", "PA", "PA-CF", "PAHT-CF", "PET-CF"})

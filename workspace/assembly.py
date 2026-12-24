@@ -689,19 +689,13 @@ def _load_3mf(path, plate_num=None):
 
     if not parts and not allow_empty_plate:
         raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)
+    from workspace import layout as _layout
     return _finalize_assembly(path, "3mf", parts, buffers, extra={
         "filament_colours": fil_cols,
         "filament_types": fil_types,
         "filament_settings_id": fil_ids,
         "bed_type": str(cfg.get("curr_bed_type") or "Textured PEI Plate"),
-        "prime_tower_cfg": {
-            "enable_prime_tower": cfg.get("enable_prime_tower"),
-            "wipe_tower_x": cfg.get("wipe_tower_x"),
-            "wipe_tower_y": cfg.get("wipe_tower_y"),
-            "prime_tower_width": cfg.get("prime_tower_width"),
-            "prime_tower_brim_width": cfg.get("prime_tower_brim_width"),
-            "prime_volume": cfg.get("prime_volume"),
-        },
+        "prime_tower_cfg": _layout.extract_prime_tower_cfg(cfg),
     })
 
 

@@ -2070,8 +2070,9 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         printHiddenParts.clear();
       }
       if (showUi && !samePlateReload) showLoading(plTitle, 14, wantSlicedTab ? 'Fetching plate info' : 'Fetching plate geometry');
-      const pmKey = sig ? `print_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-      pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, sig, loadSig);
+      const pmVer = sig ? `${sig}:${sliceSig || 'noslice'}` : '';
+      const pmKey = pmVer ? `print_meta:${CACHE_SCHEMA_VER}:${pmVer}` : '';
+      pm = await cachedJson(pmKey, `/api/print/meta${plQuery}`, pmVer, loadSig);
       if (mySeq !== printLoadSeq) return false;
       const badPlateId = Boolean(pm && st.active_plate_id && pm.plate_id && pm.plate_id !== st.active_plate_id);
       const badPlateNum = Boolean(pm && st.plate != null && pm.plate_num != null && Number(pm.plate_num) !== Number(st.plate));
@@ -2166,6 +2167,10 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       if (smData) {
         sliceMeta = smData;
         if (smData.bed_type) printView.setBedType?.(smData.bed_type);
+        if (smData.prime_tower !== undefined) {
+          if (printMeta) printMeta.prime_tower = smData.prime_tower;
+          printView.setPrimeTower?.(smData.prime_tower);
+        }
       }
       if (ab) {
         if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
@@ -2735,6 +2740,10 @@ function connectSSE() {
           const nextMeta = await r.json();
           if (targetPid && state?.active_plate_id && targetPid !== state.active_plate_id) return;
           sliceMeta = nextMeta;
+          if (nextMeta.prime_tower !== undefined) {
+            if (printMeta) printMeta.prime_tower = nextMeta.prime_tower;
+            printView.setPrimeTower?.(nextMeta.prime_tower);
+          }
           renderFindingList();
         }
         printUI?.onLintReady?.();

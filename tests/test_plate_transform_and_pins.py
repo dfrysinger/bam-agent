@@ -1241,11 +1241,12 @@ class PlateTransformAndPinTests(unittest.TestCase):
         grouped = server.WorkspaceHub._known_parts_from_mesh(mesh_multi_sub)
         self.assertEqual(len(grouped), 1)
         self.assertEqual(sorted(grouped[0]["extruders"]), [1, 2])
-        pt_g = layout.compute_prime_tower(grouped, cfg={"enable_prime_tower": "1", "wipe_tower_x": ["15"], "wipe_tower_y": ["214"]}, plate_num=1)
+        pt_g = layout.compute_prime_tower(grouped, cfg={"enable_prime_tower": "1", "wipe_tower_x": ["26"], "wipe_tower_y": ["206"]}, plate_num=1)
         self.assertTrue(pt_g["active"])
+        self.assertTrue(layout.detect_plate_violations(grouped, prime_tower=pt_g))
         fixes_g = layout.compute_autofix_transforms(grouped, issue_part_ids=["p1_5_1"], prime_tower=pt_g)
         self.assertEqual(len(fixes_g), 1)
-        self.assertNotAlmostEqual(fixes_g[0]["dx_mm"], 0.0, places=1)
+        self.assertGreater(abs(fixes_g[0]["dx_mm"]) + abs(fixes_g[0]["dy_mm"]), 0.5)
 
     def test_parse_cli_wipe_tower_conflict(self):
         stderr = (
@@ -1259,6 +1260,77 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertEqual(c["part_name"], "Hex Nut #31")
         msg = slicer._format_cli_failure({}, "", stderr, None, 155)
         self.assertEqual(msg, "Prime tower collides with Hex Nut #31")
+
+    def test_prime_tower_bambu_rib_wall_classic_and_sliced_override(self):
+        # 1. Rib-wall tower (BambuStudio 2.x default): ignores prime_tower_width=60 and builds square tower!
+        bird = [{
+            "id": "p1", "object_id": "1", "name": "Bird", "extruder": 1,
+            "extruders": [1, 2, 3, 4, 5, 6],
+            "bbox": [65.0, 48.0, 0.0, 201.0, 220.0, 158.4],
+        }]
+        rib_cfg = {
+            "enable_prime_tower": "1",
+            "prime_tower_rib_wall": "1",
+            "prime_tower_rib_width": "8",
+            "prime_tower_width": "60",
+            "prime_tower_brim_width": "3",
+            "prime_tower_infill_gap": "150%",
+            "filament_prime_volume": ["30", "30", "30", "30", "30", "30"],
+            "layer_height": "0.2",
+            "wipe_tower_x": ["191.459"],
+            "wipe_tower_y": ["31.9022"],
+        }
+        pt_rib = layout.compute_prime_tower(bird, cfg=rib_cfg, plate_num=1)
+        self.assertTrue(pt_rib["active"])
+        self.assertEqual(pt_rib["source"], "estimate")
+        # volume = 30 * 5 = 150 -> vol_depth = sqrt(150/0.2*1.5) = 33.54 -> side = 8/sqrt(2) + 33.54 = 39.20
+        self.assertAlmostEqual(pt_rib["width_mm"], pt_rib["depth_mm"], places=2)
+        self.assertAlmostEqual(pt_rib["width_mm"], 39.2, delta=0.2)
+        self.assertAlmostEqual(pt_rib["rect_mm"][0], 191.46, places=2)
+        self.assertAlmostEqual(pt_rib["rect_mm"][1], 31.90, places=2)
+
+        # 2. Classic rectangular tower (prime_tower_rib_wall=0) honors prime_tower_width=60 & auto-brim (-1)
+        classic_cfg = dict(rib_cfg, prime_tower_rib_wall="0", prime_tower_brim_width="-1")
+        pt_cl = layout.compute_prime_tower(bird, cfg=classic_cfg, plate_num=1)
+        self.assertAlmostEqual(pt_cl["width_mm"], 60.0, places=2)
+        # Height 158.4mm -> min_depth_per_height = 20 + 58.4/150*20 = 27.79mm > vol/(0.2*60)*1.5 = 18.75mm
+        self.assertAlmostEqual(pt_cl["depth_mm"], 27.79, delta=0.2)
+        self.assertAlmostEqual(pt_cl["brim_mm"], 8.0, places=2)
+
+        # 3. Ground-truth extraction from parsed G-code (exact gcode_inspect.parser 14-tuple layout!)
+        def _pt_seg(x0, y0, x1, y1, feat="Prime tower"):
+            return (x0, y0, x1, y1, 0.8, 90.0, feat, "", 0, 0.0, 10.0, 220.0, 100.0, 0.2)
+
+        parsed = {
+            "layer_nums": [1, 2, 10, 50, 100, 150],
+            "layers": {
+                1: {"z": 0.2, "height": 0.2, "segs": [_pt_seg(188.4, 28.9, 233.5, 69.0)]},
+                2: {"z": 0.4, "height": 0.2, "segs": [_pt_seg(190.1, 30.5, 231.8, 67.3)]},
+                10: {"z": 2.0, "height": 0.2, "segs": [_pt_seg(191.5, 31.9, 230.5, 65.9)]},
+                50: {"z": 10.0, "height": 0.2, "segs": [_pt_seg(191.5, 31.9, 230.5, 65.9)]},
+                100: {"z": 20.0, "height": 0.2, "segs": [_pt_seg(191.5, 31.9, 230.5, 50.0)]},
+                150: {"z": 30.0, "height": 0.2, "segs": [_pt_seg(191.5, 31.9, 230.5, 50.0)]},
+            },
+        }
+        actual = layout.extract_sliced_prime_tower(parsed)
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual["source"], "slice")
+        self.assertAlmostEqual(actual["width_mm"], 39.0, places=1)
+        self.assertAlmostEqual(actual["depth_mm"], 34.0, places=1)
+        self.assertAlmostEqual(actual["height_mm"], 30.0, places=2)
+        self.assertAlmostEqual(actual["brim_rect_mm"][0], 188.4, places=1)
+        self.assertEqual(len(actual["tiers"]), 2)
+        self.assertAlmostEqual(actual["tiers"][0]["z0"], 0.0, places=2)
+        self.assertAlmostEqual(actual["tiers"][0]["z1"], 10.0, places=2)
+        self.assertAlmostEqual(actual["tiers"][1]["z1"], 30.0, places=2)
+
+        # Merging sliced_tower into compute_prime_tower snaps 1:1 to sliced ground truth
+        pt_snap = layout.compute_prime_tower(bird, cfg=rib_cfg, plate_num=1, sliced_tower=actual)
+        self.assertEqual(pt_snap["source"], "slice")
+        self.assertAlmostEqual(pt_snap["width_mm"], 39.0, places=1)
+        self.assertAlmostEqual(pt_snap["depth_mm"], 34.0, places=1)
+        self.assertAlmostEqual(pt_snap["height_mm"], 30.0, places=2)
+        self.assertEqual(len(pt_snap["tiers"]), 2)
 
 
 if __name__ == "__main__":
