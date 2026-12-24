@@ -274,14 +274,215 @@ def status():
     return status_from_cloud_file()
 
 
-def ams_get(st, i):
-    for u in st.get("ams") or []:
+def ams_get(st, slot_ref):
+    from workspace.printers import format_ams_slot, parse_ams_type
+    want_label = ("A%d" % (slot_ref + 1)) if isinstance(slot_ref, int) else str(slot_ref).strip().upper()
+    units = st.get("ams") or []
+    has_reg0 = any(int(u.get("id") or 0) == 0 and parse_ams_type(u) not in (6, 7)
+                   for u in units if isinstance(u, dict))
+    for u in units:
+        uid = int(u.get("id") or 0)
+        atype = parse_ams_type(u)
         for t in u.get("tray") or []:
-            if t.get("id") == i:
-                return {"slot": "A%d" % (i + 1), "exists": t.get("exists"), "type": t.get("tray_type"),
+            tid = t.get("id")
+            if tid is None:
+                continue
+            lbl = format_ams_slot(uid, int(tid), ams_type=atype, has_regular_unit0=has_reg0)
+            if lbl == want_label or (isinstance(slot_ref, int) and uid == 0 and int(tid) == slot_ref):
+                return {"slot": lbl, "unit_id": uid, "tray_id": int(tid),
+                        "exists": t.get("exists"), "type": t.get("tray_type"),
                         "colour": (t.get("tray_color") or "")[:6], "remain_pct": t.get("remain"),
                         "brand": t.get("tray_sub_brands"), "filament_id": t.get("tray_info_idx")}
-    return {"slot": "A%d" % (i + 1), "exists": False}
+    return {"slot": want_label, "exists": False}
+
+
+def _studio_info():
+    import plistlib
+    app_path = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
+    plist_p = os.path.join(app_path, "Contents", "Info.plist")
+    if not os.path.isfile(plist_p):
+        return {"installed": False, "path": app_path, "version": None}
+    try:
+        with open(plist_p, "rb") as fh:
+            d = plistlib.load(fh)
+        ver = d.get("CFBundleShortVersionString") or d.get("CFBundleVersion")
+        return {"installed": True, "path": app_path, "version": ver}
+    except Exception as e:      # noqa: BLE001
+        return {"installed": False, "path": app_path, "version": None, "error": str(e)}
+
+
+def doctor():
+    """Fast read-only preflight check for public users (permissions, Bambu Studio, services, cloud, AMS)."""
+    import platform
+    import subprocess
+    issues = []
+    deps = {}
+    for mod in ("PIL", "Quartz", "Vision"):
+        try:
+            __import__(mod)
+            deps[mod] = True
+        except Exception:       # noqa: BLE001
+            deps[mod] = False
+            issues.append("missing Python dependency %s (use the bam-agent venv)" % mod)
+
+    studio = _studio_info()
+    if not studio["installed"]:
+        issues.append("Bambu Studio not found at %s" % studio["path"])
+
+    theme = "unknown"
+    if platform.system() == "Darwin":
+        try:
+            r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                               capture_output=True, text=True, timeout=3)
+            theme = "dark" if r.stdout.strip() == "Dark" else "light"
+        except Exception:       # noqa: BLE001
+            pass
+
+    bsgui = server("GET", "/health", timeout=3)
+    bsgui_ok = bool(bsgui and bsgui.get("ok"))
+    if not bsgui_ok:
+        issues.append("bsgui service not responding on 127.0.0.1:%d" % PORT)
+
+    gw_ok = None
+    if GATEWAY:
+        code, _ = gateway("/health")
+        gw_ok = (code == 200)
+        if not gw_ok:
+            issues.append("PRINTER_GATEWAY %s did not return HTTP 200" % GATEWAY)
+
+    st = status()
+    cloud_ok = bool(st and st.get("ok") is not False)
+    ams_summary = []
+    if cloud_ok:
+        from workspace.printers import AMS_TYPE_NAMES, format_ams_slot, parse_ams_type
+        units = st.get("ams") or []
+        has_reg0 = any(int(u.get("id") or 0) == 0 and parse_ams_type(u) not in (6, 7)
+                       for u in units if isinstance(u, dict))
+        for u in units:
+            uid = int(u.get("id") or 0)
+            atype = parse_ams_type(u)
+            loaded = [
+                format_ams_slot(uid, int(t["id"]), ams_type=atype, has_regular_unit0=has_reg0)
+                for t in (u.get("tray") or [])
+                if t.get("exists") is not False and (t.get("tray_type") or t.get("tray_color"))
+            ]
+            ams_summary.append({
+                "unit_id": uid,
+                "type": AMS_TYPE_NAMES.get(atype, "ams"),
+                "slots_total": len(u.get("tray") or []),
+                "slots_loaded": loaded,
+            })
+    else:
+        issues.append("cloud status unavailable: %s" % (st.get("error") if isinstance(st, dict) else "unknown"))
+
+    return {
+        "ok": len(issues) == 0,
+        "os": platform.platform(),
+        "theme": theme,
+        "python": sys.executable,
+        "dependencies": deps,
+        "studio": studio,
+        "bsgui": {"ok": bsgui_ok, "port": PORT, "app_pid": (bsgui or {}).get("app_pid")},
+        "gateway": {"configured": bool(GATEWAY), "ok": gw_ok},
+        "cloud": {
+            "ok": cloud_ok,
+            "connected": bool(st.get("connected")) if cloud_ok else False,
+            "state": st.get("state") if cloud_ok else None,
+            "status_age_s": st.get("status_age_s") if cloud_ok else None,
+            "ams_units": ams_summary,
+        },
+        "issues": issues,
+        "exit_code": 0 if not issues else 4,
+    }
+
+
+def _redact_status_payload(st):
+    """Strip personal serials, emails, filenames, and IPs from a status dict for public fixtures."""
+    import copy
+    import re as _re
+    out_d = copy.deepcopy(st) if isinstance(st, dict) else {}
+    for k in ("serial", "dev_id", "device_id", "ip", "host", "email", "user_id", "token", "access_code"):
+        if k in out_d:
+            out_d[k] = "<REDACTED>"
+    if out_d.get("subtask_name"):
+        out_d["subtask_name"] = "sample_job.gcode"
+    if out_d.get("gcode_file"):
+        out_d["gcode_file"] = "sample_job.gcode.3mf"
+    for u in out_d.get("ams") or []:
+        if isinstance(u, dict):
+            for tr in u.get("tray") or []:
+                if isinstance(tr, dict) and tr.get("tag_uid"):
+                    tr["tag_uid"] = "REDACTED"
+    # Scrub any IPv4 addresses or long hex serials in string leaves
+    ip_re = _re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+    def _scrub(node):
+        if isinstance(node, dict):
+            return {k: _scrub(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_scrub(v) for v in node]
+        if isinstance(node, str):
+            return ip_re.sub("<IP>", node)
+        return node
+
+    return _scrub(out_d)
+
+
+def capture_fixture(out_dir, redact=True, image_path=None):
+    """Bundle a PR-ready screenshot + redacted cloud-status.json + meta.json fixture for community testing."""
+    import subprocess
+    from PIL import Image, ImageDraw
+
+    os.makedirs(out_dir, exist_ok=True)
+    studio = _studio_info()
+    theme = "unknown"
+    try:
+        r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                           capture_output=True, text=True, timeout=3)
+        theme = "dark" if r.stdout.strip() == "Dark" else "light"
+    except Exception:           # noqa: BLE001
+        pass
+
+    st = status()
+    status_out = _redact_status_payload(st) if redact else st
+    status_path = os.path.join(out_dir, "status.json")
+    with open(status_path, "w", encoding="utf-8") as fh:
+        json.dump(status_out, fh, indent=2, default=str)
+
+    screen_path = None
+    if image_path:
+        im = Image.open(image_path).convert("RGB")
+    else:
+        im = None
+        try:
+            from gui import bsapp
+            pid = bsapp.app_pid()
+            wid = bsapp.main_window(pid)["id"] if pid else None
+            im = bsapp.capture(wid).convert("RGB") if wid else None
+        except Exception:       # noqa: BLE001
+            im = None
+
+    if im is not None:
+        if redact:
+            # Mask macOS title bar (file/project name) and top-right account badge area
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((0, 0, im.width, min(32, im.height)), fill=(28, 28, 30))
+            draw.rectangle((max(0, im.width - 260), 0, im.width, min(62, im.height)), fill=(28, 28, 30))
+        screen_path = os.path.join(out_dir, "screen.png")
+        im.save(screen_path)
+
+    meta = {
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "studio_version": studio.get("version"),
+        "theme": theme,
+        "redacted": bool(redact),
+        "screen_size": [im.width, im.height] if im is not None else None,
+        "files": {"status": "status.json", "screen": "screen.png" if screen_path else None},
+    }
+    meta_path = os.path.join(out_dir, "meta.json")
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+    return {"ok": True, "out_dir": os.path.abspath(out_dir), "meta": meta, "exit_code": 0}
 
 
 def camera(path, wait_s=30):
@@ -432,6 +633,12 @@ def main():
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
     s.add_argument("--skip-objects", help="comma-separated object IDs to omit when CLI slicing")
     s = sub.add_parser("camera"); s.add_argument("out")
+    sub.add_parser("doctor", help="read-only preflight check (Studio, permissions, services, cloud, AMS topology)")
+    s = sub.add_parser("capture-fixture", help="capture a redacted community regression fixture bundle")
+    s.add_argument("--out", required=True, help="output directory for screen.png, status.json, meta.json")
+    s.add_argument("--redact", action="store_true", default=True, help="redact serials/IPs/title bar (default on)")
+    s.add_argument("--no-redact", dest="redact", action="store_false", help="skip redaction")
+    s.add_argument("--image", help="existing PNG to package instead of capturing live Bambu Studio")
     s = sub.add_parser("selftest", help="exercise every action without changing the printer")
     s.add_argument("--plates-file"); s.add_argument("--plate", type=int, default=2)
     for n in UNSUPPORTED:
@@ -458,7 +665,13 @@ def main():
              "ams": [{k: u.get(k) for k in ("id", "humidity_pct", "humidity_level", "temp", "dry_time")}
                      for u in r.get("ams") or []]}, 0)
     if a.cmd == "ams-get":
-        out(dict(ams_get(r, slot(a.slot)), ok=True, connected=r.get("connected")), 0)
+        raw_slot = a.slot.strip().upper()
+        if raw_slot in ("A1", "A2", "A3", "A4"):
+            out(dict(ams_get(r, int(raw_slot[1]) - 1), ok=True, connected=r.get("connected")), 0)
+        import re as _re
+        if not _re.fullmatch(r"(?:HT[1-8]|A[1-9]|[B-D][1-4])", raw_slot):
+            out({"ok": False, "error": "slot must be A1..A9, B1..D4, or HT1..HT8", "exit_code": 64})
+        out(dict(ams_get(r, raw_slot), ok=True, connected=r.get("connected")), 0)
     if a.cmd == "light":
         action("light", {"on": a.onoff == "on"}, dry)
     if a.cmd == "temp":
@@ -808,6 +1021,10 @@ def main():
         if not status().get("connected"):
             out({"ok": False, "error": "printer offline (no live cloud report); no camera", "exit_code": 4})
         out(camera(os.path.abspath(a.out)))
+    if a.cmd == "doctor":
+        out(doctor())
+    if a.cmd == "capture-fixture":
+        out(capture_fixture(a.out, redact=a.redact, image_path=a.image))
     if a.cmd == "selftest":
         selftest(a.plates_file, a.plate)
 

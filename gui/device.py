@@ -399,44 +399,91 @@ class Device:
             "ams": self.read_ams(),
         }
 
+    _AMS_BADGE_RE = re.compile(r"^(HT[\s-]?[1-8]|[A-D][1-9])$")
+    _BLOCKING_MODAL_RE = re.compile(
+        r"(firmware|update\s+available|hms|error|warning|disconnect|offline|sign\s*in|log\s*in|bambu\s+studio\s*-\s*save)",
+        re.I,
+    )
+
+    def detect_blocking_modal(self, expected_titles=()):
+        """Return the first unexpected modal/error dialog window blocking Bambu Studio, or None."""
+        allow = {str(t).strip().lower() for t in (expected_titles or ())}
+        for w in self.all_windows():
+            name = str(w.get("name") or "").strip()
+            if not name or name.lower() in allow:
+                continue
+            if w.get("layer", 0) == 0 and w.get("w", 0) > 1200:
+                continue  # main Studio window
+            if self._BLOCKING_MODAL_RE.search(name):
+                return w
+        return None
+
+    def _discover_ams_badges(self, ar):
+        """Discover visible AMS slot badges dynamically above Auto-refill (supports A1..D4, A1..A9, HT1..HT8)."""
+        region = (ar["x"] - 80, max(0, ar["y"] - 260), min(self.im.width, ar["x"] + 560), ar["y"] - 50)
+        found = {}
+        for t, b in self.words:
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            if not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
+                continue
+            tok = re.sub(r"[\s-]+", "", t.strip().upper())
+            if self._AMS_BADGE_RE.fullmatch(tok) and tok not in found:
+                found[tok] = (cx, cy)
+        # Sort by row (rounded ~40px bands) then x so multi-row 7/9-slot racks keep natural order
+        ordered = sorted(found.items(), key=lambda kv: (round(kv[1][1] / 40.0), kv[1][0]))
+        return ordered
+
     def read_ams(self):
         slots = []
         ar = self.find(r"Auto-refill")
         if not ar:
             return {"humidity_pct": None, "slots": []}
-        badge_region = (ar["x"] - 60, ar["y"] - 200, ar["x"] + 260, ar["y"] - 100)
-        for i, dx in enumerate(self.SLOT_DX):
-            badge = self.find(r"A%d\b" % (i + 1), badge_region)
-            if badge:
-                sx, sy = badge["x"], badge["y"] + 62
-            else:
-                sx, sy = ar["x"] + dx, ar["y"] - 99
+        discovered = self._discover_ams_badges(ar)
+        discovered_map = dict(discovered)
+        # Keep deterministic 4-slot fallback for classic P1S/X1/A1 captures where one badge OCR is missed,
+        # while seamlessly supporting 5-9 slot racks (P3C/H3C), multi-AMS (B1..D4), and AMS-HT (HT1..HT8).
+        use_dynamic = any(lbl not in ("A1", "A2", "A3", "A4") for lbl, _ in discovered)
+        if use_dynamic:
+            targets = [(i, lbl, (bx, by + 62)) for i, (lbl, (bx, by)) in enumerate(discovered)]
+        else:
+            targets = []
+            for i, dx in enumerate(self.SLOT_DX):
+                lbl = "A%d" % (i + 1)
+                if lbl in discovered_map:
+                    bx, by = discovered_map[lbl]
+                    targets.append((i, lbl, (bx, by + 62)))
+                else:
+                    targets.append((i, lbl, (ar["x"] + dx, ar["y"] - 99)))
+
+        for i, slot_lbl, (sx, sy) in targets:
+            sx_i = max(30, min(self.im.width - 31, int(sx)))
+            sy_i = max(30, min(self.im.height - 31, int(sy)))
             body = self.text((sx - 28, sy - 15, sx + 28, sy + 15))
             if not body:
                 # white text on a light/saturated spool (teal A3, 2026-12-17) is missed by the full-window pass;
                 # the same crop at 3x reads it
-                crop = self.im.crop((int(sx) - 30, int(sy) - 20, int(sx) + 30, int(sy) + 20)).resize((180, 120))
+                crop = self.im.crop((sx_i - 30, sy_i - 20, sx_i + 30, sy_i + 20)).resize((180, 120))
                 body = " ".join(t for t, _ in screen_status.ocr(crop))
             label = body.split(" ")[0] if body else ""
-            col = self.im.getpixel((int(sx), int(sy - 22)))     # spool colour above the label
+            col = self.im.getpixel((sx_i, sy_i - 22))     # spool colour above the label
             # Non-OCR existence signal: loaded spools draw a bottom edit-pencil or RFID icon inside
             # the lower strip (sy+12..sy+24) contrasting against the spool fill, whereas empty slots
             # have 0 contrasting icon pixels. Keeps `exists` accurate even when a mid-tone filament
             # colour obscures the material label from Vision OCR.
-            top_px = [self.im.getpixel((int(sx) + ox, int(sy) - 22))[:3] for ox in range(-18, 19, 3)]
+            top_px = [self.im.getpixel((sx_i + ox, sy_i - 22))[:3] for ox in range(-18, 19, 3)]
             avg_top = tuple(sum(p[c] for p in top_px) / len(top_px) for c in range(3))
             icon_px = sum(
                 1
                 for ox in range(-10, 11, 2)
                 for oy in range(12, 24, 2)
-                if max(abs(self.im.getpixel((int(sx) + ox, int(sy) + oy))[c] - avg_top[c]) for c in range(3)) > 25
+                if max(abs(self.im.getpixel((sx_i + ox, sy_i + oy))[c] - avg_top[c]) for c in range(3)) > 25
             )
             # the feeding slot has a green outline: ~30 green px on its left edge (x = centre-27), others 0
-            edge = [self.im.getpixel((int(sx) - 27, y))[:3] for y in range(int(sy) - 30, int(sy) + 30, 2)]
+            edge = [self.im.getpixel((sx_i - 27, y))[:3] for y in range(sy_i - 30, sy_i + 30, 2)]
             active = sum(1 for p in edge if p[1] > 140 and p[1] > p[0] + 50 and p[1] > p[2] + 40) >= 10
             is_empty_ocr = label.lower() == "empty"
             exists = (not is_empty_ocr) and (label not in ("", "?") or icon_px >= 6)
-            slots.append({"id": i, "label": label, "exists": exists,
+            slots.append({"id": i, "slot": slot_lbl, "label": label, "exists": exists,
                           "colour": "%02X%02X%02X" % col[:3], "xy": (sx, sy), "active": active})
         hum = re.search(r"(\d+)\s*%", self.text((ar["x"] + 20, ar["y"] - 205, ar["x"] + 150, ar["y"] - 170)))
         return {"humidity_pct": int(hum.group(1)) if hum else None, "slots": slots}

@@ -68,6 +68,107 @@ SPEED_LEVEL_LABELS = {
     4: ("Ludicrous", 166),
 }
 
+# Bambu Studio DevAmsType (low 4 bits of unit['info'] hex/int) and unit-ID ranges.
+AMS_TYPE_NAMES = {
+    0: "external",
+    1: "ams",
+    2: "ams_lite",
+    3: "ams_2_pro",
+    4: "ams_ht",
+    5: "ams_lite_mixed",
+    6: "ams_3h",   # H3C 9-slot rack AMS (unit_id=32)
+    7: "ams_3p",   # P3C 7-slot rack AMS (unit_id=33)
+}
+AMS3H_UNIT_ID = 32
+AMS3P_UNIT_ID = 33
+AMS_HT_UNIT_IDS = range(128, 136)
+RACK_SLOT_COUNTS = {6: 9, 7: 7}
+_SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|[A-D][1-9])$")
+
+# Official Bambu Studio 2026 printer capability defaults (bed_mm, nozzle/bed temp bounds, chamber heater, nozzles).
+PRINTER_MODEL_CAPABILITIES = {
+    "P1S": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+    "P1P": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "max_bed_temp_c": 100, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 0},
+    "P2S": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+    "X1C": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "max_bed_temp_c": 120, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+    "X1E": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 320,
+            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 1, "default_ams_slots": 4},
+    "A1": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+           "max_bed_temp_c": 100, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+    "A1_MINI": {"bed_mm": [180.0, 180.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+                "max_bed_temp_c": 80, "chamber_heater": False, "nozzle_count": 1, "default_ams_slots": 4},
+    "H2S": {"bed_mm": [340.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 1, "default_ams_slots": 4},
+    "H2D": {"bed_mm": [350.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 2, "default_ams_slots": 4},
+    "H2C": {"bed_mm": [350.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 2, "default_ams_slots": 4},
+    "P3C": {"bed_mm": [256.0, 256.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+            "max_bed_temp_c": 110, "chamber_heater": False, "nozzle_count": 7, "default_ams_slots": 7},
+    "H3C": {"bed_mm": [330.0, 320.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "max_bed_temp_c": 120, "chamber_heater": True, "nozzle_count": 9, "default_ams_slots": 9},
+}
+_MODEL_ID_ALIASES = {
+    "C12": "P1S", "C11": "P1P", "N7": "P2S", "BL-P001": "X1C", "BL-P002": "X1C", "C13": "X1E",
+    "N2S": "A1", "N1": "A1_MINI", "A1MINI": "A1_MINI", "O1S": "H2S", "O1D": "H2D", "O1E": "H2D",
+    "O1C": "H2C", "O1C2": "H2C", "N11": "P3C", "N10": "H3C",
+}
+
+
+def printer_capabilities_for_model(model):
+    """Return canonical bed/thermal/nozzle defaults for a Bambu model name or internal model_id."""
+    raw = str(model or "P1S").strip().upper().replace("BAMBU LAB ", "").replace(" ", "_")
+    key = _MODEL_ID_ALIASES.get(raw) or _MODEL_ID_ALIASES.get(raw.replace("_", "")) or raw
+    return dict(PRINTER_MODEL_CAPABILITIES.get(key, PRINTER_MODEL_CAPABILITIES["P1S"]))
+
+
+def parse_ams_type(unit):
+    """Decode Bambu DevAmsType int from a unit dict's `info` (low 4 bits) or canonical `id`."""
+    info = unit.get("info") if isinstance(unit, dict) else None
+    if isinstance(info, int) and not isinstance(info, bool):
+        code = info & 0xF
+        if code in AMS_TYPE_NAMES:
+            return code
+    elif isinstance(info, str) and info.strip():
+        try:
+            code = int(info.strip(), 16) & 0xF
+            if code in AMS_TYPE_NAMES:
+                return code
+        except ValueError:
+            pass
+    try:
+        uid = int(unit.get("id"))
+    except (AttributeError, TypeError, ValueError):
+        return 1
+    if uid == AMS3H_UNIT_ID:
+        return 6
+    if uid == AMS3P_UNIT_ID:
+        return 7
+    if uid in AMS_HT_UNIT_IDS:
+        return 4
+    return 1
+
+
+def format_ams_slot(unit_id, tray_id, ams_type=None, has_regular_unit0=False):
+    """Format canonical slot label across 4-slot multi-AMS (A1..D4), AMS-HT (HT1..HT8),
+    P3C 7-slot AMS 3P (A1..A7), and H3C 9-slot AMS 3H (A1..A9)."""
+    uid = int(unit_id)
+    tid = int(tray_id)
+    atype = ams_type if ams_type is not None else parse_ams_type({"id": uid})
+    if atype == 4 or uid in AMS_HT_UNIT_IDS:
+        ht_idx = (uid - 127) if uid >= 128 else (uid + 1)
+        return "HT%d" % ht_idx
+    if atype in (6, 7) or uid in (AMS3H_UNIT_ID, AMS3P_UNIT_ID):
+        prefix = "R" if has_regular_unit0 else "A"
+        return "%s%d" % (prefix, tid + 1)
+    if 0 <= uid <= 3:
+        return "%s%d" % (chr(ord("A") + uid), tid + 1)
+    return "U%d-%d" % (uid, tid + 1)
+
 
 class PrinterConfigError(ValueError):
     """Raised when a printer configuration violates local-host filesystem rules."""
@@ -142,6 +243,16 @@ def load_printers(config_path=None):
     out = []
     for idx, item in enumerate(raw_list, 1):
         base = default_printer_config()
+        model_caps = printer_capabilities_for_model((item or {}).get("model") or base["model"])
+        base["bed_mm"] = list(model_caps["bed_mm"])
+        base["exclude_mm"] = list(model_caps["exclude_mm"])
+        base["capabilities"].update({
+            "max_bed_temp_c": model_caps["max_bed_temp_c"],
+            "max_nozzle_temp_c": model_caps["max_nozzle_temp_c"],
+            "chamber_heater": model_caps["chamber_heater"],
+            "nozzle_count": model_caps["nozzle_count"],
+            "default_ams_slots": model_caps["default_ams_slots"],
+        })
         merged = dict(base)
         merged.update(item or {})
         caps = dict(base["capabilities"])
@@ -157,22 +268,34 @@ def load_printers(config_path=None):
 
 
 def normalize_bsgui_slot(slot):
-    """Normalize UI/API slot names ('EXT' -> 'Ext', 'A1'..'A4' preserved) for gui/printjob.py."""
+    """Normalize UI/API slot names ('EXT' -> 'Ext', 'A1'..'D4', 'A1'..'A9', 'HT1'..'HT8') for gui/printjob.py."""
     s = str(slot or "").strip()
-    if s.upper() == "EXT":
+    su = s.upper()
+    if su == "EXT":
         return "Ext"
-    if s.upper() in ("A1", "A2", "A3", "A4"):
-        return s.upper()
+    if _SLOT_LABEL_RE.fullmatch(su):
+        if su[0] in ("B", "C", "D") and int(su[1]) > 4:
+            raise ValueError("invalid printer mapping slot: %r" % slot)
+        return su
     raise ValueError("invalid printer mapping slot: %r" % slot)
 
 
 def slot_to_gateway_index(slot):
-    """Map slot label ('A1'..'A4' -> 0..3, 'EXT'/'Ext' -> 254) for printer_gateway /api/v1/queue."""
+    """Map slot label ('A1'..'A4' -> 0..3, 'B1'..'D4' -> 4..15, 'A5'..'A9' -> 4..8,
+    'HT1'..'HT8' -> 128..135, 'EXT'/'Ext' -> 254) for printer_gateway /api/v1/queue."""
     s = str(slot or "").strip().upper()
     if s == "EXT":
         return 254
-    if len(s) == 2 and s[0] == "A" and s[1].isdigit():
-        return int(s[1]) - 1
+    if s.startswith("HT") and s[2:].isdigit():
+        ht = int(s[2:])
+        if 1 <= ht <= 8:
+            return 127 + ht
+    if len(s) == 2 and s[0] in ("A", "B", "C", "D") and s[1].isdigit():
+        num = int(s[1])
+        if s[0] == "A" and 1 <= num <= 9:
+            return num - 1
+        if 1 <= num <= 4:
+            return (ord(s[0]) - ord("A")) * 4 + (num - 1)
     return 254
 
 
@@ -419,29 +542,59 @@ class PrinterManager:
 
     def _parse_trays(self, status_payload):
         trays = []
-        for unit in status_payload.get("ams") or []:
-            unit_id = int(unit.get("id") or 0)
+        units = status_payload.get("ams") or []
+        nozzle_rack = status_payload.get("nozzle_rack") or []
+        has_regular_unit0 = any(
+            int(u.get("id") or 0) == 0 and parse_ams_type(u) not in (6, 7)
+            for u in units if isinstance(u, dict)
+        )
+        for unit in units:
+            if not isinstance(unit, dict):
+                continue
+            try:
+                unit_id = int(unit.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            ams_type = parse_ams_type(unit)
+            ams_type_name = AMS_TYPE_NAMES.get(ams_type, "ams")
             for tr in unit.get("tray") or []:
-                if tr.get("exists") is False:
+                if not isinstance(tr, dict) or tr.get("exists") is False:
                     continue
                 tid = tr.get("id")
                 try:
-                    slot_num = unit_id * 4 + int(tid) + 1
+                    tid_int = int(tid)
                 except (TypeError, ValueError):
                     continue
                 ttype = str(tr.get("tray_type") or "").strip()
                 tcol = str(tr.get("tray_color") or "").strip()
                 if not ttype and not tcol:
                     continue
-                sub = str(tr.get("tray_sub_brands") or ttype or ("Slot A%d" % slot_num)).strip()
+                slot_label = format_ams_slot(unit_id, tid_int, ams_type=ams_type,
+                                             has_regular_unit0=has_regular_unit0)
+                sub = str(tr.get("tray_sub_brands") or ttype or ("Slot %s" % slot_label)).strip()
                 rem_pct = tr.get("remain")
                 tag_uid = str(tr.get("tag_uid") or "")
                 is_rfid = bool(
                     (tag_uid and tag_uid not in ("0000000000000000", "0"))
                     or (isinstance(rem_pct, (int, float)) and rem_pct >= 0 and tr.get("tray_info_idx"))
                 )
-                trays.append({
-                    "slot": "A%d" % slot_num,
+                in_hotend = None
+                if ams_type == 6:  # AMS 3H (H3C): tray state 27 = loaded in hotend
+                    try:
+                        in_hotend = int(tr.get("state")) == 27
+                    except (TypeError, ValueError):
+                        in_hotend = None
+                elif ams_type == 7:  # AMS 3P (P3C): nozzle_rack snow == (unit_id << 8) | tid
+                    want_snow = (unit_id << 8) | tid_int
+                    in_hotend = any(
+                        isinstance(n, dict) and str(n.get("snow", "")).isdigit() and int(n["snow"]) == want_snow
+                        for n in nozzle_rack
+                    )
+                entry = {
+                    "slot": slot_label,
+                    "unit_id": unit_id,
+                    "tray_id": tid_int,
+                    "ams_type": ams_type_name,
                     "name": sub,
                     "material": ttype or "PLA",
                     "color_hex": filaments.normalize_hex(tcol[:6]),
@@ -449,7 +602,10 @@ class PrinterManager:
                     "remain_g": filaments.remain_pct_to_grams(rem_pct),
                     "is_rfid": is_rfid,
                     "tray_info_idx": str(tr.get("tray_info_idx") or ""),
-                })
+                }
+                if in_hotend is not None:
+                    entry["in_hotend"] = in_hotend
+                trays.append(entry)
         return trays
 
     def get_plug_info(self, printer):

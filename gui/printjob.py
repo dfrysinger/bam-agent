@@ -28,8 +28,39 @@ else:
 SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
         "bed_leveling": {"on": (615, 564), "off": (658, 564)},
         "send": (631, 648), "chip0": (80, 410)}
+# Legacy fallback popup positions for 1x 4-slot AMS; dynamic OCR lookup handles A1..D4, A1..A9, HT1..HT8, Ext.
 MAP_POPUP = {"A1": (50, 100), "A2": (113, 100), "A3": (166, 100), "A4": (225, 100), "Ext": (47, 180)}
+_SLOT_CHIP_RE = re.compile(r"\s*(HT[\s-]?[1-8]|[A-D][1-9]|Ext)\b", re.I)
+_PRINTER_MODEL_RE = re.compile(r"\b(Bambu\s+Labs?\s+(?:A1\s*mini|A1|A2L|P1P|P1S|P2S|P3C|X1\s*Carbon|X1E|X1C|X1|X2D|H2S|H2D(?:\s*Pro)?|H2C|H3C)|P1S|P1P|P2S|P3C|X1C|X1E|H2D|H2C|H2S|H3C|A1\s*mini|A1)\b", re.I)
 APP = bsapp.APP_PATH
+
+
+def normalize_slot_label(slot):
+    """Validate and canonicalize an AMS mapping slot (A1..A9, B1..D4, HT1..HT8, Ext)."""
+    s = str(slot or "").strip()
+    su = s.upper()
+    if su == "EXT":
+        return "Ext"
+    if re.fullmatch(r"HT[1-8]", su):
+        return su
+    if re.fullmatch(r"A[1-9]", su) or re.fullmatch(r"[B-D][1-4]", su):
+        return su
+    raise bsapp.GuiError("mapping entries must be A1..A9, B1..D4, HT1..HT8, or Ext (got %r)" % slot, exit_code=64)
+
+
+def _find_popup_slot_in_image(im, slot):
+    """Dynamically locate `slot` inside a filament mapping popup capture via OCR (1x + 2x upscale)."""
+    want = normalize_slot_label(slot)
+    if want.startswith("HT"):
+        pat = re.compile(r"^\s*HT[\s-]?%s\s*$" % re.escape(want[2:]), re.I)
+    else:
+        pat = re.compile(r"^\s*%s\s*$" % re.escape(want), re.I)
+    for scale in (1, 2):
+        probe = im if scale == 1 else im.resize((im.width * scale, im.height * scale), Image.Resampling.LANCZOS)
+        for t, b in screen_status.ocr(probe):
+            if pat.fullmatch(t.strip()):
+                return ((b[0] + b[2]) / (2.0 * scale), (b[1] + b[3]) / (2.0 * scale))
+    return None
 
 
 def _ocr_window(wid):
@@ -99,31 +130,35 @@ def _toggle_state(im, coords):
 
 
 def _read_filament_chips(im, fallback_words=()):
-    """Read AMS slot chips (A1..A4 / Ext) from a 3x upscaled crop of the filament strip.
+    """Read AMS slot chips (A1..A9, B1..D4, HT1..HT8, Ext) from a 3x upscaled crop of the filament strip.
 
     Full-dialog Vision OCR (700x692) frequently drops tiny ~12px slot labels next to the
     spool icon and dropdown caret; cropping & upscaling the strip reads them reliably.
+    Covers both single-row (1-4 colors) and wrapped multi-row strips (5-9 colors on P3C/H3C).
     """
     chips = []
-    x0, y0, x1, y1 = 24, 365, min(im.width, 676), min(im.height, 445)
+    x0, y0, x1, y1 = 24, 355, min(im.width, 676), min(im.height, 495)
     if x1 > x0 and y1 > y0:
         scale = 3
         strip = im.crop((x0, y0, x1, y1)).resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.Resampling.LANCZOS)
         for t, b in screen_status.ocr(strip):
-            m = re.match(r"\s*(A[1-4]|Ext)", t, re.I)
+            m = _SLOT_CHIP_RE.match(t)
             cy = y0 + (b[1] + b[3]) / (2.0 * scale)
-            if m and 395 < cy < 435:
-                lbl = "Ext" if m.group(1).lower() == "ext" else m.group(1).upper()
+            if m and 385 < cy < 485:
+                raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
+                lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
                 cx = x0 + (b[0] + b[2]) / (2.0 * scale)
-                chips.append((x0 + b[0] / scale, lbl, (cx, cy)))
+                chips.append((round(cy / 36.0), x0 + b[0] / scale, lbl, (cx, cy)))
     if not chips:
         for t, b in fallback_words:
-            m = re.match(r"\s*(A[1-4]|Ext)", t, re.I)
-            if m and 395 < (b[1] + b[3]) / 2 < 435:
-                lbl = "Ext" if m.group(1).lower() == "ext" else m.group(1).upper()
-                chips.append((b[0], lbl, ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)))
+            m = _SLOT_CHIP_RE.match(t)
+            cy = (b[1] + b[3]) / 2.0
+            if m and 385 < cy < 485:
+                raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
+                lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
+                chips.append((round(cy / 36.0), b[0], lbl, ((b[0] + b[2]) / 2.0, cy)))
     chips.sort()
-    return chips
+    return [(x_ord, lbl, xy) for _, x_ord, lbl, xy in chips]
 
 
 def read_send_dialog(w):
@@ -133,9 +168,11 @@ def read_send_dialog(w):
     tl_xy = _toggle_coords(words, "timelapse")
     bl_xy = _toggle_coords(words, "bed_leveling")
     job = next((t for t, b in words if 95 < b[1] < 125 and b[0] > 200), None)
+    pm = _PRINTER_MODEL_RE.search(text)
+    printer_name = "Bambu Labs P1S" if "P1S" in text else (pm.group(1) if pm else None)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
-            "printer": "Bambu Labs P1S" if "P1S" in text else None,
+            "printer": printer_name,
             "mapping": [c[1] for c in chips],
             "chip_xy": [c[2] for c in chips],
             "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
@@ -375,9 +412,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
             time.sleep(2.5)                     # it fetches printer state before the controls settle
             state = read_send_dialog(w)
-            for i, slot in enumerate(mapping or []):
-                if slot not in MAP_POPUP:
-                    raise bsapp.GuiError("mapping entries must be A1..A4 or Ext", exit_code=64)
+            norm_mapping = [normalize_slot_label(s) for s in (mapping or [])]
+            for i, slot in enumerate(norm_mapping):
                 if i < len(state["mapping"]) and state["mapping"][i] == slot:
                     continue
                 chip_xy = state["chip_xy"][i] if i < len(state["chip_xy"]) else (SEND["chip0"][0] + 75 * i, SEND["chip0"][1])
@@ -386,8 +422,16 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
                 if not pop:
                     raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
-                slot_xy = d._find_in_window(pop[0], r"^%s$" % slot, MAP_POPUP[slot],
-                                            what="AMS map %s" % slot, allow_fallback=True)
+                pop_im = bsapp.capture(pop[0]["id"])
+                slot_xy = _find_popup_slot_in_image(pop_im, slot)
+                if slot_xy is None:
+                    if slot in MAP_POPUP:
+                        slot_xy = MAP_POPUP[slot]
+                    else:
+                        shot = bsapp.save_shot(pop_im, "map-popup")
+                        bsapp.key("escape")
+                        raise bsapp.GuiError("AMS slot %r not found in filament mapping popup" % slot,
+                                             exit_code=3, shot=shot)
                 bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
                 time.sleep(0.8)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
@@ -409,7 +453,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                        soft=True):
                     bad.append("plate")
             evidence.shot("send dialog", bsapp.capture(w["id"]))
-            if mapping and state["mapping"][:len(mapping)] != list(mapping):
+            if norm_mapping and state["mapping"][:len(norm_mapping)] != norm_mapping:
                 bad.append("mapping")
             if bad:
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "senddlg")

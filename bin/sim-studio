@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Safe launcher for running stock Bambu Studio against a simulated Virtual Bambu Printer.
+
+Usage:
+  bin/sim-studio --model H3C --ams ams_3h
+  bin/sim-studio --install-cert        # opt-in: append local sim CA to Bambu Studio's printer.cer (with backup)
+  bin/sim-studio --restore-cert        # restore stock printer.cer from backup
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from sim.virtual_printer import MODEL_SPECS, ensure_sim_certs  # noqa: E402
+
+STUDIO_APP = Path(os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app")
+PRINTER_CER = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer"
+PRINTER_CER_BACKUP = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
+DEFAULT_CERT_DIR = Path(os.path.expanduser("~/.bam-agent/sim-certs"))
+DEFAULT_DATADIR = Path(os.path.expanduser("~/.bam-agent/sim-studio-datadir"))
+
+
+def install_cert(ca_crt: Path, cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):
+    """Idempotently append our local sim CA to printer.cer, preserving a clean stock backup."""
+    if not cer_path.is_file():
+        raise FileNotFoundError(f"Bambu Studio printer.cer not found at {cer_path}")
+    ca_pem = ca_crt.read_text(encoding="utf-8").strip()
+    existing = cer_path.read_text(encoding="utf-8")
+    if ca_pem in existing:
+        return {"changed": False, "cer": str(cer_path), "backup": str(backup_path)}
+    if not backup_path.is_file():
+        shutil.copy2(cer_path, backup_path)
+    sep = "" if existing.endswith("\n") else "\n"
+    cer_path.write_text(existing + sep + ca_pem + "\n", encoding="utf-8")
+    return {"changed": True, "cer": str(cer_path), "backup": str(backup_path)}
+
+
+def restore_cert(cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):
+    """Restore stock Bambu Studio printer.cer from backup."""
+    if not backup_path.is_file():
+        return {"restored": False, "reason": f"no backup at {backup_path}"}
+    shutil.copy2(backup_path, cer_path)
+    return {"restored": True, "cer": str(cer_path)}
+
+
+def prepare_isolated_datadir(datadir: Path, serial: str, access_code: str, bind_ip: str, model_key: str):
+    """Seed an isolated Bambu Studio --datadir so tests never touch the user's real profile."""
+    datadir.mkdir(parents=True, exist_ok=True)
+    real_plugins = Path(os.path.expanduser("~/Library/Application Support/BambuStudio/plugins"))
+    dst_plugins = datadir / "plugins"
+    if real_plugins.is_dir() and not dst_plugins.exists():
+        dst_plugins.symlink_to(real_plugins)
+    spec = MODEL_SPECS[model_key]
+    machine_name = f"Bambu Lab {spec['product_name']}"
+    conf = {
+        "app": {
+            "single_instance": False,
+            "show_home_page": False,
+            "dark_color_mode": True,
+            "region": "North America",
+            "privacy_version": "00.00.00.00",
+            "version": "02.09.02.65",
+            "iot_environment": "3",
+            "user_mode": "develop",
+            "developer_mode": True,
+            "installed_networking": "1",
+            "update_network_plugin": False,
+            "enable_ssl_for_mqtt": True,
+            "enable_ssl_for_ftp": True,
+            "user_last_selected_machine": serial,
+        },
+        "firstguide": {"finish": True, "privacyuse": True},
+        "models": [
+            {"model": machine_name, "nozzle_diameter": "0.4", "vendor": "BBL"},
+            {"model": "Bambu Lab P1S", "nozzle_diameter": "0.4", "vendor": "BBL"},
+        ],
+        "access_code": {serial: access_code},
+        "ip_address": {serial: bind_ip},
+        "header": "BambuStudio 02.09.02.65",
+    }
+    (datadir / "BambuStudio.conf").write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+    return datadir
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", default="H3C", choices=sorted(MODEL_SPECS))
+    ap.add_argument("--ams", default=None)
+    ap.add_argument("--access-code", default="12345678")
+    ap.add_argument("--bind-ip", default="127.0.0.1")
+    ap.add_argument("--cert-dir", default=str(DEFAULT_CERT_DIR))
+    ap.add_argument("--datadir", default=str(DEFAULT_DATADIR))
+    ap.add_argument("--install-cert", action="store_true", help="Append sim CA to Bambu Studio printer.cer (with backup)")
+    ap.add_argument("--restore-cert", action="store_true", help="Restore stock Bambu Studio printer.cer from backup")
+    ap.add_argument("--launch-studio", action="store_true", help="Also launch Bambu Studio with the isolated --datadir")
+    a = ap.parse_args()
+
+    if a.restore_cert:
+        print(json.dumps(restore_cert(), indent=2))
+        return
+    spec = MODEL_SPECS[a.model]
+    serial = f"{spec['serial_prefix']}00S000000001"
+    ca_crt, _, _ = ensure_sim_certs(a.cert_dir, serial, san_ips=(a.bind_ip,))
+    if a.install_cert:
+        print(json.dumps(install_cert(ca_crt), indent=2))
+        return
+
+    datadir = prepare_isolated_datadir(Path(a.datadir), serial, a.access_code, a.bind_ip, a.model)
+    cmd = [sys.executable, str(REPO / "sim" / "virtual_printer.py"),
+           "--model", a.model, "--serial", serial, "--access-code", a.access_code,
+           "--bind-ip", a.bind_ip, "--cert-dir", a.cert_dir]
+    if a.ams:
+        cmd += ["--ams", a.ams]
+    sim_proc = subprocess.Popen(cmd)
+    studio_proc = None
+    try:
+        if a.launch_studio:
+            studio_bin = STUDIO_APP / "Contents" / "MacOS" / "BambuStudio"
+            studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(datadir)])
+        sim_proc.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if studio_proc is not None:
+            studio_proc.terminate()
+        sim_proc.terminate()
+
+
+if __name__ == "__main__":
+    main()
