@@ -524,6 +524,8 @@ class WorkspaceHub:
                 st["slice_cache_key"] = ""
             st["can_undo"] = bool(sess and sess.undo_stack)
             st["can_redo"] = bool(sess and sess.redo_stack)
+            if act_pl is not None:
+                st["bed_type"] = self._bed_type_for_plate_locked(act_pl)
             # Surface any failed background save across ALL sessions (never silently hide an error on another plate!)
             err_status = None
             for s_item in self.plate_sessions.values():
@@ -763,6 +765,39 @@ class WorkspaceHub:
             })
         return out
 
+    def _bed_type_for_plate_locked(self, pl):
+        """Return authoritative bed_type for a plate in <1ms (RAM session -> loaded mesh -> 1-time cached ZIP read)."""
+        if not pl:
+            return "Textured PEI Plate"
+        f = pl.get("file")
+        sess = self._session_for_file_locked(f) if f else None
+        if sess is not None:
+            bt = sess.get_bed_type()
+            if bt:
+                pl["_bed_type"] = bt
+                return bt
+        mesh = pl.get("_loaded_mesh")
+        if isinstance(mesh, dict) and mesh.get("bed_type"):
+            bt = str(mesh["bed_type"])
+            pl["_bed_type"] = bt
+            return bt
+        cached = pl.get("_bed_type")
+        if cached:
+            return cached
+        bt = "Textured PEI Plate"
+        if f and str(f).lower().endswith(".3mf") and os.path.isfile(f):
+            try:
+                with zipfile.ZipFile(f, "r") as z:
+                    if "Metadata/project_settings.config" in z.namelist():
+                        cfg = json.loads(z.read("Metadata/project_settings.config"))
+                        raw_bt = str(cfg.get("curr_bed_type") or "").strip()
+                        if raw_bt:
+                            bt = raw_bt
+            except Exception:
+                pass
+        pl["_bed_type"] = bt
+        return bt
+
     def _public_plates(self):
         pins = self.state.get("pins") or []
         pin_counts = {}
@@ -795,6 +830,7 @@ class WorkspaceHub:
                 "lint_count": lint_count,
                 "lint_status": lint_status,
                 "camera_print": (pl.get("view_state") or {}).get("camera_print"),
+                "bed_type": self._bed_type_for_plate_locked(pl),
                 "plate_view": (pl.get("view_state") or {}).get("plate_view"),
                 "color_mode": (pl.get("view_state") or {}).get("color_mode"),
                 "below_mode": (pl.get("view_state") or {}).get("below_mode"),
@@ -3315,6 +3351,9 @@ class WorkspaceHub:
                     fast_xml_mesh = self._apply_bed_type_in_memory(prev_mesh, body["bed_type"])
                     fast_xml_mode = True
                     fast_xml_all_plates = True
+                for x in self.plates:
+                    if x.get("file") == sess.working_path:
+                        x["_bed_type"] = body["bed_type"]
                 pref_pn = pn
             elif op == "prime_tower":
                 prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None

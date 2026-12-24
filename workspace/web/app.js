@@ -652,9 +652,13 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   setSliceColorMode(targetPl?.color_mode || 'feature', false);
   setBelowLayerMode(targetPl?.below_mode === 'single' ? 'single' : 'solid', false, false);
   setSeamsVisible(typeof targetPl?.show_seams === 'boolean' ? targetPl.show_seams : true, false);
+  if (targetPl?.bed_type) {
+    printView.setBedType?.(targetPl.bed_type);
+  }
   if (targetPl?.camera_print?.pos) {
     printView.setCameraState(targetPl.camera_print);
   }
+  printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
   const autoLbl = label || (
     targetPl?.name && !/^plate\s+\d+$/i.test(targetPl.name)
       ? `Loading ${targetPl.name}…`
@@ -2015,6 +2019,7 @@ let printLoadSeq = 0;
 let printLoadAbort = null;
 let loadedSliceCacheKey = null;
 let deferredSyncMeta = null;
+let printLoadCamSeq = null;
 
 function flushDeferredSyncMeta() {
   if (!deferredSyncMeta) return;
@@ -2036,6 +2041,9 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     return inFlightPrintLoad.promise;
   }
   const prevPidBeforeLoad = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
+  const baseCamSeq = (printLoadCamSeq !== null) ? printLoadCamSeq : (printView.getUserCameraSeq?.() ?? 0);
+  printLoadCamSeq = null;
+  const userMovedCam = () => (printView.getUserCameraSeq?.() ?? 0) !== baseCamSeq;
   const runPromise = (async () => {
     const mySeq = ++printLoadSeq;
     const prevPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
@@ -2121,7 +2129,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))
     );
     const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
-    if (targetSavedCam && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow))) {
+    if (targetSavedCam && !userMovedCam() && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow))) {
       printView.setCameraState(targetSavedCam);
     }
 
@@ -2157,7 +2165,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
             const span = wantSliceNow ? 30 : 74;
             showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
           }
-        }, fetchPart, { skipFit: Boolean(targetSavedCam) });
+        }, fetchPart, { skipFit: Boolean(targetSavedCam || userMovedCam()) });
       } finally {
         if (showedMeshReloadBar && !showUi && !wantSliceNow) hideLoading();
       }
@@ -2203,7 +2211,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         if (showUi) showLoading('Building 3D Layers…', 84, 'Generating filament beads');
         setTelemetryBreadcrumb({ plate_id: st.active_plate_id || '', phase: 'building_slice_3d' });
         scrubbers.resetRawCache(sliceSig || plateKey || '');
-        const hdr = printView.loadSlice3D(ab, { skipFit: Boolean(targetSavedCam) });
+        const hdr = printView.loadSlice3D(ab, { skipFit: Boolean(targetSavedCam || userMovedCam()) });
         loadedSliceCacheKey = sliceSig || null;
         const maxIdx = Math.max(0, (hdr.layers?.length || 1) - 1);
         const savedIdx = st.layer != null ? hdr.layers.findIndex((l) => l.layer === st.layer) : -1;
@@ -2235,11 +2243,19 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     printUI?.setPlateLoading?.(false);
     updatePlateViewControls();
     if (!samePlateReload || (!reuseMesh && wantMeshNow)) {
-      const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
-      if (savedPrintCam) {
-        printView.setCameraState(savedPrintCam);
+      if (!userMovedCam()) {
+        const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
+        if (savedPrintCam) {
+          printView.setCameraState(savedPrintCam);
+        } else {
+          printView.fitCamera('iso', false);
+        }
       } else {
-        printView.fitCamera('iso', false);
+        // User orbited/panned/zoomed while loading: keep their live camera and persist it once suppressPushDepth clears
+        const liveCam = printView.getCameraState();
+        if (liveCam?.pos) {
+          setTimeout(() => pushStateDebounced({ camera_3d: liveCam, camera_print: liveCam }, 150), 80);
+        }
       }
       if (wantMeshNow) {
         const prePrintThumb = printView.captureThumbDataUrl(true);
@@ -2393,13 +2409,17 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
     // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
     if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
+      if (st.bed_type) printView.setBedType?.(st.bed_type);
       const bootCam = targetWorld === 'print'
         ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
         : (st.camera_assembly?.pos ? st.camera_assembly : null);
       if (targetWorld === 'print' && bootCam) printView.setCameraState(bootCam);
       if (targetWorld === 'assembly' && bootCam) asmView.setCameraState(bootCam);
+      if (targetWorld === 'print') printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
       await switchWorld(targetWorld, false, { skipLoad: true });
       dismissLaunchCurtain();
+    } else if (st.bed_type && targetWorld === 'print') {
+      printView.setBedType?.(st.bed_type);
     }
 
     // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,

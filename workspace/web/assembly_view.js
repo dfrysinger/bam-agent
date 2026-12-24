@@ -119,6 +119,7 @@ export class AssemblyView {
     this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
     this._pivotHideTimer = null;
     this._dirtyFrames = 4;
+    this._userCamSeq = 0;
     this._lastCamPos = new THREE.Vector3(NaN, NaN, NaN);
     this._lastCamTgt = new THREE.Vector3(NaN, NaN, NaN);
     this._lastCamFov = NaN;
@@ -861,6 +862,7 @@ export class AssemblyView {
     this.controls.target.copy(pivot).add(tgtOff);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
+    this._userCamSeq += 1;
     this._syncClipPlanes();
     this._showPivotDot(pivot, 0);
   }
@@ -885,6 +887,7 @@ export class AssemblyView {
     this.camera.position.set(rigid.pos.x, rigid.pos.y, rigid.pos.z);
     this.controls.target.set(rigid.target.x, rigid.target.y, rigid.target.z);
     this.camera.lookAt(this.controls.target);
+    this._userCamSeq += 1;
     this._syncClipPlanes();
     this.markDirty(3);
   }
@@ -932,8 +935,13 @@ export class AssemblyView {
     } else {
       this.controls.target.copy(pt);
     }
+    this._userCamSeq += 1;
     this._syncClipPlanes();
     this.camera.lookAt(this.controls.target);
+  }
+
+  getUserCameraSeq() {
+    return this._userCamSeq || 0;
   }
 
   _bindEvents() {
