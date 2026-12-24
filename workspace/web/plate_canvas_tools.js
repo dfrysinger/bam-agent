@@ -918,11 +918,11 @@ export function createPlateCanvasTools(opts) {
 
   function showViolationOn3D(viol, { focus = true } = {}) {
     activeViolation = viol;
-    if (viol && viol.clip_bbox) {
-      printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind, { focus });
-    } else if (viol && viol.kind === 'prime_tower_collision') {
-      printView.setPrimeTowerAlert?.(true);
-      if (focus && viol.part_id) printView.selectParts([viol.part_id]);
+    if (viol && (viol.clip_bbox || viol.part_id)) {
+      printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind, {
+        focus,
+        objectId: viol.object_id ?? null,
+      });
     }
     renderSelectionUI();
     renderContextChip?.();

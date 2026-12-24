@@ -261,6 +261,11 @@ export class AssemblyView {
       this._ptEdgeMat = null;
       this._ptBrimFillMat = null;
       this._ptBrimEdgeMat = null;
+      this._pt3dAlertGroup = null;
+      this._violSurfaceMat = null;
+      this._violOverlayMeshes = []; // [{ sid, mesh }] sharing rec.mesh.geometry (NEVER dispose shared geo!)
+      this._violTargetKey = null;
+      this._violEdgeGroup = null;
       this.scene.add(this.primeTowerGroup);
 
       // 3D red violation highlight group & compact duplicate ghost preview group
@@ -1555,6 +1560,7 @@ export class AssemblyView {
 
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
+    this.clearViolationHighlight();
     this._modelBox = null;
     this._liveRotOrigin = null;
     for (const rec of this.partMeshes.values()) {
@@ -1698,13 +1704,66 @@ export class AssemblyView {
       const dir = pCenter.clone().sub(asmCenterYUp);
       if (dir.lengthSq() < 1e-4) dir.set(0, 1, 0);
       else dir.normalize();
-      const poseObjCx = Number(p.pose?.cx ?? pCx);
-      const poseObjCy = Number(p.pose?.cy ?? pCy);
-      const poseRotZ = Number(p.pose?.rot_z_deg ?? 0);
-      const poseScale = Number(p.pose?.scale ?? 1.0);
-      const poseScaleX = Number(p.pose?.scale_x ?? poseScale);
-      const poseScaleY = Number(p.pose?.scale_y ?? poseScale);
-      const poseScaleZ = Number(p.pose?.scale_z ?? poseScale);
+      // Binary vertex buffers may be cached at an earlier `buf_pose` (immutable across XML moves/rotates/scales)
+      // while `p.pose` holds the authoritative current pose. Anchor `loadPose` at `buf_pose`, then place GPU mesh at `p.pose`!
+      const bufPose = (p.buf_pose && typeof p.buf_pose === 'object') ? p.buf_pose : p.pose;
+      const poseObjCx = Number(bufPose?.cx ?? pCx);
+      const poseObjCy = Number(bufPose?.cy ?? pCy);
+      const poseRotZ = Number(bufPose?.rot_z_deg ?? 0);
+      const poseScale = Number(bufPose?.scale ?? 1.0);
+      const poseScaleX = Number(bufPose?.scale_x ?? poseScale);
+      const poseScaleY = Number(bufPose?.scale_y ?? poseScale);
+      const poseScaleZ = Number(bufPose?.scale_z ?? poseScale);
+
+      // Compute `hull2d` and `bbox` in `buf_pose` coordinates so live violation checks stay exact
+      let loadHull2d = Array.isArray(p.hull_2d) && p.hull_2d.length >= 3
+        ? p.hull_2d.map((pt) => [Number(pt[0]), Number(pt[1])])
+        : null;
+      let loadBbox = Array.isArray(p.bbox) && p.bbox.length >= 6
+        ? p.bbox.slice(0, 6).map(Number)
+        : null;
+      const curPose = (p.pose && typeof p.pose === 'object') ? p.pose : null;
+      const hasPoseDelta = Boolean(
+        this.buildPlateMode && curPose && bufPose && curPose !== bufPose && (
+          Math.abs(Number(curPose.cx ?? poseObjCx) - poseObjCx) > 1e-4
+          || Math.abs(Number(curPose.cy ?? poseObjCy) - poseObjCy) > 1e-4
+          || Math.abs(Number(curPose.rot_z_deg ?? poseRotZ) - poseRotZ) > 1e-4
+          || Math.abs(Number(curPose.scale_x ?? curPose.scale ?? poseScaleX) - poseScaleX) > 1e-5
+          || Math.abs(Number(curPose.scale_y ?? curPose.scale ?? poseScaleY) - poseScaleY) > 1e-5
+          || Math.abs(Number(curPose.scale_z ?? curPose.scale ?? poseScaleZ) - poseScaleZ) > 1e-5
+        )
+      );
+      if (hasPoseDelta) {
+        const curCx = Number(curPose.cx ?? poseObjCx);
+        const curCy = Number(curPose.cy ?? poseObjCy);
+        const dRad = THREE.MathUtils.degToRad(Number(curPose.rot_z_deg ?? 0) - poseRotZ);
+        const curScale = Number(curPose.scale ?? 1.0);
+        const relSx = Number(curPose.scale_x ?? curScale) / (poseScaleX || 1.0);
+        const relSy = Number(curPose.scale_y ?? curScale) / (poseScaleY || 1.0);
+        const relSz = Number(curPose.scale_z ?? curScale) / (poseScaleZ || 1.0);
+        const cos = Math.cos(-dRad);
+        const sin = Math.sin(-dRad);
+        if (loadHull2d) {
+          loadHull2d = loadHull2d.map(([hx, hy]) => {
+            const dx = hx - curCx;
+            const dy = hy - curCy;
+            const rx = dx * cos - dy * sin;
+            const ry = dx * sin + dy * cos;
+            return [rx / (relSx || 1.0) + poseObjCx, ry / (relSy || 1.0) + poseObjCy];
+          });
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const [hx, hy] of loadHull2d) {
+            if (hx < minX) minX = hx;
+            if (hy < minY) minY = hy;
+            if (hx > maxX) maxX = hx;
+            if (hy > maxY) maxY = hy;
+          }
+          if (loadBbox && Number.isFinite(minX)) {
+            loadBbox = [minX, minY, loadBbox[2] / (relSz || 1.0), maxX, maxY, loadBbox[5] / (relSz || 1.0)];
+          }
+        }
+      }
+
       const loadPose = this.buildPlateMode ? {
         objCx: poseObjCx,
         objCy: poseObjCy,
@@ -1719,13 +1778,31 @@ export class AssemblyView {
         meshScaleX: mesh.scale.x,
         meshScaleY: mesh.scale.y,
         meshScaleZ: mesh.scale.z,
-        hull2d: Array.isArray(p.hull_2d) && p.hull_2d.length >= 3
-          ? p.hull_2d.map((pt) => [Number(pt[0]), Number(pt[1])])
-          : null,
-        bbox: Array.isArray(p.bbox) && p.bbox.length >= 6
-          ? p.bbox.slice(0, 6).map(Number)
-          : null,
+        hull2d: loadHull2d,
+        bbox: loadBbox,
       } : null;
+
+      if (hasPoseDelta && loadPose) {
+        const dRad = THREE.MathUtils.degToRad(Number(curPose.rot_z_deg || 0) - loadPose.rotZDeg);
+        const curScale = Number(curPose.scale || 1.0);
+        const relSx = Number(curPose.scale_x ?? curScale) / (loadPose.scaleX || 1.0);
+        const relSy = Number(curPose.scale_y ?? curScale) / (loadPose.scaleY || 1.0);
+        const relSz = Number(curPose.scale_z ?? curScale) / (loadPose.scaleZ || 1.0);
+        const cos = Math.cos(dRad);
+        const sin = Math.sin(dRad);
+        const pivX = Number(curPose.cx) - cx;
+        const pivZ = -(Number(curPose.cy) - cy);
+        const sx = loadPose.localOx * relSx;
+        const sz = loadPose.localOz * relSy;
+        mesh.position.x = pivX + sx * cos + sz * sin;
+        mesh.position.z = pivZ - sx * sin + sz * cos;
+        mesh.rotation.y = loadPose.meshRotY + dRad;
+        mesh.scale.set(
+          (loadPose.meshScaleX || 1.0) * relSx,
+          (loadPose.meshScaleY || 1.0) * relSz,
+          (loadPose.meshScaleZ || 1.0) * relSy,
+        );
+      }
       this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
 
@@ -2338,6 +2415,9 @@ export class AssemblyView {
       this._ptBrimEdgeMat.color.setHex(edgeCol);
       this._ptBrimEdgeMat.opacity = alert ? 0.85 : 0.48;
     }
+    if (this._pt3dAlertGroup) {
+      this._pt3dAlertGroup.visible = alert;
+    }
   }
 
   setPrimeTowerAlert(alert) {
@@ -2359,6 +2439,7 @@ export class AssemblyView {
     this._ptHatchMat = null;
     this._ptBrimFillMat = null;
     this._ptBrimEdgeMat = null;
+    this._pt3dAlertGroup = null;
     this._primeTowerData = ptInfo || null;
     if (!ptInfo || !ptInfo.active || !Array.isArray(ptInfo.rect_mm) || ptInfo.rect_mm.length < 4) {
       this.primeTowerGroup.visible = false;
@@ -2462,6 +2543,30 @@ export class AssemblyView {
       brimEdge.renderOrder = 211;
       towerContainer.add(brimFill, brimEdge);
     }
+
+    // 3. Sleek translucent 3D crimson tower prism — hidden when clear, pops up in 3D ONLY on collision
+    //    so you can immediately see in 3D where the model intersects the tower!
+    const h = Math.max(8.0, Number(ptInfo.height_mm || 12.0));
+    const alert3d = new THREE.Group();
+    const boxGeo = new THREE.BoxGeometry(w, h, d);
+    const boxFill = new THREE.Mesh(
+      boxGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xff3b3b, transparent: true, opacity: 0.18, depthWrite: false, side: THREE.FrontSide,
+      })
+    );
+    boxFill.position.set(0, h * 0.5, 0);
+    boxFill.renderOrder = 215;
+    const boxEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(boxGeo),
+      new THREE.LineBasicMaterial({ color: 0xffa4a4, transparent: true, opacity: 0.86 })
+    );
+    boxEdges.position.set(0, h * 0.5, 0);
+    boxEdges.renderOrder = 216;
+    alert3d.add(boxFill, boxEdges);
+    alert3d.visible = Boolean(this._primeTowerAlert);
+    towerContainer.add(alert3d);
+
     this.primeTowerGroup.add(towerContainer);
 
     this._ptFillMat = fillMat;
@@ -2469,51 +2574,217 @@ export class AssemblyView {
     this._ptHatchMat = hatchMat;
     this._ptBrimFillMat = brimFillMat;
     this._ptBrimEdgeMat = brimEdgeMat;
+    this._pt3dAlertGroup = alert3d;
     this._applyPrimeTowerStyle();
     this._syncPrimeTowerVisibility();
     this.markDirty(2);
   }
 
+  _ensureViolSurfaceMat() {
+    if (this._violSurfaceMat) return this._violSurfaceMat;
+    this._violSurfaceMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uOrigin: { value: new THREE.Vector3(128, 128, 0) },
+        uBed: { value: new THREE.Vector2(256, 256) },
+        uKind: { value: 0 }, // 0=out_of_bounds, 1=cutter_zone, 2=prime_tower_collision
+        uZone: { value: new THREE.Vector4(0, 0, 18, 28) },
+        uMaxZ: { value: 1e5 },
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNorm;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vWorldNorm = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uOrigin;
+        uniform vec2 uBed;
+        uniform int uKind;
+        uniform vec4 uZone;
+        uniform float uMaxZ;
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNorm;
+        void main() {
+          float cadX = vWorldPos.x + uOrigin.x;
+          float cadY = uOrigin.y - vWorldPos.z;
+          float cadZ = vWorldPos.y + uOrigin.z;
+
+          float dIn = -1.0;
+          if (uKind == 0) {
+            // Out of build plate: positive outside [0..uBed.x] x [0..uBed.y]
+            dIn = max(max(-cadX, cadX - uBed.x), max(-cadY, cadY - uBed.y));
+          } else if (uKind == 1) {
+            // Front-left cutter exclusion zone
+            dIn = min(min(cadX - uZone.x, uZone.z - cadX), min(cadY - uZone.y, uZone.w - cadY));
+          } else {
+            // Prime tower XY (+ brim) & height Z volume
+            float dXY = min(min(cadX - uZone.x, uZone.z - cadX), min(cadY - uZone.y, uZone.w - cadY));
+            dIn = min(dXY, uMaxZ - cadZ);
+          }
+          if (dIn < 0.0) discard;
+
+          // Subtle fresnel shading keeps sculpted 3D contours readable, with a crisp laser-cut contour seam
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 N = normalize(vWorldNorm);
+          float ndv = abs(dot(N, V));
+          float fresnel = pow(1.0 - ndv, 1.8);
+          float seam = 1.0 - smoothstep(0.0, 1.35, dIn);
+          vec3 baseCol = vec3(1.0, 0.19, 0.21);
+          vec3 seamCol = vec3(1.0, 0.72, 0.72);
+          vec3 col = mix(baseCol, seamCol, clamp(seam * 0.85 + fresnel * 0.28, 0.0, 1.0));
+          float alpha = clamp(0.50 + fresnel * 0.22 + seam * 0.34, 0.0, 0.90);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    return this._violSurfaceMat;
+  }
+
+  _syncViolationOverlayTransforms() {
+    if (!this._violOverlayMeshes || !this._violOverlayMeshes.length) return;
+    for (const item of this._violOverlayMeshes) {
+      const rec = this.partMeshes.get(item.sid);
+      if (!rec) {
+        item.mesh.visible = false;
+        continue;
+      }
+      item.mesh.visible = rec.mesh.visible;
+      item.mesh.position.copy(rec.mesh.position);
+      item.mesh.rotation.copy(rec.mesh.rotation);
+      item.mesh.scale.copy(rec.mesh.scale);
+    }
+  }
+
+  _clearViolationEdgesOnly() {
+    if (this._violEdgeGroup && this.violationGroup) {
+      this.violationGroup.remove(this._violEdgeGroup);
+      this._disposeObject3D(this._violEdgeGroup, { disposeGeos: true });
+      this._violEdgeGroup = null;
+    }
+  }
+
   clearViolationHighlight() {
     if (!this.violationGroup) return;
+    this._clearViolationEdgesOnly();
+    for (const item of (this._violOverlayMeshes || [])) {
+      this.violationGroup.remove(item.mesh);
+      // NEVER dispose item.mesh.geometry (shared with rec.mesh) or shared _violSurfaceMat!
+    }
+    this._violOverlayMeshes = [];
+    this._violTargetKey = null;
     while (this.violationGroup.children.length) {
       const ch = this.violationGroup.children.pop();
-      if (ch.geometry) ch.geometry.dispose();
-      if (ch.material) ch.material.dispose();
+      if (ch.userData?.ownsGeo && ch.geometry) ch.geometry.dispose();
+      if (ch.userData?.ownsMat && ch.material) ch.material.dispose();
     }
     this.setCutterZoneAlert(false);
     this.setPrimeTowerAlert(false);
     this.markDirty(2);
   }
 
-  highlightViolation(partId, clipBbox, kind = 'out_of_bounds', { focus = true } = {}) {
-    this.clearViolationHighlight();
-    if (!this.violationGroup || !clipBbox || clipBbox.length < 6) return;
-    if (kind === 'cutter_zone') this.setCutterZoneAlert(true);
-    if (kind === 'prime_tower_collision') this.setPrimeTowerAlert(true);
-    const [x0, y0, z0, x1, y1, z1] = clipBbox.map(Number);
-    const { cx, cy, cz } = this.originOffset;
-    const w = Math.max(2.0, x1 - x0);
-    const d = Math.max(2.0, y1 - y0);
-    const h = Math.max(2.0, z1 - z0);
-    const mx = (x0 + x1) * 0.5 - cx;
-    const my = (z0 + z1) * 0.5 - cz;
-    const mz = -((y0 + y1) * 0.5 - cy);
+  highlightViolation(partId, clipBbox, kind = 'out_of_bounds', { focus = true, objectId = null } = {}) {
+    if (!this.violationGroup) return;
+    const isCutter = kind === 'cutter_zone';
+    const isTower = kind === 'prime_tower_collision';
+    this.setCutterZoneAlert(isCutter);
+    this.setPrimeTowerAlert(isTower);
 
-    const boxGeo = new THREE.BoxGeometry(w + 0.8, h + 0.8, d + 0.8);
-    const fill = new THREE.Mesh(
-      boxGeo,
-      new THREE.MeshBasicMaterial({ color: 0xff3a3a, transparent: true, opacity: 0.42, depthTest: false })
-    );
-    fill.position.set(mx, my, mz);
-    fill.renderOrder = 950;
-    const edge = new THREE.LineSegments(
-      new THREE.EdgesGeometry(boxGeo),
-      new THREE.LineBasicMaterial({ color: 0xffb4b4, transparent: true, opacity: 0.98, depthTest: false })
-    );
-    edge.position.set(mx, my, mz);
-    edge.renderOrder = 951;
-    this.violationGroup.add(fill, edge);
+    // Resolve all visible sibling sub-parts belonging to the offending rigid object
+    const targetSids = [];
+    const refRec = partId ? this.partMeshes.get(partId) : null;
+    const oidStr = objectId != null
+      ? String(objectId)
+      : (refRec?.meta?.object_id != null ? String(refRec.meta.object_id) : null);
+    if (oidStr != null) {
+      for (const [sid, rec] of this.partMeshes) {
+        if (String(rec.meta?.object_id ?? '') === oidStr) targetSids.push(sid);
+      }
+    }
+    if (!targetSids.length && refRec) targetSids.push(partId);
+
+    // Update surface highlight shader uniforms (exact per-pixel highlight on ONLY the offending part of the print!)
+    const { cx, cy, cz } = this.originOffset;
+    const bedW = Number(this.meta?.bed_mm?.[0] ?? 256.0);
+    const bedH = Number(this.meta?.bed_mm?.[1] ?? 256.0);
+    const mat = this._ensureViolSurfaceMat();
+    mat.uniforms.uOrigin.value.set(cx, cy, cz);
+    mat.uniforms.uBed.value.set(bedW, bedH);
+    if (isCutter) {
+      const ex = this.meta?.exclude_mm || [0, 0, 18, 28];
+      mat.uniforms.uKind.value = 1;
+      mat.uniforms.uZone.value.set(Number(ex[0]), Number(ex[1]), Number(ex[2]), Number(ex[3]));
+      mat.uniforms.uMaxZ.value = 1e5;
+    } else if (isTower) {
+      const pt = this._primeTowerData;
+      const r = (pt?.brim_rect_mm && pt.brim_rect_mm.length >= 4)
+        ? pt.brim_rect_mm
+        : ((pt?.rect_mm && pt.rect_mm.length >= 4) ? pt.rect_mm : (clipBbox || [0, 0, 0, 0]));
+      mat.uniforms.uKind.value = 2;
+      mat.uniforms.uZone.value.set(Number(r[0]), Number(r[1]), Number(r[2]), Number(r[3]));
+      mat.uniforms.uMaxZ.value = Number(pt?.height_mm || clipBbox?.[5] || 256.0) + 0.5;
+    } else {
+      mat.uniforms.uKind.value = 0;
+      mat.uniforms.uZone.value.set(0, 0, bedW, bedH);
+      mat.uniforms.uMaxZ.value = 1e5;
+    }
+
+    // Reuse existing surface overlay meshes when same object is still violating (zero GPU alloc at 60 FPS!)
+    const nextKey = targetSids.join('|');
+    if (nextKey !== this._violTargetKey) {
+      for (const item of (this._violOverlayMeshes || [])) {
+        this.violationGroup.remove(item.mesh);
+      }
+      this._violOverlayMeshes = [];
+      for (const sid of targetSids) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec?.mesh?.geometry) continue;
+        const ov = new THREE.Mesh(rec.mesh.geometry, mat);
+        ov.renderOrder = 220;
+        ov.raycast = () => {}; // never intercept pointer picking/dragging
+        this.violationGroup.add(ov);
+        this._violOverlayMeshes.push({ sid, mesh: ov });
+      }
+      this._violTargetKey = nextKey;
+    }
+    this._syncViolationOverlayTransforms();
+
+    // For out-of-bounds, add a sleek flat glowing red strip along the violated build-plate border(s)
+    // (replaces the distracting giant 3D bounding box!)
+    this._clearViolationEdgesOnly();
+    if (!isCutter && !isTower && Array.isArray(clipBbox) && clipBbox.length >= 6) {
+      const [bx0, by0, , bx1, by1] = clipBbox.map(Number);
+      const edgeGrp = new THREE.Group();
+      const addEdgeStrip = (px, pz, w, d) => {
+        const m = new THREE.Mesh(
+          new THREE.PlaneGeometry(w, d),
+          new THREE.MeshBasicMaterial({ color: 0xff4040, transparent: true, opacity: 0.72, side: THREE.DoubleSide, depthWrite: false })
+        );
+        m.rotation.x = -Math.PI / 2;
+        m.position.set(px, 0.08, pz);
+        m.renderOrder = 218;
+        edgeGrp.add(m);
+      };
+      const stripW = 2.6;
+      if (bx0 < -0.05) addEdgeStrip(-cx, 0, stripW, bedH);
+      if (bx1 > bedW + 0.05) addEdgeStrip(bedW - cx, 0, stripW, bedH);
+      if (by0 < -0.05) addEdgeStrip(0, cy, bedW, stripW);
+      if (by1 > bedH + 0.05) addEdgeStrip(0, -(bedH - cy), bedW, stripW);
+      if (edgeGrp.children.length > 0) {
+        this.violationGroup.add(edgeGrp);
+        this._violEdgeGroup = edgeGrp;
+      }
+    }
 
     if (focus && partId && this.partMeshes.has(partId)) {
       this.selectParts([partId]);
@@ -2691,6 +2962,7 @@ export class AssemblyView {
     }
     this._updatePinScales();
     this._refreshSelectionBoxes();
+    this._syncViolationOverlayTransforms();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2765,6 +3037,7 @@ export class AssemblyView {
     }
     this._updatePinScales();
     this._refreshSelectionBoxes();
+    this._syncViolationOverlayTransforms();
     if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(2);
   }
@@ -2931,6 +3204,7 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._updateModelBounds();
     this._refreshSelectionBoxes();
+    this._syncViolationOverlayTransforms();
     if (this.buildPlateMode) {
       if (meta.bed_type) this.setBedType(meta.bed_type);
       if (meta.prime_tower !== undefined) this.setPrimeTower(meta.prime_tower);
@@ -2973,6 +3247,10 @@ export class AssemblyView {
   dispose() {
     this._disposed = true;
     this._loadGen = (this._loadGen || 0) + 1;
+    if (this._violSurfaceMat) {
+      this._violSurfaceMat.dispose();
+      this._violSurfaceMat = null;
+    }
     this._anim = null;
     this._dirtyFrames = 0;
     this._rafScheduled = false;

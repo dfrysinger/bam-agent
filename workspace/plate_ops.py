@@ -2265,7 +2265,7 @@ class PlateWorkingSession:
                 extra_excludes=[pt_info["brim_rect_mm"]],
             )
             if len(repacked) == 1 and repacked[0].get("items"):
-                fixes = [
+                cand_fixes = [
                     {
                         "part_id": it["part_id"],
                         "x_mm": it["x_mm"],
@@ -2274,11 +2274,40 @@ class PlateWorkingSession:
                     }
                     for it in repacked[0]["items"]
                 ]
-            else:
+                # Verify the repacked placement genuinely clears blocking violations
+                # (pack_parts centers oversized parts at (128,128) when they cannot fit around the prime tower!)
+                sim_parts = []
+                fix_by_pid = {f["part_id"]: f for f in cand_fixes}
+                for p in parts:
+                    fx = fix_by_pid.get(p["id"])
+                    if not fx:
+                        sim_parts.append(p)
+                        continue
+                    sp = dict(p)
+                    ocx, ocy = float(p["center"][0]), float(p["center"][1])
+                    ncx, ncy = float(fx["x_mm"]), float(fx["y_mm"])
+                    rad = math.radians(float(fx.get("rot_z_deg") or 0.0))
+                    c, s = math.cos(rad), math.sin(rad)
+                    hull = p.get("hull_2d")
+                    if hull and len(hull) >= 3:
+                        nh = [[(float(pt[0]) - ocx) * c - (float(pt[1]) - ocy) * s + ncx,
+                               (float(pt[0]) - ocx) * s + (float(pt[1]) - ocy) * c + ncy] for pt in hull]
+                        sp["hull_2d"] = nh
+                        xs = [pt[0] for pt in nh]
+                        ys = [pt[1] for pt in nh]
+                        bb = p.get("bbox") or [0, 0, 0, 0, 0, 10]
+                        sp["bbox"] = [min(xs), min(ys), bb[2], max(xs), max(ys), bb[5]]
+                    sim_parts.append(sp)
+                rem_viols = layout.detect_plate_violations(
+                    sim_parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=pt_info,
+                )
+                if not rem_viols:
+                    fixes = cand_fixes
+            if not fixes:
                 return {
                     "ok": False,
                     "fixed": 0,
-                    "error": "Plate is too full to fit around the prime tower — use Disable Tower or Auto-Arrange across plates",
+                    "error": "Too large to clear the prime tower — tap Disable tower or scale down",
                     "revision": self.revision,
                 }
         if not fixes:

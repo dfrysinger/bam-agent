@@ -2542,6 +2542,7 @@ class WorkspaceHub:
         parts = mesh["parts"]
         if all(
             isinstance(p.get("pose"), dict)
+            and isinstance(p.get("buf_pose"), dict)
             and "scale" in p["pose"]
             and "scale_x" in p["pose"]
             and "scale_y" in p["pose"]
@@ -2570,6 +2571,8 @@ class WorkspaceHub:
                 p["pose"].setdefault("scale_x", sc)
                 p["pose"].setdefault("scale_y", sc)
                 p["pose"].setdefault("scale_z", sc)
+                if not isinstance(p.get("buf_pose"), dict):
+                    p["buf_pose"] = dict(p["pose"])
                 continue
             oid = str(p.get("object_id") or "")
             key = ("oid", oid) if oid else ("id", p["id"])
@@ -2586,6 +2589,7 @@ class WorkspaceHub:
                 "cx": ucx, "cy": ucy, "rot_z_deg": 0.0,
                 "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0,
             }
+            p["buf_pose"] = dict(p["pose"])
         return mesh
 
     @classmethod
@@ -2643,8 +2647,11 @@ class WorkspaceHub:
         if not mv_by_oid:
             return None
         out = {k: v for k, v in mesh.items() if k not in ("parts", "buffers")}
-        out["buffers"] = {}
-        out["_buffers_stale"] = True
+        # Preserve cached binary vertex buffers (baked at each part's immutable `buf_pose`) so page reloads
+        # after drags/rotations/scales NEVER trigger a 30-60s 289MB XML re-parse in assembly.load()!
+        cached_bufs = mesh.get("buffers") or {}
+        out["buffers"] = cached_bufs
+        out["_buffers_stale"] = bool(mesh.get("_buffers_stale") or not cached_bufs)
         new_parts = []
         all_bb = None
         for p in (mesh.get("parts") or ()):
@@ -2750,6 +2757,22 @@ class WorkspaceHub:
             self.slice_summaries.pop((x["file"], x["plate_num"]), None)
         if new_mesh is not None:
             self._ensure_mesh_poses(new_mesh)
+            # Re-attach existing in-RAM binary vertex buffers onto undo/redo metadata snapshots when every
+            # part's immutable `buf_pose` matches — avoids triggering an expensive XML re-parse on reload!
+            if new_mesh.get("_buffers_stale") or not new_mesh.get("buffers"):
+                prev_loaded = pl.get("_loaded_mesh") or (
+                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+                )
+                prev_bufs = (prev_loaded or {}).get("buffers") if (prev_loaded and not prev_loaded.get("_buffers_stale")) else None
+                if prev_bufs:
+                    prev_bp = {p["id"]: p.get("buf_pose") for p in (prev_loaded.get("parts") or ())}
+                    new_parts = new_mesh.get("parts") or ()
+                    if new_parts and all(
+                        p["id"] in prev_bufs and p.get("buf_pose") == prev_bp.get(p["id"])
+                        for p in new_parts
+                    ):
+                        new_mesh["buffers"] = prev_bufs
+                        new_mesh["_buffers_stale"] = False
             pl["_loaded_mesh"] = new_mesh
         if self.state.get("active_plate_id") == pl["id"]:
             if new_mesh is not None:

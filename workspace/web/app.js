@@ -1749,12 +1749,14 @@ let viewNavSeq = 0;
 async function refreshActivePlateViolations(plateId = null) {
   const pid = plateId || state?.active_plate_id;
   if (!pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+  if (!printView.partMeshes?.size) return;
   if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
   try {
     const vr = await fetch(`/api/plates/violations?plate_id=${encodeURIComponent(pid)}`);
     if (!vr.ok) return;
     const vd = await vr.json();
     if (state?.active_plate_id !== pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+    if (!printView.partMeshes?.size) return;
     if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
     platesUI?.syncViolations?.(vd.violations || []);
   } catch (_) {}
@@ -2017,8 +2019,10 @@ let deferredSyncMeta = null;
 function flushDeferredSyncMeta() {
   if (!deferredSyncMeta) return;
   if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
-  const pm = deferredSyncMeta;
+  const entry = deferredSyncMeta;
   deferredSyncMeta = null;
+  const pm = entry?.pm || entry;
+  if (entry?.ver != null && state?.version != null && entry.ver < state.version) return;
   if (pm.plate_id && state?.active_plate_id && pm.plate_id !== state.active_plate_id) return;
   if (printView.partMeshes.size > 0 && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))) {
     printView.syncPartMetadata(pm);
@@ -2128,7 +2132,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       // Guard: NEVER snap GPU meshes back to an earlier server snapshot while a drag/rotate/scale
       // gesture is active or newer transforms are still queued in-flight!
       if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) {
-        deferredSyncMeta = pm;
+        deferredSyncMeta = { pm, ver: st.version ?? null };
       } else {
         deferredSyncMeta = null;
         printView.syncPartMetadata(pm);

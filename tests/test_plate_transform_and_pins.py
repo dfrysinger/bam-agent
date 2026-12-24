@@ -298,16 +298,31 @@ class PlateTransformAndPinTests(unittest.TestCase):
             })
             self.assertTrue(res["ok"])
             self.assertEqual(res["updated"], 1)
-            # In-memory fast path immediately updated bbox/center/hull_2d with _buffers_stale=True
-            self.assertTrue(hub.print_loaded_mesh.get("_buffers_stale"))
+            # In-memory fast path immediately updated pose/bbox/center/hull_2d while preserving cached binary
+            # vertex buffers at immutable `buf_pose` (zero 30-60s XML re-parse on browser reload!)
+            self.assertFalse(hub.print_loaded_mesh.get("_buffers_stale", False))
             meta = hub.print_meta("pl_fast")
             self.assertAlmostEqual(meta["parts"][0]["center"][0], -32.0, places=2)
             self.assertAlmostEqual(meta["parts"][0]["center"][1], 148.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["pose"]["cx"], -32.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["pose"]["cy"], 148.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["pose"]["rot_z_deg"], 45.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["buf_pose"]["cx"], 128.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["buf_pose"]["cy"], 128.0, places=2)
+            self.assertAlmostEqual(meta["parts"][0]["buf_pose"]["rot_z_deg"], 0.0, places=2)
 
-            # Requesting a binary mesh buffer lazily reloads fresh baked vertices from working.3mf
+            # Cached binary mesh buffer is served immediately without re-parsing disk XML
             buf = hub.print_buffer(mesh0["parts"][0]["id"], plate_id="pl_fast")
             self.assertIsNotNone(buf)
             self.assertGreater(len(buf), 8)
+            self.assertFalse(hub.print_loaded_mesh.get("_buffers_stale", False))
+
+            # If buffers are explicitly marked stale (e.g. cold restore), print_buffer still lazily reloads cleanly
+            hub.print_loaded_mesh["buffers"] = {}
+            hub.print_loaded_mesh["_buffers_stale"] = True
+            buf2 = hub.print_buffer(mesh0["parts"][0]["id"], plate_id="pl_fast")
+            self.assertIsNotNone(buf2)
+            self.assertGreater(len(buf2), 8)
             self.assertFalse(hub.print_loaded_mesh.get("_buffers_stale", False))
 
     def test_cli_3mf_sanitizer_strips_empty_plates_and_gaps(self):
