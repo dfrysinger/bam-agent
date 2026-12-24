@@ -461,6 +461,7 @@ const printView = new AssemblyView($('print-host'), {
     platesUI?.renderSelectionUI();
     renderContextChip();
   },
+  onPartDragLive: () => platesUI?.evaluateLiveViolations?.(),
   onPartTransformCommit: (transforms, rollbackFn) => platesUI?.handlePartTransformCommit(transforms, rollbackFn),
   onPartContextMenu: (pid, x, y) => platesUI?.openContextMenu(pid, x, y),
   onHoldTapMultiSelect: (pid) => platesUI?.handleHoldTapMultiSelect(pid),
@@ -1748,11 +1749,13 @@ let viewNavSeq = 0;
 async function refreshActivePlateViolations(plateId = null) {
   const pid = plateId || state?.active_plate_id;
   if (!pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+  if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
   try {
     const vr = await fetch(`/api/plates/violations?plate_id=${encodeURIComponent(pid)}`);
     if (!vr.ok) return;
     const vd = await vr.json();
     if (state?.active_plate_id !== pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
+    if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
     platesUI?.syncViolations?.(vd.violations || []);
   } catch (_) {}
 }
@@ -2009,6 +2012,18 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
 let printLoadSeq = 0;
 let printLoadAbort = null;
 let loadedSliceCacheKey = null;
+let deferredSyncMeta = null;
+
+function flushDeferredSyncMeta() {
+  if (!deferredSyncMeta) return;
+  if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
+  const pm = deferredSyncMeta;
+  deferredSyncMeta = null;
+  if (pm.plate_id && state?.active_plate_id && pm.plate_id !== state.active_plate_id) return;
+  if (printView.partMeshes.size > 0 && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))) {
+    printView.syncPartMetadata(pm);
+  }
+}
 
 async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, forceSlice = false } = {}) {
   // Deduplicate concurrent loads for the exact same plateKey + mode request
@@ -2059,6 +2074,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     let pm = (samePlateReload && sig && sig === loadedPrintSig) ? printMeta : null;
     if (!pm) {
       if (!samePlateReload) {
+        deferredSyncMeta = null;
         printMeta = null;
         loadedPrintSig = null;
         loadedGeometrySig = null;
@@ -2109,7 +2125,14 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     if (canSyncLayoutOnly) {
       // Geometry is immutable (geometry_sig unchanged): deterministically sync absolute poses & visibility
       // from 2 KB metadata in <1 ms instead of re-downloading 30+ MB of unchanged triangles!
-      printView.syncPartMetadata(pm);
+      // Guard: NEVER snap GPU meshes back to an earlier server snapshot while a drag/rotate/scale
+      // gesture is active or newer transforms are still queued in-flight!
+      if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) {
+        deferredSyncMeta = pm;
+      } else {
+        deferredSyncMeta = null;
+        printView.syncPartMetadata(pm);
+      }
       loadedPrintSig = sig || null;
       loadedGeometrySig = geoSig || null;
     } else if (wantMeshNow && !reuseMesh && pm) {
@@ -3433,6 +3456,7 @@ platesUI = createPlatesUI({
   onBeforePlateSwitch: (pid, label) => beginPlateSwitchTransition(pid, { label }),
   onPlateSwitchFailed: () => abortPlateSwitchTransition(),
   onBeforePlateEdit: (p) => trackPlateEdit(p),
+  onTransformsIdle: () => flushDeferredSyncMeta(),
   onUpdateUndoRedoBtns: () => updateUndoRedoBtns(),
   onDropPinFromMenu: (pid, menuX, menuY) => {
     const pv = state?.plate_view === '3d_sliced' ? '3d_sliced' : '3d_model';

@@ -11,7 +11,7 @@ export function createPlateCanvasTools(opts) {
     onDropPinFromMenu, onBeforePlateEdit, renderContextChip,
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
-    setSelectMode,
+    setSelectMode, enqueuePlateTransform, evaluateLiveViolations,
   } = opts;
 
   let dupBarOpen = false;
@@ -28,6 +28,8 @@ export function createPlateCanvasTools(opts) {
   let scaleBaseDims = null;
   let ctxMenuOpen = false;
   let activeViolation = null;
+  let violationChecking = false;
+  let autofixRunning = false;
   let zRotState = null;
 
   function inPrintModelView() {
@@ -42,16 +44,39 @@ export function createPlateCanvasTools(opts) {
     const violBar = $('violation-bar');
     const bulkChip = $('print-bulk-chip');
 
-    if (activeViolation && inPrintModelView()) {
+    if (inPrintModelView() && (activeViolation || violationChecking)) {
       if (violBar) {
         violBar.classList.remove('hidden');
-        $('viol-bar-title').textContent = activeViolation.part_name || 'Part';
-        $('viol-bar-sub').textContent = activeViolation.detail || 'Outside build plate';
-        const isTowerCol = activeViolation.kind === 'prime_tower_collision';
-        const busy = !$('viol-bar-status')?.classList.contains('hidden');
-        $('btn-viol-disable-tower')?.classList.toggle('hidden', !isTowerCol || busy);
+        const checkingOnly = !activeViolation && violationChecking;
+        violBar.classList.toggle('is-checking', checkingOnly);
+        if (checkingOnly) {
+          $('viol-bar-title').textContent = 'Checking layout…';
+          $('viol-bar-sub').textContent = 'Verifying plate bounds & prime tower';
+          $('btn-viol-disable-tower')?.classList.add('hidden');
+          $('btn-viol-autofix')?.classList.add('hidden');
+          const stEl = $('viol-bar-status');
+          if (stEl) {
+            const lbl = stEl.querySelector('span:last-child');
+            if (lbl) lbl.textContent = 'Checking…';
+            stEl.classList.remove('hidden');
+          }
+        } else {
+          $('viol-bar-title').textContent = activeViolation.part_name || 'Part';
+          $('viol-bar-sub').textContent = activeViolation.detail || 'Outside build plate';
+          const isTowerCol = activeViolation.kind === 'prime_tower_collision';
+          const busy = autofixRunning || violationChecking;
+          $('btn-viol-disable-tower')?.classList.toggle('hidden', !isTowerCol || busy);
+          $('btn-viol-autofix')?.classList.toggle('hidden', busy);
+          const stEl = $('viol-bar-status');
+          if (stEl) {
+            const lbl = stEl.querySelector('span:last-child');
+            if (lbl) lbl.textContent = autofixRunning ? 'Fixing…' : 'Checking…';
+            stEl.classList.toggle('hidden', !busy);
+          }
+        }
       }
     } else if (violBar) {
+      violBar.classList.remove('is-checking');
       violBar.classList.add('hidden');
     }
 
@@ -162,6 +187,7 @@ export function createPlateCanvasTools(opts) {
       zRotState.deg = snapped;
       zRotState.snap = snap;
       printView.setLivePartRotation(zRotState.ids, snapped);
+      evaluateLiveViolations?.();
       if (hud) hud.textContent = `Z: ${snapped}° · ${snap}° snap`;
       if (rings) {
         rings.dataset.snap = String(snap);
@@ -179,25 +205,39 @@ export function createPlateCanvasTools(opts) {
         const transforms = selObjs.length
           ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: st.deg }))
           : [{ part_id: st.ids[0], rot_z_deg: st.deg }];
-        const runRot = async () => {
-          const res = await apiPost('/api/plates/transform', {
-            plate_id: activePlateId(),
-            transforms,
-          });
-          printView.commitLivePartRotation();
-          if (res.state) await onStateUpdated(res.state);
-          syncViolations(res.violations);
+        // Capture pre-commit mesh poses for safe rollback if the server rejects the transform
+        const rollbackSnap = [];
+        if (printView._liveRotOrigin?.entries) {
+          for (const [sid, orig] of printView._liveRotOrigin.entries) {
+            const rec = printView.partMeshes.get(sid);
+            if (rec) rollbackSnap.push([sid, rec.mesh, orig.pos.clone(), orig.rotY, rec.mesh.position.clone(), rec.mesh.rotation.y]);
+          }
+        }
+        // Commit local rotation SYNCHRONOUSLY before network round-trip so an immediate follow-up
+        // drag or rotation starts from this new angle instead of snapping back to the old origin!
+        printView.commitLivePartRotation();
+        evaluateLiveViolations?.();
+        const rollbackFn = () => {
+          let changed = false;
+          for (const [sid, meshRef, p0, r0, pEnd, rEnd] of rollbackSnap) {
+            const cur = printView.partMeshes.get(sid);
+            if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4 && Math.abs(cur.mesh.rotation.y - rEnd) < 1e-4) {
+              cur.mesh.position.copy(p0);
+              cur.mesh.rotation.y = r0;
+              changed = true;
+            }
+          }
+          if (changed) {
+            printView.commitLivePartRotation();
+            evaluateLiveViolations?.();
+          }
         };
-        try {
-          const p = runRot();
-          if (onBeforePlateEdit) onBeforePlateEdit(p);
-          await p;
-        } catch (err) {
-          printView.setLivePartRotation(st.ids, 0);
-          toast(`Rotate failed: ${err.message}`, 2600);
+        if (enqueuePlateTransform) {
+          enqueuePlateTransform(transforms, { rollbackFn, errPrefix: 'Rotate failed' });
         }
       } else {
         printView.setLivePartRotation(st.ids, 0);
+        evaluateLiveViolations?.();
       }
       renderSelectionUI();
     };
@@ -266,22 +306,32 @@ export function createPlateCanvasTools(opts) {
               ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: 90 }))
               : [{ part_id: ids[0], rot_z_deg: 90 }];
             printView.setLivePartRotation(ids, 90);
-            const runRot90 = async () => {
-              const res = await apiPost('/api/plates/transform', {
-                plate_id: activePlateId(),
-                transforms: rotTransforms,
-              });
-              printView.commitLivePartRotation();
-              if (res.state) await onStateUpdated(res.state);
-              syncViolations(res.violations);
+            const rotSnap = [];
+            if (printView._liveRotOrigin?.entries) {
+              for (const [sid, orig] of printView._liveRotOrigin.entries) {
+                const rec = printView.partMeshes.get(sid);
+                if (rec) rotSnap.push([sid, rec.mesh, orig.pos.clone(), orig.rotY, rec.mesh.position.clone(), rec.mesh.rotation.y]);
+              }
+            }
+            printView.commitLivePartRotation();
+            evaluateLiveViolations?.();
+            const rollbackFn = () => {
+              let changed = false;
+              for (const [sid, meshRef, p0, r0, pEnd, rEnd] of rotSnap) {
+                const cur = printView.partMeshes.get(sid);
+                if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4 && Math.abs(cur.mesh.rotation.y - rEnd) < 1e-4) {
+                  cur.mesh.position.copy(p0);
+                  cur.mesh.rotation.y = r0;
+                  changed = true;
+                }
+              }
+              if (changed) {
+                printView.commitLivePartRotation();
+                evaluateLiveViolations?.();
+              }
             };
-            try {
-              const p = runRot90();
-              if (onBeforePlateEdit) onBeforePlateEdit(p);
-              await p;
-            } catch (err) {
-              printView.setLivePartRotation(ids, 0);
-              throw err;
+            if (enqueuePlateTransform) {
+              enqueuePlateTransform(rotTransforms, { rollbackFn, errPrefix: 'Rotate failed' });
             }
           } else if (act === 'pin') {
             if (onDropPinFromMenu) onDropPinFromMenu(ids[0], menuX, menuY);
@@ -529,6 +579,7 @@ export function createPlateCanvasTools(opts) {
 
   function applyLiveScalePreview(skipAxis = null) {
     printView.setLivePartScale(scaleSelectedIds, scaleX, scaleY, scaleZ);
+    evaluateLiveViolations?.();
     updateScaleDockReadout(skipAxis);
   }
 
@@ -727,27 +778,33 @@ export function createPlateCanvasTools(opts) {
         : (scaleBaseDims
           ? `Scaled to ${formatDimInput(scaleBaseDims.w * sx)} × ${formatDimInput(scaleBaseDims.d * sy)} × ${formatDimInput(scaleBaseDims.h * sz)} mm`
           : `Scaled (${Math.round(sx * 100)}% / ${Math.round(sy * 100)}% / ${Math.round(sz * 100)}%)`);
-      const applyBtn = dock.querySelector('#scale-apply');
-      if (applyBtn) applyBtn.disabled = true;
-      const runScale = async () => {
-        const res = await apiPost('/api/plates/transform', {
-          plate_id: activePlateId(),
-          transforms,
-        });
-        printView.commitLivePartScale();
-        closeScaleDock(true, { revert: false });
-        if (res.state) await onStateUpdated(res.state);
-        syncViolations(res.violations);
-        toast(toastMsg, 2000);
+      const scaleSnap = [];
+      if (printView._liveScaleOrigin?.entries) {
+        for (const [sid, orig] of printView._liveScaleOrigin.entries) {
+          const rec = printView.partMeshes.get(sid);
+          if (rec) scaleSnap.push([sid, rec.mesh, orig.pos.clone(), orig.scale.clone(), rec.mesh.position.clone(), rec.mesh.scale.clone()]);
+        }
+      }
+      printView.commitLivePartScale();
+      closeScaleDock(true, { revert: false });
+      evaluateLiveViolations?.();
+      const rollbackFn = () => {
+        let changed = false;
+        for (const [sid, meshRef, p0, s0, pEnd, sEnd] of scaleSnap) {
+          const cur = printView.partMeshes.get(sid);
+          if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4 && cur.mesh.scale.distanceToSquared(sEnd) < 1e-4) {
+            cur.mesh.position.copy(p0);
+            cur.mesh.scale.copy(s0);
+            changed = true;
+          }
+        }
+        if (changed) {
+          printView.commitLivePartScale();
+          evaluateLiveViolations?.();
+        }
       };
-      try {
-        const p = runScale();
-        if (onBeforePlateEdit) onBeforePlateEdit(p);
-        await p;
-      } catch (err) {
-        printView.setLivePartScale(targetIds, 1.0, 1.0, 1.0);
-        if (applyBtn) applyBtn.disabled = false;
-        toast(`Scale failed: ${err.message}`, 2800);
+      if (enqueuePlateTransform) {
+        enqueuePlateTransform(transforms, { rollbackFn, errPrefix: 'Scale failed', successToast: toastMsg });
       }
     };
   }
@@ -787,10 +844,8 @@ export function createPlateCanvasTools(opts) {
 
     let autofixAbort = null;
     const setAutofixBusy = (busy) => {
-      const isTowerCol = activeViolation?.kind === 'prime_tower_collision';
-      $('btn-viol-disable-tower')?.classList.toggle('hidden', busy || !isTowerCol);
-      $('btn-viol-autofix')?.classList.toggle('hidden', busy);
-      $('viol-bar-status')?.classList.toggle('hidden', !busy);
+      autofixRunning = Boolean(busy);
+      renderSelectionUI();
     };
     const runAutofix = async () => {
       if (!activeViolation || autofixAbort) return;
@@ -873,6 +928,13 @@ export function createPlateCanvasTools(opts) {
     renderContextChip?.();
   }
 
+  function setViolationChecking(checking) {
+    const next = Boolean(checking);
+    if (violationChecking === next) return;
+    violationChecking = next;
+    renderSelectionUI();
+  }
+
   function clearViolation() {
     activeViolation = null;
     printView.clearViolationHighlight();
@@ -886,6 +948,9 @@ export function createPlateCanvasTools(opts) {
       showViolationOn3D(blocking[0], { focus });
     } else if (activeViolation) {
       clearViolation();
+    } else {
+      // Ensure checking bar hides cleanly once violations are confirmed empty
+      renderSelectionUI();
     }
   }
 
@@ -904,6 +969,7 @@ export function createPlateCanvasTools(opts) {
     closeScaleDock,
     isScaleDockOpen: () => scaleBarOpen,
     hasActiveViolation: () => Boolean(activeViolation),
+    setViolationChecking,
     showViolationOn3D,
     clearViolation,
     syncViolations,

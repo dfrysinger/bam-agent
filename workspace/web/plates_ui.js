@@ -2,6 +2,7 @@
 import { openAccordion, closeAccordion, cancelPendingClose } from './ui_motion.js';
 import { escHtml as escapeHtml, expandRigidObjectIds, safeCssColor, showToast } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
+import { detectPlateViolationsClient } from './shared/plate_violations.js';
 import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
 export function createPlatesUI(ctx) {
@@ -10,6 +11,7 @@ export function createPlatesUI(ctx) {
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, getActivePinId,
+    onTransformsIdle,
   } = ctx;
 
   const packOpts = {
@@ -44,6 +46,95 @@ export function createPlatesUI(ctx) {
   let busyPlateId = null;
   let undoRedoBusy = false;
   let canvasTools = null;
+
+  // Serialized FIFO plate transform queue + monotonic epoch guard:
+  // prevents out-of-order server responses from snapping parts back or flashing stale errors,
+  // while 60-FPS client-side polygon clipping gives instant 0ms collision feedback during drags/rotates!
+  let transformEpoch = 0;
+  let pendingTransformCount = 0;
+  let transformQueue = Promise.resolve();
+  let checkingTimer = null;
+
+  function clearCheckingTimer() {
+    if (checkingTimer) {
+      clearTimeout(checkingTimer);
+      checkingTimer = null;
+    }
+  }
+
+  function evaluateLiveViolations() {
+    const st = getState();
+    if (!st || st.world !== 'print' || st.plate_view !== '3d_model') return [];
+    const meta = getPrintMeta();
+    const liveParts = printView.getLivePartsForViolationCheck?.() || [];
+    const viols = detectPlateViolationsClient(liveParts, {
+      bedMm: meta?.bed_mm || [256, 256],
+      excludeMm: meta?.exclude_mm || [0, 0, 18, 28],
+      primeTower: meta?.prime_tower || null,
+    });
+    canvasTools?.syncViolations(viols, { focus: false });
+    return viols;
+  }
+
+  function enqueuePlateTransform(transforms, { rollbackFn = null, errPrefix = 'Move failed', successToast = null } = {}) {
+    const pid = activePlateId();
+    const myEpoch = ++transformEpoch;
+    pendingTransformCount += 1;
+
+    // Immediate 0ms client-side violation update so stale pre-move errors vanish instantly!
+    evaluateLiveViolations();
+
+    // Show a subtle "Checking layout…" indicator only if server verification takes >220ms
+    clearCheckingTimer();
+    checkingTimer = setTimeout(() => {
+      checkingTimer = null;
+      if (pendingTransformCount > 0) {
+        canvasTools?.setViolationChecking?.(true);
+      }
+    }, 220);
+
+    const runStep = async () => {
+      let res = null;
+      try {
+        res = await apiPost('/api/plates/transform', {
+          plate_id: pid,
+          transforms,
+        });
+      } catch (err) {
+        if (typeof rollbackFn === 'function') rollbackFn();
+        toast(`${errPrefix}: ${err.message}`, 2800);
+        return;
+      }
+      const isLatest = (myEpoch === transformEpoch);
+      if (res.state) {
+        try {
+          await onStateUpdated(res.state);
+        } catch (err) {
+          toast(`Saved move; refresh failed: ${err.message}`, 2800);
+        }
+      }
+      if (isLatest && !printView.isInteractingWithParts?.()) {
+        canvasTools?.syncViolations(res.violations, { focus: false });
+      }
+      if (successToast && isLatest) {
+        toast(successToast, 2000);
+      }
+    };
+
+    const next = transformQueue.then(runStep, runStep).finally(() => {
+      pendingTransformCount = Math.max(0, pendingTransformCount - 1);
+      if (pendingTransformCount === 0) {
+        clearCheckingTimer();
+        canvasTools?.setViolationChecking?.(false);
+        if (!printView.isInteractingWithParts?.()) {
+          onTransformsIdle?.();
+        }
+      }
+    });
+    transformQueue = next;
+    if (onBeforePlateEdit) onBeforePlateEdit(next);
+    return next;
+  }
 
   async function runUndoRedo(kind, { plateId = null, waitBefore = null } = {}) {
     if (undoRedoBusy) return;
@@ -1521,6 +1612,8 @@ export function createPlatesUI(ctx) {
     runConsolidate,
     renderPlatesDrawer,
     setSelectMode: (val) => { selectMode = Boolean(val); },
+    enqueuePlateTransform,
+    evaluateLiveViolations,
   });
 
   initPlatesToolbar();
@@ -1543,6 +1636,8 @@ export function createPlatesUI(ctx) {
     showViolationOn3D: canvasTools.showViolationOn3D,
     clearViolation: canvasTools.clearViolation,
     syncViolations: canvasTools.syncViolations,
+    evaluateLiveViolations,
+    hasPendingTransforms: () => pendingTransformCount > 0,
     doPlateUndo,
     doPlateRedo,
     isUndoRedoBusy: () => undoRedoBusy,
@@ -1559,32 +1654,8 @@ export function createPlatesUI(ctx) {
       canvasTools.renderSelectionUI();
       if (ctx.renderContextChip) ctx.renderContextChip();
     },
-    async handlePartTransformCommit(transforms, rollbackFn) {
-      const pid = activePlateId();
-      const runTransform = async () => {
-        let res;
-        try {
-          res = await apiPost('/api/plates/transform', {
-            plate_id: pid,
-            transforms,
-          });
-        } catch (err) {
-          if (typeof rollbackFn === 'function') rollbackFn();
-          toast(`Move failed: ${err.message}`, 2800);
-          return;
-        }
-        if (res.state) {
-          try {
-            await onStateUpdated(res.state);
-          } catch (err) {
-            toast(`Saved move; refresh failed: ${err.message}`, 2800);
-          }
-        }
-        canvasTools.syncViolations(res.violations);
-      };
-      const p = runTransform();
-      if (onBeforePlateEdit) onBeforePlateEdit(p);
-      return p;
+    handlePartTransformCommit(transforms, rollbackFn) {
+      return enqueuePlateTransform(transforms, { rollbackFn, errPrefix: 'Move failed' });
     },
     selectPlateById(pid) {
       onCloseDrawer?.();

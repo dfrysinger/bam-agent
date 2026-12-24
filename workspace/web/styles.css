@@ -2353,6 +2353,13 @@ html.pwa-standalone body {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
+.violation-bar.is-checking {
+  background: rgba(20, 26, 36, 0.95);
+  border-color: rgba(110, 168, 240, 0.45);
+}
+.violation-bar.is-checking .viol-info strong { color: #d8e6f8; }
+.violation-bar.is-checking .viol-info span { color: var(--muted); }
+.violation-bar.is-checking .viol-status { color: #b8d7ff; }
 .pd-pt-strip {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 9px 12px; margin-bottom: 10px;

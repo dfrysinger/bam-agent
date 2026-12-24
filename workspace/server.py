@@ -3384,7 +3384,7 @@ class WorkspaceHub:
         res["state"] = st
         res["violations"] = self.get_plate_violations(st.get("active_plate_id"))
         self.broadcast("loaded", st)
-        self._schedule_save_session(immediate=True)
+        self._schedule_save_session(immediate=(op not in ("transform", "visibility", "bed_type", "prime_tower")))
         return res
 
     def get_plate_violations(self, plate_id=None):

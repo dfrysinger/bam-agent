@@ -1719,6 +1719,12 @@ export class AssemblyView {
         meshScaleX: mesh.scale.x,
         meshScaleY: mesh.scale.y,
         meshScaleZ: mesh.scale.z,
+        hull2d: Array.isArray(p.hull_2d) && p.hull_2d.length >= 3
+          ? p.hull_2d.map((pt) => [Number(pt[0]), Number(pt[1])])
+          : null,
+        bbox: Array.isArray(p.bbox) && p.bbox.length >= 6
+          ? p.bbox.slice(0, 6).map(Number)
+          : null,
       } : null;
       this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
@@ -2803,6 +2809,80 @@ export class AssemblyView {
       this.markDirty(2);
     }
     return movedAny;
+  }
+
+  isInteractingWithParts() {
+    return Boolean(
+      (this._nav && this._nav.mode === 'part_drag')
+      || this._liveRotOrigin
+      || this._liveScaleOrigin
+    );
+  }
+
+  getLivePartsForViolationCheck() {
+    if (!this.buildPlateMode || !this.partMeshes.size) return [];
+    const { cx, cy } = this.originOffset;
+    const out = [];
+    for (const [sid, rec] of this.partMeshes) {
+      const m = rec.meta;
+      if (!m || !rec.mesh.visible || m.hidden || m.parked) continue;
+      const lp = rec.loadPose;
+      if (!lp) {
+        out.push(m);
+        continue;
+      }
+      const dRad = rec.mesh.rotation.y - lp.meshRotY;
+      const relSx = rec.mesh.scale.x / (lp.meshScaleX || 1.0);
+      const relSy = rec.mesh.scale.z / (lp.meshScaleZ || 1.0);
+      const relSz = rec.mesh.scale.y / (lp.meshScaleY || 1.0);
+      const cos = Math.cos(dRad);
+      const sin = Math.sin(dRad);
+      const sx0 = lp.localOx * relSx;
+      const sz0 = lp.localOz * relSy;
+      const pivX = rec.mesh.position.x - (sx0 * cos + sz0 * sin);
+      const pivZ = rec.mesh.position.z - (-sx0 * sin + sz0 * cos);
+      const liveCx = pivX + cx;
+      const liveCy = -pivZ + cy;
+      const ocx = lp.objCx;
+      const ocy = lp.objCy;
+      const baseBb = lp.bbox || m.bbox;
+      const z0 = baseBb ? baseBb[2] * relSz : 0;
+      const z1 = baseBb ? baseBb[5] * relSz : 10;
+
+      let hull2d = null;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      const srcPoly = lp.hull2d || (baseBb
+        ? [[baseBb[0], baseBb[1]], [baseBb[3], baseBb[1]], [baseBb[3], baseBb[4]], [baseBb[0], baseBb[4]]]
+        : null);
+      if (srcPoly && srcPoly.length >= 3) {
+        hull2d = new Array(srcPoly.length);
+        for (let i = 0; i < srcPoly.length; i++) {
+          const dx = (srcPoly[i][0] - ocx) * relSx;
+          const dy = (srcPoly[i][1] - ocy) * relSy;
+          const nx = dx * cos - dy * sin + liveCx;
+          const ny = dx * sin + dy * cos + liveCy;
+          hull2d[i] = [nx, ny];
+          if (nx < minX) minX = nx;
+          if (ny < minY) minY = ny;
+          if (nx > maxX) maxX = nx;
+          if (ny > maxY) maxY = ny;
+        }
+      }
+      if (!Number.isFinite(minX)) {
+        out.push(m);
+        continue;
+      }
+      out.push({
+        id: m.id || sid,
+        object_id: m.object_id,
+        name: m.name,
+        hidden: false,
+        parked: false,
+        hull_2d: hull2d,
+        bbox: [minX, minY, z0, maxX, maxY, z1],
+      });
+    }
+    return out;
   }
 
   syncPartMetadata(meta) {
