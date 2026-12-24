@@ -444,6 +444,9 @@ export function createPrintUI(ctx) {
       if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
       }
+      if (drawerOpen && !printCtx?.status?.status_pending && !printCtx?.status?.status_refreshing) {
+        refreshContext(null, { fresh: true }).catch(() => {});
+      }
     } catch (e) {
       toast(`Could not load Print Drawer: ${e.message}`, 3000);
     }

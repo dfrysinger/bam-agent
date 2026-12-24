@@ -308,9 +308,11 @@ try {
   const errCountAfterFix = await page.locator('.pd-issue-group.err').count();
   assert(errCountAfterFix === 0, `Expected 0 blocking errors after Auto-Fix, got ${errCountAfterFix}`);
 
-  // Expand inline Slice Breakdown and toggle Feature Time -> Weight
+  // Wait for speculative slice summary to finish rendering before expanding inline Slice Breakdown
+  await page.waitForSelector('#pd-summary-sub', { timeout: 8000 });
   await page.click('#pd-summary-card');
-  await page.waitForSelector('.pd-inline-bd', { timeout: 4000 });
+  await page.waitForSelector('#pd-bd-acc.open .pd-inline-bd', { timeout: 4000 });
+  await page.waitForTimeout(250);
   await page.click('#pd-feat-seg [data-fm="weight"]');
   await page.waitForTimeout(150);
   await page.screenshot({ path: path.join(SHOT_DIR, '08_mobile_print_breakdown.png') });
