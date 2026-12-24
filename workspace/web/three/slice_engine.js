@@ -159,17 +159,10 @@ bool _bamApplyBrickMaskClip(
       midXZ = (p0 + p1) * 0.5;
       open1 = true; m1 = 0.0;
     }
-  } else if (uInteriorBand < 0.5) {
-    if (mp0 && !mp1) {
-      p0 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.0, 0.5, true));
-      midXZ = (p0 + p1) * 0.5;
-      open0 = true; m0 = 0.0;
-    } else if (!mp0 && mp1) {
-      p1 = mix(p0, p1, _bamBisectBrickEdge(p0, p1, bz, thr, 0.5, 1.0, false));
-      midXZ = (p0 + p1) * 0.5;
-      open1 = true; m1 = 0.0;
-    }
   }
+  // Never clip base segments whose midpoint lies in an unpatched brick (mpMid == false):
+  // ensure_region_grid assigns segments strictly by midpoint, so hiResPatch contains NO geometry
+  // for long infill/surface beads whose midpoint sits in an adjacent unpatched brick.
   return false;
 }
 `;
@@ -495,7 +488,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v31' : (isInterior ? 'compact-bead-int-v31' : 'compact-bead-shell-v31'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v32' : (isInterior ? 'compact-bead-int-v32' : 'compact-bead-shell-v32'));
       return mat;
     };
 
