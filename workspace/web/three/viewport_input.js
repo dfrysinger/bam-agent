@@ -91,18 +91,24 @@ export function bindViewportInput() {
     if (this.cb.onStartMovePin) this.cb.onStartMovePin(pinHit.pin);
     this._updatePinScales();
     this._hidePivotDot();
+    // On touch, raise the target crosshair + pin 78px above the fingertip (matching HUD pin drag)
+    // so both the landing crosshair and needle tip remain clearly visible above the user's finger!
+    const offsetY = isTouch ? 78 : 0;
+    const pickY = Math.max(56, sy - offsetY);
     this._nav = {
       mode: 'pin_drag',
       pointerId,
       isTouch,
+      offsetY,
       pin: pinHit.pin,
       pinMesh: pinHit.mesh,
       x0: sx, y0: sy,
       x: sx, y: sy,
+      pickY,
       lastInfo: null,
       moved: true,
     };
-    const info = this.previewPinAtClient(sx, sy, true);
+    const info = this.previewPinAtClient(sx, pickY, true);
     this._nav.lastInfo = info;
     setGestureBadge('Move Pin — drag & release');
   };
@@ -463,7 +469,8 @@ export function bindViewportInput() {
     if (nav.mode === 'pin_drag') {
       nav.x = e.clientX;
       nav.y = e.clientY;
-      const info = this.previewPinAtClient(e.clientX, e.clientY, true);
+      nav.pickY = Math.max(56, e.clientY - (nav.offsetY || 0));
+      const info = this.previewPinAtClient(nav.x, nav.pickY, true);
       nav.lastInfo = info;
       setGestureBadge(info?.overModel ? (info.title || 'Move Pin') : 'Drop pin on model');
       return;
@@ -589,7 +596,7 @@ export function bindViewportInput() {
         if (this.cb.onCancelMovePin) this.cb.onCancelMovePin(nav.pin);
         return;
       }
-      const dropInfo = this.pickPinAtClient(nav.x, nav.y, { animateDrop: true });
+      const dropInfo = this.pickPinAtClient(nav.x, nav.pickY ?? nav.y, { animateDrop: true });
       if (dropInfo && this.cb.onMovePin) {
         this.cb.onMovePin(nav.pin, dropInfo, restoreOrigPin);
       } else {
